@@ -377,13 +377,15 @@ def _try_kinds(doc: PartDocument, oracle: _Oracle, ftypes: list[str], name: str,
             ctx = _trial(doc, ftype, params, name)
         except Exception:
             continue
-        s, v = oracle.score_ctx(ctx), _body_volume(ctx.body)
         memo: list = []  # (both checks ask whether the tagged faces are on this body: answered once)
 
         def faces_ok(body=ctx.body, memo=memo):
             if not memo:
-                memo.append(_faces_on_body(body, _TAGGED[0]))
+                memo.append(bool(_TAGGED[0]) and body is not None and _faces_on_body(body, _TAGGED[0]))
             return memo[0]
+        if best_score[0] and not faces_ok():  # (a candidate with the tagged faces is in hand: one without them
+            continue  # ranks below it whatever its score, so it is not scored)
+        s, v = oracle.score_ctx(ctx), _body_volume(ctx.body)
         exact = _exact(oracle, ctx.body, s0, v0, s, v, faces_ok)
         tagged = exact or _tagged_ok(oracle, ctx.body, s0, v0, s, v, faces_ok)
         if (tagged, s) > (best_score[0], best_score[1] + 1e-6):
