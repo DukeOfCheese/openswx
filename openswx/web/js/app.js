@@ -17,7 +17,7 @@ import { installFeatures } from "./mixins/features.js";
 import { installPanels } from "./mixins/panels.js";
 import { installFiles } from "./mixins/files.js";
 import { installSettings } from "./mixins/settings.js";
-import { LONG_JOBS } from "./lib/constants.js";
+import { JOB_CANCEL_NOTE, JOB_TOAST_DELAY, LONG_JOBS } from "./lib/constants.js";
 import { $ } from "./lib/dom.js";
 
 class App {
@@ -85,28 +85,36 @@ class App {
     }
   }
 
-  // Long solves run as background jobs (start_job): a progress toast with Cancel, and the UI stays usable.
+  // Long solves run as background jobs (start_job): a progress toast with Cancel, and the UI stays usable. A job that
+  // is usually quick (most opens) shows its toast only after JOB_TOAST_DELAY, so it does not flash.
   async commandOrJob(name, args = {}) {
     if (!LONG_JOBS.has(name)) return this.api("/api/command", { name, args });
     const started = await this.api("/api/command", { name: "start_job", args: { name, args } });
     if (!started.ok) return started;
     const id = started.result.id;
+    const title = name === "open_part" && args.path ? `${LONG_JOBS.get(name)} ${String(args.path).split(/[\\/]/).pop()}` : LONG_JOBS.get(name);
     const t = el("div", "toast"); t.style.minWidth = "260px";
-    t.innerHTML = `<div><b>${escapeHtml(LONG_JOBS.get(name))}</b> <span class="jb-msg"></span></div>
+    t.innerHTML = `<div><b>${escapeHtml(title)}</b> <span class="jb-msg"></span></div>
       <div style="height:6px;background:#0002;border-radius:3px;margin:6px 0"><div class="jb-bar" style="height:6px;width:0;background:#2b7de9;border-radius:3px"></div></div>
       <button class="btn jb-cancel">Cancel</button>`;
-    $("#toasts").append(t);
-    t.querySelector(".jb-cancel").onclick = () => { this.api("/api/command", { name: "cancel_job", args: { id } }); t.querySelector(".jb-msg").textContent = "cancelling..."; };
+    let cancelled = false;
+    t.querySelector(".jb-cancel").onclick = () => {
+      this.api("/api/command", { name: "cancel_job", args: { id } });
+      cancelled = true; t.querySelector(".jb-msg").textContent = JOB_CANCEL_NOTE.get(name) || "cancelling...";
+    };
+    const t0 = performance.now(), delay = JOB_TOAST_DELAY.get(name) || 0;
+    if (!delay) $("#toasts").append(t);
     try {
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 400));
+      for (let wait = 100; ; wait = Math.min(400, wait * 2)) {
+        await new Promise((r) => setTimeout(r, wait));
         const st = await this.api("/api/command", { name: "job_status", args: { id } });
         if (!st.ok) return st;
         const j = st.result;
-        t.querySelector(".jb-bar").style.width = `${Math.round((j.progress ?? 0) * 100)}%`;
-        if (j.state === "running") { if (!t.querySelector(".jb-msg").textContent.startsWith("cancel")) t.querySelector(".jb-msg").textContent = `${Math.round(j.seconds)} s`; continue; }
         if (j.state === "done") return { ok: true, result: j.result };
-        return { ok: false, error: j.state === "cancelled" ? `${LONG_JOBS.get(name)} cancelled` : j.error };
+        if (j.state !== "running") return { ok: false, error: j.state === "cancelled" ? `${LONG_JOBS.get(name)} cancelled` : j.error };
+        if (!t.isConnected && performance.now() - t0 >= delay) $("#toasts").append(t);
+        t.querySelector(".jb-bar").style.width = `${Math.round((j.progress ?? 0) * 100)}%`;
+        if (!cancelled) t.querySelector(".jb-msg").textContent = [j.message, `${Math.round(j.seconds)} s`].filter(Boolean).join(" · ");
       }
     } finally { t.remove(); }
   }
