@@ -92,7 +92,7 @@ Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that r
 list_documents()
 ```
 
-List open documents and which one is active.
+List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it)}]}, in the order they were opened.
 
 ### `activate_document`
 

@@ -8,12 +8,25 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
+- **Document tabs** over the 3D view, where the document's name used to sit: one tab per open part or assembly,
+  with its icon, its name and a dot for unsaved changes. Click a tab to switch to it, drag tabs to put them in
+  another order, and close one with its × or a middle-click. **+** opens Home (New Part, New Assembly, Open,
+  recent files). When there are more tabs than fit, they get narrower and then scroll. The keyboard works too:
+  the arrow keys move along the tabs, Enter switches and Delete closes. The Window menu still lists the open
+  documents.
 - `openswx mcp`, which MCP clients such as Claude Desktop start in the background (often when the computer
   starts), now shows the openswx icon in the system tray while it runs, with the tooltip "openswx MCP server
   running" and a menu to open the live UI or **Quit openswx**. Before, it could only be ended from the Task
   Manager. Quitting keeps documents with unsaved changes for recovery at the next start. Windows and Linux
   desktops; it needs pystray and Pillow (in the desktop builds, or `pip install openswx[tray]`), and without
   them, without a desktop, or with `OPENSWX_TRAY=off` the server runs as before.
+
+### Changed
+
+- Closing a document that has unsaved changes now asks whether to save it first (Save, Don't Save, Cancel),
+  whether you close it from its tab, File › Close, Window › Close or Ctrl+W. Before, the changes were discarded
+  without asking.
+- `list_documents` also returns each document's `kind` (part or assembly) and whether a drawing is open on it.
 
 ### Fixed
 

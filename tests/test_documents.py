@@ -309,3 +309,19 @@ def test_suppress_with_int_survives_undo_and_reopen(tmp_path):
     S.open_part(str(path))
     feature = next(f for f in S.get_model()["features"] if f["name"] == "Boss-Extrude1")
     assert feature["suppressed"] is True
+
+
+def test_list_documents_gives_each_documents_kind(tmp_path):
+    # (the UI's document tabs show each one's kind and unsaved marker from this)
+    S.new_part("Plate")
+    S.new_assembly("Frame")
+    docs = {d["name"]: d for d in S.list_documents()["documents"]}
+    assert (docs["Plate"]["kind"], docs["Frame"]["kind"]) == ("part", "assembly")
+    assert docs["Plate"]["drawing"] is False and docs["Plate"]["path"] is None
+    S.activate_document("Plate")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 10])
+    S.extrude(sk, depth=2)
+    S.save_part(str(tmp_path / "Plate.oswprt"))
+    docs = {d["name"]: d for d in S.list_documents()["documents"]}
+    assert docs["Plate"]["dirty"] is False and docs["Plate"]["path"].endswith("Plate.oswprt")

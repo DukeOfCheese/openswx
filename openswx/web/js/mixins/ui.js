@@ -11,7 +11,7 @@ const MIXIN = {
     const m = this.model; const name = m.name + (m.dirty ? " *" : "");
     $("#doctitle").textContent = `${name} - openswx`;
     document.title = `${name} - openswx`;
-    $("#docname-corner").textContent = this.sk.active ? `${m.name} (Default) - Editing ${this.sk.name}` : `${m.name} (Default)`;
+    this.renderDocTabs();
   },
 
   buildQuickAccess() {
@@ -104,7 +104,7 @@ const MIXIN = {
         ["Export > Flat Pattern DXF...", "", () => this.exportFlatDxf()], ["Export > Sketch as DXF...", "", () => this.exportSketchDxf()],
         ["Import DXF into Sketch...", "", () => this.importDxf()], ["Publish eDrawings File...", "", () => this.publishEDrawing()], "-",
         ["PDM > Vault...", "", () => this.pdmDialog()], ["PDM > Check In...", "", () => this.pdmDialog()], "-",
-        ["Close", "", () => this.run("close_document")], ...(window.pywebview ? [["Exit", "Alt+F4", () => window.close()]] : [])],
+        ["Close", "Ctrl+W", () => this.closeDocTab()], ...(window.pywebview ? [["Exit", "Alt+F4", () => window.close()]] : [])],
       Edit: [["Undo", "Ctrl+Z", () => this.undoRedo("undo")], ["Redo", "Ctrl+Y", () => this.undoRedo("redo")], "-", ["Rebuild", "Ctrl+B", () => this.run("rebuild")],
         ["Delete", "Del", () => this.deleteSelection()], ["Suppress", "", () => this.suppressSelected(true)], ["Unsuppress", "", () => this.suppressSelected(false)]],
       View: [["Zoom to Fit", "F", () => this.vp.zoomFit()], ["Zoom to Area", "", () => this.startZoomArea()], ["Zoom to Selection", "", () => this.zoomToSelection()],
@@ -155,7 +155,7 @@ const MIXIN = {
         ["Appearance...", "", () => this.appearanceDialog()], ["Properties...", "", () => this.propertiesDialog()], ["Options...", "", () => this.optionsDialog()]],
       Collaborate: () => this.collabMenu(),
       Window: () => [...(this.docs?.documents || []).map((d) => [`${d.name === this.model.name ? "✓ " : ""}${d.name}`.replace(/ > /g, " › "), "", () => this.switchDocument(d.name)]),
-        "-", ["Next Document", "Ctrl+Tab", () => this.nextDocument()], ["Close", "Ctrl+W", () => this.run("close_document").then(() => this.vp.zoomFit())]],
+        "-", ["Next Document", "Ctrl+Tab", () => this.nextDocument()], ["Close", "Ctrl+W", () => this.closeDocTab()]],
       Help: [["Keyboard Shortcuts", "", () => this.showTask("help")], ["Tutorials...", "", () => this.tutorialDialog()], ["Agent (MCP) Setup", "", () => this.mcpDialog()], ["Save Diagnostic Report...", "", () => this.diagnosticReport()], ["Check for Updates", "", () => this.checkUpdates()], ["About openswx", "", () => this.about()]],
     };
     const bar = $("#menubar");
