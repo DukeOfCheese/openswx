@@ -14,6 +14,11 @@ formats or commands; files are migrated automatically and the change is listed h
   Manager. Quitting keeps documents with unsaved changes for recovery at the next start. Windows and Linux
   desktops; it needs pystray and Pillow (in the desktop builds, or `pip install openswx[tray]`), and without
   them, without a desktop, or with `OPENSWX_TRAY=off` the server runs as before.
+- Opening a SOLIDWORKS part whose feature history takes a while to rebuild (up to about two minutes) now shows
+  its progress: a toast names the feature being rebuilt ("Boss-Extrude1, feature 3 of 12") with a progress
+  bar, and the rest of the window stays usable meanwhile. **Cancel** stops the rebuild and opens the body stored
+  in the file as an imported part instead. Opens that finish within a second show no toast. Agents see the same
+  progress when they start `open_part` with `start_job`; `open_part` called directly returns what it did before.
 
 ### Fixed
 
