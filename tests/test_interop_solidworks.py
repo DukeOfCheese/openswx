@@ -185,6 +185,25 @@ def test_sw_rebuild_imports_undecoded_feature(tmp_path, monkeypatch):
         rebuild_part(_sw_part(tmp_path, "fil_r5"), PartDocument("t"))
 
 
+@pytest.mark.parametrize("name, cls", [("Flat-Pattern1", "moFlatPattern_c"),
+                                       ("Flat-Pattern1", "moTemplateFlatPattern_c"),
+                                       ("Flatten-<EdgeBend1>1", "moUiBend_c")])
+def test_sw_rebuild_skips_flat_pattern(tmp_path, monkeypatch, name, cls):
+    """The Flat-Pattern feature at the end of a sheet-metal tree (written as moTemplateFlatPattern_c by
+    SOLIDWORKS 2018 and later) and its per-bend Flatten entries (moUiBend_c) do not change the folded body:
+    they are skipped, not imported or refused."""
+    import openswx.exchange.sw_tree as sw_tree
+    from openswx.core.document import PartDocument
+    from openswx.exchange.sw_rebuild import rebuild_part
+    real = sw_tree.read_tree
+    monkeypatch.setattr(sw_tree, "read_tree", lambda path, config=None: [
+        *real(path, config), {"name": name, "cls": cls, "id": None, "params": []}])
+    doc = PartDocument("t")
+    r = rebuild_part(_sw_part(tmp_path, "fil_r5"), doc)
+    assert not r["imported"] and [f["type"] for f in doc.features] == ["sketch", "extrude", "fillet"]
+    assert abs(r["volume"] - r["stored_volume"]) <= 1e-3 * r["stored_volume"]
+
+
 def test_tagged_faces_extended_by_mirror():
     """A feature's tagged face that a later mirror merged with its copy (a pipe run, mirrored to full length)
     still matches the half the feature made; a candidate that falls short of a tagged end cap does not."""
@@ -321,3 +340,21 @@ def test_no_solidworks_dependency():
                              cwd=str(pkg.parent))
     assert out.returncode == 0, out.stderr[-500:]
     assert out.stdout.strip().splitlines()[-1] == "False"
+
+
+def test_weld_member_matches_a_stored_body():
+    """A weldment stores each member as a body of its own: a trial member that is one of those bodies exactly
+    (volume and centroid) is accepted without relying on the sampled score, which undercounts thin-walled
+    tubes; a member that is shifted or longer is not one of them."""
+    from build123d import Box, Compound, Pos
+    from openswx.exchange.sw_rebuild._base import _Oracle
+    from openswx.exchange.sw_rebuild.features_weld import _stored_solid
+
+    def tube(length):  # a 20 x 20 x 2 square tube along X, from x = 0
+        return Pos(length / 2, 0, 0) * (Box(length, 20, 20) - Box(length, 16, 16))
+    stored = Compound([tube(200).solid(), (Pos(0, 50, 0) * tube(100)).solid()])
+    oracle = _Oracle(stored)
+    assert _stored_solid(oracle, (Pos(0, 50, 0) * tube(100)).solid())
+    assert _stored_solid(oracle, tube(200).solid())
+    assert not _stored_solid(oracle, (Pos(0, 51, 0) * tube(100)).solid())
+    assert not _stored_solid(oracle, (Pos(0, 50, 0) * tube(101)).solid())

@@ -8,6 +8,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
+- `openswx mcp`, which MCP clients such as Claude Desktop start in the background (often when the computer
+  starts), now shows the openswx icon in the system tray while it runs, with the tooltip "openswx MCP server
+  running" and a menu to open the live UI or **Quit openswx**. Before, it could only be ended from the Task
+  Manager. Quitting keeps documents with unsaved changes for recovery at the next start. Windows and Linux
+  desktops; it needs pystray and Pillow (in the desktop builds, or `pip install openswx[tray]`), and without
+  them, without a desktop, or with `OPENSWX_TRAY=off` the server runs as before.
 - Plugins can add file formats, not only commands (asked for in #24). `register_format(".ncx", "Neutral CAD eXchange",
   reader=..., writer=...)` in a plugin makes the extension open through File > Open, the desktop app's dialogs,
   a double-click and `openswx FILE`, import with `import_file`, and export through File > Export, Save As,
@@ -20,6 +26,29 @@ formats or commands; files are migrated automatically and the change is listed h
   and in the desktop app's dialog.
 - `export_file` takes `format` as a plain string (a plugin's format id is accepted); an unknown format is an
   error that lists the valid ones.
+
+### Fixed
+
+- Sheet-metal SOLIDWORKS parts no longer open as a single imported body just because their tree ends with a
+  Flat-Pattern feature saved by SOLIDWORKS 2018 or later. The flat pattern doesn't change the folded body, so the
+  rebuild now skips it, as it already did for older flat patterns. (issue 24)
+- The flat pattern's per-bend entries ("Flatten-<bend>") are skipped as well. Before, they stopped the rebuild
+  of sheet-metal parts with edge, hem, miter or jog flanges just after the flat pattern itself.
+- More SOLIDWORKS parts open with an editable feature tree instead of an imported body (issue 24):
+  - weldment members that are thin-walled tubes are kept (each member is checked against the body SOLIDWORKS
+    stored for it);
+  - base flanges saved by SOLIDWORKS 2018 or later read their sheet thickness;
+  - sweeps and lofts try the planes a section sketch may lie on, and sweeps with a guide curve are rebuilt;
+  - Combine, Knit and revolved surfaces are rebuilt;
+  - a lone sketch line used as a sweep path or a profile edge is no longer read as a centerline.
+- Rebuilding a SOLIDWORKS history does less repeated work: the stored body's mesh and face checks are kept
+  across retry passes, each candidate's faces are checked once, and the check stops as soon as it has failed.
+- Fewer SOLIDWORKS parts run out of time while their history is rebuilt:
+  - a mirror tries each distinct plane once, and only planes that keep the mirrored copy inside the stored
+    body's bounds (when any do), so mirrors are more often rebuilt as editable features;
+  - once the time for trials is up, everything still missing comes in as one imported feature instead of one
+    import per feature;
+  - candidates that cannot beat the best one so far are no longer scored.
 
 ## 0.4.2 (2026-11-27)
 
