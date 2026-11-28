@@ -242,10 +242,14 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
 
     @app.post("/api/upload")
     async def upload(req: Request):
-        """Open/import a file sent by the browser: {"filename": ..., "data": base64}."""
+        """Open/import a file sent by the browser: {"filename": ..., "data": base64, "mode": "open" | "import" |
+        "stage"}. "stage" only stores it and returns {"path": ...}: the page then opens it as a job, so a long open
+        (a SOLIDWORKS history rebuild) shows its progress."""
         body = await req.json()
         tmp = _temp_path(str(body.get("filename") or ""), "upload")
         tmp.write_bytes(base64.b64decode(body["data"]))
+        if body.get("mode") == "stage":
+            return {"ok": True, "result": {"path": str(tmp)}}
         cmd = "import_file" if body.get("mode") == "import" else "open_part"
         try:
             result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, "ui")  # (the user's own Open, not an agent)

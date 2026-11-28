@@ -358,3 +358,59 @@ def test_weld_member_matches_a_stored_body():
     assert _stored_solid(oracle, tube(200).solid())
     assert not _stored_solid(oracle, (Pos(0, 51, 0) * tube(100)).solid())
     assert not _stored_solid(oracle, (Pos(0, 50, 0) * tube(101)).solid())
+
+
+def test_sldprt_rebuild_reports_progress(tmp_path):
+    """A history rebuild names each feature it rebuilds (feature N of M, M from the file's feature tree) through
+    the progress callback, which a background open shows in its job; the open's result is the same either way."""
+    from openswx.exchange.sw_rebuild import rebuild_isolated
+    from openswx.exchange.sw_tree import read_tree
+    from openswx.system import jobs
+    path = _sw_part(tmp_path, "ext_mid")
+    total = len(read_tree(path, None))
+    heard = []
+    data, report = rebuild_isolated(path, progress=lambda f, m: heard.append((f, m)))
+    assert report["features"] == ["Sketch1", "Boss-Extrude1"]
+    steps = [(f, m) for f, m in heard if f is not None and m is not None]
+    names = [m.split(" (")[0] for _, m in steps]
+    assert names == ["Sketch1", "Boss-Extrude1"]
+    for f, m in steps:  # (the feature's place in the tree, of all its entries)
+        n = int(m.split("feature ")[1].split(" of")[0])
+        assert m.endswith(f"of {total})") and 1 <= n <= total and f == pytest.approx((n - 1) / total)
+    assert [f for f, _ in steps] == sorted(f for f, _ in steps)
+    assert heard[:2] == [(0.0, None), (None, "starting the rebuild")] and (None, "checking the rebuilt part") in heard
+    # started as a job (the UI's Open): progress shows the feature being rebuilt; the result is the command's own
+    S.new_part()
+    seen = []
+    real = jobs.progress
+    jobs.progress = lambda fraction=None, message=None: (seen.append(message), real(fraction, message))[1]
+    try:
+        jid = S.start_job("open_part", {"path": path})["id"]
+        job = jobs.wait(jid, 300)
+    finally:
+        jobs.progress = real
+    assert job["state"] == "done", job["error"]
+    assert job["result"]["geometry"].startswith("feature history rebuilt")
+    assert job["result"]["feature_history"]["features"] == ["Sketch1", "Boss-Extrude1"]
+    assert any(m and m.startswith("rebuilding Boss-Extrude1 (feature ") for m in seen)
+    assert vol() == pytest.approx(100 * 60 * 20)
+    S.new_part()
+
+
+def test_cancelled_sldprt_rebuild_opens_the_stored_body(tmp_path):
+    """Cancelling a background open while the history is being rebuilt stops the rebuild and opens the body
+    stored in the file as an imported part: the job ends done, with that result."""
+    from openswx.system import jobs
+    path = _sw_part(tmp_path, "ext_mid")
+    S.new_part()
+
+    def cancelled_open():
+        jobs._TL.job["cancel"].set()  # (as if Cancel was pressed before the first feature)
+        return S.call("open_part", {"path": path}, "ui")
+    job = jobs.wait(jobs.start("open_part", cancelled_open), 300)
+    assert job["state"] == "done", job["error"]
+    res = job["result"]
+    assert "natively" in res["geometry"] and [f["type"] for f in S.APP.doc.features] == ["import"]
+    assert "feature history not rebuilt: its rebuild was cancelled" in res["notes"]
+    assert vol() == pytest.approx(100 * 60 * 20)
+    S.new_part()

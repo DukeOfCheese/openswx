@@ -52,7 +52,7 @@ Create a new, empty part document (like File > New > Part) and make it active.
 open_part(path: str, history: bool = True)
 ```
 
-Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features when every feature is understood and the result matches the file's embedded Parasolid body; otherwise that body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not.
+Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features when every feature is understood and the result matches the file's embedded Parasolid body; otherwise that body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the stored body as an imported part instead.
 
 ### `save_part`
 

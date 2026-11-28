@@ -4,6 +4,8 @@ import { icon } from "../icons.js";
 import { el, escapeHtml } from "../propman.js";
 import { $ } from "../lib/dom.js";
 
+const OPEN_TYPES = "openswx and CAD files (*.oswprt;*.oswasm;*.oswdrw;*.step;*.stp;*.igs;*.iges;*.x_t;*.x_b;*.stl;*.3mf;*.FCStd;*.sldprt;*.sldasm;*.slddrw)";
+
 const MIXIN = {
   // New Part: a chooser registered in newPartChoosers (e.g. local or cloud) may take it over by returning true
   async newPart() {
@@ -17,10 +19,13 @@ const MIXIN = {
     fi.onchange = async () => {
       const f = fi.files[0]; if (!f) return;
       const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: this.fileMode });
+      // Open: the file is staged on the server, then opened as a job (a SOLIDWORKS history rebuild shows its progress)
+      const open = this.fileMode !== "import";
+      let res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode });
       fi.value = "";
+      if (res.ok && open) res = await this.commandOrJob("open_part", { path: res.result.path });
       if (!res.ok) return this.toast(res.error, "err");
-      if (res.result?.solidworks_file) return this.modal("SOLIDWORKS file", `<p>Read the SOLIDWORKS container (${Object.keys(res.result.solidworks_file.streams).length} streams).</p><pre class="code">${escapeHtml(JSON.stringify(res.result.solidworks_file, null, 1)).slice(0, 4000)}</pre>`, null, "open");
+      if (res.result?.solidworks_file && !res.result.model) return this.modal("SOLIDWORKS file", `<p>Read the SOLIDWORKS container (${Object.keys(res.result.solidworks_file.streams).length} streams).</p><pre class="code">${escapeHtml(JSON.stringify(res.result.solidworks_file, null, 1)).slice(0, 4000)}</pre>`, null, "open");
       await this.refresh(); this.vp.zoomFit();
     };
   },
@@ -43,8 +48,19 @@ const MIXIN = {
   },
 
   openFile(mode = "open") {
-    if (this.desk && mode === "open") return this.deskCall("open_file").then(() => this.vp.zoomFit());
+    if (this.desk && mode === "open") return this.openFromDesktop();
     this.fileMode = mode; $("#fileinput").click();
+  },
+
+  // The desktop shell's own Open dialog picks the file; it opens as a job, like an upload in a browser
+  async openFromDesktop() {
+    let pick;
+    try { pick = await this.desk.pick_file("open", "", [OPEN_TYPES, "All files (*.*)"]); } catch (err) { return this.toast(String(err?.message || err), "err"); }
+    if (!pick?.path) return;
+    const res = await this.commandOrJob("open_part", { path: pick.path });
+    await this.refresh();
+    if (!res.ok) return this.toast(res.error, "err");
+    this.vp.zoomFit();
   },
 
   // Save: to the document's file; a document never saved to a file (no path yet) gets Save As instead, as in

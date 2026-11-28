@@ -290,8 +290,8 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
         if cls in NEUTRAL:
             skipped.append(name)
             continue
-        if _PROGRESS[0]:  # (which feature is being tried: the parent learns it if the kernel crashes)
-            _PROGRESS[0].send(("feature", name))
+        if _PROGRESS[0]:  # (which feature is being tried: the parent learns it if the kernel crashes, and shows it)
+            _PROGRESS[0].send(("feature", name, tree.index(f), len(tree)))
         # out of time for trials - except for the base feature: imported, it fails the whole part, so it is
         # always tried (the overall time limit still stops a rebuild that runs too long)
         late = time.monotonic() > _DEADLINE[0] and (first_solid is not None or cls in FIXED_BASE)
@@ -792,6 +792,7 @@ def _rebuild_worker(path: str, config: int | None, conn, avoid: frozenset = froz
         _PROGRESS[0], _AVOID[0] = conn, set(avoid)
         doc = PartDocument(Path(path).stem)
         report = rebuild_part(path, doc, config, budget)
+        conn.send(("stage", "checking the rebuilt part"))
         data = doc.to_dict()
         # the document as saved must regenerate to the same body (a sketch edited for a later feature can leave
         # an earlier one built on a state the saved history no longer gives)
@@ -812,11 +813,16 @@ def _rebuild_worker(path: str, config: int | None, conn, avoid: frozenset = froz
         conn.close()
 
 
-def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.0) -> tuple[dict, dict]:
+def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.0,
+                     progress=None) -> tuple[dict, dict]:
     """rebuild_part in a child process: trying candidate parameters can drive the geometry kernel into a crash,
     which must not take the application down. When the child crashes, the rebuild runs again with the feature
     it was trying taken from the stored body (up to 3 such features). Returns (part document dict, report);
-    raises RebuildError when the history is not understood, the child keeps crashing or it runs out of time."""
+    raises RebuildError when the history is not understood, the child keeps crashing or it runs out of time.
+
+    progress(fraction, message), when given, hears how far the rebuild is: (index / features, "Boss-Extrude1
+    (feature 3 of 12)") before each feature, and (None, None) about twice a second in between. Whatever it
+    raises (jobs.Cancelled, say) stops the child and comes out of this call."""
     import multiprocessing as mp
     import time
     from multiprocessing.connection import wait
@@ -829,6 +835,9 @@ def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.
         budget = max(5.0, 0.85 * (deadline - time.monotonic()) - 5.0)
         proc = ctx.Process(target=_rebuild_worker, args=(path, config, child, frozenset(avoid), budget), daemon=True)
         proc.start()
+        if progress:  # (a child takes a few seconds to start: say so rather than nothing)
+            progress(0.0, None)
+            progress(None, "starting the rebuild" if not avoid else f"starting again without {', '.join(sorted(avoid))}")
         # the child end stays open here until the child is done: on Windows the child copies the handle out of
         # this process after it starts, and closing it first can leave the child unconnected (it then hangs).
         # A crash is seen through the process sentinel instead of the end of the pipe.
@@ -838,13 +847,21 @@ def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise RebuildError(f"rebuilding the history took longer than {timeout:g} s")
-                ready = wait([parent, proc.sentinel], left)
+                ready = wait([parent, proc.sentinel], min(left, 0.5) if progress else left)
                 if not ready:
-                    raise RebuildError(f"rebuilding the history took longer than {timeout:g} s")
+                    if progress is None or time.monotonic() >= deadline:
+                        raise RebuildError(f"rebuilding the history took longer than {timeout:g} s")
+                    progress(None, None)  # (a cancel is heard between features too: one can take many seconds)
+                    continue
                 if parent in ready or parent.poll():
                     msg = parent.recv()
                     if msg[0] == "feature":
                         current = msg[1]
+                        if progress and len(msg) == 4:
+                            progress(msg[2] / max(1, msg[3]), f"{current} (feature {msg[2] + 1} of {msg[3]})")
+                    elif msg[0] == "stage":
+                        if progress:
+                            progress(None, msg[1])
                     else:
                         result = msg
                 elif not proc.is_alive():
