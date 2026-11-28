@@ -36,7 +36,9 @@ formats or commands; files are migrated automatically and the change is listed h
     body's bounds (when any do), so mirrors are more often rebuilt as editable features;
   - once the time for trials is up, everything still missing comes in as one imported feature instead of one
     import per feature;
-  - candidates that cannot beat the best one so far are no longer scored.
+  - candidates that cannot beat the best one so far are no longer scored;
+  - scoring a candidate on curved (freeform) parts is faster: its triangle mesh is written out by the geometry
+    kernel in one call instead of read point by point, and the stored body's mesh is prepared once per part.
 
 ## 0.4.2 (2026-11-27)
 
