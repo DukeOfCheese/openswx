@@ -31,6 +31,12 @@ formats or commands; files are migrated automatically and the change is listed h
   - a lone sketch line used as a sweep path or a profile edge is no longer read as a centerline.
 - Rebuilding a SOLIDWORKS history does less repeated work: the stored body's mesh and face checks are kept
   across retry passes, each candidate's faces are checked once, and the check stops as soon as it has failed.
+- Fewer SOLIDWORKS parts run out of time while their history is rebuilt:
+  - a mirror tries each distinct plane once, and only planes that keep the mirrored copy inside the stored
+    body's bounds (when any do), so mirrors are more often rebuilt as editable features;
+  - once the time for trials is up, everything still missing comes in as one imported feature instead of one
+    import per feature;
+  - candidates that cannot beat the best one so far are no longer scored.
 
 ## 0.4.2 (2026-11-27)
 

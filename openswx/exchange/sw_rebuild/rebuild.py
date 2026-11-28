@@ -83,6 +83,41 @@ def _lines_as_curves(doc: PartDocument, name: str, sk: dict) -> None:
         doc.edit_feature(name, {"sketch": {**data, "entities": new}})
 
 
+def _mirror_planes(doc: PartDocument, oracle: _Oracle, face_ref) -> list:
+    """Candidate planes for a mirror of the part: the standard planes and the body's planar faces, one per
+    distinct plane (coplanar faces give the same mirror), those whose mirror image of the body's bounding box
+    stays inside the stored body's box first, the closest fit to that box leading (a mirror stops at the first
+    exact one). Planes whose image leaves the stored box are tried only when no plane keeps it inside (a later
+    cut could have trimmed the copy away)."""
+    import numpy as np
+    from openswx.core.features._base import resolve_plane
+    specs = ["Front", "Top", "Right"] + [face_ref(fc) for fc in doc.body.faces() if fc.geom_type.name == "PLANE"]
+    bb, sb = doc.body.bounding_box(), oracle.shape.bounding_box()
+    lo, hi = np.array([bb.min.X, bb.min.Y, bb.min.Z]), np.array([bb.max.X, bb.max.Y, bb.max.Z])
+    slo, shi = np.array([sb.min.X, sb.min.Y, sb.min.Z]), np.array([sb.max.X, sb.max.Y, sb.max.Z])
+    tol = 1e-3 * max(float(np.linalg.norm(shi - slo)), 1.0)
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    seen, inside, outside = set(), [], []
+    for spec in specs:
+        try:
+            pl = resolve_plane(doc.ctx, spec)
+        except Exception:
+            continue
+        n = np.array([pl.z_dir.X, pl.z_dir.Y, pl.z_dir.Z])
+        n = n / np.linalg.norm(n)
+        n = -n if n[np.argmax(np.abs(n) > 1e-9)] < 0 else n  # (one sign per plane)
+        d = float(n @ np.array([pl.origin.X, pl.origin.Y, pl.origin.Z]))
+        key = tuple(np.round(n, 6)) + (round(d / tol),)
+        if key in seen:
+            continue
+        seen.add(key)
+        img = corners - 2.0 * np.outer(corners @ n - d, n)
+        both_lo, both_hi = np.minimum(lo, img.min(0)), np.maximum(hi, img.max(0))
+        fit = float(np.abs(both_lo - slo).sum() + np.abs(both_hi - shi).sum())
+        (inside if (img.min(0) >= slo - tol).all() and (img.max(0) <= shi + tol).all() else outside).append((fit, spec))
+    return [s for _, s in sorted(inside or outside, key=lambda t: t[0])]
+
+
 def _try_planes(doc: PartDocument, oracle: _Oracle, sketches: dict, kind: str, name: str, variants: list[dict],
                 uses) -> dict:
     """_try for a feature built from several sketches (sweep, loft), also trying the candidate planes of each
@@ -179,11 +214,12 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
     from openswx.exchange.sw_tree import _stream, read_tree
 
     import time
-    # past 60 % of the budget the remaining features come in as their stored contribution, past 85 % all of
-    # the material still missing comes in at once (the part still opens with its rebuilt features editable)
+    # past 60 % of the budget the trials stop (the part still opens with its rebuilt features editable)
     _DEADLINE[0] = time.monotonic() + (0.0 if import_after_base else 0.6 * budget)
     _BASE_TRIALS[0] = False
-    _LUMP[0] = time.monotonic() + 0.85 * budget
+    # (once trials stop, all of the material still missing comes in at once: imported one by one, each later
+    # feature costs two booleans against the stored body, seconds each, and none of them is editable either way)
+    _LUMP[0] = _DEADLINE[0]
     lumped = went_late = False
     _TRUST[0] = trust_built
     tree = read_tree(path, config)
@@ -616,7 +652,7 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                 elif cls in ("moMirrorSolid_c", "moMirrorPattern_c"):
                     if doc.body is None:
                         raise RebuildError(f"{name}: nothing to mirror")
-                    planes = ["Front", "Top", "Right"] + [face_ref(fc) for fc in doc.body.faces() if fc.geom_type.name == "PLANE"]
+                    planes = _mirror_planes(doc, oracle, face_ref)
                     seeds = [b for b in built if not b.startswith(("Sketch", "3DSketch"))][-1:]
                     p = ({"bodies": True, "merge": True} if cls == "moMirrorSolid_c" else {"features": seeds})
                     _try(doc, oracle, "mirror", name, [{**p, "plane": pl} for pl in planes])
