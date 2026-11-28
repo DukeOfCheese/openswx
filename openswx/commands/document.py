@@ -62,7 +62,9 @@ def open_part(path: str, history: bool = True) -> dict:
     features when every feature is understood and the result matches the file's embedded Parasolid body;
     otherwise that body is imported as one feature. .sldasm: components (each part read natively) at their
     saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS,
-    installed or not."""
+    installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's
+    progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the
+    stored body as an imported part instead."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(path)
@@ -141,7 +143,7 @@ def _open(p: Path, history: bool) -> dict:
                         "notes": notes, "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
         history_error = None
         if ext == ".sldprt" and history:
-            from openswx.system import cache
+            from openswx.system import cache, jobs
             from openswx.exchange.sw_rebuild import RebuildError, rebuild_isolated
             doc = None
             ck = cache.key(str(p), "sldprt-history")
@@ -152,8 +154,11 @@ def _open(p: Path, history: bool) -> dict:
                 if hit is not None:
                     data, report = hit["data"], hit["report"]
                 else:
+                    def _progress(fraction, message):
+                        jobs.progress(fraction, f"rebuilding {message}" if message and fraction is not None else message)
                     try:
-                        data, report = rebuild_isolated(str(p))
+                        with _S.unlocked():  # (it reads only the file: the application keeps answering meanwhile)
+                            data, report = rebuild_isolated(str(p), progress=_progress)
                     except RebuildError as exc:  # (not when it ran out of time or crashed: that can go otherwise)
                         if not re.search(r"took longer|crashed", str(exc)):
                             cache.put_json("history", ck, {"ok": False, "error": str(exc)})
@@ -167,11 +172,14 @@ def _open(p: Path, history: bool) -> dict:
                 if "regenerated_volume" in report and abs((doc.body.volume if doc.body is not None else 0.0)
                                                           - report["regenerated_volume"]) > 1e-6 * max(1.0, report["regenerated_volume"]):
                     raise DocumentError("the rebuilt history regenerates to a different body")
-            except Exception as exc:  # history not understood: open the stored body instead
+            except Exception as exc:  # history not understood (or its rebuild cancelled): open the stored body instead
                 if doc is not None:
                     APP.documents.pop(doc.name, None)
                     APP.active = next(iter(APP.documents), None)
                 history_error = str(exc)
+                if isinstance(exc, jobs.Cancelled):
+                    jobs.handled_cancel()  # (the open goes on with the stored body: the job ends with that result)
+                    history_error = "its rebuild was cancelled"
             else:
                 doc._undo.clear()
                 doc.path, doc.dirty = None, False

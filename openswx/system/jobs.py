@@ -36,6 +36,14 @@ def progress(fraction: float | None = None, message: str | None = None) -> None:
         job["message"] = message
 
 
+def handled_cancel() -> None:
+    """The running job has answered its cancel by finishing another way (a SOLIDWORKS part whose history rebuild
+    was cancelled opens its stored body instead): it ends as done, with its result. Outside a job: nothing."""
+    job = getattr(_TL, "job", None)
+    if job is not None:
+        job["cancel"].clear()
+
+
 def start(name: str, fn, label: str | None = None) -> str:
     """Run fn() on a worker thread as job `name`; returns the job id."""
     with _lock:
