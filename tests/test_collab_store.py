@@ -1,9 +1,15 @@
-"""The local store of a cloud part: records, snapshots, torn tails, paths, listings."""
+"""The local store of a cloud part: records, snapshots, torn tails, damage, locks, paths, listings."""
+
+import struct
+import subprocess
+import sys
+import textwrap
+import zlib
 
 import pytest
 
 from openswx.collab import ids, store
-from openswx.collab.store import DocStore
+from openswx.collab.store import DocStore, NoSnapshot, StoreCorrupt, StoreInUse
 
 
 @pytest.fixture
@@ -12,17 +18,44 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_append_then_load_round_trip(home):
-    s = DocStore("collab.example.com", "d1")
+@pytest.fixture
+def opened():
+    """Open stores, closed at the end (a part's store is one-at-a-time)."""
+    made = []
+
+    def make(host="h", doc="d1"):
+        s = DocStore(host, doc)
+        made.append(s)
+        return s
+
+    yield make
+    for s in made:
+        s.close()
+
+
+def frame(payload: bytes, crc: int | None = None) -> bytes:
+    return struct.pack(">II", len(payload), zlib.crc32(payload) if crc is None else crc) + payload
+
+
+def test_append_then_load_round_trip(home, opened):
+    s = opened("collab.example.com")
     assert s.load() is None
     s.snapshot(b"snap")
     s.append(b"one")
     s.append(b"two")
-    assert DocStore("collab.example.com", "d1").load() == (b"snap", [b"one", b"two"])
+    s.close()
+    assert opened("collab.example.com").load() == (b"snap", [b"one", b"two"])
 
 
-def test_a_torn_last_record_is_dropped_and_cut_off(home):
-    s = DocStore("h", "d1")
+def test_append_needs_a_snapshot_first(home, opened):
+    s = opened()
+    with pytest.raises(NoSnapshot):
+        s.append(b"one")
+    assert s.load() is None
+
+
+def test_a_torn_last_record_is_dropped_and_cut_off(home, opened):
+    s = opened()
     s.snapshot(b"snap")
     s.append(b"one")
     s.append(b"two")
@@ -31,12 +64,105 @@ def test_a_torn_last_record_is_dropped_and_cut_off(home):
     assert s.load() == (b"snap", [b"one"])
     s.append(b"three")  # does not follow garbage
     assert s.load() == (b"snap", [b"one", b"three"])
-    q.write_bytes(q.read_bytes() + b"\x00\x00")  # a torn length
+    q.write_bytes(q.read_bytes() + b"\x00\x00")  # a torn header
     assert s.load() == (b"snap", [b"one", b"three"])
 
 
-def test_snapshot_truncates_the_queue(home):
-    s = DocStore("h", "d1")
+def test_a_bad_crc_at_the_tail_is_cut_silently(home, opened):
+    s = opened()
+    s.snapshot(b"snap")
+    s.append(b"one")
+    q = s.dir / "queue.bin"
+    q.write_bytes(q.read_bytes() + frame(b"two", crc=1))
+    assert s.load() == (b"snap", [b"one"])
+    assert [p.name for p in s.dir.iterdir() if "corrupt" in p.name] == []
+
+
+@pytest.mark.parametrize("bad", [
+    pytest.param(struct.pack(">II", 0xFFFFFFF0, 0) + b"x" * 20, id="huge length"),
+    pytest.param(struct.pack(">II", 0, 0) + b"x" * 20, id="zero length"),
+    pytest.param(frame(b"two", crc=1), id="crc failure"),
+])
+def test_damage_in_the_middle_is_kept_and_reported(home, opened, bad):
+    s = opened()
+    s.snapshot(b"snap")
+    s.append(b"one")
+    q = s.dir / "queue.bin"
+    q.write_bytes(q.read_bytes() + bad + frame(b"three"))
+    whole = q.read_bytes()
+    with pytest.raises(StoreCorrupt) as e:
+        s.load()
+    assert e.value.snapshot == b"snap" and e.value.records == [b"one"]
+    assert e.value.copy.read_bytes() == whole and e.value.copy.name.startswith("queue.bin.corrupt-")
+    assert e.value.dropped == len(whole) - len(frame(b"one"))
+    assert s.load() == (b"snap", [b"one"])  # cut: loads cleanly now
+
+
+def test_a_bad_length_at_the_tail_is_cut_silently(home, opened):
+    s = opened()
+    s.snapshot(b"snap")
+    s.append(b"one")
+    q = s.dir / "queue.bin"
+    q.write_bytes(q.read_bytes() + struct.pack(">II", 0, 0))
+    assert s.load() == (b"snap", [b"one"])
+
+
+def test_a_failed_append_does_not_poison_later_ones(home, opened, monkeypatch):
+    s = opened()
+    s.snapshot(b"snap")
+    s.append(b"one")
+
+    def short_write(fh, data):  # ENOSPC halfway
+        fh.write(data[: len(data) // 2])
+        fh.flush()
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "_write", short_write)
+        with pytest.raises(OSError):
+            s.append(b"two")
+    s.append(b"three")
+    assert s.load() == (b"snap", [b"one", b"three"])
+
+
+def test_a_failed_fsync_in_append_is_cut_off_and_raised(home, opened, monkeypatch):
+    s = opened()
+    s.snapshot(b"snap")
+    s.append(b"one")
+    real = store.os.fsync
+    calls = []
+
+    def flaky(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            raise OSError(5, "I/O error")
+        real(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(store.os, "fsync", flaky)
+        with pytest.raises(OSError):
+            s.append(b"two")
+    s.append(b"three")
+    assert s.load() == (b"snap", [b"one", b"three"])
+
+
+def test_append_and_snapshot_fsync(home, opened, monkeypatch):
+    s = opened()
+    real = store.os.fsync
+    calls = []
+    monkeypatch.setattr(store.os, "fsync", lambda fd: (calls.append(fd), real(fd))[1])
+    s.snapshot(b"snap")
+    after_snapshot = len(calls)
+    assert after_snapshot >= 1  # the snapshot file (and, on POSIX, its folder)
+    s.append(b"one")
+    assert len(calls) > after_snapshot  # the record
+    n = len(calls)
+    s.snapshot(b"snap2")  # the new snapshot, then the emptied queue
+    assert len(calls) >= n + 2
+
+
+def test_snapshot_truncates_the_queue(home, opened):
+    s = opened()
     s.snapshot(b"a")
     s.append(b"one")
     s.snapshot(b"b")
@@ -44,23 +170,23 @@ def test_snapshot_truncates_the_queue(home):
     assert s.load() == (b"b", [])
 
 
-def test_queue_is_kept_when_the_snapshot_cannot_be_written(home, monkeypatch):
-    s = DocStore("h", "d1")
+def test_queue_is_kept_when_the_snapshot_cannot_be_written(home, opened, monkeypatch):
+    s = opened()
     s.snapshot(b"a")
     s.append(b"one")
 
     def boom(*a):
         raise OSError("disk")
 
-    monkeypatch.setattr(store.os, "replace", boom)
-    with pytest.raises(OSError):
-        s.snapshot(b"b")
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(store.os, "replace", boom)
+        with pytest.raises(OSError):
+            s.snapshot(b"b")
     assert s.load() == (b"a", [b"one"])
 
 
-def test_meta_and_remove(home):
-    s = DocStore("h", "d1")
+def test_meta(home, opened):
+    s = opened()
     assert s.read_meta() is None
     s.write_meta(name="Part", role="editor")
     s.write_meta(project_id="p1")
@@ -68,30 +194,80 @@ def test_meta_and_remove(home):
     assert m["name"] == "Part" and m["project_id"] == "p1" and m["format"] == store.FORMAT
     with pytest.raises(ValueError):
         s.write_meta(evil=1)
+
+
+def test_remove_goes_through_a_tombstone_and_reports_failure(home, opened, monkeypatch):
+    s = opened()
+    s.snapshot(b"x")
+    seen = []
+
+    def fail(p, *a, **k):
+        seen.append(p)
+        raise OSError("in use")
+
+    with monkeypatch.context() as m:
+        m.setattr(store.shutil, "rmtree", fail)
+        with pytest.raises(OSError):
+            s.remove()
+    assert not s.dir.exists() and s.load() is None  # gone at once, though the delete failed
+    assert seen and seen[0].name.startswith(".d1.removing-") and seen[0].exists()
+    s.close()
+    opened()  # the next open of a store for the host cleans the leftover
+    assert not seen[0].exists()
+
+
+def test_remove(home, opened):
+    s = opened()
+    s.snapshot(b"x")
     s.remove()
     assert not s.dir.exists() and s.load() is None
+    s.remove()  # (nothing there: not an error)
+
+
+def test_a_second_store_for_a_part_in_this_process_is_refused(home, opened):
+    a = opened()
+    with pytest.raises(StoreInUse):
+        DocStore("h", "d1")
+    opened("h", "d2")  # another part: fine
+    a.close()
+    opened()  # released by close()
+
+
+def test_a_second_process_is_refused_and_an_ended_one_lets_go(home):
+    code = textwrap.dedent("""
+        import sys
+        from openswx.collab.store import DocStore
+        s = DocStore("h", "d1")
+        print("held", flush=True)
+        sys.stdin.readline()
+    """)
+    p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "held"
+        with pytest.raises(StoreInUse):
+            DocStore("h", "d1")
+    finally:
+        p.stdin.close()  # (it ends without closing the store: the OS lets the lock go)
+        p.wait(timeout=30)
+    DocStore("h", "d1").close()
 
 
 @pytest.mark.parametrize("host,doc", [
     ("h", ".."), ("h", "../x"), ("h", "a/b"), ("h", "a\\b"), ("h", "C:x"), ("h", ""), ("h", ".hidden"),
     ("h", "con"), ("h", "x.json"), ("..", "d"), ("", "d"), ("a/../..", "d")])
-def test_unsafe_names_are_refused_or_contained(home, host, doc):
-    try:
-        s = DocStore(host, doc)
-    except ValueError:
-        return
-    base = ids.folder() / "docs"
-    assert s.dir.parent.parent == base  # (escaped, not refused: still exactly two levels inside)
+def test_unsafe_names_are_refused(home, host, doc):
+    with pytest.raises(ValueError):
+        DocStore(host, doc)
 
 
-def test_paths_stay_inside_the_home_folder(home):
-    s = DocStore("https://Collab.Example.com:8443/x", "d-1_a.b")
+def test_paths_stay_inside_the_home_folder(home, opened):
+    s = opened("https://Collab.Example.com:8443/x", "d-1_a.b")
     assert s.dir == ids.folder() / "docs" / "collab.example.com_8443" / "d-1_a.b"
     s.snapshot(b"x")
     assert s.dir.is_dir() and home in s.dir.parents
 
 
-def test_listings(home):
+def test_listings(home, opened):
     assert store.cached_listing("h") == {}
     store.save_listing("h", "projects", "o1", [{"id": "p1"}])
     store.save_listing("h", "projects", "o2", [])
@@ -99,27 +275,28 @@ def test_listings(home):
     got = store.cached_listing("h")
     assert got["projects"] == {"o1": [{"id": "p1"}], "o2": []} and got["organisations"][""] == [{"id": "o1"}]
     assert store.cached_listing("other") == {}
-    DocStore("h", "d1").snapshot(b"x")  # a part's folder beside listings.json
+    opened().snapshot(b"x")  # a part's folder beside listings.json
     assert store.cached_listing("h") == got
 
 
-def test_review_focus_a_change_survives_a_kill(home):
+def test_a_change_survives_a_kill_and_reload(home, opened):
     from openswx_collab_core import Engine
     doc = {"items": [{"id": "a", "v": 1}]}
     eng = Engine("u1.client01", doc, 0)
-    s = DocStore("h", "d1")
+    s = opened()
     s.snapshot(eng.save())
     after = {"items": [{"id": "a", "v": 2}]}
-    frame, record = eng.local_change(after, [], "u1.client01.1", "edit", False, 1000)
+    _frame, record = eng.local_change(after, [], "u1.client01.1", "edit", False, 1000)
     s.append(record)
-    del eng, s  # killed
-    snap, tail = DocStore("h", "d1").load()
+    del eng
+    s.close()  # killed: the objects are gone, the OS let the lock go
+    s = opened()
+    snap, tail = s.load()
     back = Engine.load(snap, tail)
     assert back.pending_count == 1 and back.live() == after
     assert len(back.resends()) == 1
     # a crash between the snapshot write and the queue truncation: the covered record is skipped
-    s2 = DocStore("h", "d1")
-    s2.snapshot(back.save())
-    s2.append(record)
-    snap, tail = s2.load()
+    s.snapshot(back.save())
+    s.append(record)
+    snap, tail = s.load()
     assert Engine.load(snap, tail).pending_count == 1
