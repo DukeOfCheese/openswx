@@ -156,7 +156,7 @@ export class Viewport {
           obj = new THREE.Line(geo, mat); if (e.construction) obj.computeLineDistances();
         }
         obj.renderOrder = 5;
-        obj.userData = { kind: "sketch", sketch: s.name, id: e.id, type: e.type, pts: e.p, baseColor: col };
+        obj.userData = { kind: "sketch", sketch: s.name, id: e.id, label: e.label || e.id, type: e.type, pts: e.p, baseColor: col };
         this.groups.sketch.add(obj); this.sketchEnts.push(obj);
         for (let i = 0; i < e.p.length; i += 3) box.expandByPoint(new THREE.Vector3(e.p[i], e.p[i + 1], e.p[i + 2]));
       }
@@ -684,11 +684,11 @@ export class Viewport {
         const pts = o.userData.pts;
         if (o.userData.type === "point") {
           const [x, y] = this.toScreen(pts.slice(0, 3)); const d = Math.hypot(x - sx, y - sy);
-          if (d < 8 && d - 2 < bestD) { best = { kind: "sketch", id: o.userData.id, sketch: o.userData.sketch, type: "point" }; bestD = d - 2; }
+          if (d < 8 && d - 2 < bestD) { best = { kind: "sketch", id: o.userData.id, label: o.userData.label, sketch: o.userData.sketch, type: "point" }; bestD = d - 2; }
           continue;
         }
         const d = this._polyDist(pts, sx, sy);
-        if (d < 6 && d < bestD) { best = { kind: "sketch", id: o.userData.id, sketch: o.userData.sketch, type: o.userData.type }; bestD = d; }
+        if (d < 6 && d < bestD) { best = { kind: "sketch", id: o.userData.id, label: o.userData.label, sketch: o.userData.sketch, type: o.userData.type }; bestD = d; }
       }
       if (best || sketchOnly) return best;
     }

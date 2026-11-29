@@ -142,8 +142,8 @@ def test_drawing_units():
 
 def test_drawing_editor_annotations_and_export(tmp_path):
     sk = block()
-    S.sketch_dimension(sk, "length", ["Line1"], 100)
-    S.sketch_dimension(sk, "length", ["Line2"], 60)
+    S.sketch_dimension(sk, "length", ["Line5"], 100)
+    S.sketch_dimension(sk, "length", ["Line6"], 60)
     S.hole(top_face(), [[20, 0]], diameter=10, end_condition="ThroughAll")
     base = S.create_drawing()["svg"]
     S.drawing_move_view("front", 10, -5)

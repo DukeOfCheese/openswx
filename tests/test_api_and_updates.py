@@ -22,6 +22,8 @@ def test_object_api_builds_a_bracket(tmp_path):
     assert part.volume < v and part.features[-1].startswith("Fillet")
     sk = part.sketch("Front")
     assert sk.line([200, 0], [210, 0]).status == "under_defined" and len(sk.last["entity"].split(".")) == 3
+    ents = S.APP.doc.find(sk.name)["params"]["sketch"]["entities"]
+    assert ents[sk.last["entity"]]["label"].startswith("Line")
     part.undo().material("Plain Carbon Steel")
     assert part.mass == pytest.approx(part.volume * 7.8e-3, rel=0.02)
     assert part.image(width=120, height=90)[:4] == b"\x89PNG" and part._repr_png_()[:4] == b"\x89PNG"

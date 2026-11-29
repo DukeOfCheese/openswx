@@ -152,9 +152,9 @@ def test_persistent_names_follow_moved_edges():
     e2 = S.extrude(sk2, depth=40)["feature"]
     doc = S.APP.active_doc
 
-    def top(name):  # (faces are named by the sketch entity's id: the rectangle's third line is its top)
+    def top(name):  # (faces are named by the sketch entity's id: the rectangle's third line, Line7, is its top)
         ents = doc.find(name)["params"]["sketch"]["entities"]
-        return next(eid for eid, e in ents.items() if e.get("label") == "Line3")
+        return next(eid for eid, e in ents.items() if e.get("label") == "Line7")
     names = set(labels_of(doc.body).values())
     assert {"Boss-Extrude1:cap0", "Boss-Extrude2:cap+"} <= names
     assert f"Boss-Extrude2:Sketch2.{top(sk2)}" not in names  # the high step's top lies on the low step's top plane: it keeps that name

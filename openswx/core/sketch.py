@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import re
 
 import numpy as np
 from build123d import Axis, Edge, Face, Plane, Vector, Wire
@@ -27,6 +28,9 @@ DIMENSIONS = {"distance", "hdistance", "vdistance", "length", "radius", "diamete
 # the label prefix of each kind of entity (a point's own label is P<n>)
 TYPE_PREFIX = {"point": "Point", "line": "Line", "circle": "Circle", "arc": "Arc", "ellipse": "Ellipse",
                "spline": "Spline", "conic": "Conic", "text": "Text"}
+
+
+_LABEL = re.compile(r"([A-Za-z]+)(\d+)")  # a short label: Line3, P4, D2
 
 
 def dim_name(d: dict) -> str:
@@ -56,7 +60,7 @@ class Sketch:
         self.status: dict = d.get("status", {})
         self.labels: dict[str, str] = d.get("labels", {})  # point id -> label (points are bare [x, y])
         self._fresh: dict[str, str] = {}  # id -> label of an item being made
-        self._tops: dict[str, int] = {}  # label prefix -> highest number in use (found once, then counted on)
+        self._issued: dict[str, int] = {}  # label sequence ("" shared, "D") -> highest number handed out here
 
     def to_dict(self) -> dict:
         return copy.deepcopy({
@@ -66,8 +70,8 @@ class Sketch:
         })
 
     def _id(self, prefix: str) -> str:
-        """A new id (`<user id>.<client id>.<n>`); its label (`prefix` and the next free number in this sketch)
-        waits in _fresh for the item it names (_take)."""
+        """A new id (`<user id>.<client id>.<n>`); its label (`prefix` and the next number of its sequence in
+        this sketch) waits in _fresh for the item it names (_take)."""
         nid = new_id()
         self._fresh[nid] = f"{prefix}{self._next_number(prefix)}"
         return nid
@@ -76,23 +80,26 @@ class Sketch:
         return self._fresh.pop(nid)
 
     def _next_number(self, prefix: str) -> int:
-        """The next free number for a label: one above the highest in this sketch. (Found by a scan the first
-        time; labels are made only here, so after that it counts on: a sketch of thousands of items is made
-        in linear time.)"""
-        if prefix not in self._tops:
+        """The next number for a label, numbered as ids always were: dimensions (D1, D2...) count on their own;
+        points, entities and relations share one sequence (Line1, P2, P3, Line4...). Next = 1 + the highest
+        number among the sketch's labels of that sequence, the legacy `counter` (read only) for the shared one,
+        and what this object already handed out (a label taken but not yet stored)."""
+        seq = "D" if prefix == "D" else ""
+        if seq:
+            labels = [d.get("label", d["id"]) for d in self.dimensions]
             top = 0
-            for lab in self._all_labels():
-                if lab.startswith(prefix) and lab[len(prefix):].isdigit():
-                    top = max(top, int(lab[len(prefix):]))
-            self._tops[prefix] = top
-        self._tops[prefix] += 1
-        return self._tops[prefix]
-
-    def _all_labels(self):
-        yield from (self.labels.get(pid, pid) for pid in self.points)
-        yield from (e.get("label", eid) for eid, e in self.entities.items())
-        yield from (c.get("label", c["id"]) for c in self.relations + self.dimensions)
-        yield from self._fresh.values()
+        else:
+            labels = [self.labels.get(pid, pid) for pid in self.points]
+            labels += [e.get("label", eid) for eid, e in self.entities.items()]
+            labels += [r.get("label", r["id"]) for r in self.relations]
+            top = self.counter if isinstance(self.counter, int) and not isinstance(self.counter, bool) else 0
+        for lab in labels:
+            m = _LABEL.fullmatch(lab) if isinstance(lab, str) else None
+            if m and (m.group(1) == "D") == bool(seq):
+                top = max(top, int(m.group(2)))
+        n = max(top, self._issued.get(seq, 0)) + 1
+        self._issued[seq] = n
+        return n
 
     def label(self, item_id: str) -> str:
         """The short name shown for a point, entity, relation or dimension (its id when it has none)."""

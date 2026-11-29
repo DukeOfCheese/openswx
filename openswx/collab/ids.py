@@ -9,7 +9,8 @@ Kept in `<home>/collab/` (home: OPENSWX_HOME, else ~/.openswx), beside the sign-
     <host>.<client id>.json      a fresh id (below) that is kept, because changes made with it wait to be sent
 
 The counter never goes backwards: a block of 1,000 is reserved by writing its end to the counter file before
-any id of the block is used, so a crash skips ids but never repeats one.
+any id of the block is used, so a crash skips ids but never repeats one. A kept id whose counter file is
+missing or corrupt is given up for a new id rather than counted again from 1.
 
 Two openswx processes on one machine (the desktop app and an MCP process, say): the first holds the lock and
 the installation id; the second makes a fresh id of its own for that run (two clients with one id would
@@ -60,13 +61,53 @@ def _new_client_id() -> str:
 
 
 def _write(p: Path, text: str) -> None:
-    """Write durably: to a temporary file, flushed to disk, then renamed over `p`."""
+    """Write durably: to a temporary file, flushed to disk, renamed over `p`, and (POSIX) the folder flushed so
+    the rename itself survives a power cut. (Windows cannot open a folder to flush it: a `.tmp` left behind
+    by a rename that did not happen is read too, see counter_value.)"""
     tmp = p.with_name(p.name + ".tmp")
     with open(tmp, "w", encoding="ascii") as fh:
         fh.write(text)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, p)
+    if os.name != "nt":
+        fd = os.open(p.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class CounterLost(ValueError):
+    """A counter file that cannot be trusted (corrupt content)."""
+
+
+def counter_value(p: Path) -> int | None:
+    """The high-water mark kept in counter file `p`: the larger of `p` and a `p.tmp` left by an interrupted
+    write. None when neither exists. CounterLost when `p` holds something else than a positive number; any
+    other error reading it (a sharing violation, no permission) is raised as it is."""
+    def read(q: Path) -> str | None:
+        try:
+            return q.read_text(encoding="ascii")
+        except FileNotFoundError:
+            return None
+    main = read(p)
+    if main is not None:
+        try:
+            n = int(main.strip())
+        except ValueError:
+            n = 0
+        if n < 1:
+            raise CounterLost(f"{p.name} is not a counter")
+    else:
+        n = None
+    tmp = read(p.with_name(p.name + ".tmp"))
+    try:
+        t = int(tmp.strip()) if tmp is not None else None
+    except ValueError:  # (a write cut short: what it was writing never reached `p`)
+        t = None
+    vals = [v for v in (n, t) if v is not None and v >= 1]
+    return max(vals) if vals else None
 
 
 def _lock(p: Path):
@@ -89,19 +130,12 @@ def _lock(p: Path):
 class Installation:
     """One client id for one server, and its counter."""
 
-    def __init__(self, host: str, client_id: str, lock=None):
+    def __init__(self, host: str, client_id: str, lock=None, start: int = 1):
         self.host, self.client_id = host, client_id
         self._lock = lock  # (kept open: the OS lets the lock go when this process ends)
         self._mu = threading.Lock()
-        self._counter = folder() / f"{host}.{client_id}.counter"
-        self._next = self._limit = self._read_counter()
-
-    def _read_counter(self) -> int:
-        try:
-            n = int(self._counter.read_text(encoding="ascii").strip())
-            return n if n >= 1 else 1
-        except (OSError, ValueError):
-            return 1
+        self._counter = counter_path(host, client_id)
+        self._next = self._limit = start
 
     def next(self, user_id: str) -> str:
         """A new id, `<user id>.<client id>.<n>`; n is never handed out twice, across runs and crashes."""
@@ -109,10 +143,10 @@ class Installation:
             raise ValueError(f"not a user id: {user_id!r}")
         with self._mu:
             if self._next >= self._limit:
-                limit = max(self._next, self._read_counter()) + BLOCK
+                limit = self._next + BLOCK
                 self._counter.parent.mkdir(parents=True, exist_ok=True)
                 _write(self._counter, str(limit))  # (before any id of the block is used)
-                self._next, self._limit = max(self._next, limit - BLOCK), limit
+                self._limit = limit
             n = self._next
             self._next += 1
         return f"{user_id}.{self.client_id}.{n}"
@@ -151,22 +185,45 @@ def installation(server_host: str) -> Installation:
         if lock is None:
             got = Installation(host, _new_client_id())
         else:
-            got = Installation(host, _installation_id(base / f"{host}.json"), lock)
+            try:
+                cid, start = _installation_id(host, base / f"{host}.json")
+            except BaseException:
+                lock.close()  # (let go: the next try must not find its own lock taken)
+                raise
+            got = Installation(host, cid, lock, start)
         _INSTALLATIONS[(str(base), host)] = got
         return got
 
 
-def _installation_id(p: Path) -> str:
-    """The id kept in `p`, made and kept there if there is none (called holding the lock)."""
+def counter_path(host: str, client_id: str) -> Path:
+    return folder() / f"{host}.{client_id}.counter"
+
+
+def _installation_id(host: str, p: Path) -> tuple[str, int]:
+    """The id kept in `p` and where its counter stands (called holding the lock). Only a missing file means
+    there is none yet: then one is made and kept. An id whose counter is missing or corrupt cannot go on
+    (it might repeat an id), so it is replaced by a new one. Content that is not an id is replaced too (a new
+    id cannot repeat anything); any other error reading either file is raised, never taken for "new"."""
     try:
-        cid = json.loads(p.read_text(encoding="utf-8")).get("client_id")
+        raw = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = None
+    if raw is not None:
+        try:
+            cid = json.loads(raw).get("client_id")
+        except (ValueError, AttributeError):
+            cid = None
         if isinstance(cid, str) and _CLIENT.fullmatch(cid):
-            return cid
-    except (OSError, ValueError, AttributeError):
-        pass
+            try:
+                n = counter_value(counter_path(host, cid))
+            except CounterLost:
+                n = None
+            if n is not None:
+                return cid, n
     cid = _new_client_id()
+    _write(counter_path(host, cid), "1")  # (first: a kept id always has a counter, so a missing one is lost)
     _write(p, json.dumps({"client_id": cid}))
-    return cid
+    return cid, 1
 
 
 _SIGNED_IN: list = []  # [(user id, server)] once known; [None] when no one is signed in

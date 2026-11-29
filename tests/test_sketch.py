@@ -253,7 +253,7 @@ def test_smart_dimension_placement_and_supplementary_angle():
     S.new_part()
     sk = S.create_sketch("Front")["sketch"]
     a = S.sketch_line(sk, [0, 0], [40, 0])["result"]
-    b = S.sketch_line(sk, a["points"][0], [30, 30])["result"]
+    b = S.sketch_line(sk, "P2", [30, 30])["result"]
     S.sketch_relation(sk, "fix", [a["entity"]])
     d = S.sketch_dimension(sk, "angle", [a["entity"], b["entity"]], position=[-10, 5], supplement=True)["result"]
     assert d["value"] == pytest.approx(135) and not d["driven"]

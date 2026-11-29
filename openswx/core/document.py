@@ -980,13 +980,13 @@ class PartDocument:
             for eid, e in sk.entities.items():
                 if e["type"] == "point":
                     p = plane.from_local_coords(_v(sk.coords(e["p"])))
-                    ents.append({"id": eid, "type": "point", "p": [p.X, p.Y, p.Z], "state": st.get(eid)})
+                    ents.append({"id": eid, "label": sk.label(eid), "type": "point", "p": [p.X, p.Y, p.Z], "state": st.get(eid)})
                     continue
                 from openswx.core.sketch import _entity_edges
                 for edge in _entity_edges(sk, e, plane):
                     n = 2 if edge.geom_type.name.lower() == "line" else (12 if e["type"] == "text" else 48)
                     pts = [edge.position_at(t / (n - 1)) for t in range(n)]
-                    ents.append({"id": eid, "type": e["type"], "construction": e.get("construction", False),
+                    ents.append({"id": eid, "label": sk.label(eid), "type": e["type"], "construction": e.get("construction", False),
                                  "state": st.get(eid), "p": [c for q in pts for c in (q.X, q.Y, q.Z)]})
             feat = self.find(name)
             out.append({"name": name, "entities": ents, "state": sk.status.get("state"),

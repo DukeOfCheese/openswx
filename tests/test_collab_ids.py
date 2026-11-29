@@ -104,12 +104,12 @@ def test_a_new_feature_and_sketch_entity_get_new_ids_with_labels(home):
     assert re.fullmatch(r"local\.[A-Za-z0-9]{16}\.\d+", l1)
     assert sk.entities[l1]["label"] == "Line1"
     l2 = sk.add_line([10, 0], [10, 10])
-    assert sk.entities[l2]["label"] == "Line2"
+    assert sk.entities[l2]["label"] == "Line4"  # (one sequence for points, entities and relations: Line1 P2 P3 Line4)
     d = sk.add_dimension("length", [l1], 12.0)
     assert d["label"] == "D1"
     assert re.fullmatch(r"local\.[A-Za-z0-9]{16}\.\d+", d["id"])
     p = sk.entities[l1]["p1"]
-    assert sk.label(p) == "P1"
+    assert sk.label(p) == "P2"
 
 
 def test_labels_count_on_from_existing_items(home):
@@ -124,3 +124,84 @@ def test_labels_count_on_from_existing_items(home):
     assert old.entities[new]["label"] == "Line4"
     assert old.add_dimension("length", [new], 5.0)["label"] == "D3"
     assert old.resolve("Line4") == new and old.resolve(new) == new and old.resolve("Line3") == "Line3"
+
+
+def test_a_corrupt_counter_gives_a_fresh_client_id(home):
+    first = ids.installation("h")
+    taken = int(first.next("u1").rsplit(".", 1)[1])
+    ids._forget()
+    (home / "collab" / f"h.{first.client_id}.counter").write_text("garbage")
+    again = ids.installation("h")
+    assert again.client_id != first.client_id  # (never counted again from 1 under the old id)
+    assert taken >= 1 and again.next("u1").startswith(f"u1.{again.client_id}.")
+    ids._forget()
+    assert ids.installation("h").client_id == again.client_id  # the new id is the one kept
+
+
+def test_a_missing_counter_for_an_existing_id_gives_a_fresh_client_id(home):
+    first = ids.installation("h")
+    first.next("u1")
+    ids._forget()
+    (home / "collab" / f"h.{first.client_id}.counter").unlink()
+    assert ids.installation("h").client_id != first.client_id
+
+
+def test_other_read_errors_are_raised_not_taken_for_new(home, monkeypatch):
+    first = ids.installation("h").client_id
+    ids._forget()
+    real = type(home).read_text
+
+    def busy(self, *a, **k):
+        if self.name == "h.json":
+            raise PermissionError("in use")
+        return real(self, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(type(home), "read_text", busy)
+        with pytest.raises(PermissionError):
+            ids.installation("h")
+    ids._forget()
+    assert ids.installation("h").client_id == first
+
+
+def test_a_leftover_tmp_counter_is_read_when_it_is_higher(home):
+    inst = ids.installation("h")
+    inst.next("u1")
+    ids._forget()
+    counter = home / "collab" / f"h.{inst.client_id}.counter"
+    high = int(counter.read_text())
+    (counter.parent / (counter.name + ".tmp")).write_text(str(high + 5000))  # (a rename that never happened)
+    again = ids.installation("h")
+    assert again.client_id == inst.client_id
+    assert int(again.next("u1").rsplit(".", 1)[1]) >= high + 5000
+    assert ids.counter_value(counter) >= high + 5000
+    (counter.parent / (counter.name + ".tmp")).write_text("12")  # (lower, or cut short: the counter wins)
+    assert ids.counter_value(counter) >= high + 5000
+
+
+def test_label_sequences_match_the_old_numbering(home):
+    from openswx.core.sketch import Sketch
+
+    sk = Sketch()
+    line = sk.add_line([0, 0], [10, 0])  # Line1, P2, P3
+    rel = sk.add_relation("horizontal", [line])
+    assert sk.label(rel) == "R4"  # (relations share the sequence)
+    assert sk.add_dimension("length", [line], 10.0)["label"] == "D1"  # (dimensions count on their own)
+    c = sk.add_circle([20, 0], 3)
+    assert sk.entities[c]["label"] == "Circle5" and sk.label(sk.entities[c]["c"]) == "P6"
+    assert sk.add_dimension("radius", [c], 3.0)["label"] == "D2"
+
+    legacy = Sketch({"points": {"P1": [0, 0]}, "counter": 9})  # (the old counter: read, never bumped)
+    new = legacy.add_point([1, 1])
+    assert legacy.entities[new]["label"] == "Point10" and legacy.to_dict()["counter"] == 9
+
+
+def test_the_viewport_gets_sketch_labels(home):
+    from openswx import session as S
+
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_line(sk, [0, 0], [10, 0])
+    S.sketch_point(sk, [5, 5])
+    (ov,) = [o for o in S.APP.doc.sketch_overlays() if o["name"] == sk]
+    assert {e["label"] for e in ov["entities"]} == {"Line1", "Point4"}
+    assert all(len(e["id"].split(".")) == 3 for e in ov["entities"])
