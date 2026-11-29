@@ -2,42 +2,39 @@
 on each. Ada signs in and shares a part through the Collaborate dialogs, Bob opens it; then what each sees of the
 other: the People pane (everyone, their tools), the pointer and selection on the model, sketch lines being drawn, a feature panel's
 ghost, follow-their-view, lock badges in the FeatureManager, a refused change's toast, undo that follows the
-collaboration state, and the history dialog.
+collaboration state, the history dialog, held changes and kept copies, and the Cloud tab offline.
 
-Needs Playwright with Chromium, the collab extra (openswx-collab-protocol, websockets) and a checkout of
-openswx-collab with its virtual environment beside this repository (OPENSWX_COLLAB_SERVER_REPO points elsewhere);
-skipped without any of them. The tests run in order and share the servers and pages. With OPENSWX_COLLAB_SHOTS
-set to a folder, screenshots of Bob's window are saved there.
+Needs Playwright with Chromium, the collab extra (openswx-collab-core, websockets) and the Rust openswx-collab
+server program (tests/collab_server.py says where it is looked for); skipped without any of them. The tests run
+in order and share the servers and pages. With OPENSWX_COLLAB_SHOTS set to a folder, screenshots of Bob's window
+are saved there.
 """
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
 import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-pytest.skip("replaced in Task 6/8 (protocol 2: openswx-collab-core)", allow_module_level=True)
 pytest.importorskip("websockets")
+pytest.importorskip("openswx_collab_core")
 httpx = pytest.importorskip("httpx")
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-SERVER_REPO = Path(os.environ.get("OPENSWX_COLLAB_SERVER_REPO") or ROOT.parent / "openswx-collab")
-SERVER_PY = SERVER_REPO / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-OPEN_CORE = ("import sys; import openswx_collab_server.hooks as h; h.load_hooks = h.Hooks; "
-             "from openswx_collab_server.__main__ import main; main(sys.argv[1:])")
+sys.path.insert(0, str(ROOT / "tests"))
+from collab_server import SERVER_BIN, SKIP_REASON, Server, free_port, wait_http  # noqa: E402
+
 TOKEN = "ui-collab-token-0123456789abcdefghijklmnopqrstuv"
 PASSWORD = "correct horse"
 SHOTS = os.environ.get("OPENSWX_COLLAB_SHOTS")
 
 ADA = "#tp-people button.pp-person:has-text('Ada')"  # (Ada's row in Bob's People pane)
-pytestmark = pytest.mark.skipif(not SERVER_PY.exists(), reason=f"no openswx-collab server at {SERVER_REPO}")
+pytestmark = pytest.mark.skipif(SERVER_BIN is None, reason=SKIP_REASON)
 
 HELPERS = """
 window.T = {
@@ -50,51 +47,25 @@ window.T = {
 """
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def wait_http(url: str, proc, what: str) -> None:
-    for _ in range(480):
-        if proc.poll() is not None:
-            raise RuntimeError(f"{what} stopped")
-        try:
-            urllib.request.urlopen(url, timeout=1).read()
-            return
-        except OSError:
-            time.sleep(0.25)
-    raise RuntimeError(f"{what} did not start")
-
-
 @pytest.fixture(scope="module")
 def world(tmp_path_factory):
-    import openswx_collab_protocol
     procs = []
+    server = Server()
     try:
-        work = tmp_path_factory.mktemp("collab-server")
-        port = free_port()
-        url = f"http://127.0.0.1:{port}"
-        env = dict(os.environ, OSWX_COLLAB_DATABASE_URL=f"sqlite+aiosqlite:///{(work / 'collab.db').as_posix()}",
-                   OSWX_COLLAB_STORAGE_URL=str(work / "storage"), OSWX_COLLAB_PUBLIC_URL=url)
-        env.pop("PYTHONPATH", None)  # (the server runs on its own environment)
-        log = open(work / "server.log", "a")
-        procs.append(subprocess.Popen([str(SERVER_PY), "-c", OPEN_CORE, "serve", "--port", str(port)], env=env, cwd=str(work),
-                                      stdout=log, stderr=log))
-        wait_http(url + "/api/health", procs[-1], "the collaboration server")
-        proto = str(Path(openswx_collab_protocol.__file__).resolve().parent.parent)
+        server.start()
+        url = server.url
         apps = {}
         for who in ("ada", "bob"):
             p = free_port()
             env = dict(os.environ, OPENSWX_HOME=tempfile.mkdtemp(prefix=f"openswx-ui-{who}-"), OPENSWX_TOKEN=TOKEN,
-                       OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_UI_EVAL="1", OPENSWX_COLLAB_RETRY_MAX="1", OPENSWX_COLLAB_PAGE_GRACE="1",
-                       PYTHONPATH=os.pathsep.join([str(ROOT), proto, os.environ.get("PYTHONPATH", "")]))
+                       OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_UI_EVAL="1",
+                       OPENSWX_COLLAB_PAGE_GRACE="1",
+                       PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))
             procs.append(subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(p)], cwd=ROOT, env=env,
                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             apps[who] = (f"http://127.0.0.1:{p}", procs[-1])
         for who, (base, proc) in apps.items():
-            wait_http(base + "/api/health", proc, f"{who}'s openswx")
+            wait_http(base + "/api/health", proc, f"{who}'s openswx", tries=1200)
         http = httpx.Client(base_url=url, timeout=30)
         ada = http.post("/api/auth/register", json={"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}).json()["token"]
         h = {"Authorization": f"Bearer {ada}"}
@@ -113,7 +84,8 @@ def world(tmp_path_factory):
                 page.wait_for_function("window.app && window.app.version >= 0 && window.app.cl")
                 page.evaluate(HELPERS)
                 pages[who] = page
-            yield {"url": url, "http": http, "ada_h": h, "org": org, "a": pages["ada"], "b": pages["bob"], "state": {}}
+            yield {"url": url, "http": http, "ada_h": h, "org": org, "a": pages["ada"], "b": pages["bob"], "state": {},
+                   "server": server}
             for page in pages.values():
                 assert page.errors == [], page.errors
             browser.close()
@@ -121,6 +93,7 @@ def world(tmp_path_factory):
         for p in procs:
             p.kill()
             p.wait(20)
+        server.stop()
 
 
 def shot(page, name: str) -> None:
@@ -276,12 +249,17 @@ def test_a_change_refused_by_a_lock_says_who_in_a_toast(world):
     b = world["b"]
     r = b.evaluate("async () => { try { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 33}}); return 'applied'; }"
                    " catch (e) { return String(e.message || e); } }")
-    assert "Ada" in r and "locked" in r
+    assert r == "applied"  # (a command never waits for the server: the refusal comes a moment later)
     b.wait_for_selector("#toasts .cl-conflict")
     text = b.inner_text("#toasts .cl-conflict")
-    assert "Ada is editing Boss-Extrude1" in text
-    assert b.evaluate("[...document.querySelectorAll('#toasts .toast.err:not(.cl-conflict)')]"
-                      ".every((t) => !t.innerText.includes('locked'))")  # (one toast for it, not two)
+    assert "Ada is editing Boss-Extrude1; your change was undone" in text
+    assert b.evaluate("[...document.querySelectorAll('#toasts .toast:not(.cl-conflict)')]"
+                      ".every((t) => !t.innerText.includes('Ada is editing'))")  # (one toast for it, not two)
+    depth = "async () => (await T.run('get_feature', {name: 'Boss-Extrude1'})).result.params.depth"
+    deadline = time.time() + 10
+    while b.evaluate(depth) == 33 and time.time() < deadline:  # (undone: the model is the server's again)
+        time.sleep(0.1)
+    assert b.evaluate(depth) != 33
     shot(b, "conflict-toast")
 
 
@@ -375,8 +353,8 @@ def test_changes_refused_after_a_reconnect_are_listed_once(world):
     """Offline, changes queue up; what the server refuses when they go in is listed in one dialog, not toasted.
     (Driven with states as GET /api/collab gives them: the servers stay up.)"""
     b = world["b"]
-    refused = {"change_id": "c1", "command": "edit_feature", "who": ["Ada"], "features": ["Fillet1"], "code": "stale",
-               "text": "Ada changed Fillet1 while you were editing it: your edit_feature was not applied"}
+    refused = {"change_id": "c1", "commands": ["edit_feature"], "code": "stale", "message": "no", "conflicts": [],
+               "text": "Ada changed Fillet1 first; your change was undone"}
     b.evaluate("""(c) => { const app = window.app, d = {document_id: 'elsewhere', state: 'online', pending: 0, conflicts: []};
         app.collabConflicts(d);
         app.collabConflicts({...d, state: 'offline', pending: 1});
@@ -594,3 +572,71 @@ def test_a_crashed_page_s_locks_are_freed(world):
     a.evaluate("window.app.cl.noPagehide = true")  # (no goodbye: as if the tab crashed)
     a.close()
     b.wait_for_function("!document.querySelector('#tree .cl-lock')", timeout=20000)  # (once its event stream is gone)
+
+
+def test_a_server_too_old_for_this_openswx_is_named_in_the_sign_in_dialog(world):
+    b = world["b"]
+    b.evaluate("""() => { const app = window.app; app._api2 = app.api;
+        app.api = async (url, body) => body?.name === 'collab_server_info'
+            ? {ok: true, result: {name: 'openswx-collab', version: '0.1.9', protocol: 1, oauth: [], too_old: true,
+                                  message: 'openswx-collab 0.1.9 speaks collaboration protocol 1; this openswx needs protocol 2: the server must be updated'}}
+            : app._api2(url, body); }""")
+    b.evaluate("window.app.collabSignInDialog()")
+    b.wait_for_function("T.open() && document.querySelector('#cl-srv')")
+    b.fill("#cl-srv", "http://old.example")
+    b.wait_for_selector("#cl-oauth .cl-too-old")
+    assert "needs protocol 2" in b.inner_text("#cl-oauth")
+    b.evaluate("window.app.api = window.app._api2; document.querySelector('#modal').classList.add('hidden')")
+
+
+def _bob_role(world, role: str) -> None:
+    """Ada (over REST) gives Bob another role in the project: his connection is closed (4403) and comes back with it."""
+    b, http, h = world["b"], world["http"], world["ada_h"]
+    me = b.evaluate("async () => (await T.run('collab_status')).result.user.id")
+    project = next(p for o in http.get("/api/orgs", headers=h).json()
+                   for p in http.get(f"/api/orgs/{o['id']}/projects", headers=h).json() if p["name"] == "Rover")
+    http.put(f"/api/projects/{project['id']}/members/{me}", headers=h, json={"role": role}).raise_for_status()
+
+
+def test_changes_made_while_read_only_are_held_and_can_be_given_up_with_a_kept_copy(world):
+    b = world["b"]
+    b.evaluate("async () => { await window.app.switchDocument('Bracket'); }")
+    b.wait_for_function("window.app.collabDoc()?.document === 'Bracket'")
+    _bob_role(world, "viewer")
+    b.wait_for_function("window.app.collabDoc()?.read_only === true && window.app.collabDoc().state === 'online'", timeout=20000)
+    b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 18}}); }")
+    b.wait_for_function("window.app.collabDoc().held === 1")
+    people_pane(b, True)
+    b.wait_for_selector("#tp-people .cl-held .cl-discard")
+    assert "Read only: 1 changes held" in b.inner_text("#tp-people .pp-status")
+    assert "kept on this computer and not sent" in b.inner_text("#tp-people .cl-held")
+    b.click("#tp-people .cl-discard")
+    b.wait_for_function("T.open() && T.text().includes('Give up the 1 change')")
+    b.evaluate("T.ok()")
+    b.wait_for_selector("#toasts .cl-notice .cl-open-copy")
+    b.wait_for_function("window.app.collabDoc().held === 0 && window.app.collabDoc().pending === 0")
+    assert "Sync copies" in b.get_attribute("#toasts .cl-notice .cl-open-copy", "title")
+    b.click("#toasts .cl-notice .cl-open-copy")  # (the part as it was with the change: opened as a local file)
+    b.wait_for_function("window.app.model.name.includes('your edits') && !window.app.collabDoc()", timeout=20000)
+    assert "Bracket" in b.evaluate("window.app.docs.documents.map((d) => d.name)")  # (beside the cloud part, not in its place)
+    assert b.evaluate("async () => (await T.run('get_feature', {name: 'Boss-Extrude1'})).result.params.depth") == 18
+    _bob_role(world, "editor")
+    b.evaluate("async () => { await window.app.switchDocument('Bracket'); }")
+    b.wait_for_function("window.app.collabDoc()?.read_only === false && window.app.collabDoc().state === 'online'", timeout=20000)
+
+
+def test_offline_the_part_says_how_many_changes_wait_and_the_cloud_tab_shows_what_was_saved(world):
+    b, server = world["b"], world["server"]
+    server.stop()
+    try:
+        b.wait_for_function("window.app.collabDoc()?.state === 'offline'", timeout=20000)
+        b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 22}}); }")
+        b.wait_for_function("document.querySelector('#tp-people .pp-status')?.innerText.includes('Offline: 1 changes waiting')")
+        b.evaluate("window.app.homeShow('cloud')")
+        b.wait_for_selector("#home .cl-stale:not(.hidden)", timeout=20000)
+        assert "saved on this computer" in b.inner_text("#home .cl-stale")
+        b.wait_for_selector("#home .cl-doc.cl-kept:has-text('Bracket')")
+        b.keyboard.press("Escape")
+    finally:
+        server.start()
+    b.wait_for_function("window.app.collabDoc()?.state === 'online' && window.app.collabDoc().pending === 0", timeout=60000)

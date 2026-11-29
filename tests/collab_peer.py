@@ -1,12 +1,18 @@
-"""One openswx for test_collab_live.py: a separate process (each has its own APP), driven over stdin/stdout.
+"""One openswx for the live collaboration tests: a separate process (each has its own APP), driven over
+stdin/stdout (tests/collab_server.py starts it).
 
 Requests are JSON lines:
     {"call": name, "args": {...}}       run a command as the UI would; -> {"result": ...} or {"error": "..."}
     {"settle": seq, "timeout": s}       wait until the active cloud document is up to date with the server (at
-                                        least at `seq`, nothing pending, shown on screen); -> {"digest": ...}
+                                        least at `seq`, nothing pending, nothing received waiting to be shown);
+                                        -> {"digest": ...}
     {"digest": true}                    -> {"digest": ...} now
     {"offline": s}                      wait until the connection is seen to be lost; -> {"state": ...}
+    {"dump": true}                      -> {"live": the shown part, "confirmed": the engine's} as the server keeps them
 Every answer is one JSON line.
+
+The digest compares documents as the server keeps them: without the keys each user keeps for themself (rollback
+bar, active configuration, name, ...), with long strings as blob references.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ for _k in ("OPENSWX_PLUGINS", "OPENSWX_AUTOSAVE", "OPENSWX_LOG", "OPENSWX_CACHE"
     os.environ.setdefault(_k, "off")
 os.environ.setdefault("OPENSWX_ISOLATE", "off")
 
+from collab_server import fingerprint  # noqa: E402
 from openswx import session as S  # noqa: E402
 
 OUT = sys.stdout
@@ -37,25 +44,36 @@ def _client():
 
 def digest() -> dict:
     from openswx.collab import doc as client
-
-    def fingerprint(d):
-        return hashlib.sha1(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()
-
     with S.APP.lock:
         doc = S.APP.active_doc
         c = client.client_for(doc)
-        live = client.plain(doc.to_dict())
+        live = client.plain(c.blobs.externalize(doc.to_dict(), full=True)) if c else client.plain(doc.to_dict())
         topo = doc.topology()
         names = sorted(str(f.get("name")) for f in topo["faces"]) + sorted(str(e.get("name")) for e in topo["edges"])
         st = c.status() if c else {}
+        confirmed = None
+        if c is not None:
+            with c.mu:
+                confirmed = c.engine.confirmed()
         return {"seq": c.seq if c else None, "doc": fingerprint(live),
-                "confirmed": fingerprint(c.engine.confirmed()) if c else None,
+                "confirmed": fingerprint(confirmed) if c else None,
                 "names": hashlib.sha1("\n".join(names).encode()).hexdigest(), "faces": len(topo["faces"]),
                 "volume": round(S.call("get_mass_properties")["volume"], 6) if doc.body is not None else 0.0,
                 "features": [[f["id"], f["name"]] for f in doc.features],
                 "errors": {f["name"]: (doc.state.get(f["name"]) or {}).get("error") for f in doc.features
                            if (doc.state.get(f["name"]) or {}).get("error")},
                 "pending": st.get("pending"), "state": st.get("state")}
+
+
+def dump() -> dict:
+    from openswx.collab import doc as client
+    with S.APP.lock:
+        c = _client()
+        live = client.plain(c.blobs.externalize(S.APP.active_doc.to_dict(), full=True))
+        with c.mu:
+            confirmed = c.engine.confirmed()
+    strip = lambda d: {k: v for k, v in d.items() if k not in client.PROTECTED}  # noqa: E731
+    return {"live": strip(live), "confirmed": strip(confirmed)}
 
 
 def settle(seq: int | None, timeout: float) -> dict:
@@ -87,9 +105,11 @@ def main() -> None:
                 out = {"digest": settle(req["settle"], req.get("timeout", 60))}
             elif "offline" in req:
                 end = time.time() + req["offline"]
-                while time.time() < end and _client() is not None and _client().connected:
+                while time.time() < end and _client() is not None and _client().online:
                     time.sleep(0.05)
                 out = {"state": _client().state if _client() else None}
+            elif "dump" in req:
+                out = dump()
             else:
                 out = {"digest": digest()}
         except Exception as exc:  # noqa: BLE001
