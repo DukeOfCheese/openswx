@@ -662,7 +662,7 @@ def test_an_upload_refused_for_good_holds_the_part_until_its_changes_are_given_u
     wait_for(lambda: c.held_reason is not None, what="the hold")
     assert "too large" in c.held_reason
     st = c.status()
-    assert st["summary"].startswith("Held: 1 changes") and st["held"] == 1 and st["held_reason"] == c.held_reason
+    assert st["summary"].startswith("Held: 1 change not sent") and st["held"] == 1 and st["held_reason"] == c.held_reason
     assert any(n["kind"] == "held" for n in c.notices)
     S.edit_feature("Boss-Extrude1", {"depth": 20})  # (kept on disk, not sent)
     time.sleep(0.2)
@@ -788,3 +788,40 @@ def test_pings_that_fail_unexpectedly_are_logged_not_raised(caplog):
     with caplog.at_level("WARNING", logger="openswx.collab"):
         asyncio.run(net._pings(conn, Ws()))
     assert "pinging doc1 failed: RuntimeError" in caplog.text
+
+
+def test_a_damaged_blob_file_is_treated_as_missing(tmp_path):
+    long = "q" * 40_000
+    out = B.Blobs(tmp_path / "blobs").externalize({"brep": long})
+    f = tmp_path / "blobs" / sha(long)
+    f.write_bytes(b"q" * 39_999 + b"r")  # (damaged on disk: no longer the bytes of its hash)
+    fresh = B.Blobs(tmp_path / "blobs")
+    with pytest.raises(B.MissingBlob):
+        fresh.internalize(out)
+    assert not fresh.has(sha(long)) and not f.exists()  # (moved aside: fetched or written again)
+    assert (tmp_path / "blobs" / f".{sha(long)}.damaged").exists()
+    fresh.externalize({"brep": long})  # (written again from the string)
+    assert fresh.internalize(out) == {"brep": long}
+
+
+def test_blob_bytes_that_are_not_utf8_are_treated_as_missing(tmp_path):
+    data = b"\xff\xfe" * 10_000
+    bad = hashlib.sha256(data).hexdigest()
+    blobs = B.Blobs(tmp_path / "blobs")
+    blobs.put(bad, data)  # (its hash matches: the bytes are just not text)
+    ref = {"brep": {"$blob": bad, "len": 20_000}}
+    with pytest.raises(B.MissingBlob):
+        blobs.internalize(ref)
+    assert blobs.internalize(ref, strict=False) == ref and not blobs.has(bad)
+
+
+def test_a_project_id_is_quoted_in_blob_urls():
+    seen = []
+
+    def server(request):
+        seen.append(request.url.raw_path)
+        return httpx.Response(200, json=[])
+
+    h = B.Http(transport=httpx.MockTransport(server))
+    asyncio.run(h.missing(SERVER, "tok", "p/../x?y", ["a" * 64]))
+    assert seen == [b"/api/projects/p%2F..%2Fx%3Fy/blobs/missing"]

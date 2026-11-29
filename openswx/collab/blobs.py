@@ -30,6 +30,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 from typing import Any
 
 log = logging.getLogger("openswx.collab")
@@ -224,7 +225,8 @@ class Blobs:
         self._remember(sha, data)
 
     def get(self, sha: str) -> bytes | None:
-        """A blob's bytes, or None when it is not here."""
+        """A blob's bytes, or None when it is not here. A file whose bytes do not match its hash (damaged on disk)
+        is not here: it is moved aside (`.<sha>.damaged`), so the blob is fetched or written again."""
         with self._mu:
             data = self._lru.get(sha)
             if data is not None:
@@ -237,8 +239,25 @@ class Blobs:
             data = self._path(sha).read_bytes()
         except (OSError, ValueError):
             return None
+        if sha_of(data) != sha:
+            log.warning("the blob file %s... does not match its hash: treated as missing", sha[:12])
+            self._drop(sha)
+            return None
         self._remember(sha, data)
         return data
+
+    def _drop(self, sha: str) -> None:
+        """Forget a blob whose bytes are bad (memory, and its file moved aside)."""
+        with self._mu:
+            old = self._lru.pop(sha, None)
+            if old is not None:
+                self._lru_bytes -= len(old)
+            self._pinned.pop(sha, None)
+        try:
+            p = self._path(sha)
+            os.replace(p, p.with_name(f".{sha}.damaged"))
+        except (OSError, ValueError):
+            pass
 
     # ------------------------------------------------------------------------------------------ documents
 
@@ -308,7 +327,13 @@ class Blobs:
                     if strict:
                         raise MissingBlob(sha)
                     return dict(obj)
-                s = data.decode("utf-8")
+                try:
+                    s = data.decode("utf-8")
+                except UnicodeDecodeError:  # (bytes that are not the string they stand for: not here)
+                    self._drop(sha)
+                    if strict:
+                        raise MissingBlob(sha) from None
+                    return dict(obj)
                 with self._mu:  # (the string the part will hold: not hashed again when it is sent back)
                     self._ids[id(s)] = (s, sha)
                 return s
@@ -328,6 +353,11 @@ class Blobs:
 
 
 # ------------------------------------------------------------------------------------------------ HTTP
+
+
+def _q(part: str) -> str:
+    """One path segment, quoted (a project id is the server's, but never trusted to be URL-safe)."""
+    return quote(str(part), safe="")
 
 
 def _detail(r) -> str:
@@ -368,7 +398,7 @@ class Http:
         try:
             async with self._client(server, token) as c:
                 for i in range(0, len(shas), MISSING_BATCH):
-                    r = await c.post(f"/api/projects/{project}/blobs/missing", json=shas[i:i + MISSING_BATCH])
+                    r = await c.post(f"/api/projects/{_q(project)}/blobs/missing", json=shas[i:i + MISSING_BATCH])
                     _check(r, "asking which blobs the server lacks")
                     got = r.json()
                     out += [s for s in got if isinstance(s, str)] if isinstance(got, list) else []
@@ -380,7 +410,7 @@ class Http:
         import httpx
         try:
             async with self._client(server, token) as c:
-                r = await c.put(f"/api/projects/{project}/blobs/{sha}", content=data,
+                r = await c.put(f"/api/projects/{_q(project)}/blobs/{_q(sha)}", content=data,
                                 headers={"Content-Type": "application/octet-stream"})
         except httpx.HTTPError as exc:
             raise TransferError(f"cannot reach the collaboration server: {type(exc).__name__}") from exc
@@ -391,7 +421,7 @@ class Http:
         import httpx
         try:
             async with self._client(server, token) as c:
-                async with c.stream("GET", f"/api/projects/{project}/blobs/{sha}") as r:
+                async with c.stream("GET", f"/api/projects/{_q(project)}/blobs/{_q(sha)}") as r:
                     if r.status_code >= 300:
                         await r.aread()
                         _check(r, "downloading an imported body")
@@ -424,11 +454,11 @@ def upload(client, project: str, sink: dict[str, bytes]) -> None:
     shas = sorted(sink)
     lacking: list[str] = []
     for i in range(0, len(shas), MISSING_BATCH):
-        r = client.post(f"/api/projects/{project}/blobs/missing", json=shas[i:i + MISSING_BATCH])
+        r = client.post(f"/api/projects/{_q(project)}/blobs/missing", json=shas[i:i + MISSING_BATCH])
         _check(r, "asking which blobs the server lacks")
         got = r.json()
         lacking += [s for s in got if isinstance(s, str) and s in sink] if isinstance(got, list) else []
     for sha in lacking:
-        r = client.put(f"/api/projects/{project}/blobs/{sha}", content=sink[sha],
+        r = client.put(f"/api/projects/{_q(project)}/blobs/{sha}", content=sink[sha],
                        headers={"Content-Type": "application/octet-stream"})
         _check(r, "uploading an imported body")
