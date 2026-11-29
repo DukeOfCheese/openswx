@@ -279,6 +279,17 @@ def cached_listing(host: str) -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def kept_documents(host: str) -> set[str]:
+    """The ids of a server's cloud parts kept on this computer (a store with a snapshot: they open offline)."""
+    try:
+        folder = _server_folder(host)
+        if not folder.is_dir():
+            return set()
+        return {q.name for q in folder.iterdir() if q.is_dir() and (q / "snapshot.bin").exists()}
+    except (OSError, ValueError):
+        return set()
+
+
 _LISTING_MU = threading.Lock()
 
 

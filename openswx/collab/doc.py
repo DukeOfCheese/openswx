@@ -247,6 +247,7 @@ class DocClient:
         self._my_sketches: set = set()  # (sketches our pending changes wrote: checked for duplicate labels)
         self._reload_due = False
         self.backed_up_seq: int | None = None  # (backup.py)
+        self.undo_n = self.redo_n = 0  # (this session's changes of ours that undo / redo can take back: the page's buttons)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -451,6 +452,7 @@ class DocClient:
         """The queue made with a kept client id is empty: go on with this installation's id (call with mu held;
         the undo history goes, the document and seq stay)."""
         self.engine = Engine(self.want, self.engine.confirmed(), self.engine.seq)
+        self.undo_n = self.redo_n = 0
         self.mint = None
         self._snapshot()
         self._write_meta()
@@ -623,6 +625,9 @@ class DocClient:
         events = out["events"]
         if any(ev["kind"] in ROLLBACK_EVENTS for ev in events):
             self._snapshot()  # (the engine contract: on disk before the user is told, or a copy kept)
+            for ev in events:
+                if ev["kind"] in ROLLBACK_EVENTS:
+                    self.undo_n = max(0, self.undo_n - len(ev.get("rolled_back") or []))
         for ev in events:
             kind = ev["kind"]
             if kind == "welcome":
@@ -1038,6 +1043,8 @@ class DocClient:
     def _record(self, made) -> None:
         """A record on disk (fsync), then its frame on the network (call with mu held)."""
         frame, record = made[-2], made[-1]
+        if len(made) == 2:  # (a new change of ours: undo can take it back, redo has nothing left)
+            self.undo_n, self.redo_n = self.undo_n + 1, 0
         try:
             self._append(record)
         except OSError as exc:  # (never send what is not on disk: a snapshot covers it, else online only)
@@ -1113,10 +1120,19 @@ class DocClient:
             except ValueError as exc:
                 raise DocumentError(f"cannot {which} in this cloud part: {exc}") from exc
             if res is None:
+                if which == "undo":
+                    self.undo_n = 0
+                else:
+                    self.redo_n = 0
+                changed()
                 raise DocumentError("nothing of yours to undo in this cloud part" if which == "undo" else
                                     "nothing to redo in this cloud part")
             ops = res[0]
             self._record(res)
+            if which == "undo":
+                self.undo_n, self.redo_n = max(0, self.undo_n - 1), self.redo_n + 1
+            else:
+                self.undo_n, self.redo_n = self.undo_n + 1, max(0, self.redo_n - 1)
         if self._patch(ops):
             try:
                 self.doc.rebuild()
@@ -1138,6 +1154,7 @@ class DocClient:
                 self.held_reason = None
                 return {"discarded": 0, "copy": None}
             before, rolled = res
+            self.undo_n = max(0, self.undo_n - len(rolled))
             self._snapshot()
             self.held_reason = None
             foreign, self.foreign = self.foreign, False
@@ -1322,6 +1339,47 @@ class DocClient:
     def unlock(self, paths: list[list[str]]) -> None:
         self._soft({"t": "lock.release", "paths": paths})
 
+    def lock_target(self, path) -> str:
+        """What a lock covers, as a person reads it: a feature's name, 'structure' for the feature list itself."""
+        parts = path.split("/") if isinstance(path, str) else list(path or [])
+        if parts == ["features"]:
+            return "structure"
+        if len(parts) >= 2 and parts[0] == "features":
+            for f in list(self.doc.features if self.doc is not None else []):
+                if f.get("id") == parts[1]:
+                    return str(f.get("name") or parts[1])
+            return str(parts[1])
+        return "/".join(str(x) for x in parts)
+
+    def revert(self, seq: int, timeout: float = 20.0) -> dict:
+        """Revert anyone's change from history (change.revert): the server applies its stored inverse as a new
+        change and answers change.revert.result, which the engine applies (the applier shows it). Waits for the
+        answer with the command lock let go. Returns {ok, seq}; a refusal raises DocumentError with the reason."""
+        if not self.online:
+            raise DocumentError("reverting a change needs the collaboration server, which is not reachable now")
+        if self.read_only:
+            raise DocumentError("this cloud part is read-only for you")
+        rid = uuid.uuid4().hex[:16]
+        frame = encode_client({"t": "change.revert", "request_id": rid, "seq": int(seq)})
+        end = time.monotonic() + timeout
+        with self.cond:
+            self.requests[rid] = None
+            self._send(frame)
+        try:
+            with S.unlocked(), self.cond:
+                while self.requests.get(rid) is None and self.online and time.monotonic() < end:
+                    self.cond.wait(min(0.2, max(0.0, end - time.monotonic())))
+                res = self.requests.get(rid)
+        finally:
+            with self.cond:
+                self.requests.pop(rid, None)
+        if res is None:
+            raise DocumentError("the collaboration server did not answer the revert; look at the history before "
+                                "trying again")
+        if res.get("t") == "error" or not res.get("ok"):
+            raise DocumentError(f"cannot revert change {seq}: {res.get('message') or res.get('code') or 'refused'}")
+        return {"ok": True, "seq": self.seq}
+
     # ---------------------------------------------------------------------------------------- the rest
 
     def settled(self) -> bool:
@@ -1398,8 +1456,10 @@ class DocClient:
                 "held_reason": self.held_reason,
                 "transfer": self.transfer[0] if self.transfer else None,
                 "transfer_error": self.transfer[1] if self.transfer else None,
+                "can_undo": self.undo_n > 0 and not self.read_only, "can_redo": self.redo_n > 0 and not self.read_only,
                 "peers": [{**p, "you": p.get("client_id") == me} for p in self.peers.values()],
-                "locks": {k: {**v, "mine": v.get("client_id") == me} for k, v in self.locks.items()},
+                "locks": {k: {**v, "mine": v.get("client_id") == me, "target": self.lock_target(k)}
+                          for k, v in self.locks.items()},
                 "broken": dict(self.broken),
                 "conflicts": list(self.conflicts), "notices": list(self.notices), "recent": list(self.recent[-20:]),
                 "versions": list(self.versions),

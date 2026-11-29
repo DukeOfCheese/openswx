@@ -58,7 +58,7 @@ def keep(before: dict, part_name: str, when: datetime.datetime | None = None) ->
     while path.exists():
         path = d / f"{base[:-len('.oswprt')]} {n}.oswprt"
         n += 1
-    data = {**before, "name": str(part_name)}
+    data = {**before, "name": path.stem}  # (its own name: opened beside the cloud part, never in its place)
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=1)

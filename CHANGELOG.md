@@ -8,6 +8,13 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Live collaboration speaks protocol 2 (the Rust openswx-collab server): an edit to a cloud part never waits for
+  the server, and a change the server refuses is undone a moment later with a toast saying who changed it first.
+  A cloud part opened on this computer before opens offline too, says how many changes wait ("Offline: 3 changes
+  waiting"), and sends them when the server is back; Home's Cloud tab shows the lists last seen. Changes held while
+  a part is read-only for you can be given up, with a copy kept that the toast opens. History can take back one
+  change (`collab_revert`). A server too old for this openswx is named as such.
+
 - Part files are format 2 (older parts are migrated when opened; earlier openswx versions cannot open parts saved
   by this one). A sketch keeps what you drew apart from what the solver made of it: points and radii stay as
   placed or drawn, and the solved geometry is stored beside them, so changing a dimension or dragging a point

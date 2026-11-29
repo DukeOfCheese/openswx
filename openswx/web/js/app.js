@@ -138,7 +138,8 @@ class App {
         const done = this.refresh();
         if (agent) done.then(() => { if (!this.cl.follow) this.vp.followModel(); }); // (keep what it builds in view)
       }
-      if (d.collab !== undefined && d.collab !== this.cl.rev) this.refreshCollab(); // (peers, locks: no document change)
+      if (d.collab_status) this.collabMerge(d.collab, d.collab_status); // (peers, locks: only what changed)
+      else if (d.collab !== undefined && d.collab !== this.cl.rev) this.refreshCollab();
     };
     es.onerror = () => { $("#sb-agent").textContent = "Disconnected - retrying..."; };
     es.onopen = () => { $("#sb-agent").textContent = `MCP: ${location.origin}/mcp`; };

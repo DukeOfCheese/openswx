@@ -21,7 +21,7 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_history", "collab_name_version", "collab_restore", "collab_presence", "collab_new_part",
            "collab_create_org", "collab_members", "collab_invite", "collab_cancel_invite", "collab_set_role",
            "collab_remove_member", "collab_accept_invite", "collab_project_members", "collab_set_project_role",
-           "collab_remove_project_member", "collab_discard_held"]
+           "collab_remove_project_member", "collab_discard_held", "collab_revert"]
 
 
 def _need():
@@ -111,7 +111,20 @@ def collab_server_info(server: str) -> dict:
     info = _ok(r, "asking the server what it offers")
     if not isinstance(info, dict):
         raise DocumentError(f"{server} did not answer like an openswx-collab server")
-    return {**info, "server": url}
+    out = {**info, "server": url}
+    try:
+        proto = int(info.get("protocol") or 1)
+    except (TypeError, ValueError):
+        proto = 1
+    if proto < PROTOCOL:
+        out["too_old"] = True
+        out["message"] = " ".join(f"{info.get('name') or 'This server'} {info.get('version') or ''} speaks "
+                                  f"collaboration protocol {proto}; this openswx needs protocol {PROTOCOL}: the "
+                                  f"server must be updated".split())
+    return out
+
+
+PROTOCOL = 2  # the collaboration protocol this openswx speaks (docs/protocol.md of openswx-collab)
 
 
 def _auth_call(fn, *args, **kw):
@@ -183,12 +196,79 @@ def collab_status() -> dict:
 @command(mutates=False, category="collab")
 def collab_projects() -> dict:
     """The organisations and projects you can use on the collaboration server: [{id, name, role, projects:
-    [{id, name, role}]}]. A project is where collab_enable puts a shared document."""
-    with _server() as s:
-        orgs = _ok(s.get("/api/orgs"), "listing organisations")
-        for o in orgs:
-            o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
-    return {"orgs": orgs}
+    [{id, name, role}]}]. A project is where collab_enable puts a shared document. When the server cannot be
+    reached, the list last seen here is given, with offline: true and saved_at (the time it was seen)."""
+    def fetch():
+        with _server() as s:
+            orgs = _ok(s.get("/api/orgs"), "listing organisations")
+            for o in orgs:
+                o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
+        return orgs
+    orgs, offline = _listing("orgs", "", fetch)
+    return {"orgs": orgs, **offline}
+
+
+def _host() -> str | None:
+    from openswx.collab import auth, ids
+    url = auth.server()
+    try:
+        return ids.host_of(url) if url else None
+    except ValueError:
+        return None
+
+
+def _me() -> str:
+    from openswx.collab import auth
+    u = auth.user() or {}
+    return str(u.get("id") or u.get("email") or "")
+
+
+def _unreachable(exc: BaseException) -> bool:
+    """Is this the server not answering (as opposed to answering no)?"""
+    import httpx
+    return isinstance(exc, DocumentError) and isinstance(exc.__cause__, httpx.HTTPError)
+
+
+def _save_listing(kind: str, key: str, data) -> None:
+    from openswx.collab import store
+    host = _host()
+    if host is None:
+        return
+    try:
+        store.save_listing(host, kind, key, {"user": _me(), "time": time.time(), "data": data})
+    except (OSError, ValueError, TypeError):
+        pass  # (only a convenience for offline: never fails the listing)
+
+
+def _listing(kind: str, key: str, fetch):
+    """A Cloud tab listing: fetched from the server and saved on this computer (store.save_listing), or, when
+    the server cannot be reached, the one saved last for this account ({"offline": True, "saved_at": time}).
+    Returns (data, extra fields)."""
+    from openswx.collab import store
+    host = _host()
+    try:
+        data = fetch()
+    except DocumentError as exc:
+        if not _unreachable(exc) or host is None:
+            raise
+        kept = (store.cached_listing(host).get(kind) or {}).get(key)
+        if not isinstance(kept, dict) or kept.get("user") != _me() or "data" not in kept:
+            raise
+        return kept["data"], {"offline": True, "saved_at": kept.get("time"), "error": str(exc)}
+    _save_listing(kind, key, data)
+    return data, {}
+
+
+def _kept_here(documents) -> None:
+    """Mark the documents that have a store on this computer (kept: they open offline too)."""
+    from openswx.collab import store
+    host = _host()
+    if host is None or not isinstance(documents, list):
+        return
+    here = store.kept_documents(host)
+    for d in documents:
+        if isinstance(d, dict):
+            d["kept"] = d.get("id") in here
 
 
 @command(mutates=False, category="collab")
@@ -219,15 +299,47 @@ def _project(s, project: str) -> dict:
 
 @command(mutates=False, category="collab")
 def collab_documents(project: str) -> dict:
-    """The cloud documents in a project (project id or name): [{id, name, kind, seq, updated_at, ...}]. Open one
-    with collab_open(id)."""
-    with _server() as s:
-        if _ID.fullmatch(project):  # (an id: straight to its documents, no listing of every organisation)
-            r = s.get(f"/api/projects/{project}/documents")
-            if r.status_code != 404:
-                return {"project": {"id": project}, "documents": _ok(r, "listing documents")}
-        p = _project(s, project)
-        return {"project": p, "documents": _ok(s.get(f"/api/projects/{p['id']}/documents"), "listing documents")}
+    """The cloud documents in a project (project id or name): [{id, name, kind, seq, updated_at, online: who has it
+    open, kept: it is kept on this computer and opens offline too, ...}]. Open one with collab_open(id). When the
+    server cannot be reached, the list last seen here is given, with offline: true and saved_at."""
+    found: dict = {}
+
+    def fetch():
+        with _server() as s:
+            if _ID.fullmatch(project):  # (an id: straight to its documents, no listing of every organisation)
+                r = s.get(f"/api/projects/{project}/documents")
+                if r.status_code != 404:
+                    found["project"] = {"id": project}
+                    return _ok(r, "listing documents")
+            p = found["project"] = _project(s, project)
+            return _ok(s.get(f"/api/projects/{p['id']}/documents"), "listing documents")
+    try:
+        docs, offline = _listing("documents", project, fetch)
+    except DocumentError as exc:
+        p = _cached_project(project) if _unreachable(exc) else None
+        if p is None or p["id"] == project:
+            raise
+        docs, offline = _listing("documents", p["id"], fetch)  # (asked by name: saved under the id)
+        found["project"] = p
+    if offline and "project" not in found:
+        found["project"] = _cached_project(project) or {"id": project}
+    elif not offline and found["project"].get("id") != project:
+        _save_listing("documents", found["project"]["id"], docs)
+    _kept_here(docs)
+    return {"project": found["project"], "documents": docs, **offline}
+
+
+def _cached_project(project: str) -> dict | None:
+    """A project by id or name in the organisations listing saved on this computer (offline)."""
+    from openswx.collab import store
+    host = _host()
+    kept = (store.cached_listing(host).get("orgs") or {}).get("") if host else None
+    if not isinstance(kept, dict) or kept.get("user") != _me():
+        return None
+    hits = [{**p, "org_name": o.get("name")} for o in kept.get("data") or [] if isinstance(o, dict)
+            for p in o.get("projects") or [] if isinstance(p, dict)
+            and (project == p.get("id") or project.lower() == str(p.get("name", "")).lower())]
+    return hits[0] if len(hits) == 1 else None
 
 
 @command(category="collab")
@@ -273,7 +385,8 @@ _ID = re.compile(r"[0-9a-f]{32}")  # (the server's ids)
 
 
 def _offline(url: str | None) -> DocumentError:
-    return DocumentError(f"cannot reach {url or 'the collaboration server'}; cloud parts open only while connected")
+    return DocumentError(f"cannot reach {url or 'the collaboration server'}; a cloud part opens offline only once "
+                         f"it has been opened on this computer, and new cloud parts are made only while connected")
 
 
 @contextlib.contextmanager
@@ -298,12 +411,14 @@ def _open(document_id: str, info: dict | None = None) -> dict:
         raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
     if info is None:
         try:
-            with _online(url), _server() as s:
+            with _server() as s:
                 info = _ok(s.get(f"/api/documents/{document_id}"), "opening the cloud document")
-        except DocumentError:
+        except DocumentError as exc:
+            if not _unreachable(exc):
+                raise
             info = _stored_meta(url, document_id)  # (offline: what the store says, if it has the part)
             if info is None:
-                raise
+                raise _offline(url) from exc
     if info.get("kind", "part") != "part":
         raise DocumentError("only parts can be opened for now (assemblies come later)")
     doc = client.DocClient.open(url, document_id, info, network=client.network())  # (waits for the welcome without the command lock)
@@ -337,8 +452,9 @@ def _stored_meta(url: str | None, document_id: str) -> dict | None:
 def collab_open(document_id: str) -> dict:
     """Open a cloud document (live collaboration) by its id (collab_documents lists them): it opens as a new part
     showing the server's current state, and stays in sync with everyone editing it. If it is already open it is
-    made active. A cloud part opens only while the server can be reached: otherwise this fails and opens nothing.
-    Returns its status (role, read_only and why, peers)."""
+    made active. A part opened on this computer before opens offline too, from what is kept here (your changes
+    wait on disk and go when the server is back); one never opened here needs the server, and otherwise nothing
+    is opened. Returns its status (role, read_only and why, peers)."""
     _, client = _need()
     c = client.CLIENTS.get(document_id)
     if c is not None and not c.closed:
@@ -549,14 +665,26 @@ def collab_unlock(features: list[str], document: str | None = None, owner: str |
 
 @command(mutates=False, category="collab")
 def collab_history(limit: int = 50) -> dict:
-    """The edit history of the active cloud document, newest first: [{seq, author: {name}, time, command, reverts,
-    reverted_by, broke}], plus its named versions. Use a seq or version name with collab_restore."""
+    """The edit history of the active cloud document, newest first: [{seq, author: {id, name}, time, command,
+    reverts, reverted_by, broke, by_server: a restore or a revert the server made}], plus its named versions. Use a
+    seq or version name with collab_restore (the whole document back to then), or a seq with collab_revert (that
+    one change taken back)."""
     c = _client()
     with _server(c.server) as s:
         hist = _ok(s.get(f"/api/documents/{c.document_id}/history", params={"limit": max(1, min(limit, 500))}),
                    "reading the history")
         versions = _ok(s.get(f"/api/documents/{c.document_id}/versions"), "reading the versions")
-    return {"seq": c.seq, "history": hist, "versions": versions}
+    return {"seq": c.seq, "history": [_entry(h) for h in hist or [] if isinstance(h, dict)], "versions": versions}
+
+
+def _entry(h: dict) -> dict:
+    """A history entry as the commands show it: the author as {id, name}, without the operations (large)."""
+    out = {k: h.get(k) for k in ("seq", "time", "command", "reverts", "reverted_by", "broke", "client_id",
+                                 "change_id")}
+    author = h.get("author")
+    out["author"] = author if isinstance(author, dict) else {"id": author, "name": h.get("author_name") or ""}
+    out["by_server"] = h.get("client_id") in (None, "~server")  # (a restore or a revert from history)
+    return out
 
 
 @command(mutates=False, category="collab")
@@ -584,8 +712,9 @@ def collab_restore(seq: int | None = None, version: str | None = None) -> dict:
     if r.status_code == 409:
         auth, _ = _need()
         try:
-            d = r.json().get("detail") or {}
-            who = sorted({h.get("name", "") for h in (d.get("conflicts") or {}).values() if isinstance(h, dict)})
+            d = r.json().get("detail")
+            d = d if isinstance(d, dict) else {"message": str(d)}
+            who = sorted({c._name_of(x.get("by")) for x in d.get("conflicts") or [] if isinstance(x, dict)})
         except (ValueError, AttributeError):
             d, who = {}, []
         raise DocumentError(f"cannot restore: {d.get('message') or auth.error_text(r)}" + (f" ({', '.join(who)})" if who else ""))
@@ -595,6 +724,19 @@ def collab_restore(seq: int | None = None, version: str | None = None) -> dict:
         while (c.seq or 0) < new and c.connected and time.time() < end:
             time.sleep(0.05)
     return {"seq": new, **APP.active_doc.summary()}
+
+
+@command(mutates=False, category="collab")
+def collab_revert(seq: int) -> dict:
+    """Take back one change from the active cloud document's history, anyone's (editors): the server applies
+    that change's inverse as a new change, for everyone. Refused when someone has changed the same thing since,
+    holds a lock on it, or it was reverted already (the reason is given). seq: the change, from collab_history.
+    Returns {seq: the document's seq afterwards, reverted: seq}."""
+    c = _client()
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+        raise DocumentError("seq is a change number from collab_history (1 or more)")
+    out = c.revert(seq)
+    return {"seq": out["seq"], "reverted": seq}
 
 
 @command(mutates=False, category="collab")
