@@ -14,7 +14,12 @@ missing or corrupt is given up for a new id rather than counted again from 1.
 
 Two openswx processes on one machine (the desktop app and an MCP process, say): the first holds the lock and
 the installation id; the second makes a fresh id of its own for that run (two clients with one id would
-replace each other on the server). It keeps it (`keep()`) only if it queues changes under it.
+replace each other on the server). It keeps it (`keep()`) only if it queues changes under it: until then its
+counter lives in memory only, so a run that keeps nothing leaves no file behind.
+
+A home that cannot be written (no folder, no lock file): the `local` installation (ids made with no one signed
+in) falls back to a random id held in memory for the run, with a warning. A server's installation still raises:
+ids queued for a server must never repeat.
 
 With no one signed in, ids are `local.<id>.<n>`, from the installation of the host `local`.
 
@@ -24,6 +29,7 @@ stdlib only: core (PartDocument, Sketch) calls `source()` for every new id, with
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -38,6 +44,7 @@ LOCAL = "local"
 _ALPHABET = string.ascii_letters + string.digits
 _USER = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CLIENT = re.compile(r"[A-Za-z0-9_-]{8,64}")
+log = logging.getLogger("openswx.collab")
 
 
 def folder() -> Path:
@@ -130,12 +137,17 @@ def _lock(p: Path):
 class Installation:
     """One client id for one server, and its counter."""
 
-    def __init__(self, host: str, client_id: str, lock=None, start: int = 1):
+    def __init__(self, host: str, client_id: str, lock=None, start: int = 1, durable: bool | None = None,
+                 ephemeral: bool = False):
         self.host, self.client_id = host, client_id
         self._lock = lock  # (kept open: the OS lets the lock go when this process ends)
         self._mu = threading.Lock()
         self._counter = counter_path(host, client_id)
         self._next = self._limit = start
+        # the counter file is written (a block reserved before it is used) only for an id that outlives the run:
+        # the installation id, a kept one. A fresh id counts in memory until keep().
+        self._durable = (lock is not None) if durable is None else durable
+        self.ephemeral = ephemeral  # (a home that cannot be written: never kept)
 
     def next(self, user_id: str) -> str:
         """A new id, `<user id>.<client id>.<n>`; n is never handed out twice, across runs and crashes."""
@@ -144,8 +156,9 @@ class Installation:
         with self._mu:
             if self._next >= self._limit:
                 limit = self._next + BLOCK
-                self._counter.parent.mkdir(parents=True, exist_ok=True)
-                _write(self._counter, str(limit))  # (before any id of the block is used)
+                if self._durable:
+                    self._counter.parent.mkdir(parents=True, exist_ok=True)
+                    _write(self._counter, str(limit))  # (before any id of the block is used)
                 self._limit = limit
             n = self._next
             self._next += 1
@@ -157,11 +170,18 @@ class Installation:
         return self._lock is None
 
     def keep(self) -> None:
-        """Keep a fresh id (changes made with it are queued): written to `<host>.<client id>.json`."""
-        if self.fresh:
-            p = folder() / f"{self.host}.{self.client_id}.json"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            _write(p, json.dumps({"client_id": self.client_id}))
+        """Keep a fresh id (changes made with it are queued): its counter written (the high-water mark of what
+        this run reserved), then `<host>.<client id>.json`."""
+        if not self.fresh or self.ephemeral:
+            return
+        with self._mu:
+            if not self._durable:
+                self._counter.parent.mkdir(parents=True, exist_ok=True)
+                _write(self._counter, str(max(self._limit, self._next)))  # (first: a kept id always has a counter)
+                self._durable = True
+        p = folder() / f"{self.host}.{self.client_id}.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _write(p, json.dumps({"client_id": self.client_id}))
 
     def __repr__(self) -> str:
         return f"Installation({self.host!r}, {self.client_id!r}{', fresh' if self.fresh else ''})"
@@ -180,17 +200,23 @@ def installation(server_host: str) -> Installation:
         got = _INSTALLATIONS.get((str(base), host))
         if got is not None:
             return got
-        base.mkdir(parents=True, exist_ok=True)
-        lock = _lock(base / f"{host}.lock")
-        if lock is None:
-            got = Installation(host, _new_client_id())
-        else:
-            try:
-                cid, start = _installation_id(host, base / f"{host}.json")
-            except BaseException:
-                lock.close()  # (let go: the next try must not find its own lock taken)
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            lock = _lock(base / f"{host}.lock")
+            if lock is None:
+                got = Installation(host, _new_client_id())
+            else:
+                try:
+                    cid, start = _installation_id(host, base / f"{host}.json")
+                except BaseException:
+                    lock.close()  # (let go: the next try must not find its own lock taken)
+                    raise
+                got = Installation(host, cid, lock, start)
+        except OSError as exc:
+            if host != LOCAL:
                 raise
-            got = Installation(host, cid, lock, start)
+            log.warning("cannot write %s (%s): ids made without signing in use a random id for this run", base, exc)
+            got = Installation(host, _new_client_id(), ephemeral=True)
         _INSTALLATIONS[(str(base), host)] = got
         return got
 
@@ -265,7 +291,7 @@ def kept(server_host: str, client_id: str) -> Installation:
             n = counter_value(counter_path(host, client_id))
             if n is None:
                 raise CounterLost(f"the counter of {client_id} is missing")
-            got = _KEPT[key] = Installation(host, client_id, start=n)
+            got = _KEPT[key] = Installation(host, client_id, start=n, durable=True)
         return got
 
 

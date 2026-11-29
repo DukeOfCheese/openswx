@@ -220,3 +220,44 @@ def test_labelling_stays_linear_for_a_large_import(home):
     assert sk.entities[made[0]]["label"] == "Line1"  # (Line1 P2 P3, Line4 P5 P6, ...)
     assert sk.entities[made[999]]["label"] == "Line2998"
     assert sk.entities[made[-1]]["label"] == "Line8998" and sk.label(sk.entities[made[-1]]["p2"]) == "P9000"
+
+
+def test_a_home_that_cannot_be_written_still_makes_local_ids(tmp_path, monkeypatch):
+    from openswx import session as S
+    (tmp_path / "afile").write_text("not a folder")
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "afile" / "home"))  # (no folder can be made there)
+    ids._forget()
+    ids.set_user(None, None)
+    try:
+        inst = ids.installation(ids.LOCAL)
+        assert inst.ephemeral and re.fullmatch(r"[A-Za-z0-9]{16}", inst.client_id)
+        S.new_part()
+        S.create_sketch("Front")
+        S.sketch_circle("Sketch1", [0, 0], 5)
+        f = S.APP.doc.features[-1]
+        assert re.fullmatch(rf"local\.{inst.client_id}\.\d+", f["id"])
+        inst.keep()  # (nothing to keep it in: a no-op)
+        with pytest.raises(OSError):  # (a server's ids must never repeat: no fallback)
+            ids.installation("collab.example.com")
+    finally:
+        ids._forget()
+
+
+def test_a_fresh_id_leaves_no_counter_file_unless_kept(home):
+    held = ids._lock(home / "collab" / "h.lock") if (home / "collab").mkdir(parents=True) is None else None
+    try:
+        inst = ids.installation("h")
+        assert inst.fresh
+        for _ in range(1500):  # (past a block: still in memory)
+            last = int(inst.next("u1").rsplit(".", 1)[1])
+        assert not list((home / "collab").glob(f"h.{inst.client_id}.*"))
+        inst.keep()
+        assert int((home / "collab" / f"h.{inst.client_id}.counter").read_text()) > last
+        assert (home / "collab" / f"h.{inst.client_id}.json").is_file()
+        n = int(inst.next("u1").rsplit(".", 1)[1])
+        assert n == last + 1
+        ids._forget()
+        again = ids.kept("h", inst.client_id)
+        assert int(again.next("u1").rsplit(".", 1)[1]) > n  # (never repeats what the run handed out)
+    finally:
+        held.close()
