@@ -17,7 +17,7 @@ const MIXIN = {
       normal_to: () => this.normalTo(), undo: () => this.undoRedo("undo"), redo: () => this.undoRedo("redo"),
       rebuild: () => this.run("rebuild"), force_rebuild: () => this.run("rebuild"), save: () => this.save(), new_part: () => this.newPart(),
       open: () => this.openFile(), previous_view: () => this.vp.previousView(), next_document: () => this.nextDocument(),
-      close: () => this.run("close_document").then(() => this.vp.zoomFit()).catch(() => {}),
+      close: () => this.closeDocTab(),
       filter_toolbar: () => this.huFilter?.click(), shortcut_bar: () => this.shortcutBar(), zoom_fit: () => this.vp.zoomFit(),
       zoom_out: () => this.vp.zoomAt(1.25, this.vp.w / 2, this.vp.h / 2), zoom_in: () => this.vp.zoomAt(1 / 1.25, this.vp.w / 2, this.vp.h / 2),
       view_orientation: () => this.orientationMenu(),

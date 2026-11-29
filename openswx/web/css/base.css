@@ -35,6 +35,8 @@
   --roll: linear-gradient(90deg, #f6c94a, #eab422);
   --roll-line: #c79a12;
   --view-bg: radial-gradient(120% 90% at 50% 10%, #f8f9fb, #dde3eb);
+  --view-top: #f8f9fb; /* the top of --view-bg: the active document tab's colour */
+  --view-ink: #1b2029; /* text on the graphics area, light in both themes */
   --view-label: #3b4b63;
   --float: rgba(255, 255, 255, 0.94); /* toolbars floating over the model */
   --scrim: rgba(23, 32, 48, 0.22);
@@ -79,6 +81,7 @@
     --roll: linear-gradient(90deg, #d9a91f, #c99512);
     --roll-line: #a57d0e;
     --view-bg: radial-gradient(120% 90% at 50% 10%, #e3e7ec, #b9c1cc);
+    --view-top: #e3e7ec; /* the top of --view-bg: the active document tab's colour */
     --view-label: #2c3a50;
     --float: rgba(31, 34, 39, 0.94);
     --scrim: rgba(0, 0, 0, 0.5);
@@ -118,6 +121,7 @@
   --roll: linear-gradient(90deg, #d9a91f, #c99512);
   --roll-line: #a57d0e;
   --view-bg: radial-gradient(120% 90% at 50% 10%, #e3e7ec, #b9c1cc);
+  --view-top: #e3e7ec; /* the top of --view-bg: the active document tab's colour */
   --view-label: #2c3a50;
   --float: rgba(31, 34, 39, 0.94);
   --scrim: rgba(0, 0, 0, 0.5);

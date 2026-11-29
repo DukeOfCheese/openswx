@@ -17,6 +17,7 @@ import { installFeatures } from "./mixins/features.js";
 import { installPanels } from "./mixins/panels.js";
 import { installFiles } from "./mixins/files.js";
 import { installSettings } from "./mixins/settings.js";
+import { installDocTabs } from "./mixins/doctabs.js";
 import { JOB_CANCEL_NOTE, JOB_TOAST_DELAY, LONG_JOBS } from "./lib/constants.js";
 import { $ } from "./lib/dom.js";
 
@@ -36,7 +37,7 @@ class App {
     this.vp.frameHooks.push(() => this.renderPlaneLabels());
     this.overlayHandle = el("div", ""); this.overlayHandle.style.cssText = "position:absolute;inset:0;pointer-events:none"; $("#overlay").append(this.overlayHandle);
     this.vp.frameHooks.push(() => this.renderHandle());
-    this.buildMenus(); this.buildQuickAccess(); this.buildHeadsUp(); this.buildLeftTabs(); this.buildTaskPane();
+    this.buildMenus(); this.buildQuickAccess(); this.buildHeadsUp(); this.buildLeftTabs(); this.buildTaskPane(); this.buildDocTabs();
     this.bindViewport(); this.bindKeys(); this.bindSearch(); this.bindFileInput();
     this.renderCommandManager(); this.renderConfirm();
     this.initCollab();
@@ -217,6 +218,7 @@ installFeatures(App);
 installPanels(App);
 installFiles(App);
 installSettings(App);
+installDocTabs(App);
 App.prototype.newPartChoosers = [];
 installMore(App);
 installMfg(App);

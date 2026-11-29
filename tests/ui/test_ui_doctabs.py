@@ -1,0 +1,210 @@
+"""Document tabs over the graphics area, in a real browser: one tab per open document with its kind and unsaved
+marker, click to switch, drag to reorder, middle-click or x to close (asking to save first when there are unsaved
+changes), + for Home, and squeezed tabs that scroll. Needs Playwright, like test_ui_smoke.py."""
+
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+TOKEN = "ui-doctabs-token-0123456789abcdefghijklmnopqrstu"
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ, OPENSWX_HOME=str(tmp_path_factory.mktemp("home")), OPENSWX_TOKEN=TOKEN,
+               OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_SHOW_HOME="0", OPENSWX_UI_EVAL="1")
+    proc = subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(port)], cwd=ROOT, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(240):
+            try:
+                urllib.request.urlopen(base + "/api/health", timeout=1).read()
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            raise RuntimeError("the server did not start")
+        yield base
+    finally:
+        proc.kill()
+        proc.wait(10)
+
+
+@pytest.fixture(scope="module")
+def page(server):
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as exc:  # noqa: BLE001 - no browser binary on this machine
+            pytest.skip(f"no browser to drive: {exc}")
+        page = browser.new_page(viewport={"width": 1400, "height": 800})
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{server}/?token={TOKEN}")
+        page.wait_for_function("window.app && window.app.version >= 0")
+        page.evaluate(HELPERS)
+        page.evaluate("""async () => {
+            for (const n of await T.docs()) await T.run('close_document', {name: n});
+            await T.run('new_part', {name: 'Bracket'});
+            const sk = (await T.run('create_sketch', {plane: 'Top'})).result.sketch;
+            await T.run('sketch_rectangle', {sketch: sk, corner1: [0, 0], corner2: [40, 20]});
+            await T.run('extrude', {sketch: sk, depth: 6});
+            await T.run('new_assembly', {name: 'Gearbox'});
+            await T.run('new_part', {name: 'Shaft'});
+            await window.app.refresh(); window.app.homeHide();
+        }""")
+        yield page
+        assert not errors, errors
+        browser.close()
+
+
+HELPERS = """
+window.T = {
+  run: (n, a) => window.app.api('/api/command', {name: n, args: a || {}}),
+  docs: async () => (await window.app.api('/api/state')).documents.documents.map(d => d.name),
+  tabs: () => [...document.querySelectorAll('#doctabs .dt-tab')].map(t => t.dataset.name),
+  tab: (n) => document.querySelector(`#doctabs .dt-tab[data-name="${n}"]`),
+};
+"""
+TAB = "#doctabs .dt-tab[data-name='{}']"
+MODAL_SHOWN = "!document.querySelector('#modal').classList.contains('hidden')"
+MODAL_HIDDEN = "document.querySelector('#modal').classList.contains('hidden')"
+
+
+def test_one_tab_per_document(page):
+    assert page.evaluate("T.tabs()") == ["Bracket", "Gearbox", "Shaft"]
+    assert page.evaluate("[...document.querySelectorAll('#doctabs .dt-tab.active')].map(t => t.dataset.name)") == ["Shaft"]
+    icons = page.evaluate("T.tabs().map(n => T.tab(n).querySelector('.dt-icon use').getAttribute('href'))")
+    assert icons == ["#icon-part", "#icon-assembly", "#icon-part"]
+    # unsaved changes: Bracket has a feature, the two new documents have none
+    assert page.evaluate("T.tabs().filter(n => T.tab(n).classList.contains('dirty'))") == ["Bracket"]
+    # the strip sits right over the graphics area, between the two side panes
+    strip, gfx = page.evaluate("""[document.querySelector('#doctabs'), document.querySelector('#graphics')]
+        .map(e => { const r = e.getBoundingClientRect(); return [r.left, r.right, r.top, r.bottom]; })""")
+    assert strip[3] == pytest.approx(gfx[2], abs=1)
+    assert strip[0] == pytest.approx(gfx[0], abs=1) and strip[1] == pytest.approx(gfx[1], abs=1)
+    # the active tab is the colour of the top of the view (light theme: #f8f9fb, where --view-bg starts)
+    assert page.evaluate("getComputedStyle(T.tab('Shaft')).backgroundColor") == "rgb(248, 249, 251)"
+
+
+def test_click_switches_document(page):
+    page.click(TAB.format("Gearbox"))
+    page.wait_for_function("window.app.model.name === 'Gearbox' && T.tab('Gearbox').classList.contains('active')")
+    assert page.evaluate("window.app.model.kind") == "assembly"
+    page.click(TAB.format("Bracket") + " .dt-name")
+    page.wait_for_function("window.app.model.name === 'Bracket'")
+    assert page.evaluate("T.tab('Bracket').getAttribute('aria-selected')") == "true"
+
+
+def test_window_menu_still_lists_documents(page):
+    page.click("#menubar .menu-root:has-text('Window')")
+    items = page.evaluate("[...document.querySelectorAll('#menubar .menu-root.open .menu-item')].map(e => e.textContent)")
+    page.click("#menubar .menu-root:has-text('Window')")  # (closes it again)
+    page.wait_for_function("!document.querySelector('#menubar .menu-root.open')")
+    for n in ("Bracket", "Gearbox", "Shaft"):
+        assert any(n in i for i in items), items
+
+
+def test_drag_reorders_tabs(page):
+    src = page.locator(TAB.format("Shaft")).bounding_box()
+    dst = page.locator(TAB.format("Bracket")).bounding_box()
+    page.mouse.move(src["x"] + 30, src["y"] + src["height"] / 2)
+    page.mouse.down()
+    for x in range(int(src["x"] + 30), int(dst["x"] + 10), -20):
+        page.mouse.move(x, src["y"] + src["height"] / 2)
+    page.mouse.move(dst["x"] + 10, src["y"] + src["height"] / 2)
+    page.mouse.up()
+    assert page.evaluate("T.tabs()") == ["Shaft", "Bracket", "Gearbox"]
+    assert page.evaluate("window.app.model.name") == "Bracket"  # (a drag is not a click: nothing switched)
+    page.evaluate("window.app.tabsKey = null; window.app.renderDocTabs()")  # (the order survives a redraw)
+    assert page.evaluate("T.tabs()") == ["Shaft", "Bracket", "Gearbox"]
+    # the server's order is unchanged: the tabs are this window's own arrangement
+    assert page.evaluate("T.docs()") == ["Bracket", "Gearbox", "Shaft"]
+
+
+def test_middle_click_closes_a_saved_tab(page):
+    page.click(TAB.format("Shaft"), button="middle")
+    page.wait_for_function("!T.tabs().includes('Shaft')")
+    assert page.evaluate("T.docs()") == ["Bracket", "Gearbox"]
+    assert page.evaluate(MODAL_HIDDEN)  # (no unsaved changes: nothing to ask)
+
+
+def test_close_with_unsaved_changes_asks(page):
+    page.click(TAB.format("Bracket") + " .dt-close")
+    page.wait_for_function(MODAL_SHOWN)
+    assert "Bracket" in page.inner_text("#modal-box .mb-body")
+    assert page.evaluate("[...document.querySelectorAll('#modal-box .mb-foot button')].map(b => b.textContent)") == \
+        ["Save", "Don't Save", "Cancel"]
+    page.click("#modal-box .mb-foot button:has-text('Cancel')")
+    page.wait_for_function(MODAL_HIDDEN)
+    assert page.evaluate("T.docs()") == ["Bracket", "Gearbox"]  # (Cancel kept it)
+    page.click(TAB.format("Bracket") + " .dt-close")
+    page.wait_for_function(MODAL_SHOWN)
+    page.keyboard.press("Escape")  # (Escape is Cancel too)
+    page.wait_for_function(MODAL_HIDDEN)
+    assert "Bracket" in page.evaluate("T.docs()")
+    page.click(TAB.format("Bracket") + " .dt-close")
+    page.wait_for_function(MODAL_SHOWN)
+    page.click("#modal-box .mb-foot button:has-text(\"Don't Save\")")
+    page.wait_for_function("!T.tabs().includes('Bracket')")
+    assert page.evaluate("T.docs()") == ["Gearbox"]
+
+
+def test_save_then_close(page, tmp_path):
+    path = tmp_path / "Plate.oswprt"
+    page.evaluate("""async (path) => {
+        await T.run('new_part', {name: 'Plate'});
+        await T.run('save_part', {path});
+        const sk = (await T.run('create_sketch', {plane: 'Front'})).result.sketch;
+        await T.run('sketch_circle', {sketch: sk, center: [0, 0], radius: 10});
+        await T.run('extrude', {sketch: sk, depth: 3});
+        await window.app.refresh();
+    }""", str(path))
+    page.wait_for_function("T.tab('Plate') && T.tab('Plate').classList.contains('dirty')")
+    size_before = path.stat().st_size
+    page.click(TAB.format("Plate") + " .dt-close")
+    page.wait_for_function(MODAL_SHOWN)
+    page.click("#modal-box .mb-foot button:has-text('Save')")
+    page.wait_for_function("!T.tabs().includes('Plate')")
+    assert page.evaluate("T.docs()") == ["Gearbox"]
+    assert path.stat().st_size > size_before  # (the saved file has the new extrusion in it)
+
+
+def test_plus_opens_home(page):
+    page.click("#doctabs .dt-new")
+    page.wait_for_function("!document.querySelector('#home').classList.contains('hidden')")
+    page.keyboard.press("Escape")
+    page.wait_for_function("document.querySelector('#home').classList.contains('hidden')")
+
+
+def test_many_tabs_shrink_then_scroll(page):
+    page.evaluate("""async () => {
+        for (let i = 1; i <= 16; i++) await T.run('new_part', {name: 'Part ' + i});
+        await window.app.refresh();
+    }""")
+    widths = page.evaluate("T.tabs().map(n => T.tab(n).getBoundingClientRect().width)")
+    assert len(widths) == 17
+    assert max(widths) < 210  # (shrunk from their full width)
+    assert min(widths) == pytest.approx(96, abs=1)  # (down to the smallest they go...)
+    assert page.evaluate("(l => l.scrollWidth > l.clientWidth)(document.querySelector('#doctabs .dt-list'))")  # (...then scroll)
+    # the active (last) tab is scrolled into view
+    assert page.evaluate("""(() => { const l = document.querySelector('#doctabs .dt-list').getBoundingClientRect();
+        const t = document.querySelector('#doctabs .dt-tab.active').getBoundingClientRect();
+        return t.left >= l.left - 1 && t.right <= l.right + 1; })()""")
+    # the + stays visible at the end of the strip
+    plus = page.locator("#doctabs .dt-new").bounding_box()
+    gfx = page.locator("#graphics").bounding_box()
+    assert plus["x"] + plus["width"] <= gfx["x"] + gfx["width"] + 1

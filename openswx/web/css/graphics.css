@@ -179,14 +179,6 @@
   width: 24px;
   height: 24px;
 }
-#docname-corner {
-  position: absolute;
-  top: 10px;
-  left: 12px;
-  color: var(--view-label);
-  font-size: 12px;
-  pointer-events: none;
-}
 #prompt-msg {
   position: absolute;
   left: 50%;

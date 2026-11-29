@@ -293,8 +293,12 @@ def save_drawing_document(path: str | None = None) -> dict:
 
 @command(mutates=False, category="document")
 def list_documents() -> dict:
-    """List open documents and which one is active."""
-    return {"active": APP.active, "documents": [{"name": n, "path": d.path, "dirty": d.dirty} for n, d in APP.documents.items()]}
+    """List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path"
+    (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true
+    when a drawing document is open on it)}]}, in the order they were opened."""
+    return {"active": APP.active, "documents": [
+        {"name": n, "path": d.path, "dirty": d.dirty, "kind": getattr(d, "kind", "part"), "drawing": bool(getattr(d, "drawing_path", None))}
+        for n, d in APP.documents.items()]}
 
 
 @command(category="document")

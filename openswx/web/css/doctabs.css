@@ -1,0 +1,184 @@
+/* document tabs (mixins/doctabs.js): the strip over the graphics area, one tab per open document. The active tab
+   is the colour of the top of the graphics area and flares into it at the foot, so it reads as the view's own tab.
+   The graphics area is light in both themes, so the active tab is too. */
+#docarea {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+#docarea > #graphics {
+  flex: 1;
+}
+#doctabs {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  height: 34px;
+  padding: 0 4px 0 6px;
+  user-select: none;
+}
+.dt-list {
+  display: flex;
+  align-items: flex-end;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 100%;
+  /* room for the active tab's flared corners at either end */
+  padding: 0 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.dt-list::-webkit-scrollbar {
+  display: none;
+}
+.dt-tab {
+  position: relative;
+  flex: 0 1 210px;
+  width: 210px; /* (also what the strip measures it as) */
+  min-width: 96px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 6px 0 11px;
+  border-radius: 9px 9px 0 0;
+  color: var(--text-2);
+  cursor: default;
+  outline-offset: -3px;
+}
+.dt-tab:hover:not(.active) {
+  background: var(--hover);
+}
+.dt-tab.active {
+  z-index: 1;
+  background: var(--view-top);
+  color: var(--view-ink);
+}
+/* the flared foot of the active tab: an inverted quarter circle each side */
+.dt-tab.active::before,
+.dt-tab.active::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  width: 9px;
+  height: 9px;
+  pointer-events: none;
+}
+.dt-tab.active::before {
+  left: -9px;
+  background: radial-gradient(circle at 0 0, transparent 8.5px, var(--view-top) 9px);
+}
+.dt-tab.active::after {
+  right: -9px;
+  background: radial-gradient(circle at 100% 0, transparent 8.5px, var(--view-top) 9px);
+}
+/* a hairline between two plain tabs */
+.dt-tab:not(.active)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: currentColor;
+  opacity: 0.22;
+}
+.dt-tab:not(.active):first-child::before,
+.dt-tab:not(.active):hover::before,
+.dt-tab.active + .dt-tab::before,
+.dt-tab:hover + .dt-tab:not(.active)::before {
+  display: none;
+}
+.dt-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+.dt-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.dt-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+}
+.dt-tab.active .dt-name {
+  font-weight: 600;
+}
+.dt-close {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  padding: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.dt-close svg {
+  width: 13px;
+  height: 13px;
+}
+.dt-close:hover {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+/* unsaved changes: a dot where the ×  is, which becomes the × under the pointer */
+.dt-tab.dirty .dt-close:not(:hover) svg {
+  display: none;
+}
+.dt-tab.dirty .dt-close:not(:hover)::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+/* squeezed (doctabs.js sets .narrow): a plain tab keeps its icon and name, the × shows under the pointer */
+.dt-list.narrow .dt-tab:not(.active):not(.dirty):not(:hover) .dt-close {
+  display: none;
+}
+.dt-list.dragging .dt-tab {
+  cursor: grabbing;
+}
+.dt-tab.dragging {
+  z-index: 2;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--lift-shadow);
+}
+.dt-tab.dragging.active {
+  background: var(--view-top);
+  color: var(--view-ink);
+}
+.dt-new {
+  flex: none;
+  align-self: center;
+  width: 28px;
+  height: 28px;
+  margin: 2px 0 0 2px;
+  border: 0;
+  padding: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.dt-new:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.dt-new svg {
+  width: 16px;
+  height: 16px;
+}

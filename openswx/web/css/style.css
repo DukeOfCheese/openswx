@@ -6,6 +6,7 @@
 @import url("commandmanager.css"); /* CommandManager trays and tabs */
 @import url("workspace.css"); /* workspace grid, left pane, FeatureManager tree, PropertyManager */
 @import url("graphics.css"); /* graphics area, overlays, heads-up toolbar, triad */
+@import url("doctabs.css"); /* document tabs over the graphics area */
 @import url("taskpane.css"); /* task pane */
 @import url("statusbar.css"); /* status bar */
 @import url("dialogs.css"); /* context menus, modals, toasts, drawing editor, measure, view cube, keyboard focus */
