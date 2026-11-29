@@ -37,6 +37,7 @@ log = logging.getLogger("openswx.collab")
 BLOB_MIN = 16384  # strings at least this long travel as blobs (the 0.1.x client's threshold)
 CACHE_BYTES = 256 * 2**20  # blob bytes kept in memory per part (the files hold the rest)
 MISSING_BATCH = 2000  # hashes per `blobs/missing` call (the server's limit)
+MAX_BLOB = 256 * 2**20  # a download is never read past this (the server's default max_blob_bytes)
 _SHA = re.compile(r"[0-9a-f]{64}")
 # A reference in a MessagePack frame: the 5-character key "$blob" followed by a 64-character string (str8, str16 or
 # str32 header). Bytes that only look like one (a "$blob" string followed by a hash in a list) are filtered by the
@@ -85,6 +86,31 @@ def refs(obj: Any) -> set[str]:
         elif isinstance(v, (list, tuple)):
             stack.extend(v)
     return out
+
+
+def ref_lengths(obj: Any) -> dict[str, int | None]:
+    """sha -> the largest `len` its references in `obj` give (None when none gives a usable one)."""
+    out: dict[str, int | None] = {}
+    stack = [obj]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            if is_ref(v):
+                sha, n = v["$blob"], v.get("len")
+                if _SHA.fullmatch(sha):
+                    ok = n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+                    have = out.get(sha)
+                    out[sha] = ok if have is None else max(have, ok or 0)
+            else:
+                stack.extend(v.values())
+        elif isinstance(v, (list, tuple)):
+            stack.extend(v)
+    return out
+
+
+def download_limit(length: int | None) -> int:
+    """The most bytes a download may have: 4 per character of its reference (UTF-8), never above MAX_BLOB."""
+    return MAX_BLOB if length is None else min(MAX_BLOB, 4 * length)
 
 
 def frame_refs(frame: bytes) -> list[str]:
@@ -358,15 +384,25 @@ class Http:
             raise TransferError(f"cannot reach the collaboration server: {type(exc).__name__}") from exc
         _check(r, "uploading an imported body")
 
-    async def get(self, server: str, token: str, project: str, sha: str) -> bytes:
+    async def get(self, server: str, token: str, project: str, sha: str, limit: int = MAX_BLOB) -> bytes:
+        """The blob's bytes, read as they come and cut off past `limit` (a final error: never stored)."""
         import httpx
         try:
             async with self._client(server, token) as c:
-                r = await c.get(f"/api/projects/{project}/blobs/{sha}")
+                async with c.stream("GET", f"/api/projects/{project}/blobs/{sha}") as r:
+                    if r.status_code >= 300:
+                        await r.aread()
+                        _check(r, "downloading an imported body")
+                    chunks, size = [], 0
+                    async for chunk in r.aiter_bytes():
+                        size += len(chunk)
+                        if size > limit:
+                            raise TransferError("downloading an imported body: it is larger than its reference says "
+                                                f"(over {limit} bytes)", final=True)
+                        chunks.append(chunk)
         except httpx.HTTPError as exc:
             raise TransferError(f"cannot reach the collaboration server: {type(exc).__name__}") from exc
-        _check(r, "downloading an imported body")
-        data = r.content
+        data = b"".join(chunks)
         if sha_of(data) != sha:
             raise TransferError("downloading an imported body: the bytes do not match their hash")
         return data

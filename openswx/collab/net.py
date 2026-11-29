@@ -26,9 +26,14 @@ the frame is sent (`blobs/missing`, then a `PUT` each), and `_incoming` fetches 
 refers to that are not here before the client gets the frame (`GET`), so the applier never waits on HTTP and
 never sees a reference it cannot resolve. Both run in the document's ordered path (the writer, the reader), so
 frame order holds. A failure is retried with back-off for as long as the socket is open, the frame held (the
-client is told through `on_transfer`: "uploading" or "downloading", then None); when the socket drops, the held
-frame goes with it (an outgoing change is resent by the engine after the next welcome, an incoming one comes again
-in the catch-up). The routes use the welcome's `project_id` and the token of the matching server only.
+client is told through `on_transfer`: "uploading" or "downloading", then None); when the socket closes, the held
+frame goes with it and the session ends as any other (an outgoing change is resent by the engine after the next
+welcome, an incoming one comes again in the catch-up). A refusal that sending again will not cure (`final`) is not
+retried: a refused upload holds the part (`client.on_held(reason)`: nothing more is sent for it until the changes
+are given up), a refused download (absent, forbidden, larger than its reference says) stops the part's connection
+with state "error". A download is cut off past 4 bytes per character of its reference, and never above MAX_BLOB.
+The routes use the welcome's `project_id` and the token of the matching server only. Pings go from their own task,
+so an upload that takes long never stops them.
 """
 
 from __future__ import annotations
@@ -124,6 +129,10 @@ def ws_url(server: str, doc_id: str) -> str:
     elif base.startswith("http://"):
         base = "ws://" + base[len("http://"):]
     return f"{base}/api/documents/{urllib.parse.quote(doc_id, safe='')}/ws"
+
+
+class _StopPart(Exception):
+    """A blob this part needs cannot be downloaded (a final refusal): its connection stops with this message."""
 
 
 class _Conn:
@@ -358,6 +367,8 @@ class Network:
                 return
             if code == "signed_out":
                 what = ("stop", "signed_out", "not signed in to the collaboration server")
+            elif code == "fatal":
+                what = ("stop", "error", reason)
             else:
                 what = decide(code, error, conn.refused)
                 conn.refused = conn.refused + 1 if code == 4429 and error == "too_many_connections" else 0
@@ -411,7 +422,7 @@ class Network:
         code: int | None = None
         reason = "could not reach the collaboration server"
         ws = None
-        writer = None
+        writer = pinger = None
         try:
             async with connect(ws_url(client.server, conn.doc_id), open_timeout=self.open_timeout,
                                close_timeout=2, max_size=MAX_FRAME, logger=WS_LOG) as ws:
@@ -429,6 +440,7 @@ class Network:
                 if conn.at_once:  # (asked for while the hello was made: _kick found no socket to close)
                     await ws.close(1000, "reconnecting")
                 writer = self._keep(asyncio.get_running_loop().create_task(self._write(conn, ws)))
+                pinger = self._keep(asyncio.get_running_loop().create_task(self._pings(conn, ws)))
                 async for frame in ws:
                     if isinstance(frame, str):
                         continue  # (the server sends binary frames only)
@@ -441,6 +453,8 @@ class Network:
                         continue  # (the socket closed while its blobs were being fetched)
                     await self._call(conn, "on_frame", frame)
             code, reason = ws.close_code, ws.close_reason or "the connection closed"
+        except _StopPart as exc:  # (leaving the block closed the socket)
+            code, reason = "fatal", str(exc)
         except ConnectionClosed as exc:
             rcvd = exc.rcvd
             code = rcvd.code if rcvd is not None else None
@@ -455,8 +469,9 @@ class Network:
                 conn.live = False
                 conn.ws = None
                 conn.out.clear()
-            if writer is not None and not writer.done():
-                writer.cancel()
+            for task in (writer, pinger):
+                if task is not None and not task.done():
+                    task.cancel()
             if hello_sent and not conn.stopped:
                 await self._call(conn, "on_disconnected")
         return code, reason, welcomed, error
@@ -470,17 +485,23 @@ class Network:
             log.exception("collab: reading the token failed")
             return None
 
-    async def _write(self, conn: _Conn, ws) -> None:
-        """Send queued frames in order; a ping every `ping_every` seconds once welcomed."""
+    async def _pings(self, conn: _Conn, ws) -> None:
+        """A ping every `ping_every` seconds once welcomed (its own task: a long upload never holds it back)."""
         from websockets.exceptions import ConnectionClosed
         try:
             while True:
-                try:
-                    await asyncio.wait_for(conn.ready.wait(), self.ping_every)
-                except TimeoutError:
-                    if getattr(conn.client, "welcomed", False):
-                        await ws.send(self._ping_frame())
-                    continue
+                await asyncio.sleep(self.ping_every)
+                if getattr(conn.client, "welcomed", False):
+                    await ws.send(self._ping_frame())
+        except ConnectionClosed:
+            pass  # (the reader sees the close)
+
+    async def _write(self, conn: _Conn, ws) -> None:
+        """Send queued frames in order."""
+        from websockets.exceptions import ConnectionClosed
+        try:
+            while True:
+                await conn.ready.wait()
                 conn.ready.clear()
                 while True:
                     with conn.lock:
@@ -489,7 +510,9 @@ class Network:
                         frame = conn.out.popleft()
                     frame = await self._outgoing(conn, frame)
                     if frame is None:
-                        return  # (the socket closed while the frame's blobs were being uploaded)
+                        if self._dead(conn):
+                            return  # (the socket closed while the frame's blobs were being uploaded)
+                        continue  # (its blob was refused: the part is held, the frame dropped)
                     await ws.send(frame)
         except ConnectionClosed:
             pass  # (the reader sees the close)
@@ -518,7 +541,12 @@ class Network:
 
     @staticmethod
     def _dead(conn: _Conn) -> bool:
-        return conn.stopped or not conn.live
+        """The document stopped, or its socket is no longer open (closed by either side, or closing)."""
+        if conn.stopped or not conn.live:
+            return True
+        ws = conn.ws
+        state = getattr(ws, "state", None)
+        return ws is None or (state is not None and getattr(state, "name", "OPEN") != "OPEN")
 
     async def _transfer(self, conn: _Conn, kind: str | None, message: str | None = None) -> None:
         if kind is None and conn.transfer is None:
@@ -538,23 +566,36 @@ class Network:
             raise TransferError("the project of this part is not known yet")
         return token, project
 
-    async def _retrying(self, conn: _Conn, kind: str, work) -> bool:
-        """Run `work()` until it succeeds (True) or the socket is gone (False), waiting the back-off between tries
-        and telling the client what holds the frame."""
+    async def _retrying(self, conn: _Conn, kind: str, work):
+        """Run `work()` until it succeeds (True), the socket is gone (False) or the server refuses for good (the
+        TransferError), waiting the back-off between tries and telling the client what holds the frame."""
         from openswx.collab.blobs import TransferError
         attempt = 0
         while not self._dead(conn):
             try:
                 await work()
             except TransferError as exc:
+                if exc.final:
+                    log.warning("collab: %s for %s refused: %s", kind, conn.doc_id, exc)
+                    await self._transfer(conn, None)
+                    return exc
                 log.info("collab: %s for %s failed (%s); trying again", kind, conn.doc_id, exc)
                 await self._transfer(conn, kind, str(exc))
-                await asyncio.sleep(self.backoff(attempt))
+                await self._nap(conn, self.backoff(attempt))
                 attempt += 1
                 continue
             await self._transfer(conn, None)
             return True
         return False
+
+    async def _nap(self, conn: _Conn, delay: float) -> None:
+        """Wait `delay` seconds, or less once the socket is no longer open."""
+        end = asyncio.get_running_loop().time() + delay
+        while not self._dead(conn):
+            left = end - asyncio.get_running_loop().time()
+            if left <= 0:
+                return
+            await asyncio.sleep(min(left, 0.05))
 
     async def _outgoing(self, conn: _Conn, frame: bytes) -> bytes | None:
         """Before a frame is sent: upload the blobs it names that the server does not have yet (only blobs held here:
@@ -585,12 +626,24 @@ class Network:
                 await self.http().put(client.server, token, project, sha, data)
             conn.known.update(here)
 
-        return frame if await self._retrying(conn, "uploading", upload) else None
+        got = await self._retrying(conn, "uploading", upload)
+        if got is True:
+            return frame
+        if got is False:
+            return None
+        # refused for good (too large, no access): the part is held; this frame and those queued behind it go
+        with conn.lock:
+            conn.out.clear()
+        if hasattr(client, "on_held"):
+            await self._call(conn, "on_held", str(got))
+        with conn.lock:  # (queued while the client was being told)
+            conn.out.clear()
+        return None
 
     async def _incoming(self, conn: _Conn, frame: bytes) -> bytes | None:
         """Before a frame reaches the client: fetch the blobs it refers to that are not here (the frame is decoded
         first, so only real references are fetched). None: the socket went meanwhile."""
-        from openswx.collab.blobs import frame_refs, refs
+        from openswx.collab.blobs import download_limit, frame_refs, ref_lengths
         blobs = getattr(conn.client, "blobs", None)
         if blobs is None:
             return frame
@@ -604,7 +657,8 @@ class Network:
             return frame  # (the client logs a frame that is not a server message)
         if m.get("t") == "welcome" and isinstance(m.get("project_id"), str) and m["project_id"]:
             conn.project_id = m["project_id"]
-        need = sorted(await asyncio.to_thread(blobs.missing, refs(m)))
+        lengths = ref_lengths(m)
+        need = sorted(await asyncio.to_thread(blobs.missing, lengths))
         if not need:
             return frame
         client = conn.client
@@ -612,9 +666,15 @@ class Network:
         async def fetch():
             token, project = await self._route(conn)
             for sha in list(need):
-                data = await self.http().get(client.server, token, project, sha)
+                data = await self.http().get(client.server, token, project, sha, download_limit(lengths[sha]))
                 await asyncio.to_thread(blobs.put, sha, data)
                 conn.known.add(sha)
                 need.remove(sha)
 
-        return frame if await self._retrying(conn, "downloading", fetch) else None
+        got = await self._retrying(conn, "downloading", fetch)
+        if got is True:
+            return frame
+        if got is False:
+            return None
+        raise _StopPart(f"an imported body of this part cannot be downloaded ({got}); open the part again to try "
+                        f"again")

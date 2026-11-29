@@ -40,7 +40,9 @@ store's `blobs/` folder (fsync), so no record refers to bytes that are not on di
 strings: operations and `live()` are internalized just before they are applied to it. The network uploads a
 change's blobs before sending it and fetches a frame's blobs before handing it over, so every reference the
 applier meets is here. A `missing_blob` refusal (the server lost a blob) is not shown as a rollback: the change
-is made again at once and its blobs uploaded again. Kept copies and backups are internalized too.
+is made again at once (once: a second one is an ordinary refusal) and its blobs uploaded again. A blob the server
+refuses for good (too large, no access) holds the part (`on_held`): its changes stay on disk, unsent, until
+collab_discard_held gives them up with a kept copy. Kept copies and backups are internalized too.
 """
 
 from __future__ import annotations
@@ -208,6 +210,8 @@ class DocClient:
         self.store_note: str | None = None  # (why there is no offline queue, or what happened to it)
         self.blobs: B.Blobs | None = None  # (the part's blobs: in the store's folder, else a temporary one)
         self.transfer: tuple[str, str | None] | None = None  # ("uploading" / "downloading", why it waits)
+        self.held_reason: str | None = None  # (the server refused a blob for good: changes are held, not sent)
+        self._reblobbed: set[str] = set()  # (changes made again after missing_blob: never made again twice)
         self.doc: PartDocument | None = None
         self.inbox: collections.deque = collections.deque()  # (connection generation, frame)
         self.gen = 0  # goes up when a connection drops: frames of an older one are dropped
@@ -509,6 +513,18 @@ class DocClient:
             self.transfer = (kind, message) if kind else None
         changed()
 
+    def on_held(self, reason: str) -> None:
+        """The server refused one of this part's blobs for good (network thread): nothing more of ours is sent until
+        the changes are given up (collab_discard_held, which keeps a copy)."""
+        with self.mu:
+            first = self.held_reason is None
+            self.held_reason = reason
+        if first:
+            self._notice("held", f"The collaboration server refused an imported body of this part ({reason}): your "
+                                 f"changes are kept on this computer and not sent; give them up with "
+                                 f"collab_discard_held (a copy is kept)", None)
+        changed()
+
     def _gone(self) -> None:
         with self.mu:
             pending = self.engine.has_pending
@@ -623,7 +639,7 @@ class DocClient:
         if out["other"]:
             self._other(out["other"])
         for f in out["send"]:
-            self._send(f)
+            self._send(f, change=True)
         return out
 
     def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
@@ -633,7 +649,8 @@ class DocClient:
         ops = out["apply"]
         applied, rebuild = False, False
         taken = next((ev for ev in events if ev["kind"] == "name_taken"), None)
-        lost = next((ev for ev in events if ev["kind"] == "refused" and ev.get("code") == "missing_blob"), None)
+        lost = next((ev for ev in events if ev["kind"] == "refused" and ev.get("code") == "missing_blob"
+                     and ev.get("change_id") not in self._reblobbed), None)
         if lost is not None and self.doc is not None and self._lost_blob(lost):
             events = [ev for ev in events if ev is not lost]
             ops = []  # (the open part already shows `before`, which was made again)
@@ -811,11 +828,13 @@ class DocClient:
         if forget is not None:
             forget(self.doc_id)
         log.warning("the server lacked a blob of %s; sending the change again", self.doc_id)
+        change_id = uuid.uuid4().hex
         try:
             with self.mu:
-                made = self.engine.local_change(before, self._reads(before, written), uuid.uuid4().hex,
+                made = self.engine.local_change(before, self._reads(before, written), change_id,
                                                 command[:200], offline, at)
                 if made is not None:
+                    self._reblobbed.add(change_id)  # (a second missing_blob for it is an ordinary refusal)
                     self._record(made)
         except (ValueError, OSError, EngineStopped):
             log.exception("could not make %s's change again after missing_blob", self.doc_id)
@@ -1031,7 +1050,7 @@ class DocClient:
                                      "changes not yet sent are lost if openswx closes before they reach the server",
                              None)
         if frame is not None:
-            self._send(frame)
+            self._send(frame, change=True)
         if not self._kept:
             inst = ids.installation(self.server)
             if inst.fresh and self.engine.client_id.endswith("." + inst.client_id):
@@ -1055,7 +1074,9 @@ class DocClient:
         except OSError:
             log.exception("could not write the snapshot of %s", self.doc_id)
 
-    def _send(self, frame: bytes) -> None:
+    def _send(self, frame: bytes, change: bool = False) -> None:
+        if change and self.held_reason is not None:
+            return  # (held: the server refused a blob; the engine resends after collab_discard_held)
         if self.network is not None:
             try:
                 self.network.send(self.doc_id, frame)
@@ -1110,9 +1131,11 @@ class DocClient:
         with self.mu:
             res = self.engine.discard_pending()
             if res is None:
+                self.held_reason = None
                 return {"discarded": 0, "copy": None}
             before, rolled = res
             self._snapshot()
+            self.held_reason = None
             foreign, self.foreign = self.foreign, False
             if foreign:  # (another account's queue given up: this account's id from now on)
                 self.read_only = False
@@ -1339,9 +1362,11 @@ class DocClient:
             pending = eng.pending_count if eng is not None else 0
             seq = eng.seq if eng is not None else None
             online = self.online
-            held = pending if self.read_only else 0
+            held = pending if self.read_only or self.held_reason else 0
             if self.closed:
                 summary = "Closed"
+            elif self.held_reason is not None:
+                summary = f"Held: {pending} changes not sent (the server refused an imported body)"
             elif self.read_only and held:
                 summary = f"Read only: {held} changes held"
             elif self.read_only:
@@ -1366,6 +1391,7 @@ class DocClient:
                 "read_only_reason": self.read_only_reason, "you": dict(self.you), "pending": pending, "held": held,
                 "summary": summary, "up_to_date": online and not pending and not self.inbox,
                 "offline_store": self.store is not None, "store_note": self.store_note,
+                "held_reason": self.held_reason,
                 "transfer": self.transfer[0] if self.transfer else None,
                 "transfer_error": self.transfer[1] if self.transfer else None,
                 "peers": [{**p, "you": p.get("client_id") == me} for p in self.peers.values()],

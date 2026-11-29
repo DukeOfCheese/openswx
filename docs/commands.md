@@ -3840,4 +3840,4 @@ Tell the others in the active cloud document where you are: pointer ({point: [x,
 collab_discard_held()
 ```
 
-Give up the changes of yours that the active cloud part holds and has not sent: those made while it is read-only for you (the status says "Read only: N changes held"), or ones the server never answered. The part as it was with them is kept first as a local file in the "Sync copies" folder (copy), then the part shows the server's state. Returns {discarded: how many, copy: the file}.
+Give up the changes of yours that the active cloud part holds and has not sent: those made while it is read-only for you (the status says "Read only: N changes held"), those held because the server refused an imported body ("Held: N changes not sent"), or ones the server never answered. The part as it was with them is kept first as a local file in the "Sync copies" folder (copy), then the part shows the server's state. Returns {discarded: how many, copy: the file}.

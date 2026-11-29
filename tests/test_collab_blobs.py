@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -403,14 +404,18 @@ def test_collab_enable_uploads_the_blobs_before_creating_the_document_with_refer
 
 
 class FakeHttp:
-    """The blob routes, recorded. `fail_put` / `fail_get`: how many calls fail first (TransferError)."""
+    """The blob routes, recorded. `fail_put` / `fail_get`: how many calls fail first (TransferError; `final_put` /
+    `final_get`: a refusal for good instead). `put_delay`: how long an upload takes."""
 
     def __init__(self, server=None):
         self.server = server
         self.held: dict[str, bytes] = {}
         self.calls: list[tuple] = []
         self.fail_put = self.fail_get = 0
+        self.final_put = self.final_get = None
+        self.put_delay = 0.0
         self.changes_at_put: list[int] = []
+        self.limits: list[int] = []
 
     async def missing(self, server, token, project, shas):
         self.calls.append(("missing", project, token, tuple(shas)))
@@ -418,6 +423,10 @@ class FakeHttp:
 
     async def put(self, server, token, project, sha, data):
         self.calls.append(("put", project, sha))
+        if self.put_delay:
+            await asyncio.sleep(self.put_delay)
+        if self.final_put:
+            raise B.TransferError(self.final_put, final=True)
         if self.fail_put:
             self.fail_put -= 1
             raise B.TransferError("the server is busy")
@@ -426,8 +435,11 @@ class FakeHttp:
             self.changes_at_put.append(len(self.server.frames(n, "change")))
         self.held[sha] = bytes(data)
 
-    async def get(self, server, token, project, sha):
+    async def get(self, server, token, project, sha, limit=None):
         self.calls.append(("get", project, sha))
+        self.limits.append(limit)
+        if self.final_get:
+            raise B.TransferError(self.final_get, final=True)
         if self.fail_get:
             self.fail_get -= 1
             raise B.TransferError("the server is busy")
@@ -562,3 +574,142 @@ def test_an_offline_import_uploads_its_blob_after_a_restart_before_the_change(se
     wait_for(lambda: len(server.frames(n, "change")) == 1, what="the resent change")
     assert ("put", "p1", sha(body)) in http.calls and http.changes_at_put == [0]
     assert long_strings(server.frames(n, "change")[0]) == []
+
+
+# ------------------------------------------------------------------------------------------- fix round 1
+
+
+def _remote_import(body, seq=1):
+    theirs = {"id": f"u2.zyxwvuts99.{seq}", "type": "import", "name": f"Imported{seq + 8}", "suppressed": False,
+              "params": {"brep": {"$blob": sha(body), "len": len(body)}}}
+    return remote(seq, [{"op": "insert", "list": ["features"], "item": wire(theirs), "pos": "zzzz"}])
+
+
+def test_a_download_retrying_ends_when_the_server_closes_the_socket(server, make_net):
+    http = FakeHttp(server)
+    body = "S" * 30_000
+    http.held[sha(body)] = body.encode()
+    http.fail_get = 10**6  # (never works on this connection)
+    net = make_net(http=http, first_delay=0.05, max_delay=0.1)
+    doc = small_part()
+    c = _online(server, net, doc)
+    server.send(0, _remote_import(body))
+    wait_for(lambda: c.transfer is not None, what="the download failure")
+    server.close(0, 4408)  # (the server gives up on a client that does not read)
+    _connected(server, 1)  # (the session ended and the network connected again)
+    assert not any(f["type"] == "import" for f in doc.features)
+    http.fail_get = 0
+    server.send(1, _welcome_for(server.url, 0))
+    server.send(1, _remote_import(body))
+    wait_for(lambda: any(f["type"] == "import" for f in doc.features), what="the import on the new connection")
+    assert imported(doc)["params"]["brep"] == body
+
+
+def test_a_download_refused_for_good_stops_the_part_with_the_reason(server, make_net):
+    http = FakeHttp(server)
+    http.final_get = "downloading an imported body: no such blob"
+    net = make_net(http=http)
+    doc = small_part()
+    c = _online(server, net, doc)
+    server.send(0, _remote_import("T" * 30_000))
+    wait_for(lambda: c.state == "error", what="the stop")
+    assert "cannot be downloaded" in c.error and "no such blob" in c.error and "open the part again" in c.error
+    assert not any(f["type"] == "import" for f in doc.features)
+    wait_for(lambda: server.conns[0]["closed"] is not None, what="the close")
+    time.sleep(0.2)
+    assert len(server.conns) == 1 and [x[0] for x in http.calls] == ["get"]
+
+
+def test_a_download_is_limited_by_its_reference(tmp_path):
+    assert B.download_limit(1000) == 4000 and B.download_limit(None) == B.MAX_BLOB
+    assert B.download_limit(10**12) == B.MAX_BLOB
+    ref = {"$blob": "a" * 64, "len": 100}
+    assert B.ref_lengths({"x": [ref, {"$blob": "a" * 64, "len": 7}], "y": {"$blob": "b" * 64}}) == \
+        {"a" * 64: 100, "b" * 64: None}
+    big = b"x" * 5000
+
+    def server(request):
+        return httpx.Response(200, content=big)
+
+    h = B.Http(transport=httpx.MockTransport(server))
+    with pytest.raises(B.TransferError) as e:
+        asyncio.run(h.get(SERVER, "tok", "p1", sha("x" * 5000), limit=4000))
+    assert e.value.final and "larger than its reference" in str(e.value)
+    assert asyncio.run(h.get(SERVER, "tok", "p1", sha("x" * 5000), limit=5000)) == big
+
+
+def test_the_network_passes_four_bytes_a_character_as_the_limit(server, make_net):
+    http = FakeHttp(server)
+    body = "L" * 20_000
+    http.held[sha(body)] = body.encode()
+    net = make_net(http=http)
+    doc = small_part()
+    _online(server, net, doc)
+    server.send(0, _remote_import(body))
+    wait_for(lambda: any(f["type"] == "import" for f in doc.features), what="the import")
+    assert http.limits == [80_000]
+
+
+def test_an_upload_refused_for_good_holds_the_part_until_its_changes_are_given_up(server, make_net, tmp_path):
+    from openswx.collab import commands_collab
+    http = FakeHttp(server)
+    http.final_put = "uploading an imported body: the body is too large"
+    net = make_net(http=http)
+    doc = small_part()
+    c = _online(server, net, doc)
+    S.import_file(str(brep_file(tmp_path)))
+    body = imported(doc)["params"]["brep"]
+    wait_for(lambda: c.held_reason is not None, what="the hold")
+    assert "too large" in c.held_reason
+    st = c.status()
+    assert st["summary"].startswith("Held: 1 changes") and st["held"] == 1 and st["held_reason"] == c.held_reason
+    assert any(n["kind"] == "held" for n in c.notices)
+    S.edit_feature("Boss-Extrude1", {"depth": 20})  # (kept on disk, not sent)
+    time.sleep(0.2)
+    assert server.frames(0, "change") == [] and c.engine.pending_count == 2
+    assert [x[0] for x in http.calls].count("put") == 1  # (not retried)
+    res = commands_collab.collab_discard_held()
+    assert res["discarded"] == 2 and imported(json.loads(open(res["copy"], encoding="utf-8").read()))[
+        "params"]["brep"] == body
+    assert c.held_reason is None and not any(f["type"] == "import" for f in doc.features)
+    S.edit_feature("Boss-Extrude1", {"depth": 30})
+    wait_for(lambda: len(server.frames(0, "change")) == 1, what="a change after the hold")
+
+
+def test_pings_go_on_while_an_upload_takes_long(server, make_net, tmp_path):
+    http = FakeHttp(server)
+    http.put_delay = 0.8
+    net = make_net(http=http, ping_every=0.1)
+    doc = small_part()
+    _online(server, net, doc)
+    S.import_file(str(brep_file(tmp_path)))
+    wait_for(lambda: ("put", "p1") in [x[:2] for x in http.calls], what="the upload starting")
+    before = len(server.frames(0, "ping"))
+    time.sleep(0.5)
+    assert server.frames(0, "change") == [] and len(server.frames(0, "ping")) >= before + 2
+    wait_for(lambda: len(server.frames(0, "change")) == 1, what="the change after the upload")
+
+
+def test_a_second_missing_blob_for_the_remade_change_is_an_ordinary_refusal(tmp_path):
+    net = FakeNet()
+    doc = small_part()
+    c = share(net, doc)
+    S.import_file(str(brep_file(tmp_path)))
+    [first] = net.changes("doc1")
+    c.on_frame(rejected(first["change_id"], "missing_blob", message="a blob is missing"))
+    settle(c)
+    again = net.changes("doc1")[-1]
+    assert again["change_id"] != first["change_id"] and c.notices == []
+    snapshots = []
+    real = DocStore.snapshot
+    DocStore.snapshot = lambda self, st: snapshots.append(len(c.notices)) or real(self, st)
+    try:
+        c.on_frame(rejected(again["change_id"], "missing_blob", message="a blob is missing"))
+        settle(c)
+    finally:
+        DocStore.snapshot = real
+    assert len(net.changes("doc1")) == 2  # (not made a third time)
+    assert not any(f["type"] == "import" for f in doc.features)  # (rolled back on screen)
+    assert [n["kind"] for n in c.notices] == ["refused"] and "a blob is missing" in c.notices[0]["text"]
+    assert snapshots and snapshots[0] == 0  # (the snapshot before the user is told)
+    assert not c.engine.has_pending

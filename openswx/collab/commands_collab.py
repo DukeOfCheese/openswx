@@ -630,7 +630,8 @@ def send_presence(**args) -> dict:
 @command(category="collab")
 def collab_discard_held() -> dict:
     """Give up the changes of yours that the active cloud part holds and has not sent: those made while it is
-    read-only for you (the status says "Read only: N changes held"), or ones the server never answered. The part
+    read-only for you (the status says "Read only: N changes held"), those held because the server refused an
+    imported body ("Held: N changes not sent"), or ones the server never answered. The part
     as it was with them is kept first as a local file in the "Sync copies" folder (copy), then the part shows
     the server's state. Returns {discarded: how many, copy: the file}."""
     return _client().discard_pending()
