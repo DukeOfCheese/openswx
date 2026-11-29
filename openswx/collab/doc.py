@@ -80,6 +80,7 @@ DIRECT = frozenset({"peer.joined", "peer.left", "presence", "draft", "presence.b
 DIRECT_MAX = 256 * 1024  # (larger frames are never soft ones: not worth decoding twice)
 SNAPSHOT_EVERY = 64  # records appended since the last snapshot before the snapshot is rewritten
 MAX_READS = 1000
+HELD_REASON_MAX = 200  # characters of the server's reason shown for a held part
 _LABEL = re.compile(r"([A-Za-z]+)(\d+)")
 
 
@@ -516,6 +517,9 @@ class DocClient:
     def on_held(self, reason: str) -> None:
         """The server refused one of this part's blobs for good (network thread): nothing more of ours is sent until
         the changes are given up (collab_discard_held, which keeps a copy)."""
+        reason = str(reason)
+        if len(reason) > HELD_REASON_MAX:  # (the server's words, shown as they are: kept short)
+            reason = reason[:HELD_REASON_MAX - 3] + "..."
         with self.mu:
             first = self.held_reason is None
             self.held_reason = reason

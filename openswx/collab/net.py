@@ -495,6 +495,10 @@ class Network:
                     await ws.send(self._ping_frame())
         except ConnectionClosed:
             pass  # (the reader sees the close)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - pings stop; the server drops a silent client and we reconnect
+            log.warning("collab: pinging %s failed: %s", conn.doc_id, type(exc).__name__)
 
     async def _write(self, conn: _Conn, ws) -> None:
         """Send queued frames in order."""

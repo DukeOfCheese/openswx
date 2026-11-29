@@ -713,3 +713,78 @@ def test_a_second_missing_blob_for_the_remade_change_is_an_ordinary_refusal(tmp_
     assert [n["kind"] for n in c.notices] == ["refused"] and "a blob is missing" in c.notices[0]["text"]
     assert snapshots and snapshots[0] == 0  # (the snapshot before the user is told)
     assert not c.engine.has_pending
+
+
+# ------------------------------------------------------------------------------------------- fix round 2
+
+
+def test_a_server_that_keeps_sending_wrong_bytes_is_refused_for_good_on_the_third_time():
+    sends = {"wrong": 0}
+    good = b"g" * 20_000
+
+    def server(request):
+        if sends["wrong"] > 0:
+            sends["wrong"] -= 1
+            return httpx.Response(200, content=b"not it")
+        return httpx.Response(200, content=good)
+
+    h = B.Http(transport=httpx.MockTransport(server))
+    want = hashlib.sha256(good).hexdigest()
+
+    def get():
+        return asyncio.run(h.get(SERVER, "tok", "p1", want))
+
+    sends["wrong"] = 2
+    for _ in range(2):
+        with pytest.raises(B.TransferError) as e:
+            get()
+        assert not e.value.final
+    assert get() == good  # (a success starts the count again)
+    sends["wrong"] = 3
+    for _ in range(2):
+        with pytest.raises(B.TransferError) as e:
+            get()
+        assert not e.value.final
+    with pytest.raises(B.TransferError) as e:
+        get()
+    assert e.value.final and "3 times in a row" in str(e.value)
+
+
+def test_wrong_bytes_three_times_stop_the_part(server, make_net):
+    body = "M" * 30_000
+
+    def server_http(request):
+        return httpx.Response(200, content=b"wrong bytes")
+
+    net = make_net(http=B.Http(transport=httpx.MockTransport(server_http)))
+    doc = small_part()
+    c = _online(server, net, doc)
+    server.send(0, _remote_import(body))
+    wait_for(lambda: c.state == "error", timeout=10, what="the stop")
+    assert "do not match" in c.error and "3 times" in c.error
+    assert not any(f["type"] == "import" for f in doc.features)
+
+
+def test_the_held_reason_shown_is_kept_short():
+    net = FakeNet()
+    doc = small_part()
+    c = share(net, doc)
+    c.on_held("x" * 5000)
+    assert len(c.held_reason) == D.HELD_REASON_MAX and c.held_reason.endswith("...")
+    assert len(c.notices[-1]["text"]) < 500
+
+
+def test_pings_that_fail_unexpectedly_are_logged_not_raised(caplog):
+    class Ws:
+        async def send(self, frame):
+            raise RuntimeError("boom")
+
+    class Client:
+        welcomed = True
+        doc_id = "doc1"
+
+    net = N.Network(ping_every=0.01)
+    conn = N._Conn(Client())
+    with caplog.at_level("WARNING", logger="openswx.collab"):
+        asyncio.run(net._pings(conn, Ws()))
+    assert "pinging doc1 failed: RuntimeError" in caplog.text

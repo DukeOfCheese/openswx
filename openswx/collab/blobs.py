@@ -38,6 +38,7 @@ BLOB_MIN = 16384  # strings at least this long travel as blobs (the 0.1.x client
 CACHE_BYTES = 256 * 2**20  # blob bytes kept in memory per part (the files hold the rest)
 MISSING_BATCH = 2000  # hashes per `blobs/missing` call (the server's limit)
 MAX_BLOB = 256 * 2**20  # a download is never read past this (the server's default max_blob_bytes)
+MAX_MISMATCHES = 3  # downloads of one blob in a row whose bytes do not match its hash before it is refused for good
 _SHA = re.compile(r"[0-9a-f]{64}")
 # A reference in a MessagePack frame: the 5-character key "$blob" followed by a 64-character string (str8, str16 or
 # str32 header). Bytes that only look like one (a "$blob" string followed by a hash in a list) are filtered by the
@@ -353,6 +354,7 @@ class Http:
 
     def __init__(self, transport=None, timeout: float = 120.0):
         self.transport, self.timeout = transport, timeout
+        self._mismatches: dict[str, int] = {}  # sha -> downloads in a row whose bytes did not match it
 
     def _client(self, server: str, token: str):
         import httpx
@@ -404,7 +406,13 @@ class Http:
             raise TransferError(f"cannot reach the collaboration server: {type(exc).__name__}") from exc
         data = b"".join(chunks)
         if sha_of(data) != sha:
+            n = self._mismatches[sha] = self._mismatches.get(sha, 0) + 1
+            if n >= MAX_MISMATCHES:  # (a server that keeps sending the wrong bytes: trying again will not help)
+                self._mismatches.pop(sha, None)
+                raise TransferError(f"downloading an imported body: the server sent bytes that do not match their "
+                                    f"hash {n} times in a row", final=True)
             raise TransferError("downloading an imported body: the bytes do not match their hash")
+        self._mismatches.pop(sha, None)
         return data
 
 
