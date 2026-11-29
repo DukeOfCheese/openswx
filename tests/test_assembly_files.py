@@ -1,0 +1,136 @@
+"""An assembly's parts in their own files: saving an assembly writes each part beside it as a .oswprt, the
+assembly refers to them, and opening it reads them back (with the stored copy when one is missing). Volumes
+are checked against the boxes and cylinders the parts are made of."""
+import json
+import math
+from pathlib import Path
+
+import pytest
+
+from openswx import session as S
+
+
+def _plate(name="Plate", depth=5.0):
+    S.new_part(name)
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [40, 20])
+    S.extrude(sk, depth=depth)
+
+
+def _pin(name="Pin"):
+    S.new_part(name)
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_circle(sk, [0, 0], 3)
+    S.extrude(sk, depth=15)
+
+
+def _extrude():
+    return next(f["name"] for f in S.get_model()["features"] if f["type"] == "extrude")
+
+
+PIN = math.pi * 3 ** 2 * 15
+
+
+def _close_all():
+    for name in list(S.APP.documents):
+        S.close_document(name)
+
+
+def _assembly(folder: Path, name="Asm") -> str:
+    _plate()
+    _pin()
+    S.new_assembly(name)
+    S.insert_component("Plate")
+    S.insert_component("Pin", position=[10, 10, 5])
+    return S.save_part(str(folder / f"{name}.oswasm"))["saved"]
+
+
+def test_saving_an_assembly_writes_each_part_to_its_own_file(tmp_path):
+    _close_all()
+    path = _assembly(tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["Asm.oswasm", "Pin.oswprt", "Plate.oswprt"]
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert [c["file"] for c in data["components"]] == ["Plate.oswprt", "Pin.oswprt"]  # (relative: the folder can move)
+    assert all(c["part"]["format"] == "openswx-part" for c in data["components"])  # (and a copy of each)
+    # the parts' documents now have those files, so their tabs show where they are saved
+    assert Path(S.APP.documents["Plate"].path) == tmp_path / "Plate.oswprt" and not S.APP.documents["Plate"].dirty
+    part = json.loads((tmp_path / "Plate.oswprt").read_text(encoding="utf-8"))
+    assert part["format"] == "openswx-part"
+
+
+def test_opening_an_assembly_reads_its_parts_from_their_files(tmp_path):
+    _close_all()
+    _assembly(tmp_path)
+    _close_all()
+    # the plate is made thicker on its own, then the assembly is opened: it shows the thicker plate
+    S.open_part(str(tmp_path / "Plate.oswprt"))
+    S.edit_feature(_extrude(), {"depth": 10})
+    S.save_part()
+    _close_all()
+    res = S.open_part(str(tmp_path / "Asm.oswasm"))
+    assert "missing_files" not in res
+    assert S.get_mass_properties()["volume"] == pytest.approx(40 * 20 * 10 + PIN, rel=1e-6)
+    # the folder moved (relative references): it still opens; a missing part falls back to the stored copy
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    for f in ("Asm.oswasm", "Pin.oswprt"):
+        (tmp_path / f).rename(moved / f)
+    _close_all()
+    res = S.open_part(str(moved / "Asm.oswasm"))
+    assert res["missing_files"] == ["Plate-1"] and "copies stored" in res["warning"]
+    # (the copy is the plate as the assembly was last saved: 5 mm, from before the plate's own change)
+    assert S.get_mass_properties()["volume"] == pytest.approx(40 * 20 * 5 + PIN, rel=1e-6)
+
+
+def test_an_open_part_file_is_followed_and_saving_again_updates_it(tmp_path):
+    _close_all()
+    _assembly(tmp_path)
+    _close_all()
+    S.open_part(str(tmp_path / "Plate.oswprt"))
+    S.open_part(str(tmp_path / "Asm.oswasm"))
+    assert S.APP.asm.component("Plate-1").link == "Plate"  # (the open document, not a copy)
+    S.activate_document("Plate")
+    S.edit_feature(_extrude(), {"depth": 8})
+    S.activate_document("Asm")
+    assert S.get_mass_properties()["volume"] == pytest.approx(40 * 20 * 8 + PIN, rel=1e-6)
+    S.save_part()  # (the changed part is saved to its file too)
+    assert json.loads((tmp_path / "Plate.oswprt").read_text(encoding="utf-8"))["features"][-1]["params"]["depth"] == 8
+
+
+def test_an_existing_file_is_not_overwritten(tmp_path):
+    _close_all()
+    (tmp_path / "Plate.oswprt").write_text("someone else's", encoding="utf-8")
+    with pytest.raises(Exception, match="save_part with a path"):
+        _assembly(tmp_path)
+    assert (tmp_path / "Plate.oswprt").read_text(encoding="utf-8") == "someone else's"
+
+
+def test_inserting_from_a_file_refers_to_it(tmp_path):
+    _close_all()
+    _plate()
+    (tmp_path / "parts").mkdir()
+    S.save_part(str(tmp_path / "parts" / "Plate.oswprt"))
+    _close_all()
+    S.new_assembly("FromFile")
+    S.insert_component(str(tmp_path / "parts" / "Plate.oswprt"))
+    S.save_part(str(tmp_path / "FromFile.oswasm"))
+    data = json.loads((tmp_path / "FromFile.oswasm").read_text(encoding="utf-8"))
+    assert data["components"][0]["file"] == "parts/Plate.oswprt"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["FromFile.oswasm", "parts"]  # (no second copy written)
+
+
+def test_pack_and_go_refers_to_the_packed_copies(tmp_path):
+    _close_all()
+    _assembly(tmp_path / "src")
+    out = S.pack_and_go(str(tmp_path / "pack"), prefix="X-")
+    assert sorted(Path(f).name for f in out["files"]) == ["X-Asm.oswasm", "X-Pin.oswprt", "X-Plate.oswprt"]
+    data = json.loads((tmp_path / "pack" / "X-Asm.oswasm").read_text(encoding="utf-8"))
+    assert [c["file"] for c in data["components"]] == ["X-Plate.oswprt", "X-Pin.oswprt"]
+
+
+def test_agents_meet_the_assembly_basics_first():
+    from openswx.server import mcp_server as M
+    for name in ("new_assembly", "insert_component", "add_mate", "move_component", "activate_document"):
+        assert name in M.CORE and name in S.COMMANDS
+    assert "not one part with several bodies" in M.INSTRUCTIONS
+    assert "insert_component" in S.COMMANDS["new_part"]["doc"]  # (for clients that do not show the instructions)

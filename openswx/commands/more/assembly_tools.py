@@ -245,17 +245,36 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
     doc = APP.active_doc
     written = []
 
-    def save(d):
+    def packed(name, ext):
+        return f"{prefix}{name}{suffix}{ext}"
+
+    def save(d, data=None):
         ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
-        p = out / f"{prefix}{d.name}{suffix}{ext}"
-        data = d.to_dict()
+        p = out / packed(d.name, ext)
+        data = data or d.to_dict()
         data["name"] = f"{prefix}{d.name}{suffix}"
         p.write_text(json.dumps(data, indent=1), encoding="utf-8")
         written.append(str(p))
-    save(doc)
     if getattr(doc, "kind", "part") == "assembly":
-        for name in sorted({c.link for c in doc.components if c.link in APP.documents}):
+        data = doc.to_dict()
+        linked = sorted({c.link for c in doc.components if c.link in APP.documents})
+        for cd in data["components"]:  # (the packed assembly refers to the packed copies, not the originals)
+            if cd.get("link") in linked:
+                d = APP.documents[cd["link"]]
+                cd["file"] = packed(d.name, ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt")
+            elif cd.get("file") and Path(cd["file"]).exists():  # a part known only by its file: copied in
+                src = Path(cd["file"])
+                cd["file"] = packed(src.stem, src.suffix)
+                if not (out / cd["file"]).exists():
+                    shutil.copyfile(src, out / cd["file"])
+                    written.append(str(out / cd["file"]))
+            else:
+                cd.pop("file", None)
+        save(doc, data)
+        for name in linked:
             save(APP.documents[name])
+    else:
+        save(doc)
     if zip_file:
         base = str(Path(zip_file).with_suffix(""))
         shutil.make_archive(base, "zip", out)

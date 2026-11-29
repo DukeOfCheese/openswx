@@ -128,7 +128,9 @@ touching the real document, the undo stack or the journal.
 - **Documents.** `Application.documents` is `{name: document}` and `Application.active` names the current one.
   `active_doc` creates a throw-away `Part1` on demand; `open_part`, `new_part` and `new_assembly` manage the
   active document. Assemblies are `core/assembly.py`'s `AssemblyDocument`; they use `live_docs` to resolve
-  component parts by name.
+  component parts by name. Each component also keeps a copy of its part (`part`) and, when the part has its own
+  file, a `file` reference relative to the `.oswasm`: `AssemblyDocument.save` saves linked parts to their files first,
+  and `refresh_from_files` (on open) reads them back, falling back to the copy when a file is missing.
 - **Native format.** `.oswprt` / `.oswasm` are JSON written by `PartDocument.to_dict` and read by
   `PartDocument.load_dict`, with `openswx/exchange/migrate.py` upgrading older versions; `.oswdrw` is the
   drawing document written by `save_drawing_document`. A file holds the

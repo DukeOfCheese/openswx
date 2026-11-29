@@ -48,7 +48,9 @@ __all__ = ["new_part", "open_part", "save_part", "recent_files", "clear_recent_f
 
 @command(category="document")
 def new_part(name: str | None = None) -> dict:
-    """Create a new, empty part document (like File > New > Part) and make it active."""
+    """Create a new, empty part document (like File > New > Part) and make it active; it opens as a document tab.
+    A design of several separate pieces is one part per piece, put together with new_assembly and
+    insert_component (not several bodies in one part)."""
     doc = APP.new_document(name)
     from openswx.system import settings
     doc.units = settings.get("units")  # (Tools > Options: units of new documents)
@@ -124,9 +126,14 @@ def _open(p: Path, history: bool) -> dict:
         asm = AssemblyDocument(p.stem)
         asm.live_docs = APP.documents
         asm.load_dict(_json.loads(p.read_text(encoding="utf-8")))
-        asm.path, asm.dirty = str(p), False
+        asm.path = str(p)
+        missing = asm.refresh_from_files()  # (each part from its own file, as saved since)
+        asm.dirty = False
         APP.documents[asm.name] = asm
         APP.active = asm.name
+        if missing:
+            return {**asm.summary(), "missing_files": missing,
+                    "warning": "these components' part files were not found; the copies stored in the assembly are used"}
         return asm.summary()
     if ext == ".slddrw":  # a SOLIDWORKS drawing: open its model natively and recreate the sheets and views
         from openswx.exchange.sw_drawing import find_model, read_drawing
@@ -303,7 +310,8 @@ def list_documents() -> dict:
 
 @command(category="document")
 def activate_document(name: str) -> dict:
-    """Switch the active document."""
+    """Make an open document the active one (its tab in the window): the one later commands act on. `name` is a
+    document name from list_documents, e.g. a part to edit, then the assembly it is in. Returns its summary."""
     if name not in APP.documents:
         raise DocumentError(f"no open document {name!r}")
     APP.active = name

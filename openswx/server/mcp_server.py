@@ -57,6 +57,17 @@ Typical part workflow:
    suppress_feature, delete_feature, undo/redo are available.
 7. Verify with get_mass_properties() and look at the part with get_view_image().
 
+Designs made of several pieces (a bracket and its pins, a box and its lid, anything that would be made or bought
+as separate parts) are an assembly, not one part with several bodies:
+1. Model each piece as its own part: new_part(name) for each (it becomes a document tab), then sketch and features.
+2. new_assembly(name), then insert_component(part name, position) for each part. Components are named
+   '<part>-1', '<part>-2', ...; the first is fixed.
+3. Place them with add_mate between component faces ('Plate-1/Face3', faces from get_topology on the part, or
+   persistent names) or move_component. activate_document(name) switches between the parts and the assembly;
+   edits to a part update the assembly.
+4. save_part(path) on the assembly writes each part to its own .oswprt file beside the .oswasm.
+More assembly tools (patterns, BOM, interference, exploded views) are in the 'assembly' toolset.
+
 Send several commands at once with batch([{"name": ..., "args": {...}}, ...]): it is one Undo step and, if a
 command fails, nothing is changed.
 
@@ -74,6 +85,8 @@ CORE = [
     "sketch_polygon", "sketch_slot", "sketch_relation", "sketch_dimension", "sketch_delete",
     "extrude", "cut_extrude", "revolve", "cut_revolve", "fillet", "chamfer", "shell", "hole",
     "linear_pattern", "circular_pattern", "mirror", "reference_plane", "set_global_variable", "set_equation",
+    # several parts make an assembly: the basics are here, so agents need not find the assembly toolset first
+    "activate_document", "new_assembly", "insert_component", "add_mate", "move_component",
 ]
 # toolset -> (description, command categories it takes in)
 TOOLSETS = {

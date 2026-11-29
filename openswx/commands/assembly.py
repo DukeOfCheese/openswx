@@ -34,11 +34,15 @@ def new_assembly(name: str | None = None) -> dict:
 @command(category="assembly")
 def insert_component(source: str, position: Vec3 | None = None, rotation_deg: Vec3 | None = None,
                      fixed: bool | None = None) -> dict:
-    """Insert a part into the active assembly: `source` is an open part document name (stays linked: edits
-    to the part update the assembly) or a file path (.oswprt/.oswasm/.step/.x_t/.x_b/.sldprt). The first
-    component is fixed.
-    position in mm, rotation_deg as XYZ Euler angles."""
+    """Insert a part into the active assembly. `source` is an open part document name (stays linked: edits
+    to the part update the assembly; an open assembly goes in as a subassembly) or a file path
+    (.oswprt/.oswasm, which the assembly then refers to, or .step/.x_t/.x_b/.sldprt, which it keeps a copy of).
+    For a design made of several parts, make each part its own document (new_part), then insert each by name:
+    saving the assembly writes each part to its own .oswprt file beside it. The first component is fixed.
+    position in mm, rotation_deg as XYZ Euler angles. Returns the component's name (e.g. 'Plate-1', for
+    add_mate) and the assembly."""
     asm = APP.asm
+    file = None
     if source in APP.documents:  # an open part, or an open assembly inserted as a subassembly
         part, link = APP.documents[source], source
     else:
@@ -50,13 +54,18 @@ def insert_component(source: str, position: Vec3 | None = None, rotation_deg: Ve
             part = AssemblyDocument(p.stem)
             part.live_docs = APP.documents
             part.load_dict(json.loads(p.read_text(encoding="utf-8")))
+            part.path = str(p.resolve())
+            part.refresh_from_files()
+            link, file = None, part.path
         elif p.suffix.lower() == ".oswprt":
             part = PartDocument.open(str(p))
+            link, file = None, str(p.resolve())
         else:
             part = PartDocument(p.stem)
             _import_file(part, str(p))
-        link = None
+            link = None
     comp = asm.insert(part, link, position or [0, 0, 0], rotation_deg or [0, 0, 0], fixed)
+    comp.file = file
     return {"component": comp.name, "assembly": asm.summary()}
 
 
