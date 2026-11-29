@@ -8,8 +8,12 @@
 ; shortcuts, the post-install launch and the file types start the runtime's openswx.exe directly, so the app
 ; still opens if a launcher is missing (an antivirus can quarantine a small unsigned launcher, and Windows then
 ; hides a shortcut whose target is gone, leaving only "Uninstall openswx"). Adds Start menu / optional desktop
-; shortcuts and the same file associations as `openswx-cli register-file-types` (.oswprt / .oswasm open in openswx; it is
-; offered in "Open with" for SOLIDWORKS and neutral CAD files). Uninstall removes all of it.
+; shortcuts and the same file associations as `openswx-cli register-file-types`, each behind its own task:
+; .oswprt / .oswasm / .oswdrw open in openswx; it is offered in "Open with" for STEP / IGES / Parasolid files and,
+; only when the unticked SOLIDWORKS task is chosen, for .sldprt / .sldasm / .slddrw (issue #49). Other programs'
+; types are offered through Applications\openswx.exe\SupportedTypes only: nothing is written under their keys and
+; their default program is never changed. Uninstall removes all of it, and resets a per-user default (Explorer's
+; UserChoice) that still points at openswx, so the type goes back to the program that had it before ([Code]).
 
 #define AppName "openswx"
 #ifndef AppVersion
@@ -44,7 +48,9 @@ WizardStyle=modern
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "assoc"; Description: "Open .oswprt and .oswasm files with openswx"; GroupDescription: "File associations:"
+Name: "assoc"; Description: "Open openswx files (.oswprt, .oswasm, .oswdrw) with openswx"; GroupDescription: "File associations:"
+Name: "assoccad"; Description: "Offer openswx in ""Open with"" for STEP, IGES and Parasolid files (their default program is not changed)"; GroupDescription: "File associations:"
+Name: "assocsw"; Description: "Offer openswx in ""Open with"" for SOLIDWORKS files (.sldprt, .sldasm, .slddrw); SOLIDWORKS stays the default program"; GroupDescription: "File associations:"; Flags: unchecked
 Name: "addtopath"; Description: "Add openswx to PATH (so ""openswx-cli"" works in a terminal, e.g. ""openswx-cli token"")"; GroupDescription: "Command line:"
 
 [InstallDelete]
@@ -84,18 +90,28 @@ Root: HKA; Subkey: "Software\Classes\.oswdrw"; ValueType: string; ValueName: "";
 Root: HKA; Subkey: "Software\Classes\openswx.Drawing"; ValueType: string; ValueName: ""; ValueData: "openswx Drawing"; Flags: uninsdeletekey; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\openswx.Drawing\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{#RuntimeDir}\openswx.exe"",0"; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\openswx.Drawing\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{#RuntimeDir}\openswx.exe"" ""%1"""; Tasks: assoc
-; "Open with" for SOLIDWORKS and neutral CAD files (their default program is left alone)
-Root: HKA; Subkey: "Software\Classes\openswx.File"; ValueType: string; ValueName: ""; ValueData: "CAD file (openswx)"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\openswx.File\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{#RuntimeDir}\openswx.exe"",0"
-Root: HKA; Subkey: "Software\Classes\openswx.File\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{#RuntimeDir}\openswx.exe"" ""%1"""
-Root: HKA; Subkey: "Software\Classes\.sldprt\OpenWithProgids"; ValueType: string; ValueName: "openswx.File"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.sldasm\OpenWithProgids"; ValueType: string; ValueName: "openswx.File"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.step\OpenWithProgids"; ValueType: string; ValueName: "openswx.File"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.stp\OpenWithProgids"; ValueType: string; ValueName: "openswx.File"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.x_t\OpenWithProgids"; ValueType: string; ValueName: "openswx.File"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.x_b\OpenWithProgids"; ValueType: string; ValueName: "openswx.File"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.oswprt\OpenWithProgids"; ValueType: string; ValueName: "openswx.Part"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\.oswasm\OpenWithProgids"; ValueType: string; ValueName: "openswx.Assembly"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\.oswdrw\OpenWithProgids"; ValueType: string; ValueName: "openswx.Drawing"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
+; openswx as a program ("Open with" lists it for exactly its SupportedTypes; without that list it would be
+; offered for every type). Other programs' types are named only here: nothing is written under .sldasm etc.
 Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "openswx"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{#RuntimeDir}\openswx.exe"",0"
 Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{#RuntimeDir}\openswx.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".oswprt"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".oswasm"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".oswdrw"; ValueData: ""
+; STEP / IGES / Parasolid (task assoccad, ticked by default; their default program is left alone)
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".step"; ValueData: ""; Tasks: assoccad
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".stp"; ValueData: ""; Tasks: assoccad
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".igs"; ValueData: ""; Tasks: assoccad
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".iges"; ValueData: ""; Tasks: assoccad
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".x_t"; ValueData: ""; Tasks: assoccad
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".x_b"; ValueData: ""; Tasks: assoccad
+; SOLIDWORKS files: only when the user ticks task assocsw (unticked by default; SOLIDWORKS stays the default)
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".sldprt"; ValueData: ""; Tasks: assocsw
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".sldasm"; ValueData: ""; Tasks: assocsw
+Root: HKA; Subkey: "Software\Classes\Applications\openswx.exe\SupportedTypes"; ValueType: string; ValueName: ".slddrw"; ValueData: ""; Tasks: assocsw
 
 [Run]
 Filename: "{#RuntimeDir}\openswx.exe"; Description: "{cm:LaunchProgram,openswx}"; Flags: nowait postinstall skipifsilent
@@ -114,7 +130,82 @@ begin
   Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';') = 0;
 end;
 
-// uninstall: take the install folder off the user's PATH again (other entries are left as they are)
+const
+  FileExts = 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\';
+  NeutralTypes = '.step,.stp,.igs,.iges,.x_t,.x_b';
+  SolidworksTypes = '.sldprt,.sldasm,.slddrw';
+  OwnTypes = '.oswprt,.oswasm,.oswdrw';
+
+// a ProgID openswx registers (or Windows' name for the program itself)?
+function IsOurProgId(ProgId: string): Boolean;
+begin
+  ProgId := Lowercase(ProgId);
+  Result := (ProgId = 'openswx.file') or (ProgId = 'applications\openswx.exe') or (ProgId = 'openswx.part')
+    or (ProgId = 'openswx.assembly') or (ProgId = 'openswx.drawing');
+end;
+
+procedure DeleteKeyIfEmpty(Key: string);
+var
+  Names: TArrayOfString;
+begin
+  if not RegKeyExists(HKEY_CURRENT_USER, Key) then
+    exit;
+  if RegGetSubkeyNames(HKEY_CURRENT_USER, Key, Names) and (GetArrayLength(Names) > 0) then
+    exit;
+  if RegGetValueNames(HKEY_CURRENT_USER, Key, Names) and (GetArrayLength(Names) > 0) then
+    exit;
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, Key);
+end;
+
+// Take openswx off one extension: the "Open with" entry openswx 0.5.0 wrote under the type's own key (and the
+// key, if that left it empty), the entry Explorer copied into its own list, and, with ResetChoice, the user's
+// default when it points at openswx, so the type opens with the program registered for it before.
+procedure CleanType(Ext: string; ResetChoice: Boolean);
+var
+  ProgId: string;
+begin
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Classes\' + Ext + '\OpenWithProgids', 'openswx.File');
+  DeleteKeyIfEmpty('Software\Classes\' + Ext + '\OpenWithProgids');
+  DeleteKeyIfEmpty('Software\Classes\' + Ext);
+  RegDeleteValue(HKEY_CURRENT_USER, FileExts + Ext + '\OpenWithProgids', 'openswx.File');
+  if ResetChoice and RegQueryStringValue(HKEY_CURRENT_USER, FileExts + Ext + '\UserChoice', 'ProgId', ProgId)
+     and IsOurProgId(ProgId) then
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, FileExts + Ext + '\UserChoice');
+end;
+
+// CleanType for each extension in a comma-separated list; with Supported, also drops it from openswx's own
+// SupportedTypes (an earlier install's task that is now unticked)
+procedure CleanTypes(List: string; ResetChoice, Supported: Boolean);
+var
+  P: Integer;
+  Ext: string;
+begin
+  List := List + ',';
+  while List <> '' do
+  begin
+    P := Pos(',', List);
+    Ext := Copy(List, 1, P - 1);
+    Delete(List, 1, P);
+    CleanType(Ext, ResetChoice);
+    if Supported then
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\Classes\Applications\openswx.exe\SupportedTypes', Ext);
+  end;
+end;
+
+// install / upgrade: remove what openswx 0.5.0 wrote under other programs' types (issue #49). For a type whose
+// task is unticked, openswx also comes off its "Open with" list, and a default still pointing at openswx goes
+// back to the program registered for the type (SOLIDWORKS for .sldasm).
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\openswx.File');
+  CleanTypes(SolidworksTypes, not WizardIsTaskSelected('assocsw'), not WizardIsTaskSelected('assocsw'));
+  CleanTypes(NeutralTypes, not WizardIsTaskSelected('assoccad'), not WizardIsTaskSelected('assoccad'));
+end;
+
+// uninstall: take every openswx file association off (all types, whatever was ticked) and the install folder
+// off the user's PATH again (other entries are left as they are)
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Paths, Dir: string;
@@ -122,6 +213,10 @@ var
 begin
   if CurUninstallStep <> usPostUninstall then
     exit;
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\openswx.File');
+  CleanTypes(SolidworksTypes, True, False);
+  CleanTypes(NeutralTypes, True, False);
+  CleanTypes(OwnTypes, True, False);
   if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Paths) then
     exit;
   Dir := ExpandConstant('{app}');

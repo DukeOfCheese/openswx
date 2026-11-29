@@ -46,7 +46,7 @@ def _cyl_part(name, r, depth, box=None):
 
 class _FakeReg:
     """An in-memory stand-in for winreg (HKEY_CURRENT_USER only), to test file associations safely."""
-    HKEY_CURRENT_USER, REG_SZ, KEY_ALL_ACCESS = "HKCU", 1, 0xF003F
+    HKEY_CURRENT_USER, REG_SZ, KEY_ALL_ACCESS, KEY_READ = "HKCU", 1, 0xF003F, 0x20019
 
     def __init__(self):
         self.keys = {}  # path -> {value name: data}
@@ -94,7 +94,15 @@ class _FakeReg:
     def DeleteKey(self, root, path):  # noqa: N802
         if any(p.startswith(path + "\\") for p in self.keys):
             raise OSError("has subkeys")
+        if path not in self.keys:
+            raise OSError(path)  # (winreg: FileNotFoundError)
         self.keys.pop(path)
+
+    def EnumValue(self, k, i):  # noqa: N802
+        items = sorted(self.keys[k.path].items())
+        if i >= len(items):
+            raise OSError("no more")
+        return items[i][0], items[i][1], self.REG_SZ
 
 
 def _poly_area(pts):

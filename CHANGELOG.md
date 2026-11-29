@@ -25,6 +25,14 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Windows installer: openswx no longer touches SOLIDWORKS files unless you ask it to. 0.5.0 added openswx to the
+  *Open with* entries of `.sldprt` and `.sldasm` without asking, after which assemblies could end up opening in
+  openswx instead of SOLIDWORKS, and uninstalling did not undo it. SOLIDWORKS files are now a separate setup option,
+  unticked by default, and even then openswx is only offered in *Open with*, never made the default. Installing this
+  version over 0.5.0, or uninstalling, removes what 0.5.0 wrote and gives a SOLIDWORKS type whose default had become
+  openswx back to SOLIDWORKS. `openswx-cli register-file-types` leaves SOLIDWORKS files alone unless given
+  `--solidworks`, and `unregister-file-types` removes everything it can have added
+  ([#49](https://github.com/DukeOfCheese/openswx/issues/49)).
 - Windows: closing the app with its own close button could end in a crash ("Unhandled Exception:
   Python.Runtime.InternalPythonnetException ... InvalidAsynchronousStateException") instead of a clean exit.
 - Closing the window while the splash screen was still showing printed an error.
