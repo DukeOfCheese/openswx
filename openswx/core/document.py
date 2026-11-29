@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -66,6 +67,83 @@ def consumed_sketches(f: dict) -> list[str]:
     p = f["params"]
     profile = p.get("profile_sketch") if f["type"] == "structural_member" else p.get("profile")  # (there: the kind)
     return [s for s in [p.get("sketch"), p.get("path"), profile, p.get("boundary"), *p.get("profiles", [])] if s]
+
+
+# params that name another feature (a sketch, a plane, an axis...): what renaming a feature rewrites, and what a
+# change to a feature relies on (collab/doc.py's reads). `profile` names a sketch except where it is a kind
+# (structural_member: profile_sketch is the sketch; profile_fillet and others: a shape name), see _profile_sketch.
+REF_KEYS = ("sketch", "path", "plane", "reference", "neutral", "axis", "direction", "csys", "origin", "profile_sketch",
+            "boundary")
+REF_LISTS = ("profiles", "features")
+
+
+def _profile_is_ref(f: dict) -> bool:
+    return f.get("type") in CONSUMES_SKETCH and f.get("type") != "structural_member"
+
+
+def feature_refs(f: dict) -> list[str]:
+    """The names of the features a feature's params refer to (an axis `Sketch1/Line3` names Sketch1)."""
+    p = f.get("params")
+    if not isinstance(p, dict):
+        return []
+    out = [p.get(k) for k in REF_KEYS]
+    if _profile_is_ref(f):
+        out.append(p.get("profile"))
+    for k in REF_LISTS:
+        if isinstance(p.get(k), list):
+            out += p[k]
+    if isinstance(p.get("axis"), str) and "/" in p["axis"]:
+        out.append(p["axis"].split("/", 1)[0])
+    return [n for n in dict.fromkeys(x for x in out if isinstance(x, str) and x)]
+
+
+def rename_refs(features: list, folders: list, old: str, new: str) -> None:
+    """References to feature `old` renamed to `new`, in place: in `features`' params and in `folders`' member
+    lists (the feature itself is renamed by the caller). Plain data: also used on documents as they travel."""
+    for fd in folders or []:
+        if isinstance(fd, dict) and isinstance(fd.get("features"), list):
+            fd["features"] = [new if n == old else n for n in fd["features"]]
+    for f in features:
+        p = f.get("params") if isinstance(f, dict) else None
+        if not isinstance(p, dict):
+            continue
+        for key in REF_KEYS:
+            if p.get(key) == old:
+                p[key] = new
+        if _profile_is_ref(f) and p.get("profile") == old:
+            p["profile"] = new
+        for key in REF_LISTS:
+            if isinstance(p.get(key), list):
+                p[key] = [new if x == old else x for x in p[key]]
+        if isinstance(p.get("axis"), str) and p["axis"].startswith(old + "/"):
+            p["axis"] = new + p["axis"][len(old):]
+
+
+def rename_dimension_refs(values, sketch: str, old: str, new: str):
+    """`<old>@<sketch>` (a dimension's name in expressions) renamed to `<new>@<sketch>` in every string and map
+    key of `values`, in place (keys starting "~" are derived data and left alone); returns the value (a string
+    comes back renamed)."""
+    pat = re.compile(rf"(?<![\w.]){re.escape(f'{old}@{sketch}')}(?!\w)")
+    return _sub_all(values, pat, f"{new}@{sketch}")
+
+
+def _sub_all(obj, pat, new: str):
+    if isinstance(obj, str):
+        return pat.sub(new, obj)
+    if isinstance(obj, dict):
+        for k in list(obj):
+            if isinstance(k, str) and k.startswith("~"):
+                continue
+            v = _sub_all(obj[k], pat, new)
+            nk = pat.sub(new, k) if isinstance(k, str) else k
+            if nk != k:
+                del obj[k]
+            obj[nk] = v
+        return obj
+    if isinstance(obj, list):
+        for i, v in enumerate(obj):
+            obj[i] = _sub_all(v, pat, new)
+    return obj
 
 
 class DocumentError(ValueError):
@@ -482,19 +560,7 @@ class PartDocument:
         self._checkpoint()
         old = feat["name"]
         feat["name"] = new_name
-        for fd in getattr(self, "folders", []):
-            fd["features"] = [new_name if n == old else n for n in fd["features"]]
-        for f in self.features:  # keep references working
-            p = f["params"]
-            for key in ("sketch", "path", "plane", "reference", "neutral", "axis", "direction", "csys", "origin"):
-                if p.get(key) == old:
-                    p[key] = new_name
-            if "profiles" in p:
-                p["profiles"] = [new_name if x == old else x for x in p["profiles"]]
-            if "features" in p:
-                p["features"] = [new_name if x == old else x for x in p["features"]]
-            if isinstance(p.get("axis"), str) and p["axis"].startswith(old + "/"):
-                p["axis"] = new_name + p["axis"][len(old):]
+        rename_refs(self.features, getattr(self, "folders", []), old, new_name)  # (keep references working)
         self.rebuild()
 
     def set_suppressed(self, name: str, suppressed: bool, config: str | None = None) -> None:

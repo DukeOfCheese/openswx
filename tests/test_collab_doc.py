@@ -550,3 +550,292 @@ def test_a_lock_someone_holds_is_denied_with_their_name(net):
                                            "denied": [{"path": ["features", sk], "why": "held", "holder": holder}]})
                             if m["t"] == "lock.acquire" else None)
     assert S.collab_lock(["Sketch1"]) == {"granted": [], "denied": {"Sketch1": "Ada"}}
+
+
+# ------------------------------------------------------------------------------- review fixes (Task 6 round 1)
+
+
+def _point_labelled(doc, label):
+    sk = feature(doc, "Sketch1")["params"]["sketch"]
+    return [pid for pid, p in sk["points"].items() if p.get("label") == label]
+
+
+def test_a_duplicate_label_is_fixed_once_by_the_client_whose_item_is_pending(net):
+    doc = block_part()
+    c = share(net, doc)
+    sid = feature(doc, "Sketch1")["id"]
+    label = S.sketch_point("Sketch1", [5, 5])["result"]["point"]  # (mine, pending)
+    mine = _point_labelled(doc, label)[0]
+    first = net.changes("doc1")[-1]["change_id"]
+    c.on_frame(remote(1, [{"op": "set", "path": ["features", sid, "params", "sketch", "points", f"{OTHER}.9"],
+                           "value": {"xy": [1.0, 1.0], "label": label}}]))
+    settle(c)
+    relabels = [m for m in net.changes("doc1") if m["command"] == "relabel"]
+    assert len(relabels) == 1
+    new = feature(doc, "Sketch1")["params"]["sketch"]["points"][mine]["label"]
+    assert new != label and _point_labelled(doc, label) == [f"{OTHER}.9"]
+    sent = len(net.changes("doc1"))
+    c.on_frame(accepted(first, 2))
+    c.on_frame(accepted(relabels[0]["change_id"], 3))
+    c.on_frame(remote(4, [{"op": "set", "path": ["features", sid, "params", "sketch", "~note"], "value": 2}]))
+    settle(c)
+    assert len(net.changes("doc1")) == sent  # (no further traffic: converged)
+
+
+def test_the_client_whose_item_was_confirmed_first_never_relabels(net):
+    doc = block_part()
+    c = share(net, doc)
+    sid = feature(doc, "Sketch1")["id"]
+    label = S.sketch_point("Sketch1", [5, 5])["result"]["point"]
+    c.on_frame(accepted(net.changes("doc1")[-1]["change_id"], 1))  # (mine is in the confirmed document)
+    settle(c)
+    sent = len(net.changes("doc1"))
+    path = ["features", sid, "params", "sketch", "points", f"{OTHER}.9"]
+    c.on_frame(remote(2, [{"op": "set", "path": path, "value": {"xy": [1.0, 1.0], "label": label}}]))
+    settle(c)
+    assert len(net.changes("doc1")) == sent  # (the other client, still pending there, relabels its own)
+    c.on_frame(remote(3, [{"op": "set", "path": path + ["label"], "value": "P99"}], command="relabel"))
+    settle(c)
+    assert len(net.changes("doc1")) == sent and len(_point_labelled(doc, label)) == 1
+
+
+def test_a_relabelled_dimension_takes_its_expressions_with_it(net):
+    doc = block_part()  # (D1 in Sketch1, confirmed)
+    c = share(net, doc)
+    sid = feature(doc, "Sketch1")["id"]
+    ent = sorted(feature(doc, "Sketch1")["params"]["sketch"]["entities"])[1]
+    S.batch([{"name": "sketch_dimension", "args": {"sketch": "Sketch1", "kind": "length", "refs": [ent],
+                                                   "value": 30}},
+             {"name": "set_equation", "args": {"target": "D1@Boss-Extrude1", "expression": '"D2@Sketch1"*2'}}])
+    mine = next(d for d in feature(doc, "Sketch1")["params"]["sketch"]["dimensions"] if d["label"] == "D2")
+    theirs = {**json.loads(json.dumps(mine)), "id": f"{OTHER}.7"}
+    c.on_frame(remote(1, [{"op": "insert", "list": ["features", sid, "params", "sketch", "dimensions"],
+                           "item": wire(theirs), "pos": "zzzz"}]))
+    settle(c)
+    labels = {d["id"]: d["label"] for d in feature(doc, "Sketch1")["params"]["sketch"]["dimensions"]}
+    assert labels[f"{OTHER}.7"] == "D2" and labels[mine["id"]] == "D3"
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == '="D3@Sketch1"*2'
+
+
+def test_rename_rewrites_references_and_folders():
+    from openswx.core.document import feature_refs, rename_refs
+    block_part()
+    S.add_folder("Profiles", ["Sketch1"])
+    S.rename_feature("Sketch1", "Base")
+    doc = S.APP.doc
+    assert feature(doc, "Boss-Extrude1")["params"]["sketch"] == "Base"
+    assert doc.folders[0]["features"] == ["Base"]
+    filled = {"type": "filled_surface", "params": {"boundary": "Sk", "points": []}}
+    swept = {"type": "swept_surface", "params": {"profile": "Sk", "path": "P"}}
+    member = {"type": "structural_member", "params": {"sketch": "P", "profile": "Sk", "profile_sketch": "Sk"}}
+    rename_refs([filled, swept, member], [], "Sk", "New")
+    assert filled["params"]["boundary"] == swept["params"]["profile"] == member["params"]["profile_sketch"] == "New"
+    assert member["params"]["profile"] == "Sk"  # (there the profile is a kind of tube, not a sketch)
+    assert set(feature_refs(swept)) == {"P", "New"} and "Sk" not in feature_refs(member)
+
+
+def test_name_taken_renames_references_and_folders_and_computes_reads(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    S.batch([{"name": "create_sketch", "args": {"plane": "Front"}},
+             {"name": "sketch_circle", "args": {"sketch": "Sketch2", "center": [10, 5], "radius": 3}},
+             {"name": "extrude", "args": {"sketch": "Sketch2", "depth": 5}},
+             {"name": "add_folder", "args": {"name": "Mine", "features": ["Sketch2"]}}])
+    mine = feature(doc, "Sketch2")["id"]
+    cid = net.changes("doc1")[-1]["change_id"]
+    theirs = {**json.loads(json.dumps(feature(doc, "Sketch2"))), "id": f"{OTHER}.1"}
+    seen = []
+    real = D.DocClient._reads
+    monkeypatch.setattr(D.DocClient, "_reads", lambda self, d, w: (seen.append(set(w)), real(self, d, w))[1])
+    c.on_frame(remote(1, [{"op": "insert", "list": ["features"], "item": wire(theirs), "pos": "zzzz"}]))
+    c.on_frame(rejected(cid, "name_taken", message="Sketch2"))
+    settle(c)
+    names = {f["id"]: f["name"] for f in doc.features}
+    assert names[mine] == "Sketch3" and names[f"{OTHER}.1"] == "Sketch2"
+    assert feature(doc, "Boss-Extrude2")["params"]["sketch"] == "Sketch3"
+    assert next(fd for fd in doc.folders if fd["name"] == "Mine")["features"] == ["Sketch3"]
+    assert any(mine in w for w in seen)  # (the remade change's reads, computed as for any change)
+    assert "reads" in net.changes("doc1")[-1]
+
+
+def _offline_edit_then_close(net, depth=33):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": depth})
+    c.close()
+    S.APP.documents.clear()
+    return c
+
+
+def _reopen(net):
+    doc = D.DocClient.open(SERVER, "doc1", META, network=net, timeout=1)
+    S.APP.documents["Block"] = doc
+    S.APP.active = "Block"
+    return doc, D.client_for(doc)
+
+
+def test_a_kept_client_id_mints_the_parts_new_ids_until_its_queue_is_empty(net):
+    import os
+    old = me()
+    _offline_edit_then_close(net)
+    ids._forget()  # (a restart that finds a new installation id: the old one's queue still waits)
+    os.remove(ids.folder() / f"{HOST}.json")
+    ids.set_user("u1", SERVER)
+    assert me() != old
+    net2 = FakeNet()
+    doc, c = _reopen(net2)
+    assert c.engine.client_id == old and c.mint is not None
+    S.create_sketch("Front")
+    assert feature(doc, "Sketch2")["id"].startswith(old + ".")  # (the server takes only ids of this client id)
+    net2.connect("doc1", welcome(0, changes=[]))
+    settle(c)
+    for i, m in enumerate(net2.changes("doc1")):
+        c.on_frame(accepted(m["change_id"], i + 1))
+    settle(c)
+    assert c.status()["pending"] == 0
+    net2.drop("doc1")
+    hello = net2.connect("doc1", welcome(2, changes=[]))
+    assert c.engine.client_id == me() and hello["client_id"] == me().split(".", 1)[1] and c.mint is None
+    settle(c)
+    S.create_sketch("Top")
+    assert feature(doc, "Sketch3")["id"].startswith(me() + ".")
+
+
+def test_another_accounts_queue_is_held_until_given_up(net):
+    _offline_edit_then_close(net)
+    ids.set_user("u9", SERVER)
+    net2 = FakeNet()
+    doc, c = _reopen(net2)
+    st = c.status()
+    assert st["read_only"] and "another account" in st["store_note"] and "doc1" not in net2.clients
+    with pytest.raises(S.CommandError, match="another account"):
+        S.edit_feature("Boss-Extrude1", {"depth": 7})
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 33
+    out = S.collab_discard_held()
+    assert out["discarded"] == 1 and out["copy"]
+    assert c.engine.client_id.startswith("u9.") and "doc1" in net2.clients and not c.status()["read_only"]
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 10
+
+
+def test_a_failed_append_is_covered_by_a_snapshot_before_sending(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+
+    def full(record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(c.store, "append", full)
+    S.edit_feature("Boss-Extrude1", {"depth": 21})
+    assert len(net.changes("doc1")) == 1
+    snap, records = c.store.load()
+    assert records == [] and D.Engine.load(snap, []).pending_count == 1  # (on disk before it went out)
+
+
+def test_a_failed_append_and_snapshot_make_the_part_online_only(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    store = c.store
+
+    def full(*a):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "append", full)
+    monkeypatch.setattr(store, "snapshot", full)
+    S.edit_feature("Boss-Extrude1", {"depth": 21})
+    st = c.status()
+    assert c.store is None and not st["offline_store"] and "online only" in st["store_note"]
+    assert st["notices"][-1]["kind"] == "disk" and len(net.changes("doc1")) == 1
+
+
+def test_a_damaged_store_opens_with_what_was_kept_and_says_where_the_copy_is(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 33})
+    S.edit_feature("Boss-Extrude1", {"depth": 34})
+    c.store.close()  # (as if openswx died: no snapshot on the way out)
+    c.store = None
+    c.close()
+    S.APP.documents.clear()
+    q = ids.folder() / "docs" / HOST / "doc1" / "queue.bin"
+    data = bytearray(q.read_bytes())
+    data[10] ^= 0xFF  # (inside the first record: it fails its check, and the second follows it)
+    q.write_bytes(bytes(data))
+    doc, c2 = _reopen(FakeNet())
+    note = c2.status()["store_note"]
+    assert "damaged" in note and "queue.bin.corrupt-" in note
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 10  # (no record before the damage)
+
+
+def test_state_from_a_newer_openswx_is_kept_and_the_part_refused(net, monkeypatch):
+    _offline_edit_then_close(net)
+    snap = (ids.folder() / "docs" / HOST / "doc1" / "snapshot.bin").read_bytes()
+
+    def newer(*a):
+        raise D.StateVersionError("written by a newer version")
+
+    monkeypatch.setattr(D, "Engine", type("E", (), {"load": staticmethod(newer)}))
+    with pytest.raises(S.DocumentError, match="newer openswx"):
+        D.DocClient.open(SERVER, "doc1", META, network=FakeNet(), timeout=1)
+    assert (ids.folder() / "docs" / HOST / "doc1" / "snapshot.bin").read_bytes() == snap
+    assert "doc1" not in D.CLIENTS
+
+
+class _Stopping:
+    def __init__(self, engine):
+        self._e = engine
+
+    def receive(self, frame):
+        raise D.EngineStopped("stopped")
+
+    def __getattr__(self, k):
+        return getattr(self._e, k)
+
+
+def test_a_stopped_engine_is_loaded_again_from_the_store(net):
+    doc = block_part()
+    c = share(net, doc)
+    S.edit_feature("Boss-Extrude1", {"depth": 18})
+    c.engine = _Stopping(c.engine)
+    c.on_frame(remote(1, [{"op": "set", "path": ["units"], "value": "in"}]))
+    settle(c)
+    assert isinstance(c.engine, D.Engine) and c.engine.pending_count == 1  # (from the store, change kept)
+    end = time.time() + 2
+    while net.reconnects == 0 and time.time() < end:
+        time.sleep(0.02)
+    assert net.reconnects == 1 and feature(doc, "Boss-Extrude1")["params"]["depth"] == 18
+
+
+def test_a_rebuild_that_fails_reloads_the_part_from_the_engine(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    real = PartDocument.rebuild
+    calls = []
+
+    def flaky(self):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("kernel trouble")
+        return real(self)
+
+    monkeypatch.setattr(PartDocument, "rebuild", flaky)
+    c.on_frame(remote(1, [{"op": "set", "path": ["features", fid, "params", "depth"], "value": 12}]))
+    settle(c)
+    assert len(calls) == 2  # (the failed rebuild, then the whole reload's)
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+
+
+def test_gone_keeps_unsent_edits_removes_the_store_and_stops(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 44})
+    folder = ids.folder() / "docs" / HOST / "doc1"
+    assert folder.exists()
+    c.on_state("gone", "not_found")
+    note = c.status()["notices"][-1]
+    assert note["kind"] == "gone" and note["copy"] and c.closed and not folder.exists()
+    kept = json.loads(open(note["copy"], encoding="utf-8").read())
+    assert next(f for f in kept["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"] == 44

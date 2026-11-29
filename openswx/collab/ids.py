@@ -245,7 +245,50 @@ def _signed_in() -> tuple[str, str] | None:
     return _SIGNED_IN[0]
 
 
+_KEPT: dict[tuple[str, str, str], Installation] = {}  # (folder, host, client id) -> a kept id in use here
+_TL = threading.local()  # .mint = (user id, Installation) while ids for one cloud part come from a kept id
+
+
+def kept(server_host: str, client_id: str) -> Installation:
+    """The installation of a client id kept from an earlier run (changes made with it still wait to be sent), to
+    go on minting ids from it. CounterLost when its counter is missing or damaged (it could repeat an id)."""
+    host = host_of(server_host) if server_host != LOCAL else LOCAL
+    if not _CLIENT.fullmatch(client_id or ""):
+        raise ValueError(f"not a client id: {client_id!r}")
+    with _MU:
+        mine = _INSTALLATIONS.get((str(folder()), host))
+        if mine is not None and mine.client_id == client_id:
+            return mine
+        key = (str(folder()), host, client_id)
+        got = _KEPT.get(key)
+        if got is None:
+            n = counter_value(counter_path(host, client_id))
+            if n is None:
+                raise CounterLost(f"the counter of {client_id} is missing")
+            got = _KEPT[key] = Installation(host, client_id, start=n)
+        return got
+
+
+class minting:
+    """`with ids.minting(user_id, installation):` new ids on this thread come from that installation (a cloud
+    part whose queued changes carry a kept client id: its new items must carry that id too)."""
+
+    def __init__(self, user_id: str, inst: Installation):
+        self.user_id, self.inst = user_id, inst
+
+    def __enter__(self):
+        self._prev = getattr(_TL, "mint", None)
+        _TL.mint = (self.user_id, self.inst)
+        return self
+
+    def __exit__(self, *exc):
+        _TL.mint = self._prev
+
+
 def new_id() -> str:
+    mint = getattr(_TL, "mint", None)
+    if mint is not None:
+        return mint[1].next(mint[0])
     who = _signed_in()
     if who is None:
         return installation(LOCAL).next(LOCAL)
@@ -265,4 +308,5 @@ def _forget() -> None:
             if inst._lock is not None:
                 inst._lock.close()
         _INSTALLATIONS.clear()
+        _KEPT.clear()
     _SIGNED_IN.clear()

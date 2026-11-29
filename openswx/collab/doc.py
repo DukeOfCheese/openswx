@@ -50,7 +50,8 @@ from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode
 from openswx import session as S
 from openswx.collab import copies, ids, patch
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
-from openswx.core.document import VERSION, DocumentError, PartDocument, consumed_sketches
+from openswx.core.document import (VERSION, DocumentError, PartDocument, consumed_sketches, feature_refs,
+                                   rename_dimension_refs, rename_refs)
 
 log = logging.getLogger("openswx.collab")
 
@@ -66,9 +67,6 @@ DIRECT = frozenset({"peer.joined", "peer.left", "presence", "draft", "presence.b
 DIRECT_MAX = 256 * 1024  # (larger frames are never soft ones: not worth decoding twice)
 SNAPSHOT_EVERY = 64  # records appended since the last snapshot before the snapshot is rewritten
 MAX_READS = 1000
-REF_KEYS = ("sketch", "path", "plane", "reference", "neutral", "axis", "direction", "csys", "origin", "profile",
-            "profile_sketch", "boundary")  # (params naming another feature: what PartDocument.rename rewrites)
-REF_LISTS = ("profiles", "features")
 _LABEL = re.compile(r"([A-Za-z]+)(\d+)")
 
 
@@ -138,38 +136,16 @@ def _next_free(name: str, taken: set[str]) -> str:
     return f"{base}{n}"
 
 
-def _rewrite_refs(params: dict, old: str, new: str) -> None:
-    """References to feature `old` in a feature's params, renamed (as PartDocument.rename does)."""
-    for key in REF_KEYS:
-        if params.get(key) == old:
-            params[key] = new
-    for key in REF_LISTS:
-        if isinstance(params.get(key), list):
-            params[key] = [new if x == old else x for x in params[key]]
-    if isinstance(params.get("axis"), str) and params["axis"].startswith(old + "/"):
-        params["axis"] = new + params["axis"][len(old):]
-
-
-def _replace_text(obj, pattern: re.Pattern, new: str):
-    """`pattern` replaced by `new` in every string and map key of `obj`, in place (keys starting "~" are
-    derived data and left alone). Returns the new value for a top-level string."""
-    if isinstance(obj, str):
-        return pattern.sub(new, obj)
-    if isinstance(obj, dict):
-        for k in list(obj):
-            if isinstance(k, str) and k.startswith("~"):
-                continue
-            v = _replace_text(obj[k], pattern, new)
-            nk = pattern.sub(new, k) if isinstance(k, str) else k
-            if nk != k:
-                del obj[k]
-            obj[nk] = v
-        return obj
-    if isinstance(obj, list):
-        for i, v in enumerate(obj):
-            obj[i] = _replace_text(v, pattern, new)
-        return obj
-    return obj
+def _sketch_item_ids(doc: dict, fid) -> set:
+    """The ids of the points, entities, relations and dimensions of sketch feature `fid` in `doc`."""
+    for f in doc.get("features") or []:
+        if isinstance(f, dict) and f.get("id") == fid:
+            sk = (f.get("params") or {}).get("sketch") or {}
+            out = set(sk.get("points") or {}) | set(sk.get("entities") or {})
+            out |= {x.get("id") for x in (sk.get("relations") or []) + (sk.get("dimensions") or [])
+                    if isinstance(x, dict)}
+            return out
+    return set()
 
 
 def _feature_strings(features) -> dict[str, str]:
@@ -219,6 +195,11 @@ class DocClient:
         self._feature_json: dict[str, str] | None = None  # (each feature as JSON when the last command began)
         self._kept = False
         self._notice_n = 0
+        self.want: str | None = None  # (<user id>.<installation id>: the id this part moves to once its queue is empty)
+        self.mint: ids.Installation | None = None  # (a kept client id still in use: new ids for this part come from it)
+        self.foreign = False  # (the store's queue was made by another account: held, never sent)
+        self._my_sketches: set = set()  # (sketches our pending changes wrote: checked for duplicate labels)
+        self._reload_due = False
         self.backed_up_seq: int | None = None  # (backup.py)
 
     # ------------------------------------------------------------------------------------------- opening
@@ -244,7 +225,7 @@ class DocClient:
 
     def _start(self, timeout: float, doc: PartDocument | None, content: dict | None, seq: int) -> None:
         inst = ids.installation(self.server)
-        want = f"{_user_id()}.{inst.client_id}"
+        want = self.want = f"{_user_id()}.{inst.client_id}"
         self._open_store()
         if content is not None:
             if doc is None:
@@ -262,7 +243,7 @@ class DocClient:
         self._write_meta()
         CLIENTS[self.doc_id] = self
         S.add_command_hook(HOOK)
-        if self.network is not None:
+        if self.network is not None and not self.foreign:
             self.network.attach(self)
         if waiting:
             self._wait_welcome(timeout)
@@ -310,7 +291,27 @@ class DocClient:
             eng = Engine(want, eng.confirmed(), eng.seq)
             self.engine = eng
             self._snapshot()
+        elif eng.client_id != want:
+            self._kept_id(eng)
         return eng
+
+    def _kept_id(self, eng: Engine) -> None:
+        """The stored queue carries another client id. The same account's: it is used (new ids of this part come
+        from it) until the queue is empty. Another account's: the changes are held, never sent; the part is read
+        only here until they are given up (collab_discard_held, which keeps a copy)."""
+        user, _, cid = eng.client_id.partition(".")
+        if user != self.want.partition(".")[0]:
+            self.foreign = True
+            self.read_only = True
+            self.store_note = (f"{eng.pending_count} changes saved on this computer by another account are held "
+                               f"(never sent): give them up with collab_discard_held (a copy is kept) to edit this "
+                               f"part")
+            log.warning("store of %s holds another account's queue", self.doc_id)
+            return
+        try:
+            self.mint = ids.kept(self.server, cid)
+        except (ids.CounterLost, ValueError, OSError) as exc:
+            log.warning("cannot mint from the kept id of %s: %s", self.doc_id, exc)
 
     def _write_meta(self) -> None:
         if self.store is None:
@@ -387,7 +388,17 @@ class DocClient:
         with self.mu:
             self.needs_reconnect = False
             self._live_conn = True
+            if self.want and self.engine.client_id != self.want and not self.engine.has_pending and not self.foreign:
+                self._switch_id()
             return self.engine.hello(token, VERSION, app)
+
+    def _switch_id(self) -> None:
+        """The queue made with a kept client id is empty: go on with this installation's id (call with mu held;
+        the undo history goes, the document and seq stay)."""
+        self.engine = Engine(self.want, self.engine.confirmed(), self.engine.seq)
+        self.mint = None
+        self._snapshot()
+        self._write_meta()
 
     def on_frame(self, frame: bytes) -> None:
         """A frame from the server (network thread): soft frames are handled now, the rest queued for the
@@ -497,6 +508,10 @@ class DocClient:
                 continue
             a, r = self._after_receive(out)
             applied, rebuild = applied or a, (rebuild or r) if r is not None else False
+        if self._reload_due:  # (the engine was loaded again from the store)
+            self._reload_due = False
+            self._reload()
+            applied, rebuild = True, False
         if rebuild:
             try:
                 self.doc.rebuild()
@@ -563,7 +578,9 @@ class DocClient:
             else:
                 applied, rebuild = True, self._patch(ops)
         if self.doc is not None:
-            touched = self._touched(ops) if any(ev["kind"] == "remote" for ev in events) else set()
+            touched = set()
+            if any(ev["kind"] in ("remote", "accepted") for ev in events):
+                touched = self._touched(ops) | self._my_sketches
             for ev in events:
                 kind = ev["kind"]
                 if kind in ("refused", "too_old"):
@@ -576,6 +593,9 @@ class DocClient:
                         self.cond.notify_all()
             if touched and self._fix_labels(touched):
                 applied, rebuild = True, True
+            with self.mu:
+                if not self.engine.has_pending:
+                    self._my_sketches.clear()
         if any(ev["kind"] == "desync" for ev in events) and self.network is not None:
             try:
                 self.network.reconnect(self.doc_id)
@@ -692,9 +712,12 @@ class DocClient:
             offline = any(r.get("offline") for r in rolled) or not self.online
             at = min((int(r.get("at_ms") or 0) for r in rolled), default=_now_ms()) or _now_ms()
             command = (rolled[-1].get("command") if rolled else None) or "rename"
+            live_feats = live.get("features") or []
+            written = {f.get("id") for f in renamed.get("features") or [] if f not in live_feats}
+            reads = self._reads(renamed, written)
             try:
                 with self.mu:
-                    made = self.engine.local_change(renamed, [], uuid.uuid4().hex, command, offline, at)
+                    made = self.engine.local_change(renamed, reads, uuid.uuid4().hex, command, offline, at)
                     if made is not None:
                         self._record(made)
                 if made is not None:
@@ -715,12 +738,11 @@ class DocClient:
             mine = [f for f in feats if f.get("name") == name and str(f.get("id", "")).startswith(prefix)]
         if not mine:
             return None
-        changed_ids = {f.get("id") for f in feats if theirs.get(f.get("id")) != f}
+        changed = [f for f in feats if theirs.get(f.get("id")) != f]  # (what the rolled-back changes wrote)
         new = _next_free(name, {f.get("name") for f in feats} | {f.get("name") for f in theirs.values()})
         mine[-1]["name"] = new
-        for f in feats:
-            if f.get("id") in changed_ids and isinstance(f.get("params"), dict):
-                _rewrite_refs(f["params"], name, new)
+        folders = d.get("folders") if d.get("folders") != live.get("folders") else []  # (ours only if we wrote them)
+        rename_refs(changed, folders, name, new)
         return d
 
     def _ops_between(self, a: dict, b: dict) -> list[dict]:
@@ -731,11 +753,14 @@ class DocClient:
         return tmp.undo("between-2", False, 0)[0]
 
     def _fix_labels(self, fids: set[str]) -> bool:
-        """Two items of one sketch with one label (two people drew in it at once): relabel this client's own
-        later item, as an ordinary local change (a dimension's references in expressions follow it)."""
+        """Two items of one sketch with one label (two people drew in it at once): the client whose item is still
+        pending (not in the confirmed document) relabels it, as an ordinary local change; the one confirmed first
+        never acts, so the two sides never both relabel and chase each other. A dimension's references in
+        expressions follow it, in what our pending changes wrote."""
         prefix = self.engine.client_id + "."
         renamed: list[tuple[str, str, str]] = []  # (sketch name, old label, new label) of dimensions
         touched = False
+        confirmed: dict | None = None
         for f in self.doc.features:
             if f.get("id") not in fids or f.get("type") != "sketch":
                 continue
@@ -767,8 +792,19 @@ class DocClient:
                 if len(group) < 2 or not isinstance(lab, str):
                     continue
                 own = [g for g in group if str(g[1]).startswith(prefix)]
+                if not own:
+                    continue
+                if confirmed is None:
+                    with self.mu:
+                        confirmed = self.engine.confirmed()
+                held = _sketch_item_ids(confirmed, f.get("id"))
+                own = [g for g in own if g[1] not in held]  # (only an item still pending)
                 if len(own) == len(group):
                     own = sorted(own, key=lambda g: str(g[1]))[1:]
+                if not own:
+                    continue
+                if not touched:
+                    self._prime()  # (before the edit: the relabel is what differs)
                 m = _LABEL.fullmatch(lab)
                 stem = m.group(1) if m else lab.rstrip("0123456789") or "X"
                 for _lab, _id, holder, is_dim in own:
@@ -779,15 +815,17 @@ class DocClient:
                         renamed.append((f.get("name"), lab, holder["label"]))
         if not touched:
             return False
-        for sketch, old, new in renamed:
-            pat = re.compile(rf"(?<![\w.]){re.escape(f'{old}@{sketch}')}(?!\w)")
-            for f in self.doc.features:
-                if isinstance(f.get("params"), dict):
-                    _replace_text(f["params"], pat, f"{new}@{sketch}")
-            for attr in ("variables", "configurations", "tolerances", "design_table"):
-                v = getattr(self.doc, attr, None)
-                if isinstance(v, (dict, list)):
-                    _replace_text(v, pat, f"{new}@{sketch}")
+        if renamed:
+            confirmed = confirmed or {}
+            theirs = {f2.get("id"): f2 for f2 in confirmed.get("features") or []}
+            for sketch, old, new in renamed:
+                for f in self.doc.features:  # (features our pending changes wrote: theirs keep their own D<n>)
+                    if isinstance(f.get("params"), dict) and plain(f) != theirs.get(f.get("id")):
+                        rename_dimension_refs(f["params"], sketch, old, new)
+                for attr in ("variables", "configurations", "tolerances", "design_table"):
+                    v = getattr(self.doc, attr, None)
+                    if isinstance(v, (dict, list)) and plain({"v": v})["v"] != confirmed.get(attr):
+                        rename_dimension_refs(v, sketch, old, new)
         try:
             self._local("relabel")
         except DocumentError:
@@ -826,18 +864,11 @@ class DocClient:
         for f in feats:
             if not isinstance(f, dict) or f.get("id") not in written or not isinstance(f.get("params"), dict):
                 continue
-            p = f["params"]
-            names = []
+            names = feature_refs(f)
             try:
                 names += consumed_sketches(f)
             except (KeyError, TypeError, AttributeError):
                 pass
-            names += [p.get(k) for k in REF_KEYS]
-            for k in REF_LISTS:
-                if isinstance(p.get(k), list):
-                    names += p[k]
-            if isinstance(p.get("axis"), str) and "/" in p["axis"]:
-                names.append(p["axis"].split("/", 1)[0])
             for n in names:
                 fid = by_name.get(n) if isinstance(n, str) else None
                 if fid and fid not in written:
@@ -849,6 +880,15 @@ class DocClient:
         doc = self.doc
         after = plain(doc.to_dict())
         written, strings = self._written(after)
+        if self.foreign:
+            with self.mu:
+                live = self.engine.live()
+            if {k: v for k, v in after.items() if k not in PROTECTED} != \
+                    {k: v for k, v in live.items() if k not in PROTECTED}:
+                self._reload()
+                raise DocumentError("this cloud part holds changes saved on this computer by another account: give "
+                                    "them up first (collab_discard_held; a copy is kept)")
+            return
         reads = self._reads(after, written)
         offline = not self.online
         with self.mu:
@@ -864,6 +904,8 @@ class DocClient:
                 self._feature_json = strings
                 if made is not None:
                     self._record(made)
+                    self._my_sketches |= {f.get("id") for f in after.get("features") or []
+                                          if f.get("id") in written and f.get("type") == "sketch"}
         if err is not None:
             self._reload()
             raise DocumentError(f"this change to the cloud part {doc.name} cannot be sent to the collaboration "
@@ -876,10 +918,19 @@ class DocClient:
         frame, record = made[-2], made[-1]
         try:
             self._append(record)
-        except OSError as exc:
+        except OSError as exc:  # (never send what is not on disk: a snapshot covers it, else online only)
             log.error("could not write a change of %s to disk: %s", self.doc_id, exc)
-            self._notice("disk", "A change could not be written to disk: it goes to the server while openswx runs, "
-                                 "but would be lost if openswx closed before then", None)
+            try:
+                self.store.snapshot(self.engine.save())
+                self.records_since = 0
+            except OSError as exc2:
+                log.error("could not write the snapshot of %s either: %s", self.doc_id, exc2)
+                self.store.close()
+                self.store = None
+                self.store_note = f"the changes of this part could not be written to disk ({exc2}): online only"
+                self._notice("disk", "Changes to this part could not be written to disk: it is online only now, and "
+                                     "changes not yet sent are lost if openswx closes before they reach the server",
+                             None)
         if frame is not None:
             self._send(frame)
         if not self._kept:
@@ -959,12 +1010,19 @@ class DocClient:
                 return {"discarded": 0, "copy": None}
             before, rolled = res
             self._snapshot()
+            foreign, self.foreign = self.foreign, False
+            if foreign:  # (another account's queue given up: this account's id from now on)
+                self.read_only = False
+                self.store_note = None
+                self._switch_id()
         path = None
         try:
             path = copies.keep(before, self.part_name())
         except OSError:
             log.exception("could not keep a copy of %s", self.doc_id)
         self._reload()
+        if foreign and self.network is not None:
+            self.network.attach(self)
         n = len(rolled)
         self._notice("discarded", f"{n} held change{'s' if n != 1 else ''} given up" +
                      (f"; a copy of your edits was kept: {path}" if path else ""), path)
@@ -984,6 +1042,7 @@ class DocClient:
             self.state, self.error = "error", "the sync engine stopped"
             return
         self.engine = Engine.load(*loaded)
+        self._reload_due = True
         self.gen += 1
         self.inbox.clear()
         self.welcomed = False
@@ -1249,12 +1308,21 @@ class Hook:
             except Exception:  # noqa: BLE001 - reads then name every feature: a change still goes out
                 log.exception("could not note the features of %s", c.doc_id)
                 c._feature_json = {}
-        return (cs, name) if cs else None
+        if not cs:
+            return None
+        mint = None  # (the active part still uses a kept client id: the ids this command makes carry it)
+        active = client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
+        if active is not None and active.mint is not None and active in cs:
+            mint = ids.minting(active.engine.client_id.partition(".")[0], active.mint)
+            mint.__enter__()
+        return cs, name, mint
 
     def after(self, token, ok: bool) -> None:
         if token is None:
             return
-        cs, name = token
+        cs, name, mint = token
+        if mint is not None:
+            mint.__exit__(None, None, None)
         first: Exception | None = None
         for c in cs:
             try:
