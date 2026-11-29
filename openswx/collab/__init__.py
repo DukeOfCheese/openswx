@@ -6,6 +6,7 @@ as it does alone: nothing here but ids.py is imported until a collab_* command r
 
     auth.py              server address, sign-in (password, or Google / GitHub in the browser), the saved token
     doc.py               one client per cloud part: the sync engine, the local store, the command hook, the applier
+    net.py               the network thread: every cloud part's WebSocket, reconnecting with back-off
     store.py             each cloud part's saved state and queue of changes on disk
     patch.py             applies the engine's operations to an open part in place
     copies.py            kept copies of your edits after a rollback ("Sync copies")
@@ -24,7 +25,7 @@ def available() -> bool:
     """Are the sync engine (openswx_collab_core) and the WebSocket client installed?"""
     try:
         import openswx_collab_core  # noqa: F401
-        import websockets.sync.client  # noqa: F401
+        import websockets.asyncio.client  # noqa: F401
     except ImportError:
         return False
     return True

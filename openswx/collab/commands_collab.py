@@ -251,7 +251,8 @@ def collab_enable(project: str, name: str | None = None) -> dict:
         info = _ok(s.post(f"/api/projects/{p['id']}/documents", json={"name": name or doc.name, "content": content}),
                    "creating the cloud document")
     meta = {**info, "project_name": p["name"]}
-    client.DocClient.open(url, info["id"], meta, doc=doc, content=content, seq=int(info.get("seq") or 0))
+    client.DocClient.open(url, info["id"], meta, network=client.network(), doc=doc, content=content,
+                          seq=int(info.get("seq") or 0))
     c = client.client_for(doc)
     return {"document_id": info["id"], "name": info["name"], "project": p["name"], **_brief(c)}
 
@@ -299,7 +300,7 @@ def _open(document_id: str, info: dict | None = None) -> dict:
                 raise
     if info.get("kind", "part") != "part":
         raise DocumentError("only parts can be opened for now (assemblies come later)")
-    doc = client.DocClient.open(url, document_id, info)  # (waits for the welcome without the command lock)
+    doc = client.DocClient.open(url, document_id, info, network=client.network())  # (waits for the welcome without the command lock)
     APP.drop_throwaway()
     name, n = info.get("name") or doc.name, 2
     key = name

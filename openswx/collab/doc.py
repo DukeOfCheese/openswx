@@ -9,7 +9,7 @@ Who does what
   `APP.lock`: it hands `doc.to_dict()` to the engine (`local_change`), appends the record to the local store
   (fsync) and queues the frame on the network. Nothing waits for the server: a command never fails because
   of it. Undo and redo on a cloud part go to the engine (`redirect`) and work offline.
-* The **network** (`Network`, Task 7's thread) owns the sockets. It calls `hello`, `on_frame`,
+* The **network** (`Network`: net.py, one thread for every cloud part) owns the sockets. It calls `hello`, `on_frame`,
   `on_disconnected` and `on_state`, and sends what it is given with `send` (dropping frames while no socket
   is open: the engine resends every pending change after the next welcome).
 * The **applier** (one thread for every cloud part) takes `APP.lock`, hands the frames that arrived to the
@@ -71,7 +71,7 @@ _LABEL = re.compile(r"([A-Za-z]+)(\d+)")
 
 
 class Network(Protocol):
-    """What the client needs of the network thread (Task 7). Calls are made with `DocClient.mu` held, so none
+    """What the client needs of the network thread (net.Network). Calls are made with `DocClient.mu` held, so none
     may block: `send` queues the frame (or drops it while the document has no open socket)."""
 
     def attach(self, client: "DocClient") -> None:
@@ -92,11 +92,23 @@ class Network(Protocol):
         document). Calls on_disconnected for the old socket as usual."""
 
 
-NETWORK: list[Network | None] = [None]  # the app's network, once Task 7's thread is running
+NETWORK: list[Network | None] = [None]  # the app's network (net.Network), made by network() when first needed
+_NET_MU = threading.Lock()
 
 
 def set_network(net: Network | None) -> None:
     NETWORK[0] = net
+
+
+def network() -> Network:
+    """The app's network: one thread holding every cloud part's socket (net.py), started the first time."""
+    with _NET_MU:
+        if NETWORK[0] is None:
+            from openswx.collab.net import Network as _Net
+            n = _Net()
+            n.start()
+            NETWORK[0] = n
+        return NETWORK[0]
 
 
 def changed() -> None:
