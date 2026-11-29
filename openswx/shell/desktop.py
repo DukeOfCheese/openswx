@@ -89,6 +89,9 @@ def _free_port(preferred: int = 8765) -> int:
     raise RuntimeError("no free local port")
 
 
+CLOSE_AFTER = 0.25  # seconds between the page's close button and the window closing (see window_control)
+
+
 class DesktopApi:
     """Native dialogs exposed to the UI as window.pywebview.api.* (replaces browser downloads/uploads)."""
 
@@ -114,7 +117,13 @@ class DesktopApi:
         elif action == "maximize":
             user32.ShowWindow(self._hwnd, 9 if user32.IsZoomed(self._hwnd) else 3)  # SW_RESTORE / SW_MAXIMIZE
         elif action == "close":
-            user32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE (asks about unsaved changes as usual)
+            # WM_CLOSE (asks about unsaved changes as usual), sent only after this call has returned: pywebview
+            # hands the result back to the page with evaluate_js, and on a window already gone that call fails,
+            # or, while Python is shutting down, takes the whole process down with an unhandled .NET exception
+            hwnd = self._hwnd
+            timer = threading.Timer(CLOSE_AFTER, lambda: user32.PostMessageW(hwnd, 0x0010, 0, 0))
+            timer.daemon = True
+            timer.start()
         elif action == "drag":
             user32.PostMessageW(self._hwnd, _WM_START_DRAG, 0, 0)
         else:
@@ -347,6 +356,15 @@ def integrate_title_bar(window, api) -> str:
     return api._chrome
 
 
+def unsaved_documents() -> list:
+    """Names of the open documents with unsaved changes. Empty while the splash shows: the session is then not
+    loaded, or still being imported (closing the window during start-up must not fail on a half-made module)."""
+    app = getattr(sys.modules.get("openswx.session"), "APP", None)
+    if app is None:
+        return []
+    return [n for n, d in app.documents.items() if getattr(d, "dirty", False)]
+
+
 def confirm_close(window, message: str) -> bool:
     """Ask before closing with unsaved changes; True closes. On macOS pywebview runs the closing handlers on the
     main thread (inside Cmd+Q / the close button), and its create_confirmation_dialog queues the dialog onto that
@@ -382,10 +400,7 @@ def run(port: int = 8765, file: str | None = None) -> int:
     window.events.shown += shown
 
     def closing():  # unsaved changes: ask before the window goes (False keeps it open)
-        session = sys.modules.get("openswx.session")  # (not loaded yet while the splash shows: nothing to lose)
-        if session is None:
-            return True
-        dirty = [n for n, d in session.APP.documents.items() if getattr(d, "dirty", False)]
+        dirty = unsaved_documents()
         if not dirty:
             return True
         from openswx.system import settings
