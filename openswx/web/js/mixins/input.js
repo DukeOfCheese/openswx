@@ -336,7 +336,9 @@ const MIXIN = {
 
   setSelection(list) {
     this.selection = list;
-    this.vp.setSelection(list.filter((s) => ["face", "edge", "sketch", "plane", "axis", "point", "csys", "curve"].includes(s.kind)));
+    // (a plane feature picked in the tree is a plane to the viewport: highlighted, and shown while selected if hidden)
+    this.vp.setSelection(list.map((s) => s.kind === "feature" && s.type === "plane" ? { kind: "plane", id: s.id } : s)
+      .filter((s) => ["face", "edge", "sketch", "plane", "axis", "point", "csys", "curve"].includes(s.kind)));
     if (!this.sk.active) this.vp.setTemp(list.filter((s) => s.kind === "vertex").map((s) => ({ pts: s.point, point: true, color: 0x2f7be0, size: 10 })));
     this.renderTree();
     this.syncFeatureHighlight();

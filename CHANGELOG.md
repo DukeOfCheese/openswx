@@ -6,6 +6,14 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- Hide / Show of planes is a real toggle again: hiding the Front, Top and Right planes (or a plane feature) hides
+  all of them, and they stay hidden through clicks on other planes, rebuilds, switching documents, and save and reopen.
+  Before, a plane clicked in the FeatureManager tree stayed on screen however often it was hidden. Clicking a hidden
+  plane still shows it while it is selected, as in SOLIDWORKS, without changing its stored state. Hidden planes,
+  sketches and reference geometry are marked in the tree with a dimmed, struck-through icon. (issue 53)
+
 ### Changed
 
 - Saving an assembly saves each of its parts to its own `.oswprt` file beside the `.oswasm` (or to the file the part
