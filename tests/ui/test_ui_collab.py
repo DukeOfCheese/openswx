@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-pytest.importorskip("openswx_collab_protocol")
+pytest.skip("replaced in Task 6/8 (protocol 2: openswx-collab-core)", allow_module_level=True)
 pytest.importorskip("websockets")
 httpx = pytest.importorskip("httpx")
 

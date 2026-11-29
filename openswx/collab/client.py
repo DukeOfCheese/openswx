@@ -29,8 +29,12 @@ import threading
 import time
 import uuid
 
-from openswx_collab_protocol import ops as O
-from openswx_collab_protocol.messages import PROTOCOL_VERSION
+try:  # protocol 1 package; it is gone (openswx-collab-core replaces it) and Task 6 rewrites this module on the new engine
+    from openswx_collab_protocol import ops as O
+    from openswx_collab_protocol.messages import PROTOCOL_VERSION
+except ImportError:  # keeps `import openswx.collab.client` working until then; connecting needs the old package
+    O = None  # type: ignore[assignment]
+    PROTOCOL_VERSION = 1
 
 from openswx import session as S
 from openswx.core.document import VERSION, DocumentError

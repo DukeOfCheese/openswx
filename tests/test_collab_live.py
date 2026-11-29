@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("openswx_collab_protocol")
+pytest.skip("replaced in Task 6/8 (protocol 2: openswx-collab-core)", allow_module_level=True)
 pytest.importorskip("websockets")
 httpx = pytest.importorskip("httpx")
 

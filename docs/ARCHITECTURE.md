@@ -183,8 +183,8 @@ touching the real document, the undo stack or the journal.
 
 ## Collaboration
 
-Live collaboration lives in `openswx/collab/` and is optional (`openswx[collab]`, protocol package
-`openswx_collab_protocol`).
+Live collaboration lives in `openswx/collab/` and is optional (`openswx[collab]`, sync engine
+`openswx_collab_core`).
 
 - `commands_collab.py` adds the `collab_*` commands (sign in, share, open, lock, history, presence).
 - `client.py` holds one `DocClient` per open cloud document. A network thread keeps `confirmed`, the document

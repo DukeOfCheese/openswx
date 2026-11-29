@@ -11,7 +11,7 @@ import urllib.request
 
 import pytest
 
-pytest.importorskip("openswx_collab_protocol")
+pytest.skip("replaced in Task 6/8 (protocol 2: openswx-collab-core)", allow_module_level=True)
 pytest.importorskip("websockets")
 
 from openswx_collab_protocol import ops as O  # noqa: E402

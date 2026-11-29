@@ -1,0 +1,30 @@
+name: Install openswx-collab-core
+description: >
+  Installs the openswx-collab-core wheel (the sync engine of live collaboration, protocol 2).
+  TEMPORARY: the wheel is not on PyPI yet, so it is built with maturin from a checkout of
+  DukeOfCheese/openswx-collab at a pinned commit. Once it is published, delete this action and its
+  `uses:` lines in test.yml and build.yml; `pip install -e ".[dev,collab]"` then fetches it from PyPI.
+
+inputs:
+  ref:
+    description: Commit of DukeOfCheese/openswx-collab to build (pinned, so CI does not move by itself)
+    default: acc5443afd046c5677e89eb94e532eac09497838
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: DukeOfCheese/openswx-collab
+        ref: ${{ inputs.ref }}
+        path: .openswx-collab-src
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build and install the wheel
+      shell: bash
+      run: |
+        # the pinned commit is a development version (0.2.0-dev), which `openswx-collab-core>=0.2` does not accept;
+        # the checkout is throwaway, so call it 0.2.0 (a published wheel is a real 0.2.x)
+        sed -i.bak 's/^version = "0.2.0-dev"/version = "0.2.0"/' .openswx-collab-src/crates/core-py/Cargo.toml
+        python -m pip install maturin
+        maturin build --release -m .openswx-collab-src/crates/core-py/Cargo.toml -o .collab-wheel
+        python -m pip install .collab-wheel/openswx_collab_core-*.whl
