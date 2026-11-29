@@ -213,14 +213,23 @@ class Sketch:
         try:
             self._solve()
             x, idx = self._vector()
-            res, _ = self._residuals(x, idx)
-            held_ok = not len(res) or float(np.abs(res).max()) <= 1e-7
+            res, owners = self._residuals(x, idx)
+            refs = {c["id"]: set(c["refs"]) for c in self.relations + self.dimensions}
+            mine = [abs(r) for r, o in zip(res, owners) if o in group or refs.get(o, set()) & group]  # (the group's rows, holds included)
+            held_ok = not mine or max(mine) <= 1e-7
         finally:
             self.relations = [r for r in self.relations if r not in tmp]
-        if not held_ok:
-            self.points, sizes = before[0], before[1]
-            for (eid, comp), v in sizes.items():
+        for dim in self.dimensions:  # (driven values the held solve measured: not this edit either)
+            if dim["id"] in before[2]:
+                dim["value"] = before[2][dim["id"]]
+        # what the held solve did outside the group is not this edit: put it back exactly (nothing to tolerate:
+        # the next _commit compares by equality and must see it untouched)
+        keep = (lambda n: False) if not held_ok else (lambda n: n in group)
+        self.points = {pid: (xy if keep(pid) else list(before[0].get(pid, xy))) for pid, xy in self.points.items()}
+        for (eid, comp), v in before[1].items():
+            if eid in self.entities and not keep(eid):
                 self.entities[eid][comp] = v
+        if not held_ok:
             return
         for n in group:
             if n in self.points:

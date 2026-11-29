@@ -538,3 +538,77 @@ def test_axis_references_are_ids_on_every_path():
     S.APP.doc.rebuild()
     S.APP.doc.edit_feature("Revolve1", {"axis": f"{sk}/{cl}"})
     assert S.APP.doc.find("Revolve1")["params"]["axis"] == f"{sk}/{ids[cl]}"
+
+
+def _two_big_rectangles():
+    """Two rectangles in one sketch, each drawn small and dimensioned large (P1-P4 and P13-P16)."""
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [30, 20])
+    S.sketch_rectangle(sk, [100, 0], [130, 20])
+    S.sketch_dimension(sk, "length", ["Line5"], 400)
+    S.sketch_dimension(sk, "length", ["Line6"], 250)
+    S.sketch_dimension(sk, "length", ["Line17"], 300)
+    S.sketch_dimension(sk, "length", ["Line18"], 150)
+    return sk
+
+
+def _input_of(sk, labels):
+    import json
+    pts = _sketch_input(sk)["points"]
+    return json.dumps({q["label"]: q["xy"] for q in pts.values() if q["label"] in labels}, sort_keys=True)
+
+
+def _reopens_the_same(sk, tmp_path):
+    """Saved and opened afresh (the stored answers' keys dropped, nothing memoised), the sketch solves from its
+    input to exactly what was shown."""
+    import json
+    from openswx.core import sketch as sketch_mod
+    shown = _shown(sk)
+    S.save_part(str(tmp_path / "d.oswprt"))
+    d = json.loads((tmp_path / "d.oswprt").read_text())
+    for f in d["features"]:
+        if f["type"] == "sketch":
+            f["params"]["sketch"]["~solved"].pop("key", None)
+    (tmp_path / "e.oswprt").write_text(json.dumps(d))
+    sketch_mod._SOLVES.clear()
+    sketch_mod._SOLVES_HELD[0] = 0
+    S.open_part(str(tmp_path / "e.oswprt"))
+    assert _shown(sk) == shown
+
+
+OTHER = ("P13", "P14", "P15", "P16")
+
+
+def test_a_drag_leaves_unconnected_geometry_alone(tmp_path):
+    sk = _two_big_rectangles()
+    other = _input_of(sk, OTHER)
+    p3 = _shown(sk)["P3"]
+    S.sketch_move_point(sk, "P3", [p3[0] + 10, p3[1] + 10])
+    assert _input_of(sk, OTHER) == other  # (byte for byte)
+    assert _shown(sk)["P3"] == pytest.approx([p3[0] + 10, p3[1] + 10], abs=1e-6)
+    _reopens_the_same(sk, tmp_path)
+
+
+def test_an_entity_drag_leaves_unconnected_geometry_alone(tmp_path):
+    sk = _two_big_rectangles()
+    other = _input_of(sk, OTHER)
+    p1 = _shown(sk)["P1"]
+    S.sketch_drag_entity(sk, "Line5", p1, [p1[0] + 5, p1[1] - 5])
+    assert _input_of(sk, OTHER) == other
+    assert _shown(sk)["P1"] == pytest.approx([p1[0] + 5, p1[1] - 5], abs=1e-6)
+    _reopens_the_same(sk, tmp_path)
+
+
+def test_a_fillet_and_a_trim_leave_unconnected_geometry_alone(tmp_path):
+    sk = _two_big_rectangles()
+    other = _input_of(sk, OTHER)
+    S.sketch_fillet(sk, "P4", 10)
+    assert _input_of(sk, OTHER) == other
+    (tmp_path / "fillet").mkdir()
+    _reopens_the_same(sk, tmp_path / "fillet")
+    p1, p3 = _shown(sk)["P1"], _shown(sk)["P3"]
+    S.sketch_line(sk, [p1[0] + 100, p1[1] - 50], [p1[0] + 100, p3[1] + 50])
+    S.sketch_trim(sk, "Line7", [p1[0] + 50, p3[1]])
+    assert _input_of(sk, OTHER) == other
+    _reopens_the_same(sk, tmp_path)
