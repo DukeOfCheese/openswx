@@ -382,11 +382,10 @@ class Network:
                 return
             if welcomed:
                 attempt, quick = 0, True
-            if conn.at_once:
-                conn.at_once, delay = False, 0.0
-            elif what[0] == "now" and quick:
-                delay, quick = 0.0, False
-            else:
+            if (conn.at_once or what[0] == "now") and quick:
+                conn.at_once, delay, quick = False, 0.0, False
+            else:  # (a second "at once" before a welcome waits its turn: never a tight loop of whole welcomes)
+                conn.at_once = False
                 delay = self.backoff(attempt)
                 attempt += 1
             await self._call(conn, "on_state", "offline", reason)

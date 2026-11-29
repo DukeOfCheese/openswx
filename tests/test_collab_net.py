@@ -340,6 +340,27 @@ def test_reconnect_closes_and_connects_at_once(server, make_net):
     wait_for(lambda: server.conns[0]["closed"] is not None)
 
 
+def test_a_second_reconnect_before_a_welcome_waits_its_turn(server, make_net):
+    """A desync asks for a reconnect at once; another before the next welcome (the server's whole document did
+    not fit either) goes with back-off: never a tight loop of whole welcomes."""
+    net = make_net()
+    c = FakeClient(server.url)
+    net.attach(c)
+    connected(server, 0, c)
+    server.send(0, welcome(0))
+    wait_for(lambda: c.welcomed)
+    net.reconnect("doc1")
+    connected(server, 1, c)  # (no welcome on this one)
+    net.reconnect("doc1")
+    connected(server, 2, c)
+    assert [d for _, d in net.waits] == [0.0, 0.01]
+    server.send(2, welcome(0))
+    wait_for(lambda: c.welcomed)
+    net.reconnect("doc1")  # (welcomed again: the next one goes at once)
+    connected(server, 3, c)
+    assert [d for _, d in net.waits] == [0.0, 0.01, 0.0]
+
+
 def test_detach_closes_the_socket_and_stops(server, make_net):
     net = make_net()
     c = FakeClient(server.url)
