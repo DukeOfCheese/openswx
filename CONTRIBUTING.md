@@ -125,7 +125,7 @@ commit summary.
 ```bash
 python -m venv .venv
 .venv/bin/pip install -e .[dev]      # Windows: .venv\Scripts\pip
-python -m pytest -q -m "not slow"    # the fast loop: skips the FEA and simulation runs
+python -m pytest -q -m "not slow and not collab_speed"   # the fast loop: skips the FEA and simulation runs
 python -m pytest -q -n auto --dist loadscope   # the whole suite, as CI runs it
 python -m pytest -q tests/test_sketch.py       # one file while you work
 python -m openswx serve --open       # the UI against your working copy
@@ -133,6 +133,13 @@ python -m openswx serve --open       # the UI against your working copy
 
 Mark a heavy test module with `pytestmark = pytest.mark.slow` (the files that take minutes, not seconds), so
 the fast loop stays quick.
+
+The collaboration tests (`tests/test_collab_*.py` that start a server, and `tests/ui/test_ui_collab.py`) need the
+Rust openswx-collab server program: build it in a checkout of openswx-collab beside this one
+(`cargo build -p oswx-serverd`) or point `OPENSWX_COLLAB_SERVER_BIN` at it; without it they skip. The speed
+measurement on a 5 MB part is deselected by default (marker `collab_speed`, through `addopts`; a `-m` of your own
+replaces that, so add `and not collab_speed` to it): run it with
+`python -m pytest -m collab_speed tests/test_collab_speed.py -s`.
 
 The UI smoke tests need Playwright: `pip install playwright && playwright install chromium`, then
 `python -m pytest tests/ui`.

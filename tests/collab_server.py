@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -195,6 +196,9 @@ class Peer:
         remove_tree(self.home)
 
 
+REQUEST = re.compile(rb"(?:GET|PUT|POST|DELETE|PATCH) /api/[!-~]* HTTP/1\.1")
+
+
 class Proxy:
     """A TCP relay between openswx processes and the server that a test can cut: down() drops every connection
     through it (WebSocket and HTTP alike) and refuses new ones until up(). Each peer signs in through its own, so
@@ -211,6 +215,7 @@ class Proxy:
         self.cuts = 0  # (connections dropped by down())
         self.mu = threading.Lock()
         self.pairs: set[tuple[socket.socket, socket.socket]] = set()
+        self.requests: list[str] = []  # (request lines: "PUT /api/projects/.../blobs/... HTTP/1.1")
         self.closed = False
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -220,32 +225,46 @@ class Proxy:
                 c, _ = self.sock.accept()
             except OSError:
                 return
-            if not self.is_up:
-                c.close()
-                continue
             try:
-                s = socket.create_connection(("127.0.0.1", self.target), timeout=5)
-                s.settimeout(None)
+                s = socket.create_connection(("127.0.0.1", self.target), timeout=5) if self.is_up else None
+                if s is not None:
+                    s.settimeout(None)
             except OSError:
-                c.close()
-                continue
+                s = None
             pair = (c, s)
-            with self.mu:
-                self.pairs.add(pair)
-            for a, b in ((c, s), (s, c)):
-                threading.Thread(target=self._pump, args=(a, b, pair), daemon=True).start()
+            with self.mu:  # (with down(): a connection is either dropped by it or refused after it, never kept)
+                keep = s is not None and self.is_up
+                if keep:
+                    self.pairs.add(pair)
+            if not keep:
+                for x in pair:
+                    if x is not None:
+                        x.close()
+                continue
+            for a, b, out in ((c, s, True), (s, c, False)):
+                threading.Thread(target=self._pump, args=(a, b, pair, out), daemon=True).start()
 
-    def _pump(self, a: socket.socket, b: socket.socket, pair) -> None:
+    def _pump(self, a: socket.socket, b: socket.socket, pair, outgoing: bool) -> None:
         try:
             while True:
                 data = a.recv(65536)
                 if not data:
                     break
+                if outgoing:  # (openswx to the server: note the HTTP requests it makes)
+                    for m in REQUEST.finditer(data):
+                        with self.mu:
+                            self.requests.append(m.group(0).decode())
                 b.sendall(data)
         except OSError:
             pass
         finally:
             self._drop(pair)
+
+    def count(self, method: str, path_re: str) -> int:
+        """How many HTTP requests went through with that method and a path matching `path_re` (fullmatch)."""
+        with self.mu:
+            reqs = list(self.requests)
+        return sum(1 for r in reqs if r.split()[0] == method and re.fullmatch(path_re, r.split()[1]))
 
     def _drop(self, pair) -> bool:
         with self.mu:
@@ -262,8 +281,8 @@ class Proxy:
 
     def down(self) -> int:
         """Drop every connection and refuse new ones; how many were dropped."""
-        self.is_up = False
         with self.mu:
+            self.is_up = False
             pairs = list(self.pairs)
         n = sum(self._drop(p) for p in pairs)
         self.cuts += n

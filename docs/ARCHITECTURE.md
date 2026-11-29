@@ -220,7 +220,8 @@ and the server live in the separate `openswx-collab` repository (`docs/protocol.
 - Tests: `tests/test_collab_live.py`, `test_collab_cloud_home.py` and `test_collab_e2e.py` run two openswx
   processes (`tests/collab_peer.py`) against the built Rust server (`tests/collab_server.py`), the e2e ones
   through relays the test cuts (offline, restart, kept copies, 20 drops in a row); `test_collab_speed.py`
-  (marked slow) times a 5 MB part.
+  times a 5 MB part (marker `collab_speed`, deselected by default: `pytest -m collab_speed
+  tests/test_collab_speed.py -s`).
 
 ## Web UI
 

@@ -5,7 +5,8 @@ processes (Ada and Bob, tests/collab_peer.py), each reaching the server through 
 The scenarios: an offline edit sent on reconnect; openswx killed while offline, started again, the part opened
 from what is kept on this computer and synced; an offline change the server refuses, which leaves a copy named
 "<part> (your edits, <YYYY-MM-DD HH-MM>).oswprt" in "Sync copies"; an offline feature whose name someone took
-meanwhile, renamed without a word; undo and redo across a reconnect; an imported body over 16 KB (a blob); and
+meanwhile, renamed without a word; undo and redo across a reconnect; an imported body over 16 KB (a blob,
+uploaded once and fetched once, and not again when the same body is imported a second time); and
 connections dropped and restored 20 times while both edit. After each, both peers equal the server's document,
 with nothing pending.
 
@@ -30,6 +31,7 @@ from collab_server import (SERVER_BIN, SKIP_REASON, Peer, Proxy, Server, agree, 
                            settled_conflict, status, wait_for)
 
 PW = "correct horse"
+BLOB_ROUTE = r"/api/projects/[^/]+/blobs/[0-9a-f]{64}"
 COPY_NAME = re.compile(r"Bracket \(your edits, (\d{4}-\d{2}-\d{2} \d{2}-\d{2})\)( \d+)?\.oswprt")
 
 pytestmark = pytest.mark.skipif(SERVER_BIN is None, reason=SKIP_REASON)
@@ -110,7 +112,7 @@ def test_an_offline_edit_goes_in_on_reconnect(world):
     a.call("edit_feature", name=st["ext"], params={"depth": 30})
     a.call("set_global_variable", name="width", expression=5)
     s = status(a)
-    assert s["pending"] == 2 and s["summary"] == "Offline: 2 changes waiting"
+    assert s["pending"] == 2 and re.fullmatch(r"Offline: 2 changes? waiting", s["summary"])
     b.call("edit_feature", name=st["fillet"], params={"radius": 2})  # (Bob, online meanwhile)
     back(world, "a")
     agree(world)
@@ -130,7 +132,7 @@ def test_killed_while_offline_it_opens_from_this_computer_and_syncs(world):
     opened = a.call("collab_open", document_id=st["doc"])  # (the server is out of reach: from the store)
     assert opened["name"] == "Bracket"
     s = status(a)
-    assert s["pending"] == 1 and s["summary"] == "Offline: 1 changes waiting"
+    assert s["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", s["summary"])
     now = a.ask(digest=True)["digest"]
     assert now["doc"] == before["doc"] and now["volume"] == pytest.approx(before["volume"], rel=1e-9)
     back(world, "a")
@@ -221,6 +223,18 @@ def test_an_imported_body_over_16_kb_travels_as_a_blob(world, tmp_path):
     refs = [v for v in on_server["params"].values() if isinstance(v, dict) and "$blob" in v]
     assert refs and refs[0]["len"] > 16384  # (the server holds a reference; the bytes are a blob)
     assert db["faces"] == da["faces"] and db["volume"] == pytest.approx(da["volume"], rel=1e-9)  # (Bob built it)
+    put = world["pa"].count("PUT", BLOB_ROUTE)
+    got = world["pb"].count("GET", BLOB_ROUTE)
+    assert put == 1 and got == 1  # (Ada uploaded it once, Bob fetched it once)
+
+    # the same body imported again is the same blob: the server has it, so it is not uploaded again, nor fetched
+    second = a.call("import_file", path=str(path))
+    da, db = agree(world)
+    name2 = second.get("feature") or [n for _, n in da["features"] if n.startswith("Import")][-1]
+    on_server = {f["name"]: f for f in server_doc(world)["content"]["features"]}
+    refs2 = [v for v in on_server[name2]["params"].values() if isinstance(v, dict) and "$blob" in v]
+    assert name2 != name and refs2 == refs
+    assert world["pa"].count("PUT", BLOB_ROUTE) == put and world["pb"].count("GET", BLOB_ROUTE) == got
 
 
 def test_connections_dropped_20_times_while_both_edit(world):

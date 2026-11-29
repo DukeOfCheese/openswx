@@ -7,6 +7,7 @@ an entry in the status's conflicts. The tests run in order and share the server 
 without the server program (tests/collab_server.py says where it is looked for).
 """
 
+import re
 import time
 
 import pytest
@@ -164,7 +165,7 @@ def test_reconnect_after_a_server_restart_resends_pending_changes(world):
     assert a.ask(offline=15)["state"] != "online"
     a.call("edit_feature", name=st["ext"], params={"depth": 36})  # (no server: it waits on disk)
     s = status(a)
-    assert s["pending"] == 1 and s["summary"] == "Offline: 1 changes waiting"
+    assert s["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", s["summary"])
     server.start()
     da, _ = agree(world)
     assert da["volume"] < 100 * 60 * 36 and status(a)["pending"] == 0

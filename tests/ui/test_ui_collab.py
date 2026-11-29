@@ -653,7 +653,7 @@ def test_offline_the_part_says_how_many_changes_wait_and_the_cloud_tab_shows_wha
     try:
         b.wait_for_function("window.app.collabDoc()?.state === 'offline'", timeout=20000)
         b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 22}}); }")
-        b.wait_for_function("document.querySelector('#tp-people .pp-status')?.innerText.includes('Offline: 1 changes waiting')")
+        b.wait_for_function("document.querySelector('#tp-people .pp-status')?.innerText.includes('Offline: 1 change')")
         b.evaluate("window.app.homeShow('cloud')")
         b.wait_for_selector("#home .cl-stale:not(.hidden)", timeout=20000)
         assert "saved on this computer" in b.inner_text("#home .cl-stale")

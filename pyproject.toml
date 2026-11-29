@@ -73,6 +73,9 @@ lint.select = ["E9", "F63", "F7", "F82", "F401", "F811", "F841"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# the collaboration speed test is a measurement, not a check: run it with `pytest -m collab_speed tests/test_collab_speed.py`
+addopts = "-m 'not collab_speed'"
 markers = [
   "slow: heavy FEA and simulation runs; skip with -m 'not slow' for the fast loop",
+  "collab_speed: times collaboration on a 5 MB part (tests/test_collab_speed.py); deselected by default, run with -m collab_speed",
 ]

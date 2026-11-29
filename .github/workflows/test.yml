@@ -43,7 +43,7 @@ jobs:
       - name: System libraries (OpenCASCADE needs OpenGL)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglu1-mesa libegl1
-      - name: Build and install openswx-collab-core (temporary: not on PyPI yet; see the action)
+      - name: "Build and install openswx-collab-core (temporary: not on PyPI yet; see the action)"
         uses: ./.github/actions/collab-core
       - name: Install
         run: python -m pip install -e ".[dev,collab]"
@@ -82,7 +82,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: System libraries (OpenCASCADE needs OpenGL)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglu1-mesa libegl1
-      - name: Build and install openswx-collab-core (temporary: not on PyPI yet; see the action)
+      - name: "Build and install openswx-collab-core (temporary: not on PyPI yet; see the action)"
         uses: ./.github/actions/collab-core
       - name: Install
         run: |
@@ -90,3 +90,42 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: UI tests
         run: python -m pytest tests/ui -q -rs
+
+  collab:
+    # live collaboration end to end: the collab tests against a real openswx-collab server (protocol 2), built
+    # from the same pinned commit as the openswx-collab-core wheel (.github/actions/collab-core). Without the
+    # server program these tests skip in the jobs above, so this job is the only one that runs them.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: System libraries (OpenCASCADE needs OpenGL)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglu1-mesa libegl1
+      - name: Build and install openswx-collab-core (checks openswx-collab out into .openswx-collab-src)
+        uses: ./.github/actions/collab-core
+      - name: Cache the server build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .openswx-collab-src -> target
+          key: ${{ hashFiles('.github/actions/collab-core/action.yml') }}
+      - name: Build the server (the same checkout, so the same commit as the wheel)
+        working-directory: .openswx-collab-src
+        run: cargo build -p oswx-serverd --locked
+      - name: Install
+        run: |
+          python -m pip install -e ".[dev,collab]" playwright
+          python -m playwright install --with-deps chromium
+      - name: Collaboration tests
+        # each file's tests run in order and share one server: no -n
+        env:
+          OPENSWX_COLLAB_SERVER_BIN: ${{ github.workspace }}/.openswx-collab-src/target/debug/openswx-collab-server
+        run: |
+          test -x "$OPENSWX_COLLAB_SERVER_BIN"  # (without it every test here would skip, and the job pass)
+          python -c "import playwright, openswx_collab_core, websockets"
+          python -m pytest -q -rs tests/test_collab_live.py tests/test_collab_cloud_home.py \
+            tests/test_collab_e2e.py tests/ui/test_ui_collab.py

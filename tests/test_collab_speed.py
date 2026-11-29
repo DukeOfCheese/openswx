@@ -1,4 +1,5 @@
-"""What collaboration costs on a large part (marked slow: `pytest -m slow tests/test_collab_speed.py`).
+"""What collaboration costs on a large part. Marked `collab_speed` and deselected by default (pyproject.toml's
+addopts); run it with `pytest -m collab_speed tests/test_collab_speed.py -s` to see the numbers.
 
 A part of about 5 MB (an imported body of 1,250 boxes, generated: the repository has no large-part fixture, and a
 BREP of boxes is what a large STEP import stores) with a sketch and an extrude after it. Ada's openswx runs the
@@ -24,7 +25,7 @@ from collab_server import SERVER_BIN, SKIP_REASON, Peer, Server  # noqa: E402
 PW = "correct horse"
 BOXES = 1250  # (about 4.2 KB of part file each)
 
-pytestmark = [pytest.mark.slow, pytest.mark.skipif(SERVER_BIN is None, reason=SKIP_REASON)]
+pytestmark = [pytest.mark.collab_speed, pytest.mark.skipif(SERVER_BIN is None, reason=SKIP_REASON)]
 
 
 @pytest.fixture(scope="module")

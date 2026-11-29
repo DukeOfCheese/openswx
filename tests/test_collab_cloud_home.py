@@ -8,6 +8,8 @@ Same requirements as test_collab_live.py (the Rust openswx-collab server program
 tests run in order and share the server and the two peers.
 """
 
+import re
+
 import pytest
 
 pytest.importorskip("websockets")
@@ -150,7 +152,7 @@ def test_with_the_server_gone_kept_parts_open_and_nothing_new_is_made(world):
     assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]
     b.call("edit_feature", name="Boss-Extrude1", params={"depth": 20})
     st = b.call("collab_status")["documents"][0]
-    assert st["pending"] == 1 and st["summary"] == "Offline: 1 changes waiting"
+    assert st["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", st["summary"])
     # the server is back: the change goes in
     world["server"].start()
     d = b.ask(settle=None, timeout=90)["digest"]
