@@ -324,3 +324,42 @@ def test_signing_out_while_a_part_opens_leaves_nothing_open(monkeypatch, tmp_pat
     assert outs and outs[0]["signed_out"] is True
     assert not D.CLIENTS and auth.token() is None
     ids._forget()
+
+
+def test_signing_out_while_a_part_waits_for_its_welcome(monkeypatch, tmp_path):
+    """A part being opened is registered before its welcome comes (it has no document yet): signing out then
+    works, stops it, and the opening fails."""
+    import contextlib
+    import threading
+    from openswx.collab import doc as D
+    from openswx.collab import ids
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "h"))
+    ids._forget()
+    url = "http://collab.test:8787"
+    auth._save_token("tok")
+    auth._save_config({"server": url, "user": {"id": "u1", "name": "Ada"}})
+
+    def handler(request):
+        if request.url.path.startswith("/api/documents/"):
+            return httpx.Response(200, json={"id": "b" * 32, "name": "Wheel", "kind": "part", "project_id": "p1"})
+        return httpx.Response(204)
+    mock = httpx.MockTransport(handler)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or url, transport=mock)))
+    real_http = auth.http
+    monkeypatch.setattr(auth, "http", lambda u, tok=None, transport=None: real_http(u, tok, mock))
+    silent = FakeNet()  # (connects, never welcomes)
+    monkeypatch.setattr(D, "NETWORK", [silent])
+    opened = []
+    t = threading.Thread(target=lambda: opened.append(_try("collab_open", {"document_id": "b" * 32})))
+    t.start()
+    deadline = time.time() + 10
+    while "b" * 32 not in D.CLIENTS and time.time() < deadline:
+        time.sleep(0.02)
+    assert D.CLIENTS["b" * 32].doc is None  # (waiting for the welcome)
+    out = S.call("collab_sign_out")
+    assert out["signed_out"] is True and out["stopped"] == ["Wheel"]
+    t.join(10)
+    assert not t.is_alive() and isinstance(opened[0], Exception) and "stopped" in str(opened[0])
+    assert not D.CLIENTS and auth.token() is None
+    ids._forget()

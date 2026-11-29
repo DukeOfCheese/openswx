@@ -174,7 +174,7 @@ def collab_sign_out() -> dict:
     """Sign out of the collaboration server: every cloud document stops syncing (each stays open as a local copy)
     and the saved session token is deleted."""
     auth, client = _need()
-    stopped = [c.doc.name for c in list(client.CLIENTS.values())]
+    stopped = [c.part_name() for c in list(client.CLIENTS.values())]  # (a part still waiting for its welcome has no doc yet)
     for c in list(client.CLIENTS.values()):
         c.close()
     tok, url = auth.forget()  # (with the clients closed, under the command lock: nothing opens in between)
