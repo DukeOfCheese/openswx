@@ -1233,7 +1233,7 @@ class Sketch:
         blob = json.dumps([self.points, self.entities, self.relations,
                            [{k: v for k, v in d.items() if k not in ("label", "pos") and not (k == "value" and d.get("driven"))}
                             for d in self.dimensions],
-                           _LEGACY, _sparse_from()], default=str)
+                           _LEGACY, _sparse_from()], default=str, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()
 
     def _solve(self) -> bool:
