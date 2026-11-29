@@ -36,6 +36,29 @@ CONSUMES_SKETCH = {"extrude", "cut_extrude", "revolve", "cut_revolve", "sweep", 
                    "lofted_surface", "planar_surface", "filled_surface", "wrap", "jog", "miter_flange"}
 
 
+# what a part without the key has (load_dict of a file that leaves it out; collab/patch.py on an unset)
+_DEFAULTS = {"units": "mm", "material": {"name": None, "density": 1000.0},
+             "appearance": {"part": None, "features": {}, "faces": []}, "properties": {}, "drawing": {},
+             "study": {"fixtures": [], "loads": [], "element_size": None}, "features": [], "rollback": None,
+             "counters": {}, "variables": {}, "configurations": {"Default": {"suppressed": {}, "values": {}}},
+             "active_config": "Default", "folders": [], "design_table": None, "named_views": {}, "pmi": [],
+             "render": {}, "tolerances": {}, "requirements": [], "blocks": {}, "display_states": {},
+             "display_state": None, "journal": None}
+
+
+def default_value(key: str):
+    """A fresh copy of the value a part without top-level `key` has (None for keys without one)."""
+    return copy.deepcopy(_DEFAULTS.get(key))
+
+
+def _coerce(features: list, configurations: dict) -> None:
+    """The forms load_dict stores, in place: suppressed as true or false (files may hold 0 / 1)."""
+    for f in features:
+        f["suppressed"] = bool(f.get("suppressed", False))
+    for cfg in configurations.values():
+        cfg["suppressed"] = {k: bool(v) for k, v in (cfg.get("suppressed") or {}).items()}
+
+
 def consumed_sketches(f: dict) -> list[str]:
     """Sketches absorbed by a feature (shown nested under it in the FeatureManager tree)."""
     if f["type"] not in CONSUMES_SKETCH:
@@ -198,32 +221,13 @@ class PartDocument:
         self._validate(d)
         self._extra = migrate.extras(d, _KNOWN_KEYS)
         self.name = d.get("name", self.name)
-        self.units = d.get("units", "mm")
         self.material = d.get("material", self.material)
-        self.appearance = d.get("appearance", {"part": None, "features": {}, "faces": []})
-        self.properties = d.get("properties", {})
-        self.drawing = d.get("drawing", {})
-        self.study = d.get("study", {"fixtures": [], "loads": [], "element_size": None})
-        self.features = d.get("features", [])
-        for f in self.features:
-            f["suppressed"] = bool(f.get("suppressed", False))
-        self.rollback = d.get("rollback")
-        self.counters = d.get("counters", {})
+        for key in ("units", "appearance", "properties", "drawing", "study", "features", "rollback", "counters",
+                    "variables", "configurations", "active_config", "folders", "design_table", "named_views", "pmi",
+                    "render", "tolerances", "requirements", "blocks", "display_states"):
+            setattr(self, key, d[key] if key in d else default_value(key))
+        _coerce(self.features, self.configurations)
         self.next_id = d.get("next_id", len(self.features) + 1)
-        self.variables = d.get("variables", {})
-        self.configurations = d.get("configurations", {"Default": {"suppressed": {}, "values": {}}})
-        for cfg in self.configurations.values():
-            cfg["suppressed"] = {k: bool(v) for k, v in (cfg.get("suppressed") or {}).items()}
-        self.active_config = d.get("active_config", "Default")
-        self.folders = d.get("folders", [])
-        self.design_table = d.get("design_table")
-        self.named_views = d.get("named_views", {})
-        self.pmi = d.get("pmi", [])
-        self.render = d.get("render", {})
-        self.tolerances = d.get("tolerances", {})
-        self.requirements = d.get("requirements", [])
-        self.blocks = d.get("blocks", {})
-        self.display_states = d.get("display_states", {})
         self.display_state = d.get("display_state") if d.get("display_state") in self.display_states else None
         self.journal = d.get("journal")  # (None: the file does not say how it was built)
         self.rebuild()

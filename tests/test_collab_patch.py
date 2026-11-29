@@ -202,3 +202,165 @@ def test_operations_that_do_not_fit_the_document_are_refused():
         patch.apply_ops(doc, [{"op": "set", "path": ["features", "no-such-id", "name"], "value": "X"}])
     with pytest.raises(patch.PatchError):
         patch.apply_ops(doc, [{"op": "remove", "list": ["features"], "id": "no-such-id"}])
+
+
+# ---------------------------------------------------------------- review fixes: validation, defaults, atomic, rollback
+def simple_part(ids: list[str]) -> dict:
+    """A part of empty sketches with the given ids (no geometry: patching does not build anything)."""
+    doc = PartDocument()
+    d = plain(doc.to_dict())
+    d["features"] = [feature(i) for i in ids]
+    return plain(opened(d).to_dict())  # (as it shows once open: the rebuild adds each sketch's answer)
+
+
+def opened(d: dict) -> PartDocument:
+    doc = PartDocument()
+    doc.load_dict(d)
+    return doc
+
+
+def feature(i: str, **over) -> dict:
+    return {"id": i, "name": f"S-{i}", "type": "sketch", "params": {"plane": "Front"}, "suppressed": False, **over}
+
+
+def test_a_batch_of_inserts_removes_and_moves():
+    before = simple_part(["a", "b", "c", "d", "e", "f"])
+    after = json.loads(json.dumps(before))
+    by = {f["id"]: f for f in after["features"]}
+    after["features"] = [by["f"], feature("n1"), by["a"], by["c"], feature("n2"), by["d"], by["b"]]
+    ops = ops_between(before, after)
+    assert {"insert", "remove", "move"} <= {op["op"] for op in ops}, ops
+    assert check(before, after) == 0
+
+
+def test_a_batch_that_starts_late_rebuilds_from_where_it_starts():
+    before = simple_part(["a", "b", "c", "d", "e", "f"])
+    after = json.loads(json.dumps(before))
+    by = {f["id"]: f for f in after["features"]}
+    after["features"] = [by["a"], by["b"], by["c"], by["f"], feature("n1"), by["d"]]  # (e gone, f moved up)
+    assert check(before, after) == 3
+
+
+def test_hostile_indexes_and_duplicate_inserts_are_refused_and_change_nothing():
+    doc = opened(simple_part(["a", "b"]))
+    was = plain(doc.to_dict())
+    for op in ({"op": "insert", "list": ["features"], "item": feature("n"), "pos": "x", "index": 3},
+               {"op": "insert", "list": ["features"], "item": feature("n"), "pos": "x", "index": -1},
+               {"op": "insert", "list": ["features"], "item": feature("n"), "pos": "x", "index": True},
+               {"op": "insert", "list": ["features"], "item": feature("n"), "pos": "x", "index": "1"},
+               {"op": "insert", "list": ["features"], "item": feature("a"), "pos": "x", "index": 0},
+               {"op": "insert", "list": ["features"], "item": {"name": "no id"}, "pos": "x", "index": 0},
+               {"op": "move", "list": ["features"], "id": "a", "pos": "x", "index": 2},
+               {"op": "frobnicate", "path": ["features"]},
+               {"op": "set", "path": [], "value": 1},
+               {"op": "set", "path": ["features", 3], "value": 1}):
+        with pytest.raises(patch.PatchError):
+            patch.apply_ops(doc, [op])
+        assert plain(doc.to_dict()) == was, op
+
+
+def test_a_batch_whose_third_operation_fails_changes_nothing():
+    doc = opened(simple_part(["a", "b", "c"]))
+    doc.rollback = 2
+    was = plain(doc.to_dict())
+    ops = [{"op": "set", "path": ["properties", "x"], "value": "1"},
+           {"op": "insert", "list": ["features"], "item": feature("n"), "pos": "x", "index": 0},
+           {"op": "set", "path": ["features", "no-such-id", "name"], "value": "X"}]
+    with pytest.raises(patch.PatchError):
+        patch.apply_ops(doc, ops)
+    assert plain(doc.to_dict()) == was
+    longer = ops[:2] + [{"op": "set", "path": ["features", "b", "params", "plane"], "value": "Top"},
+                        {"op": "remove", "list": ["features"], "id": "a"},
+                        {"op": "unset", "path": ["features", "c", "type"]}]  # (the result is what fails)
+    with pytest.raises(patch.PatchError):
+        patch.apply_ops(doc, longer)
+    assert plain(doc.to_dict()) == was
+
+
+@pytest.mark.parametrize("item", [
+    {"id": "n", "name": "S-n", "type": "sketch", "params": {}},  # (no suppressed: rebuild reads it unguarded)
+    feature("n", params=["not", "a", "map"]),
+    feature("n", type=5),
+    feature("n", name=None),
+    feature("n", suppressed="yes"),
+    feature("n", suppressed=2),
+])
+def test_an_inserted_feature_load_dict_would_refuse_is_refused(item):
+    doc = opened(simple_part(["a"]))
+    was = plain(doc.to_dict())
+    with pytest.raises(patch.PatchError):
+        patch.apply_ops(doc, [{"op": "insert", "list": ["features"], "item": item, "pos": "x", "index": 1}])
+    assert plain(doc.to_dict()) == was
+    doc.rebuild()  # (still builds)
+
+
+@pytest.mark.parametrize("op", [
+    {"op": "set", "path": ["features", "a"], "value": {"id": "a", "name": "S-a", "type": "sketch", "params": 1,
+                                                        "suppressed": False}},
+    {"op": "set", "path": ["features", "a", "type"], "value": None},
+    {"op": "unset", "path": ["features", "a", "suppressed"]},
+    {"op": "set", "path": ["features", "a", "id"], "value": 7},
+    {"op": "set", "path": ["configurations", "Default"], "value": "all of them"},
+    {"op": "set", "path": ["configurations", "Default", "suppressed"], "value": ["S-a"]},
+    {"op": "set", "path": ["units"], "value": 5},
+    {"op": "set", "path": ["features"], "value": {"not": "a list"}},
+])
+def test_a_set_that_makes_a_part_load_dict_would_refuse_is_refused(op):
+    doc = opened(simple_part(["a"]))
+    was = plain(doc.to_dict())
+    with pytest.raises(patch.PatchError):
+        patch.apply_ops(doc, [op])
+    assert plain(doc.to_dict()) == was
+
+
+def test_patched_features_and_configurations_are_stored_as_load_dict_stores_them():
+    doc = opened(simple_part(["a"]))
+    patch.apply_ops(doc, [
+        {"op": "insert", "list": ["features"], "item": feature("n", suppressed=1), "pos": "x", "index": 1},
+        {"op": "set", "path": ["features", "a", "suppressed"], "value": 0},
+        {"op": "set", "path": ["configurations", "Long"], "value": {"suppressed": {"S-a": 1}, "values": {}}},
+    ])
+    assert [f["suppressed"] for f in doc.features] == [False, True]
+    assert all(type(f["suppressed"]) is bool for f in doc.features)
+    assert doc.configurations["Long"]["suppressed"] == {"S-a": True}
+    assert type(doc.configurations["Long"]["suppressed"]["S-a"]) is bool
+    assert plain(opened(plain(doc.to_dict())).to_dict()) == plain(doc.to_dict())
+
+
+def test_unsetting_a_top_level_key_gives_load_dicts_default():
+    before = simple_part(["a"])
+    before["units"] = "in"
+    before["configurations"]["Long"] = {"suppressed": {}, "values": {}}
+    doc = opened(before)
+    patch.apply_ops(doc, [{"op": "unset", "path": ["units"]}, {"op": "unset", "path": ["configurations"]},
+                          {"op": "unset", "path": ["appearance"]}, {"op": "unset", "path": ["study"]}])
+    missing = {k: v for k, v in before.items() if k not in ("units", "configurations", "appearance", "study")}
+    assert doc.units == "mm" and doc.configurations == {"Default": {"suppressed": {}, "values": {}}}
+    assert shared(doc.to_dict()) == shared(opened(missing).to_dict())
+    doc.rebuild()  # (the active configuration is still there)
+
+
+def test_the_rollback_bar_stays_on_the_same_feature():
+    doc = opened(simple_part(["a", "b", "c", "d"]))
+    doc.rollback = 2  # (after b)
+
+    def active():
+        return [f["id"] for f in doc.features[:doc.rollback]]
+
+    def run(op):
+        patch.apply_ops(doc, [{"pos": "x", **op}])
+
+    run({"op": "insert", "list": ["features"], "item": feature("n"), "index": 0})
+    assert active() == ["n", "a", "b"]
+    run({"op": "remove", "list": ["features"], "id": "a"})
+    assert active() == ["n", "b"]
+    run({"op": "move", "list": ["features"], "id": "d", "index": 0})
+    assert active() == ["d", "n", "b"]
+    run({"op": "move", "list": ["features"], "id": "n", "index": 3})
+    assert active() == ["d", "b"]
+    run({"op": "insert", "list": ["features"], "item": feature("m"), "index": 2})
+    assert active() == ["d", "b"]  # (right at the bar: after it, rolled back)
+    run({"op": "remove", "list": ["features"], "id": "c"})  # (after the bar: no change)
+    assert active() == ["d", "b"]
+    patch.apply_ops(doc, [{"op": "set", "path": ["features"], "value": [feature("z")]}])
+    assert doc.rollback == 1  # (a whole new list: the bar stays inside it)
