@@ -68,7 +68,7 @@ def save(client) -> str | None:
 
 
 def save_all() -> list[str]:
-    from openswx.collab.client import CLIENTS
+    from openswx.collab.doc import CLIENTS
     out = []
     for c in list(CLIENTS.values()):
         try:

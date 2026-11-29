@@ -5,7 +5,10 @@ Optional: it needs the `collab` extra (`pip install openswx[collab]`: the sync e
 as it does alone: nothing here but ids.py is imported until a collab_* command runs.
 
     auth.py              server address, sign-in (password, or Google / GitHub in the browser), the saved token
-    client.py            one connection per cloud document: sends local changes, applies everyone else's
+    doc.py               one client per cloud part: the sync engine, the local store, the command hook, the applier
+    store.py             each cloud part's saved state and queue of changes on disk
+    patch.py             applies the engine's operations to an open part in place
+    copies.py            kept copies of your edits after a rollback ("Sync copies")
     backup.py            local .oswprt snapshots of every cloud document
     ids.py               new ids (<user id>.<client id>.<n>) and the installation id (stdlib only: core uses it)
     commands_collab.py   the collab_* commands

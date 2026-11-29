@@ -152,7 +152,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         """Live collaboration state for the UI, without waiting for a running command: {"revision", "documents":
         [per cloud document: state, seq, role, peers (presence, draft), locks, broken, conflicts, recent, ...]}.
         `revision` goes up whenever any of it changes (the event stream carries it as "collab")."""
-        mod = sys.modules.get("openswx.collab.client")  # (loaded only once a collab_* command ran)
+        mod = sys.modules.get("openswx.collab.doc")  # (loaded only once a collab_* command ran)
         return mod.status() if mod is not None else {"revision": 0, "documents": []}
 
     @app.post("/api/collab/presence")
@@ -188,12 +188,12 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return Response(encode_mesh(S.get_mesh()), media_type="application/octet-stream")
 
     def collab_revision() -> int:
-        mod = sys.modules.get("openswx.collab.client")
+        mod = sys.modules.get("openswx.collab.doc")
         return mod.REVISION[0] if mod is not None else 0
 
     def collab_live() -> bool:
         """Is a cloud document open (others' pointers may move)?"""
-        mod = sys.modules.get("openswx.collab.client")
+        mod = sys.modules.get("openswx.collab.doc")
         return mod is not None and any(not c.closed for c in list(mod.CLIENTS.values()))
 
     pages: dict[str, int] = {}  # a page's id -> its open event streams
@@ -209,7 +209,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         await asyncio.sleep(max(0.0, grace))
         if pages.get(page, 0) == 0:
             pages.pop(page, None)
-            mod = sys.modules.get("openswx.collab.client")
+            mod = sys.modules.get("openswx.collab.doc")
             if mod is not None:
                 await asyncio.to_thread(mod.release_owner, page)
 

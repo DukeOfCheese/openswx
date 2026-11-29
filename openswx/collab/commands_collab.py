@@ -21,13 +21,14 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_history", "collab_name_version", "collab_restore", "collab_presence", "collab_new_part",
            "collab_create_org", "collab_members", "collab_invite", "collab_cancel_invite", "collab_set_role",
            "collab_remove_member", "collab_accept_invite", "collab_project_members", "collab_set_project_role",
-           "collab_remove_project_member"]
+           "collab_remove_project_member", "collab_discard_held"]
 
 
 def _need():
     if not available():
         raise DocumentError(MISSING)
-    from openswx.collab import auth, client
+    from openswx.collab import auth
+    from openswx.collab import doc as client
     return auth, client
 
 
@@ -233,9 +234,9 @@ def collab_documents(project: str) -> dict:
 def collab_enable(project: str, name: str | None = None) -> dict:
     """Turn live collaboration on for the active part: it becomes a cloud document in the given project (id or
     name; see collab_projects), which others open with collab_open and edit at the same time. From then on every
-    change is sent to the server as you make it; changes from others appear in the model as they come. New
-    features need the connection (their ids come from the server), undo takes back only your own changes, and a
-    change that clashes with someone else's is refused and rolled back with the reason. name: the cloud
+    change is sent to the server as you make it (offline, changes wait on disk and go when the connection is
+    back); changes from others appear in the model as they come. Undo takes back only your own changes, and a
+    change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud
     document's name (default: the part's). Parts only for now. Returns the document id and status."""
     auth, client = _need()
     doc = APP.active_doc
@@ -243,21 +244,15 @@ def collab_enable(project: str, name: str | None = None) -> dict:
         raise DocumentError("only parts can be shared for now (assemblies come later)")
     if client.client_for(doc) is not None:
         raise DocumentError(f"{doc.name} is already a cloud document")
-    url, tok = auth.server(), auth.token()
+    url = auth.server()
     with _server(unlock=False) as s:  # (the document is read and sent: nobody may change it meanwhile)
         p = _project(s, project)
         content = client.plain(doc.to_dict())
-        from openswx_collab_protocol import ops as O
-        sink: dict[str, bytes] = {}
-        wire = O.externalize(content, sink)
-        if sink:
-            missing = _ok(s.post(f"/api/projects/{p['id']}/blobs/missing", json=sorted(sink)), "uploading")
-            for sha in missing:
-                _ok(s.put(f"/api/projects/{p['id']}/blobs/{sha}", content=sink[sha]), "uploading")
-        info = _ok(s.post(f"/api/projects/{p['id']}/documents", json={"name": name or doc.name, "content": wire}),
+        info = _ok(s.post(f"/api/projects/{p['id']}/documents", json={"name": name or doc.name, "content": content}),
                    "creating the cloud document")
-    c = client.attach(doc, info["id"], url, tok, info)
-    c.blobs.update(sink)
+    meta = {**info, "project_name": p["name"]}
+    client.DocClient.open(url, info["id"], meta, doc=doc, content=content, seq=int(info.get("seq") or 0))
+    c = client.client_for(doc)
     return {"document_id": info["id"], "name": info["name"], "project": p["name"], **_brief(c)}
 
 
@@ -287,26 +282,48 @@ def _online(url: str | None):
 
 
 def _open(document_id: str, info: dict | None = None) -> dict:
-    """Open a cloud document as a new part, or fail leaving nothing behind (a cloud part never exists offline)."""
+    """Open a cloud document as a new part (from its local store when it has one: offline too), or fail
+    leaving nothing behind."""
     auth, client = _need()
     document_id = _id(document_id, "document")
-    url, tok = auth.server(), auth.token()
+    url = auth.server()
+    if not url or not auth.token():
+        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
     if info is None:
-        with _online(url), _server() as s:
-            info = _ok(s.get(f"/api/documents/{document_id}"), "opening the cloud document")
+        try:
+            with _online(url), _server() as s:
+                info = _ok(s.get(f"/api/documents/{document_id}"), "opening the cloud document")
+        except DocumentError:
+            info = _stored_meta(url, document_id)  # (offline: what the store says, if it has the part)
+            if info is None:
+                raise
     if info.get("kind", "part") != "part":
         raise DocumentError("only parts can be opened for now (assemblies come later)")
-    before = APP.active
-    doc = APP.new_document(info["name"])
-    key = APP.active
-    try:
-        c = client.attach(doc, document_id, url, tok, info)
-    except Exception:
-        APP.documents.pop(key, None)
-        APP.active = before if before in APP.documents else next(iter(APP.documents), None)
-        raise
+    doc = client.DocClient.open(url, document_id, info)  # (waits for the welcome without the command lock)
+    APP.drop_throwaway()
+    name, n = info.get("name") or doc.name, 2
+    key = name
+    while key in APP.documents:
+        key, n = f"{name} ({n})", n + 1
+    doc.name = key
+    APP.documents[key] = doc
+    APP.active = key
     doc.dirty = False
-    return {"document_id": document_id, "name": info["name"], **_brief(c)}
+    return {"document_id": document_id, "name": info.get("name") or key, **_brief(client.client_for(doc))}
+
+
+def _stored_meta(url: str | None, document_id: str) -> dict | None:
+    """The name and project of a cloud part kept on this computer (its store), for opening it offline."""
+    from openswx.collab import ids, store
+    try:
+        st = store.DocStore(ids.host_of(url or ""), document_id)
+    except (ValueError, store.StoreInUse):
+        return None
+    try:
+        meta = st.read_meta()
+        return {"id": document_id, **meta} if meta and (st.dir / "snapshot.bin").exists() else None
+    finally:
+        st.close()
 
 
 @command(category="collab")
@@ -481,11 +498,13 @@ def collab_remove_project_member(project: str, user: str) -> dict:
 def collab_disable() -> dict:
     """Stop live collaboration for the active document: it stops syncing and stays open as an ordinary local part
     (save it with save_part to keep it). The cloud document itself stays on the server for the others. Changes
-    still waiting for the server are not sent (pending_dropped says how many)."""
+    still waiting for the server stay on disk and go the next time you open the cloud part (pending_kept says
+    how many)."""
     c = _client()
-    pending = len(c.pending)
+    pending = c.status()["pending"]
+    name = c.doc.name
     c.close()
-    return {"stopped": c.document_id, "document": c.doc.name, "pending_dropped": pending}
+    return {"stopped": c.document_id, "document": name, "pending_kept": pending}
 
 
 @command(mutates=False, category="collab")
@@ -497,12 +516,16 @@ def collab_lock(features: list[str], document: str | None = None, owner: str | N
     them (the UI passes its page's id, so the locks are freed when that page goes away). Returns {granted:
     [names], denied: {name: who holds it}}."""
     c = _client(document)
-    targets = {c.feature_target(n): n for n in features}
-    res = c.lock(list(targets))
+    names = {"/".join(c.feature_target(n)): n for n in features}
+    res = c.lock([k.split("/") for k in names])
+    granted = ["/".join(p) for p in res["granted"]]
     if owner:
         _need()[1].own(owner, c.document_id, res["granted"])
-    return {"granted": [targets.get(t, t) for t in res["granted"]],
-            "denied": {targets.get(t, t): (h.get("name") or "not lockable") for t, h in res["denied"].items()}}
+    denied = {}
+    for d in res["denied"]:
+        key = "/".join(d.get("path") or [])
+        denied[names.get(key, key)] = (d.get("holder") or {}).get("name") or d.get("why") or "not lockable"
+    return {"granted": [names.get(k, k) for k in granted], "denied": denied}
 
 
 @command(mutates=False, category="collab")
@@ -560,12 +583,10 @@ def collab_restore(seq: int | None = None, version: str | None = None) -> dict:
             d, who = {}, []
         raise DocumentError(f"cannot restore: {d.get('message') or auth.error_text(r)}" + (f" ({', '.join(who)})" if who else ""))
     new = _ok(r, "restoring")["seq"]
-    from openswx.collab.client import wait_seconds
-    end = time.time() + max(wait_seconds(), 5.0)
-    with c.cond:
+    end = time.time() + 15.0
+    with unlocked():  # (the applier brings the restore in meanwhile)
         while (c.seq or 0) < new and c.connected and time.time() < end:
-            c.cond.wait(0.2)
-    c.reload_view_locked()
+            time.sleep(0.05)
     return {"seq": new, **APP.active_doc.summary()}
 
 
@@ -597,3 +618,12 @@ def send_presence(**args) -> dict:
     if args.get("draft") is not None or args.get("clear_draft"):
         sent = c.draft(None if args.get("clear_draft") else args["draft"]) and sent
     return {"sent": bool(sent)}
+
+
+@command(category="collab")
+def collab_discard_held() -> dict:
+    """Give up the changes of yours that the active cloud part holds and has not sent: those made while it is
+    read-only for you (the status says "Read only: N changes held"), or ones the server never answered. The part
+    as it was with them is kept first as a local file in the "Sync copies" folder (copy), then the part shows
+    the server's state. Returns {discarded: how many, copy: the file}."""
+    return _client().discard_pending()

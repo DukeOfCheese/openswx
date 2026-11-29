@@ -51,7 +51,7 @@ jobs:
           cli=dist/openswx/openswx-cli; [ -f "$cli.exe" ] && cli="$cli.exe"
           [ -f "$cli" ] || cli=dist/openswx.app/Contents/MacOS/openswx-cli
           python -m PyInstaller.utils.cliutils.archive_viewer --list --recursive "$cli" > bundled.txt
-          for m in openswx_collab_core openswx.collab.client openswx.collab.commands_collab websockets; do
+          for m in openswx_collab_core openswx.collab.doc openswx.collab.commands_collab websockets; do
             grep -q "$m" bundled.txt || { echo "missing from the app: $m"; exit 1; }
           done
       - name: Check the macOS app and installer

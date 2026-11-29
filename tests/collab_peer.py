@@ -31,13 +31,16 @@ sys.stdout = sys.stderr  # (only answers on the real stdout)
 
 
 def _client():
-    from openswx.collab import client
+    from openswx.collab import doc as client
     return client.client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
 
 
 def digest() -> dict:
-    from openswx_collab_protocol import ops as O
-    from openswx.collab import client
+    from openswx.collab import doc as client
+
+    def fingerprint(d):
+        return hashlib.sha1(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()
+
     with S.APP.lock:
         doc = S.APP.active_doc
         c = client.client_for(doc)
@@ -45,8 +48,8 @@ def digest() -> dict:
         topo = doc.topology()
         names = sorted(str(f.get("name")) for f in topo["faces"]) + sorted(str(e.get("name")) for e in topo["edges"])
         st = c.status() if c else {}
-        return {"seq": c.seq if c else None, "doc": O.fingerprint(live),
-                "confirmed": O.fingerprint(c.confirmed) if c else None,
+        return {"seq": c.seq if c else None, "doc": fingerprint(live),
+                "confirmed": fingerprint(c.engine.confirmed()) if c else None,
                 "names": hashlib.sha1("\n".join(names).encode()).hexdigest(), "faces": len(topo["faces"]),
                 "volume": round(S.call("get_mass_properties")["volume"], 6) if doc.body is not None else 0.0,
                 "features": [[f["id"], f["name"]] for f in doc.features],
@@ -60,8 +63,8 @@ def settle(seq: int | None, timeout: float) -> dict:
     while time.time() < end:
         c = _client()
         if c is not None and c.settled() and (seq is None or (c.seq or 0) >= seq):
-            with S.APP.lock:  # (the view thread may be about to show a change: take it between commands)
-                if c.settled() and c.view_gen == c.gen:
+            with S.APP.lock:  # (the applier may be about to show a change: take it between commands)
+                if c.settled():
                     return digest()
         time.sleep(0.05)
     c = _client()

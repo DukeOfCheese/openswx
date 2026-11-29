@@ -1,0 +1,68 @@
+"""Kept copies: a cloud part as it was before the server undid some of your changes, saved as a local file.
+
+When changes are rolled back (refused, too old, or given up while read-only) and any of them was made offline
+or a while ago, the part as it was before the rollback (the engine's `before`) is written to
+
+    <documents>/Sync copies/<part name> (your edits, <YYYY-MM-DD HH-MM>).oswprt
+
+<documents> is openswx's documents folder: OPENSWX_DOCUMENTS, else `Documents/openswx` in the user's home.
+The file is the part as it travels (`PartDocument.to_dict()`), which open_part reads as any .oswprt; it is
+written directly, without building the part, so keeping a copy of a large part costs no rebuild.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+from pathlib import Path
+
+FOLDER = "Sync copies"
+COPY_AFTER_MS = 30_000  # a rolled-back change older than this (or made offline) is worth a copy
+
+
+def documents_folder() -> Path:
+    env = os.environ.get("OPENSWX_DOCUMENTS", "").strip()
+    return Path(env) if env else Path.home() / "Documents" / "openswx"
+
+
+def folder() -> Path:
+    return documents_folder() / FOLDER
+
+
+def worth_keeping(rolled_back: list[dict], now_ms: int) -> bool:
+    """Any rolled-back change made offline, or older than COPY_AFTER_MS."""
+    return any(r.get("offline") or now_ms - int(r.get("at_ms") or 0) > COPY_AFTER_MS for r in rolled_back)
+
+
+def _safe(name: str) -> str:
+    """A part name as a file name on every OS (no separators, reserved characters or trailing dots)."""
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "Part")).strip().rstrip(".")
+    return s[:120] or "Part"
+
+
+def name_for(part_name: str, when: datetime.datetime) -> str:
+    return f"{_safe(part_name)} (your edits, {when:%Y-%m-%d %H-%M}).oswprt"
+
+
+def keep(before: dict, part_name: str, when: datetime.datetime | None = None) -> Path:
+    """Write `before` (a part as it travels) as a kept copy and return its path. Two copies in one minute get
+    " 2", " 3"... before the extension."""
+    when = when or datetime.datetime.now()
+    d = folder()
+    d.mkdir(parents=True, exist_ok=True)
+    base = name_for(part_name, when)
+    path = d / base
+    n = 2
+    while path.exists():
+        path = d / f"{base[:-len('.oswprt')]} {n}.oswprt"
+        n += 1
+    data = {**before, "name": str(part_name)}
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return path
