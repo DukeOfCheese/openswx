@@ -432,7 +432,7 @@ def test_read_only_holds_changes_and_they_can_be_given_up(net):
     net.connect("doc1", welcome(0, changes=[], read_only=True))
     settle(c)
     st = c.status()
-    assert st["read_only"] and st["held"] == 1 and st["summary"] == "Read only: 1 changes held"
+    assert st["read_only"] and st["held"] == 1 and st["summary"] == "Read only: 1 change held"
     assert net.changes("doc1") == []
     out = S.collab_discard_held()
     assert out["discarded"] == 1 and out["copy"]
@@ -839,3 +839,210 @@ def test_gone_keeps_unsent_edits_removes_the_store_and_stops(net):
     assert note["kind"] == "gone" and note["copy"] and c.closed and not folder.exists()
     kept = json.loads(open(note["copy"], encoding="utf-8").read())
     assert next(f for f in kept["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"] == 44
+
+
+# ------------------------------------------------------------------------------------- divergence (final review)
+
+
+def test_a_patch_that_raises_something_else_reloads_the_part(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+
+    def broken(d, ops):
+        raise KeyError("not a PatchError")
+
+    monkeypatch.setattr(patch, "apply_ops", broken)
+    c.on_frame(remote(1, [{"op": "set", "path": ["features", fid, "params", "depth"], "value": 7}]))
+    settle(c)
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 7 and not c.diverged
+
+
+def _diverge(net, monkeypatch):
+    """A remote change (units -> in) the engine took but the open part could not show (the patch and the reload
+    both failed): the part is diverged."""
+    doc = block_part()
+    c = share(net, doc)
+    real_load = PartDocument.load_dict
+
+    def broken(d, ops):
+        raise RuntimeError("patch trouble")
+
+    def no_load(self, d):
+        raise RuntimeError("reload trouble")
+
+    monkeypatch.setattr(patch, "apply_ops", broken)
+    monkeypatch.setattr(PartDocument, "load_dict", no_load)
+    c.on_frame(remote(1, [{"op": "set", "path": ["units"], "value": "in"}]))
+    settle(c)
+    assert c.diverged and doc.units != "in"
+    return doc, c, real_load
+
+
+def test_a_diverged_part_is_brought_up_to_date_before_the_next_command(net, monkeypatch):
+    doc, c, real_load = _diverge(net, monkeypatch)
+    monkeypatch.setattr(PartDocument, "load_dict", real_load)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    sent = net.changes("doc1")[-1]
+    assert all(op["path"] != ["units"] for op in sent["ops"])  # (the remote change is not reverted)
+    assert {"op": "set", "path": ["features", feature(doc, "Boss-Extrude1")["id"], "params", "depth"],
+            "value": 25} in sent["ops"]
+    assert doc.units == "in" and not c.diverged
+    assert c.engine.live()["units"] == "in"
+
+
+def test_a_part_that_stays_diverged_refuses_commands_rather_than_diffing(net, monkeypatch):
+    doc, c, _real = _diverge(net, monkeypatch)
+    n = len(net.changes("doc1"))
+    with pytest.raises(S.CommandError, match="could not be brought up to date"):
+        S.edit_feature("Boss-Extrude1", {"depth": 25})
+    assert len(net.changes("doc1")) == n and c.engine.live()["units"] == "in" and c.engine.pending_count == 0
+
+
+def test_a_command_on_a_part_that_diverged_during_it_is_undone_not_diffed(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    c.diverged = True  # (as if a reload failed while this command ran)
+    c._catch_up = lambda: False  # (before the command: still behind)
+    n = len(net.changes("doc1"))
+    with pytest.raises(S.CommandError, match="out of date"):
+        S.edit_feature("Boss-Extrude1", {"depth": 25})
+    assert len(net.changes("doc1")) == n and not c.diverged
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 10  # (the engine's document again)
+
+
+def test_a_stopped_engine_during_undo_is_loaded_again(net):
+    doc = block_part()
+    c = share(net, doc)
+    S.edit_feature("Boss-Extrude1", {"depth": 18})
+
+    class Stops(_Stopping):
+        def undo(self, *a):
+            raise D.EngineStopped("stopped")
+
+    c.engine = Stops(c.engine)
+    with pytest.raises(S.DocumentError, match="sync engine stopped"):
+        c.undo_redo("undo")
+    assert isinstance(c.engine, D.Engine) and c.engine.pending_count == 1
+
+
+def test_an_engine_that_cannot_be_loaded_again_stops_the_part_with_an_error(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    S.edit_feature("Boss-Extrude1", {"depth": 18})
+
+    def cannot(*a):
+        raise D.EngineStopped("still stopped")
+
+    c.engine = _Stopping(c.engine)
+    monkeypatch.setattr(D.Engine, "load", staticmethod(cannot))
+    c.on_frame(remote(1, [{"op": "set", "path": ["units"], "value": "in"}]))
+    settle(c)
+    assert c.state == "error"
+
+
+def test_a_part_gone_with_unsent_edits_is_left_dirty(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 44})
+    c.on_state("gone", "not_found")
+    assert c.closed and doc.dirty  # (a local copy now: closing it asks)
+
+
+def test_a_damaged_store_is_a_notice_too(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 33})
+    S.edit_feature("Boss-Extrude1", {"depth": 34})  # (a damaged record before another: not a torn end)
+    c.store.close()
+    c.store = None
+    c.close()
+    S.APP.documents.clear()
+    q = ids.folder() / "docs" / HOST / "doc1" / "queue.bin"
+    data = bytearray(q.read_bytes())
+    data[10] ^= 0xFF
+    q.write_bytes(bytes(data))
+    _doc, c2 = _reopen(FakeNet())
+    note = c2.status()["notices"][-1]
+    assert note["kind"] == "damaged" and "queue.bin.corrupt-" in note["text"] and note["copy"] is None
+
+
+# ------------------------------------------------------------------------------------------ snapshots (final review)
+
+
+def _count_snapshots(c, monkeypatch):
+    snaps = []
+    real = c.store.snapshot
+    monkeypatch.setattr(c.store, "snapshot", lambda data: snaps.append(1) or real(data))
+    return snaps
+
+
+def test_an_accepted_change_does_not_rewrite_the_snapshot_a_quiet_part_does(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    monkeypatch.setattr(D, "SNAPSHOT_IDLE", 1e6)  # (a slow machine: the applier's idle snapshot waits for the test)
+    snaps = _count_snapshots(c, monkeypatch)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    c.on_frame(accepted(net.changes("doc1")[-1]["change_id"], 1))
+    c.on_frame(remote(2, [{"op": "set", "path": ["units"], "value": "in"}]))
+    settle(c)
+    assert snaps == [] and c._unsaved_at is not None
+    assert not c.idle_snapshot()  # (not quiet for long enough yet)
+    monkeypatch.setattr(D, "SNAPSHOT_IDLE", 2.0)
+    c._unsaved_at -= D.SNAPSHOT_IDLE + 1  # (as if two seconds went by)
+    c.idle_snapshot()  # (or the applier thread did it first)
+    assert snaps == [1] and c._unsaved_at is None and c.store.load()[1] == []
+    assert not c.idle_snapshot()  # (nothing new since)
+    snap, _ = c.store.load()
+    eng = D.Engine.load(snap, [])
+    assert eng.seq == 2 and eng.pending_count == 0  # (the snapshot holds the answer and the remote change)
+
+
+def test_the_snapshot_is_rewritten_every_so_many_records(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    monkeypatch.setattr(D, "SNAPSHOT_EVERY", 3)
+    monkeypatch.setattr(D, "SNAPSHOT_IDLE", 1e6)  # (a slow machine: the applier's idle snapshot stays out of it)
+    snaps = _count_snapshots(c, monkeypatch)
+    for depth in (11, 12, 13, 14):
+        S.edit_feature("Boss-Extrude1", {"depth": depth})
+    assert snaps == [1] and len(c.store.load()[1]) == 1
+
+
+def test_a_rollback_whose_snapshot_cannot_be_written_says_so(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    cid = net.changes("doc1")[-1]["change_id"]
+
+    def full(data):
+        raise OSError(28, "no space left")
+    monkeypatch.setattr(c.store, "snapshot", full)
+    c.on_frame(rejected(cid, "stale", [{"path": ["features", fid, "params", "depth"], "seq": 1, "by": OTHER,
+                                        "kind": "written"}]))
+    settle(c)
+    kinds = [n["kind"] for n in c.status()["notices"]]
+    assert "disk" in kinds and feature(doc, "Boss-Extrude1")["params"]["depth"] == 10
+
+
+def test_a_refusal_names_someone_who_has_left_by_their_last_change(net):
+    doc = block_part()
+    c = share(net, doc)
+    c.on_frame(remote(1, [{"op": "set", "path": ["units"], "value": "in"}]))
+    settle(c)
+    c.peers.clear()  # (Ada left)
+    assert c._name_of(OTHER) == "Ada" and c._name_of("u9.nobodyhere") == "Someone"
+
+
+def test_the_status_says_one_change_not_one_changes(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 30})
+    assert c.status()["summary"] == "Offline: 1 change waiting"
+    S.edit_feature("Boss-Extrude1", {"depth": 31})
+    assert c.status()["summary"] == "Offline: 2 changes waiting"

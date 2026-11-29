@@ -80,7 +80,12 @@ FATAL = ("signed_out", "gone", "server_too_old", "replaced", "error")  # (states
 DIRECT = frozenset({"peer.joined", "peer.left", "presence", "draft", "presence.batch", "peer.list", "lock.result",
                     "lock.changed", "pong", "version.created"})  # (frames no document depends on)
 DIRECT_MAX = 256 * 1024  # (larger frames are never soft ones: not worth decoding twice)
-SNAPSHOT_EVERY = 64  # records appended since the last snapshot before the snapshot is rewritten
+# The snapshot (engine.save(): the whole document) is rewritten after SNAPSHOT_EVERY records appended or changes
+# received since the last one, after a rollback (the engine contract), on close, and once the part has been
+# quiet for SNAPSHOT_IDLE seconds (the applier) - never once per accepted change: on a large part it is the
+# slow part of handling an answer, and it runs under APP.lock.
+SNAPSHOT_EVERY = 50
+SNAPSHOT_IDLE = 2.0
 MAX_READS = 1000
 HELD_REASON_MAX = 200  # characters of the server's reason shown for a held part
 _LABEL = re.compile(r"([A-Za-z]+)(\d+)")
@@ -172,6 +177,10 @@ def _key(path) -> str:
     return "/".join(str(p) for p in path) if isinstance(path, (list, tuple)) else str(path)
 
 
+def _n(count: int) -> str:
+    return f"{count} change{'' if count == 1 else 's'}"
+
+
 def _next_free(name: str, taken: set[str]) -> str:
     m = re.fullmatch(r"(.*?)(\d+)", name)
     base, n = (m.group(1), int(m.group(2)) + 1) if m else (name, 2)
@@ -239,7 +248,8 @@ class DocClient:
         self.requests: dict[str, dict | None] = {}
         self.report_due = False
         self.last_report = -1
-        self.records_since = 0  # records appended since the last snapshot
+        self.records_since = 0  # records appended and changes received since the last snapshot
+        self._unsaved_at: float | None = None  # (monotonic time of the last engine change no snapshot holds yet)
         self._feature_json: dict[str, str] | None = None  # (each feature as JSON when the last command began)
         self._kept = False
         self.want: str | None = None  # (<user id>.<installation id>: the id this part moves to once its queue is empty)
@@ -247,6 +257,7 @@ class DocClient:
         self.foreign = False  # (the store's queue was made by another account: held, never sent)
         self._my_sketches: set = set()  # (sketches our pending changes wrote: checked for duplicate labels)
         self._reload_due = False
+        self.diverged = False  # (the open part could not be shown as the engine has it: reloaded before any diff)
         self.backed_up_seq: int | None = None  # (backup.py)
         self.undo_n = self.redo_n = 0  # (this session's changes of ours that undo / redo can take back: the page's buttons)
 
@@ -325,9 +336,7 @@ class DocClient:
             loaded = self.store.load()
         except StoreCorrupt as exc:
             loaded = (exc.snapshot, exc.records)
-            self.store_note = (f"the saved changes of this part were damaged: what could be read was kept, and the "
-                               f"whole file was copied to {exc.copy}")
-            log.warning("store of %s damaged; kept %s", self.doc_id, exc.copy)
+            self._damaged(exc)
         if loaded is None:
             return None
         try:
@@ -349,6 +358,13 @@ class DocClient:
         elif eng.client_id != want:
             self._kept_id(eng)
         return eng
+
+    def _damaged(self, exc: StoreCorrupt) -> None:
+        self.store_note = (f"the saved changes of this part were damaged: what could be read was kept, and the "
+                           f"whole file was copied to {exc.copy}")
+        log.warning("store of %s damaged; kept %s", self.doc_id, exc.copy)
+        self._notice("damaged", "The changes of this part saved on this computer were damaged: what could be read "
+                                f"was kept, and the whole file was copied to {exc.copy}", None)  # (not a part: no Open)
 
     def _kept_id(self, eng: Engine) -> None:
         """The stored queue carries another client id. The same account's: it is used (new ids of this part come
@@ -556,6 +572,8 @@ class DocClient:
         self._notice("gone", "This cloud part was deleted or you no longer have access to it; it stays open as a "
                              "local copy" + (f". Your unsent edits were kept: {path}" if path else ""), path)
         self.close()
+        if self.doc is not None:
+            self.doc.dirty = True  # (a local copy now, saved nowhere: closing it asks)
 
     # ------------------------------------------------------------------------------------------- the applier
 
@@ -592,7 +610,12 @@ class DocClient:
                 out = self._receive_locked(frame) if gen == self.gen else None
             if out is None:
                 continue
-            a, r = self._after_receive(out)
+            try:
+                a, r = self._after_receive(out)
+            except Exception:  # noqa: BLE001 - the engine moved on: never leave the open part behind it
+                log.exception("applying a frame to %s failed; reloading it", self.doc_id)
+                self._reload()
+                a, r = True, None
             applied, rebuild = applied or a, (rebuild or r) if r is not None else False
         if self._reload_due:  # (the engine was loaded again from the store)
             self._reload_due = False
@@ -609,7 +632,7 @@ class DocClient:
             self.doc.dirty = False
             S.APP.bump("collab_sync", {"document": self.doc.name, "seq": self.engine.seq}, True, "", "collab")
             changed()
-        if self.records_since >= SNAPSHOT_EVERY:  # (a long offline stretch: keep the queue short)
+        if self.records_since >= SNAPSHOT_EVERY:  # (keep the queue short, the snapshot not far behind)
             with self.mu:
                 self._snapshot()
         self._report()
@@ -627,7 +650,9 @@ class DocClient:
             return None
         events = out["events"]
         if any(ev["kind"] in ROLLBACK_EVENTS for ev in events):
-            self._snapshot()  # (the engine contract: on disk before the user is told, or a copy kept)
+            if not self._snapshot():  # (the engine contract: on disk before the user is told, or a copy kept)
+                self._notice("disk", "This part's changes could not be saved on this computer after a change was "
+                                     "undone: if openswx closes now, the undone change may be sent again", None)
             for ev in events:
                 if ev["kind"] in ROLLBACK_EVENTS:
                     self.undo_n = max(0, self.undo_n - len(ev.get("rolled_back") or []))
@@ -637,14 +662,13 @@ class DocClient:
                 self.welcomed, self.read_only = True, bool(ev["read_only"])
                 self.state, self.error = "online", None
                 self.report_due = True
+                self._unsaved(0)
             elif kind == "accepted":
                 self.report_due = True
-                if self.records_since and not self.engine.has_pending:
-                    self._snapshot()
-                elif self.records_since >= SNAPSHOT_EVERY:
-                    self._snapshot()
+                self._unsaved(1)
             elif kind == "remote":
                 self.report_due = True
+                self._unsaved(1)
             elif kind == "desync":
                 self.needs_reconnect = True
                 log.warning("resynchronising %s: %s", self.doc_id, ev.get("reason"))
@@ -709,12 +733,22 @@ class DocClient:
             return None
         return first is not None
 
-    def _reload(self) -> None:
-        """Show the engine's live document whole (operations that did not fit, a rebuild that failed)."""
+    def _reload(self) -> bool:
+        """Show the engine's live document whole (operations that did not fit, a rebuild that failed). When that
+        fails the part is `diverged`: it may not show what the engine has, so it is never diffed (a diff of it
+        would revert the changes it lacks) until a reload works."""
         try:
             self._fill(self.doc)
         except Exception:  # noqa: BLE001
             log.exception("could not reload %s from the sync engine", self.doc_id)
+            self.diverged = True
+            return False
+        self.diverged = False
+        return True
+
+    def _catch_up(self) -> bool:
+        """Before a command: a diverged part is reloaded from the engine. False when it is still diverged."""
+        return not self.diverged or self._reload()
 
     def _touched(self, ops: list[dict]) -> set[str]:
         out = set()
@@ -772,6 +806,9 @@ class DocClient:
                 return str(lock["name"])
         if client_id and client_id == self.you.get("client_id"):
             return "You (in another window)"
+        for r in reversed(self.recent):  # (someone who has left since: the name their changes carried)
+            if client_id and r.get("client_id") == client_id and r.get("author_name"):
+                return str(r["author_name"])
         return "Someone"
 
     def _what(self, path: list, before: dict | None) -> str:
@@ -798,9 +835,13 @@ class DocClient:
         ordinary local change (no toast). The open part shows `before` (the engine's live before the frame);
         it is patched to `before` with the rename. Falls back to the rollback when that cannot be done."""
         before = ev["before"]
-        with self.mu:
-            live = self.engine.live()
-        renamed = self._renamed(before, ev["name"], live)
+        try:
+            with self.mu:
+                live = self.engine.live()
+            renamed = self._renamed(before, ev["name"], live)
+        except (ValueError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
+            log.exception("could not find a free name for %s's change", self.doc_id)
+            renamed = None
         if renamed is not None:
             rolled = ev.get("rolled_back") or []
             offline = any(r.get("offline") for r in rolled) or not self.online
@@ -817,7 +858,7 @@ class DocClient:
                 if made is not None:
                     ops = self._ops_between(before, renamed)
                     return self._patch(ops)
-            except (ValueError, OSError):
+            except (ValueError, OSError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
                 log.exception("could not make %s's change again under a free name", self.doc_id)
         self._notice("refused", f"{ev['name']} is taken; your change was undone", None)
         return self._patch(rollback_ops)
@@ -848,7 +889,7 @@ class DocClient:
                 if made is not None:
                     self._reblobbed.add(change_id)  # (a second missing_blob for it is an ordinary refusal)
                     self._record(made)
-        except (ValueError, OSError, EngineStopped):
+        except (ValueError, OSError, EngineStopped, RecursionError):
             log.exception("could not make %s's change again after missing_blob", self.doc_id)
             return False
         return True
@@ -920,8 +961,12 @@ class DocClient:
                 if not own:
                     continue
                 if confirmed is None:
-                    with self.mu:
-                        confirmed = self.engine.confirmed()
+                    try:
+                        with self.mu:
+                            confirmed = self.engine.confirmed()
+                    except (RuntimeError, RecursionError):  # (EngineStopped: loaded again; relabelled later)
+                        log.exception("could not read the confirmed document of %s", self.doc_id)
+                        return False
                 held = _sketch_item_ids(confirmed, f.get("id"))
                 own = [g for g in own if g[1] not in held]  # (only an item still pending)
                 if len(own) == len(group):
@@ -953,7 +998,7 @@ class DocClient:
                         rename_dimension_refs(v, sketch, old, new)
         try:
             self._local("relabel")
-        except DocumentError:
+        except (DocumentError, RuntimeError, RecursionError):
             log.exception("could not send the relabelled sketch of %s", self.doc_id)
         return True
 
@@ -1003,6 +1048,12 @@ class DocClient:
     def _local(self, command: str) -> None:
         """Record what the last command did to the open part as one change (APP.lock held)."""
         doc = self.doc
+        if self.diverged:  # (the part lacks what the engine has: a diff would revert it; never diff it)
+            if self._reload():
+                raise DocumentError(f"the cloud part {doc.name} was out of date; it was brought up to date and this "
+                                    f"change was undone: make it again")
+            raise DocumentError(f"the cloud part {doc.name} could not be brought up to date with the collaboration "
+                                f"server, so this change was not sent; close and open the part again")
         try:  # (each new blob on disk before the record that refers to it)
             after = plain(self.blobs.externalize(doc.to_dict(), full=True))
         except OSError as exc:
@@ -1024,7 +1075,7 @@ class DocClient:
         with self.mu:
             try:
                 made = self.engine.local_change(after, reads, uuid.uuid4().hex, command[:200], offline, _now_ms())
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 err = exc
             except EngineStopped as exc:
                 self._stopped()
@@ -1054,7 +1105,7 @@ class DocClient:
             log.error("could not write a change of %s to disk: %s", self.doc_id, exc)
             try:
                 self.store.snapshot(self.engine.save())
-                self.records_since = 0
+                self.records_since, self._unsaved_at = 0, None
             except OSError as exc2:
                 log.error("could not write the snapshot of %s either: %s", self.doc_id, exc2)
                 self.store.close()
@@ -1066,27 +1117,57 @@ class DocClient:
         if frame is not None:
             self._send(frame, change=True)
         if not self._kept:
-            inst = ids.installation(self.server)
-            if inst.fresh and self.engine.client_id.endswith("." + inst.client_id):
-                inst.keep()  # (changes are queued under this run's fresh id: keep it for the next run)
+            try:
+                inst = ids.installation(self.server)
+                if inst.fresh and self.engine.client_id.endswith("." + inst.client_id):
+                    inst.keep()  # (changes are queued under this run's fresh id: keep it for the next run)
+            except OSError as exc:  # (the next run cannot go on with this id: its queue is still sent)
+                log.warning("could not keep the client id of %s: %s", self.doc_id, exc)
             self._kept = True
 
     def _append(self, record: bytes) -> None:
         if self.store is None:
             return
         self.store.append(record)
-        self.records_since += 1
+        self._unsaved(1)
         if self.records_since >= SNAPSHOT_EVERY and not self.busy:
             self._snapshot()
 
-    def _snapshot(self) -> None:
+    def _unsaved(self, n: int) -> None:
+        """The engine changed (a record appended, a change received): the snapshot is behind it."""
+        self.records_since += n
+        self._unsaved_at = time.monotonic()
+
+    def _snapshot(self) -> bool:
+        """Write the snapshot (call with mu held). True when it is on disk (or there is no store)."""
         if self.store is None or self.engine is None:
-            return
+            return True
         try:
             self.store.snapshot(self.engine.save())
-            self.records_since = 0
         except OSError:
             log.exception("could not write the snapshot of %s", self.doc_id)
+            if self._unsaved_at is not None:
+                self._unsaved_at = time.monotonic()  # (the idle snapshot tries again later, not at once)
+            return False
+        self.records_since, self._unsaved_at = 0, None
+        return True
+
+    def idle_snapshot(self) -> bool:
+        """The applier, every second: a part quiet for SNAPSHOT_IDLE seconds whose snapshot is behind writes it,
+        taking APP.lock briefly (never waiting for it: a command holds it, and the next second will do).
+        True when it wrote one."""
+        at = self._unsaved_at
+        if at is None or self.closed or self.busy or time.monotonic() - at < SNAPSHOT_IDLE:
+            return False
+        if not S.APP.lock.acquire(timeout=0.05):
+            return False
+        try:
+            if self.closed or self.busy or self._unsaved_at is None:
+                return False
+            with self.mu:
+                return self._snapshot()
+        finally:
+            S.APP.lock.release()
 
     def _send(self, frame: bytes, change: bool = False) -> None:
         if change and self.held_reason is not None:
@@ -1120,8 +1201,12 @@ class DocClient:
             fn = self.engine.undo if which == "undo" else self.engine.redo
             try:
                 res = fn(uuid.uuid4().hex, offline, _now_ms())
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise DocumentError(f"cannot {which} in this cloud part: {exc}") from exc
+            except EngineStopped as exc:
+                self._stopped()
+                raise DocumentError(f"cannot {which} in this cloud part: the sync engine stopped and was loaded "
+                                    f"again") from exc
             if res is None:
                 if which == "undo":
                     self.undo_n = 0
@@ -1188,10 +1273,18 @@ class DocClient:
                 loaded = self.store.load()
             except StoreCorrupt as exc:
                 loaded = (exc.snapshot, exc.records)
+                self._damaged(exc)
+            except OSError as exc:
+                log.error("could not read the store of %s: %s", self.doc_id, exc)
         if loaded is None:
             self.state, self.error = "error", "the sync engine stopped"
             return
-        self.engine = Engine.load(*loaded)
+        try:
+            self.engine = Engine.load(*loaded)
+        except (RuntimeError, ValueError, RecursionError) as exc:  # (StateVersionError and EngineStopped too)
+            log.error("could not load the sync engine of %s again: %s", self.doc_id, exc)
+            self.state, self.error = "error", "the sync engine stopped"
+            return
         self._reload_due = True
         self.gen += 1
         self.inbox.clear()
@@ -1430,21 +1523,21 @@ class DocClient:
             if self.closed:
                 summary = "Closed"
             elif self.held_reason is not None:
-                summary = f"Held: {pending} changes not sent (the server refused an imported body)"
+                summary = f"Held: {_n(pending)} not sent (the server refused an imported body)"
             elif self.read_only and held:
-                summary = f"Read only: {held} changes held"
+                summary = f"Read only: {_n(held)} held"
             elif self.read_only:
                 summary = "Read only"
             elif self.transfer is not None and self.transfer[0] == "downloading":
                 summary = "Downloading imported bodies"
             elif self.transfer is not None and pending:
-                summary = f"Uploading imported bodies: {pending} changes waiting"
+                summary = f"Uploading imported bodies: {_n(pending)} waiting"
             elif not online and pending:
-                summary = f"Offline: {pending} changes waiting"
+                summary = f"Offline: {_n(pending)} waiting"
             elif not online:
                 summary = "Offline"
             elif pending:
-                summary = f"Sending {pending} changes"
+                summary = f"Sending {_n(pending)}"
             else:
                 summary = "Up to date"
             me = self.you.get("client_id")
@@ -1508,6 +1601,7 @@ class Hook:
         for c in cs:
             c.busy = True
             try:
+                c._catch_up()  # (a diverged part: brought up to date before the command edits it)
                 c._prime()
             except Exception:  # noqa: BLE001 - reads then name every feature: a change still goes out
                 log.exception("could not note the features of %s", c.doc_id)
@@ -1579,6 +1673,8 @@ class _Applier:
             for c in list(CLIENTS.values()):
                 try:
                     again = c.pump(wait=0.2) or again
+                    if not again:
+                        c.idle_snapshot()
                 except Exception:  # noqa: BLE001 - keep applying for the other parts
                     log.exception("the applier failed on %s", c.doc_id)
 

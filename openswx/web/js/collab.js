@@ -66,7 +66,7 @@ const MIXIN = {
   initCollab() {
     const groups = {};
     for (const k of ["sel", "drafts", "ghost"]) { groups[k] = new THREE.Group(); this.vp.scene.add(groups[k]); }
-    this.cl = { rev: -1, all: [], byId: new Map(), noticed: {}, groups, markers: new Map(), ghosts: new Map(), held: { sketch: null, pm: null },
+    this.cl = { rev: -1, all: [], byId: new Map(), noticed: {}, since: Date.now() / 1000, groups, markers: new Map(), ghosts: new Map(), held: { sketch: null, pm: null },
       page: (crypto.randomUUID?.() || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`), // (this page: its locks)
       pointer: null, mouse: null, mouseMoved: false, skDraft: null, pmDraft: null, sentP: "", sentD: "null", inFlight: false,
       follow: null, followCam: null, seen: {}, primed: new Set(), drops: {}, texts: new Map(), active: new Map(),
@@ -651,13 +651,16 @@ const MIXIN = {
     for (const key of Object.keys(cl.noticed)) if (!cl.byId.has(key)) cl.noticed[key] = 0; // (closed: a reopened part's notices are all news)
     for (const d of cl.all) {
       const key = d.document_id, list = d.notices || [];
-      const last = cl.noticed[key];
+      let last = cl.noticed[key];
       const top = list.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
-      if (last === undefined) { cl.noticed[key] = top; continue; } // (from before this page opened: not news)
+      if (last === undefined) { // (a part first seen: notices from before this page opened are not news; one made
+        // while it opened, a damaged store, is)
+        last = list.filter((n) => !(Number(n.time) > cl.since)).reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
+      }
       for (const n of list) {
         if (!(Number(n.id) > last)) continue;
         if (["refused", "too_old"].includes(n.kind) && (d.conflicts || []).some((c) => c.text === n.text)) continue;
-        const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
+        const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
         t.dataset.kind = n.kind || "";
         if (n.copy) this.collabOpenButton(t, n.copy);
         $("#toasts").append(t);

@@ -123,6 +123,9 @@ def test_an_offline_edit_goes_in_on_reconnect(world):
 
 def test_killed_while_offline_it_opens_from_this_computer_and_syncs(world):
     a, st = world["a"], world["state"]
+    # (the snapshot is rewritten once a part has been quiet for 2 s, not after every answer: a crash sooner brings
+    # the changes answered since back as pending, resent and answered accepted again - safe, but counted here)
+    time.sleep(3)
     offline(world, "a")
     a.call("edit_feature", name=st["ext"], params={"depth": 26})
     before = a.ask(digest=True)["digest"]

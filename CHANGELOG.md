@@ -25,11 +25,17 @@ formats or commands; files are migrated automatically and the change is listed h
 
 - Part files are format 2 (older parts are migrated when opened; earlier openswx versions cannot open parts saved
   by this one). A sketch keeps what you drew apart from what the solver made of it: points and radii stay as
-  placed or drawn, and the solved geometry is stored beside them, so changing a dimension or dragging a point
-  changes only that dimension or point. Every sketch point now carries its short label (`P4`).
+  placed or drawn, and the solved geometry is stored beside them, so changing a dimension changes only that
+  dimension, and dragging a point writes only the points and sizes connected to it (what moves with it), never the
+  rest of the sketch. Deleting a relation or dimension leaves the geometry where it was shown. Every sketch point
+  now carries its short label (`P4`).
 - Sketch commands and MCP tools return sketch items by their short labels (`Line3`, `P4`, `R2`) and accept a label
   or an id. Axes and directions given as `Sketch1/Line3` are stored by the line's id, so they stay on the same
   line. A revolved surface about a line of another sketch no longer leaves out the profile's line of the same name.
+  The window sends sketch items to commands by label too, so a macro recorded from it replays in another part.
+- New ids are longer (`<user id>.<client id>.<n>`), and face and edge names built from sketch entities carry them:
+  `get_topology` names such as `Boss-Extrude1:Sketch1.<id>` are longer than before (agents: use them as given;
+  they stay the same when a sketch item is relabelled).
 - `openswx mcp` finds the open openswx window wherever its port is (before, only on 8765), so the agent works in it
   and the parts it makes appear as document tabs. With no window, or several, the agent is told to ask you which
   you want instead of working out of sight. When a window opens after the agent started, it is told and asks

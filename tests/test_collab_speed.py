@@ -170,3 +170,51 @@ def test_a_remote_change_to_one_feature_rebuilds_from_that_feature_only(world):
     print(f"\nBob opened the 5 MB part in {opened:.1f} s; of {len(names)} features a remote sketch change rebuilt "
           f"1 ({one:.2f} s from Ada's command to Bob's part), a remote extrude change {len(after)} "
           f"({', '.join(after)}; {mid:.1f} s)")
+
+
+LINES = 2000  # (the feature-heavy part: one sketch of this many lines, 4,000 points)
+
+
+def dense_commands(peer, sk: str, tag: str) -> list[float]:
+    """20 commands that each change the dense sketch (every one diffs, records and sends that whole feature)."""
+    times = []
+    for i in range(20):
+        x, y = -50 - (i % 5) * 10, -50 - (i // 5) * 10
+        if i % 2:
+            times.append(timed(peer, "sketch_circle", sketch=sk, center=[x, y], radius=3))
+        else:
+            times.append(timed(peer, "sketch_line", sketch=sk, start=[x - 3, y], end=[x + 3, y + 2]))
+    return times
+
+
+def doc_caught_up(peer, doc_id: str, seq: int, timeout: float = 300) -> float:
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < timeout:
+        s = next(d for d in peer.call("collab_status")["documents"] if d["document_id"] == doc_id)
+        if s["up_to_date"] and (s["seq"] or 0) >= seq:
+            return time.perf_counter() - t0
+        time.sleep(0.01)
+    raise AssertionError(f"{peer.label} not at seq {seq} after {timeout} s")
+
+
+def test_a_sketch_of_two_thousand_lines_with_and_without_collaboration(world):
+    a = world["a"]
+    a.call("new_part", name="Dense")
+    sk = a.call("create_sketch", plane="Front")["sketch"]
+    seeds = [a.call("sketch_line", sketch=sk, start=[i * 3, 0], end=[i * 3 + 2, 1])["result"]["entity"] for i in range(10)]
+    a.call("sketch_linear_pattern", sketch=sk, entities=seeds, spacing=30, count=LINES // 100, angle=0,
+           spacing2=5, count2=10, angle2=90)
+    ents = a.call("get_feature", name=sk)["sketch"]["entities"]
+    assert len(ents) >= LINES, len(ents)
+    local = dense_commands(a, sk, "l")
+    on = a.call("collab_enable", project="Rover")
+    doc = on["document_id"]
+    doc_caught_up(a, doc, 0)
+    cloud = dense_commands(a, sk, "c")
+    drain = doc_caught_up(a, doc, 20)
+    added = statistics.mean(cloud) - statistics.mean(local)
+    print(f"\none sketch of {len(ents)} entities; 20 commands on it without collaboration: {ms(local)}")
+    print(f"20 commands on it with collaboration:    {ms(cloud)}")
+    print(f"added cost per command: {added * 1000:+.1f} ms (median "
+          f"{(statistics.median(cloud) - statistics.median(local)) * 1000:+.1f} ms); the last change accepted "
+          f"{drain:.2f} s after the 20th command returned")

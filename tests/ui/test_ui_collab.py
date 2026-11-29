@@ -611,7 +611,7 @@ def test_changes_made_while_read_only_are_held_and_can_be_given_up_with_a_kept_c
     b.wait_for_function("window.app.collabDoc().held === 1")
     people_pane(b, True)
     b.wait_for_selector("#tp-people .cl-held .cl-discard")
-    assert "Read only: 1 changes held" in b.inner_text("#tp-people .pp-status")
+    assert "Read only: 1 change held" in b.inner_text("#tp-people .pp-status")
     assert "kept on this computer and not sent" in b.inner_text("#tp-people .cl-held")
     b.click("#tp-people .cl-discard")
     b.wait_for_function("T.open() && T.text().includes('Give up the 1 change')")
