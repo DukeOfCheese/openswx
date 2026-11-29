@@ -13,6 +13,41 @@ def test_the_window_keeps_its_title_bar_until_the_shell_takes_it_over():
     assert api.window_control("close") is False and api.window_control("drag") is False
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the page's window buttons are a Windows feature")
+def test_the_close_button_closes_only_after_its_call_has_returned(monkeypatch):
+    """pywebview sends a js_api call's result back to the page with evaluate_js. If the window were already
+    closed by then, that call hits a disposed WebView2, and during interpreter shutdown that killed the process
+    with an unhandled .NET exception. So WM_CLOSE is posted a moment after window_control returns."""
+    import ctypes
+    import threading
+    from openswx.shell import desktop
+    posted, sent = [], threading.Event()
+
+    class User32:
+        def PostMessageW(self, *args):
+            posted.append(args)
+            sent.set()
+
+    monkeypatch.setattr(ctypes, "windll", type("W", (), {"user32": User32()})())
+    monkeypatch.setattr(desktop, "CLOSE_AFTER", 0.2)
+    api = desktop.DesktopApi()
+    api._chrome, api._hwnd = "windows", 1234
+    assert api.window_control("close") is True
+    assert posted == []  # (not yet: the call's result goes back to the page first)
+    assert sent.wait(5) and posted == [(1234, 0x0010, 0, 0)]
+
+
+def test_closing_during_start_up_has_nothing_to_save(monkeypatch):
+    """The window can be closed while the splash shows, with openswx.session missing or half imported."""
+    import types
+    from openswx.shell import desktop
+    monkeypatch.setitem(sys.modules, "openswx.session", types.ModuleType("openswx.session"))  # (no APP yet)
+    assert desktop.unsaved_documents() == []
+    doc = types.SimpleNamespace(dirty=True)
+    sys.modules["openswx.session"].APP = types.SimpleNamespace(documents={"Part1": doc, "Part2": types.SimpleNamespace()})
+    assert desktop.unsaved_documents() == ["Part1"]
+
+
 def test_the_page_starts_below_the_frame_only_when_maximised():
     """With the caption removed the page starts at the window's top edge. Maximised, Windows places the window
     with its frame hanging off the screen (top = -frame), so the page starts one frame lower: at screen y = 0."""

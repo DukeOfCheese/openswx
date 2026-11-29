@@ -23,6 +23,12 @@ formats or commands; files are migrated automatically and the change is listed h
   you want instead of working out of sight. When a window opens after the agent started, it is told and asks
   whether to move there with its new `connect_window` tool.
 
+### Fixed
+
+- Windows: closing the app with its own close button could end in a crash ("Unhandled Exception:
+  Python.Runtime.InternalPythonnetException ... InvalidAsynchronousStateException") instead of a clean exit.
+- Closing the window while the splash screen was still showing printed an error.
+
 ## 0.5.0 (2026-11-29)
 
 Document tabs over the 3D view, a progress bar while a SOLIDWORKS part's history is rebuilt, file formats from
