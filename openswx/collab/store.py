@@ -59,13 +59,31 @@ def _fsync_dir(p: Path) -> None:
             os.close(fd)
 
 
+REPLACE_TRIES = 5  # (os.replace over a file an antivirus or indexer has open fails for a moment on Windows)
+REPLACE_WAIT = 0.05  # seconds before the first retry; doubled each time
+
+
+def _replace(tmp: Path, p: Path) -> None:
+    """os.replace, tried again a few times after a PermissionError (a sharing violation that passes)."""
+    wait = REPLACE_WAIT
+    for i in range(REPLACE_TRIES):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:
+            if i == REPLACE_TRIES - 1:
+                raise
+            time.sleep(wait)
+            wait *= 2
+
+
 def _write_atomic(p: Path, data: bytes) -> None:
     tmp = p.with_name(p.name + ".tmp")
     with open(tmp, "wb") as fh:
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, p)
+    _replace(tmp, p)
     _fsync_dir(p.parent)
 
 

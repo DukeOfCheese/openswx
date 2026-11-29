@@ -300,3 +300,33 @@ def test_a_change_survives_a_kill_and_reload(home, opened):
     s.append(record)
     snap, tail = s.load()
     assert Engine.load(snap, tail).pending_count == 1
+
+
+def test_a_snapshot_tries_again_when_the_rename_is_refused_for_a_moment(home, opened, monkeypatch):
+    s = opened()
+    real = store.os.replace
+    refused = []
+
+    def busy(a, b):
+        if len(refused) < 2:  # (an antivirus scanning the old snapshot: twice, then it lets go)
+            refused.append(1)
+            raise PermissionError(32, "in use by another process")
+        return real(a, b)
+    monkeypatch.setattr(store, "REPLACE_WAIT", 0.001)
+    monkeypatch.setattr(store.os, "replace", busy)
+    s.snapshot(b"state")
+    assert refused == [1, 1] and s.load() == (b"state", [])
+
+
+def test_a_snapshot_rename_refused_for_good_is_raised(home, opened, monkeypatch):
+    s = opened()
+    s.snapshot(b"old")
+
+    def busy(a, b):
+        raise PermissionError(32, "in use by another process")
+    monkeypatch.setattr(store, "REPLACE_WAIT", 0.001)
+    monkeypatch.setattr(store.os, "replace", busy)
+    with pytest.raises(PermissionError):
+        s.snapshot(b"new")
+    monkeypatch.undo()
+    assert s.load() == (b"old", [])
