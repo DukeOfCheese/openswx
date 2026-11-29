@@ -19,6 +19,18 @@ formats or commands; files are migrated automatically and the change is listed h
   bar, and the rest of the window stays usable meanwhile. **Cancel** stops the rebuild and opens the body stored
   in the file as an imported part instead. Opens that finish within a second show no toast. Agents see the same
   progress when they start `open_part` with `start_job`; `open_part` called directly returns what it did before.
+- Plugins can add file formats, not only commands (asked for in #24). `register_format(".ncx", "Neutral CAD eXchange",
+  reader=..., writer=...)` in a plugin makes the extension open through File > Open, the desktop app's dialogs,
+  a double-click and `openswx FILE`, import with `import_file`, and export through File > Export, Save As,
+  `export_file` and `openswx convert`. The API and a minimal example plugin are in `docs/plugins.md`.
+- `list_file_formats`: every format openswx opens, imports and exports, including those plugins added.
+
+### Changed
+
+- Save As accepts an export format's extension (a name ending in `.step` exports a STEP file), in the browser
+  and in the desktop app's dialog.
+- `export_file` takes `format` as a plain string (a plugin's format id is accepted); an unknown format is an
+  error that lists the valid ones.
 
 ### Fixed
 
