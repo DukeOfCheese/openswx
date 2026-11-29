@@ -177,9 +177,10 @@ def collab_sign_out() -> dict:
     stopped = [c.doc.name for c in list(client.CLIENTS.values())]
     for c in list(client.CLIENTS.values()):
         c.close()
+    tok, url = auth.forget()  # (with the clients closed, under the command lock: nothing opens in between)
     with unlocked():  # (ending the session on the server: other commands run meanwhile)
-        out = auth.sign_out()
-    return {"signed_out": out, "stopped": stopped}
+        auth.logout(url, tok)
+    return {"signed_out": tok is not None, "stopped": stopped}
 
 
 @command(mutates=False, category="collab")
@@ -410,9 +411,13 @@ def _open(document_id: str, info: dict | None = None) -> dict:
     leaving nothing behind."""
     auth, client = _need()
     document_id = _id(document_id, "document")
-    url = auth.server()
-    if not url or not auth.token():
+    url, tok = auth.server(), auth.token()
+    if not url or not tok:
         raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+
+    def same_sign_in() -> None:  # (the command lock was let go: a sign-out or another sign-in meanwhile ends this)
+        if auth.server() != url or auth.token() != tok:
+            raise DocumentError("signed out of the collaboration server meanwhile: nothing was opened")
     if info is None:
         try:
             with _server() as s:
@@ -423,9 +428,17 @@ def _open(document_id: str, info: dict | None = None) -> dict:
             info = _stored_meta(url, document_id)  # (offline: what the store says, if it has the part)
             if info is None:
                 raise _offline(url) from exc
+    same_sign_in()
     if info.get("kind", "part") != "part":
         raise DocumentError("only parts can be opened for now (assemblies come later)")
     doc = client.DocClient.open(url, document_id, info, network=client.network())  # (waits for the welcome without the command lock)
+    try:
+        same_sign_in()
+    except DocumentError:
+        c = client.client_for(doc)
+        if c is not None:
+            c.close()
+        raise
     APP.drop_throwaway()
     name, n = info.get("name") or doc.name, 2
     key = name

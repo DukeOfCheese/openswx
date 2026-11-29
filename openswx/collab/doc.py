@@ -382,6 +382,8 @@ class DocClient:
         end = time.monotonic() + timeout
         with S.unlocked():
             while not self.welcomed:
+                if self.closed:  # (stopped meanwhile: signed out, or the part closed)
+                    raise DocumentError("could not open the cloud part: it was stopped (signed out?)")
                 if self.state in FATAL:
                     raise DocumentError(f"could not open the cloud part: {self.error or self.state}")
                 left = end - time.monotonic()

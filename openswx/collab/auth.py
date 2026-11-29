@@ -132,9 +132,22 @@ def normalise(url: str) -> str:
     return url
 
 
+def _state():
+    """The lock every change to the local sign-in state (token, saved server and user, who new ids belong to) is
+    made under, in one block: openswx's command lock (re-entrant). Network waits happen outside it, so a command
+    that reads the state sees it either all as it was or all as it is now."""
+    from openswx import session
+    return session.APP.lock
+
+
 def _remember(url: str, got: dict) -> dict:
     if not isinstance(got, dict) or not isinstance(got.get("token"), str):
         raise AuthError("the server's answer has no session token")
+    with _state():
+        return _remember_locked(url, got)
+
+
+def _remember_locked(url: str, got: dict) -> dict:
     _save_token(got["token"])
     d = config()
     d.update(server=url, user=got.get("user") or {})
@@ -325,10 +338,11 @@ def link_provider(provider: str, password: str | None = None, open_browser=None,
     if r.status_code != 200:
         raise AuthError(f"adding {provider} failed: {error_text(r)}")
     out = r.json()
-    d = config()
     if isinstance(out.get("user"), dict):
-        d["user"] = out["user"]
-        _save_config(d)
+        with _state():
+            d = config()
+            d["user"] = out["user"]
+            _save_config(d)
     return {"linked": out.get("linked", provider), "user": out.get("user")}
 
 
@@ -344,19 +358,32 @@ def unlink_provider(provider: str, password: str | None = None, transport=None) 
 
 def sign_out(transport=None) -> bool:
     """Forget the token (and end the session on the server when it can be reached). True if one was saved."""
-    tok, url = token(), server()
+    tok, url = forget()
+    logout(url, tok, transport)
+    return tok is not None
+
+
+def forget() -> tuple[str | None, str | None]:
+    """Forget the sign-in on this computer, in one block under the state lock: the token, the saved user, who new
+    ids belong to. Returns (the token, the server) it had, for `logout`."""
+    with _state():
+        tok, url = token(), server()
+        _token_path().unlink(missing_ok=True)
+        d = config()
+        d.pop("user", None)
+        _save_config(d)
+        _new_ids_for({}, None)
+    return tok, url
+
+
+def logout(url: str | None, tok: str | None, transport=None) -> None:
+    """End a session on the server (best effort: signing out locally works offline too)."""
     if tok and url:
         try:
             with http(url, tok, transport) as c:
                 c.post("/api/auth/logout")
-        except Exception:  # noqa: BLE001 - signing out locally must work offline too
+        except Exception:  # noqa: BLE001
             pass
-    _token_path().unlink(missing_ok=True)
-    d = config()
-    d.pop("user", None)
-    _save_config(d)
-    _new_ids_for({}, None)
-    return tok is not None
 
 
 def _new_ids_for(user: dict, url: str | None) -> None:

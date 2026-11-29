@@ -245,3 +245,82 @@ def _try(name, args):
         return S.call(name, args)
     except Exception as exc:  # noqa: BLE001 - the hanging server is closed at the end
         return exc
+
+
+# ------------------------------------------------------------------- sign-in state: changed in one locked block
+
+
+def _seen():
+    """The sign-in state as a command sees it (under the command lock)."""
+    from openswx.collab import ids
+    with S.APP.lock:
+        who = ids._signed_in()
+        return auth.token(), auth.server(), (auth.user() or {}).get("id"), who[0] if who else None
+
+
+def test_a_command_racing_a_sign_in_sees_the_old_state_or_the_new_never_a_mix(monkeypatch, tmp_path):
+    import threading
+    from openswx.collab import ids
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "h"))
+    ids._forget()
+    auth._save_token("old-token")
+    auth._save_config({"server": "http://old.test", "user": {"id": "u1old", "name": "Ada"}})
+    ids.set_user("u1old", "http://old.test")
+    old = ("old-token", "http://old.test", "u1old", "u1old")
+    during_post = []
+
+    def handler(request):
+        t = threading.Thread(target=lambda: during_post.append(_seen()))  # (the POST waits without the lock)
+        t.start()
+        t.join(5)
+        return httpx.Response(200, json={"token": "new-token", "user": {"id": "u2new", "name": "Bob"}})
+    real_http = auth.http
+    monkeypatch.setattr(auth, "http", lambda url, tok=None, transport=None: real_http(url, tok, httpx.MockTransport(handler)))
+    seen = []
+    real_save = auth._save_token
+
+    def save_token(tok):  # (a command arrives in the middle of saving the new sign-in)
+        t = threading.Thread(target=lambda: seen.append(_seen()))
+        t.start()
+        t.join(0.3)
+        real_save(tok)
+        probes.append(t)
+    probes = []
+    monkeypatch.setattr(auth, "_save_token", save_token)
+    S.call("collab_sign_in", {"server": "http://new.test", "email": "bob@example.com", "password": "pw"})
+    for t in probes:
+        t.join(5)
+    assert during_post == [old]
+    assert seen == [("new-token", "http://new.test", "u2new", "u2new")]  # (it waited for the whole of it)
+    ids._forget()
+
+
+def test_signing_out_while_a_part_opens_leaves_nothing_open(monkeypatch, tmp_path):
+    import contextlib
+    import threading
+    from openswx.collab import doc as D
+    from openswx.collab import ids
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "h"))
+    ids._forget()
+    url = "http://collab.test:8787"
+    auth._save_token("tok")
+    auth._save_config({"server": url, "user": {"id": "u1", "name": "Ada"}})
+    outs = []
+
+    def handler(request):
+        if request.url.path.startswith("/api/documents/"):
+            t = threading.Thread(target=lambda: outs.append(S.call("collab_sign_out")))  # (signs out meanwhile)
+            t.start()
+            t.join(10)
+            return httpx.Response(200, json={"id": "a" * 32, "name": "Part", "kind": "part", "project_id": "p1"})
+        return httpx.Response(204)
+    mock = httpx.MockTransport(handler)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or url, transport=mock)))
+    real_http = auth.http
+    monkeypatch.setattr(auth, "http", lambda u, tok=None, transport=None: real_http(u, tok, mock))
+    with pytest.raises(S.CommandError, match="signed out of the collaboration server meanwhile"):
+        S.call("collab_open", {"document_id": "a" * 32})
+    assert outs and outs[0]["signed_out"] is True
+    assert not D.CLIENTS and auth.token() is None
+    ids._forget()
