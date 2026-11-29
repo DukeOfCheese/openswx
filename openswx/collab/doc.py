@@ -31,6 +31,16 @@ only `mu`, briefly (`hello`, `on_disconnected`, soft frames), never `APP.lock`.
 
 Presence, drafts, peers and lock messages ("soft" frames, which no document depends on) are handled on the
 network thread as they come, without waiting for a command; everything else goes through the engine.
+
+Blobs
+-----
+Long strings (imported bodies) travel as blob references (blobs.py). The engine only ever holds references: the
+document is externalized (`DocClient.blobs`) before every `local_change`, which first writes each new blob to the
+store's `blobs/` folder (fsync), so no record refers to bytes that are not on disk. The open part only ever holds
+strings: operations and `live()` are internalized just before they are applied to it. The network uploads a
+change's blobs before sending it and fetches a frame's blobs before handing it over, so every reference the
+applier meets is here. A `missing_blob` refusal (the server lost a blob) is not shown as a rollback: the change
+is made again at once and its blobs uploaded again. Kept copies and backups are internalized too.
 """
 
 from __future__ import annotations
@@ -48,6 +58,7 @@ from typing import Protocol
 from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode_server, encode_client
 
 from openswx import session as S
+from openswx.collab import blobs as B
 from openswx.collab import copies, ids, patch
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (VERSION, DocumentError, PartDocument, consumed_sketches, feature_refs,
@@ -195,6 +206,8 @@ class DocClient:
         self.engine: Engine | None = None
         self.store: DocStore | None = None
         self.store_note: str | None = None  # (why there is no offline queue, or what happened to it)
+        self.blobs: B.Blobs | None = None  # (the part's blobs: in the store's folder, else a temporary one)
+        self.transfer: tuple[str, str | None] | None = None  # ("uploading" / "downloading", why it waits)
         self.doc: PartDocument | None = None
         self.inbox: collections.deque = collections.deque()  # (connection generation, frame)
         self.gen = 0  # goes up when a connection drops: frames of an older one are dropped
@@ -234,30 +247,37 @@ class DocClient:
 
     @classmethod
     def open(cls, server: str, doc_id: str, meta: dict, network: Network | None = None, timeout: float = 30.0,
-             doc: PartDocument | None = None, content: dict | None = None, seq: int = 0) -> PartDocument:
+             doc: PartDocument | None = None, content: dict | None = None, seq: int = 0,
+             blobs: dict[str, bytes] | None = None) -> PartDocument:
         """Open a cloud part and return the PartDocument that shows it (the caller puts it in APP.documents).
 
         From its store when there is one (offline too: changes queue up); otherwise after the server's welcome
         (waiting at most `timeout` seconds, with the command lock let go). `content` and `doc`: a part just
-        shared (collab_enable): the engine starts from `content` at `seq`, and `doc`, which shows it, stays."""
+        shared (collab_enable): the engine starts from `content` at `seq` (externalized, as it was sent), and
+        `doc`, which shows it, stays; `blobs` (sha -> bytes) are the blobs `content` refers to."""
         old = CLIENTS.get(doc_id)
         if old is not None:
             old.close()  # (its store is let go before this one opens it)
         c = cls(server, doc_id, meta, network)
         try:
-            c._start(timeout, doc, content, seq)
+            c._start(timeout, doc, content, seq, blobs or {})
         except BaseException:
             c._abort()
             raise
         return c.doc
 
-    def _start(self, timeout: float, doc: PartDocument | None, content: dict | None, seq: int) -> None:
+    def _start(self, timeout: float, doc: PartDocument | None, content: dict | None, seq: int,
+               blobs: dict[str, bytes]) -> None:
         inst = ids.installation(self.server)
         want = self.want = f"{_user_id()}.{inst.client_id}"
         self._open_store()
+        self.blobs = B.Blobs(self.store.blob_folder if self.store is not None else None)
         if content is not None:
             if doc is None:
                 raise ValueError("content without the document that shows it")
+            for sha, data in blobs.items():  # (on disk before the snapshot that refers to them)
+                self.blobs.put(sha, data)
+            content = self.blobs.externalize(content)  # (long strings, if the caller left any)
             self.engine = Engine(want, content, seq)
             self._snapshot()  # (the initial snapshot: the store can take records from now on)
             self.doc = doc
@@ -375,7 +395,7 @@ class DocClient:
         """Show the engine's live document in `doc` (whole: load_dict), keeping this user's own keys."""
         with self.mu:
             live = self.engine.live()
-        target = dict(live)
+        target = dict(self.blobs.internalize(live))  # (MissingBlob: nothing changed)
         for k in PROTECTED:
             target.pop(k, None)
         target["name"] = doc.name
@@ -402,6 +422,8 @@ class DocClient:
         if self.store is not None:
             self.store.close()
             self.store = None
+        if self.blobs is not None:
+            self.blobs.close()
         if CLIENTS.get(self.doc_id) is self:
             del CLIENTS[self.doc_id]
         if not CLIENTS:
@@ -480,11 +502,20 @@ class DocClient:
             self._gone()
         changed()
 
+    def on_transfer(self, kind: str | None, message: str | None = None) -> None:
+        """What holds a frame on the network (network thread): "uploading" or "downloading" a blob that did not
+        go (`message` says why; tried again with back-off), or None once it went."""
+        with self.mu:
+            self.transfer = (kind, message) if kind else None
+        changed()
+
     def _gone(self) -> None:
         with self.mu:
             pending = self.engine.has_pending
             live = self.engine.live() if pending else None
             store, self.store = self.store, None
+        if live is not None:
+            live = self.blobs.internalize(live, strict=False)  # (before the store and its blobs go)
         path = None
         if live is not None:
             try:
@@ -602,6 +633,10 @@ class DocClient:
         ops = out["apply"]
         applied, rebuild = False, False
         taken = next((ev for ev in events if ev["kind"] == "name_taken"), None)
+        lost = next((ev for ev in events if ev["kind"] == "refused" and ev.get("code") == "missing_blob"), None)
+        if lost is not None and self.doc is not None and self._lost_blob(lost):
+            events = [ev for ev in events if ev is not lost]
+            ops = []  # (the open part already shows `before`, which was made again)
         if self.doc is not None and ops:
             if taken is not None:
                 applied, rebuild = True, self._name_taken(taken, ops)
@@ -638,8 +673,8 @@ class DocClient:
     def _patch(self, ops: list[dict]) -> bool | None:
         """Patch the open part; True when a rebuild is due, None when it was reloaded whole instead."""
         try:
-            first = patch.apply_ops(self.doc, ops)
-        except patch.PatchError as exc:
+            first = patch.apply_ops(self.doc, self.blobs.internalize(ops))
+        except (patch.PatchError, B.MissingBlob) as exc:
             log.warning("operations did not fit %s (%s); reloading it", self.doc_id, exc)
             self._reload()
             return None
@@ -673,7 +708,7 @@ class DocClient:
         path = None
         if ev["kind"] == "too_old" or copies.worth_keeping(rolled, now):
             try:
-                path = copies.keep(ev["before"], self.part_name())
+                path = copies.keep(self.blobs.internalize(ev["before"], strict=False), self.part_name())
             except OSError:
                 log.exception("could not keep a copy of %s", self.doc_id)
         text = self._refusal_text(ev)
@@ -757,6 +792,35 @@ class DocClient:
                 log.exception("could not make %s's change again under a free name", self.doc_id)
         self._notice("refused", f"{ev['name']} is taken; your change was undone", None)
         return self._patch(rollback_ops)
+
+    def _lost_blob(self, ev: dict) -> bool:
+        """`missing_blob`: the server lacks a blob the change refers to (it should not happen: blobs go before their
+        change). The engine has rolled the change back (with those that depend on it); it is made again at once
+        from `before` (what the open part still shows), as one new change, and the network asks the server again
+        which blobs it lacks, so they are uploaded before it goes. No toast. False when it cannot be made again."""
+        before = ev["before"]
+        rolled = ev.get("rolled_back") or []
+        offline = any(r.get("offline") for r in rolled) or not self.online
+        at = min((int(r.get("at_ms") or 0) for r in rolled), default=_now_ms()) or _now_ms()
+        command = (rolled[-1].get("command") if rolled else None) or "resend"
+        with self.mu:
+            live = self.engine.live()
+        live_feats = live.get("features") or []
+        written = {f.get("id") for f in before.get("features") or [] if f not in live_feats}
+        forget = getattr(self.network, "forget_blobs", None)
+        if forget is not None:
+            forget(self.doc_id)
+        log.warning("the server lacked a blob of %s; sending the change again", self.doc_id)
+        try:
+            with self.mu:
+                made = self.engine.local_change(before, self._reads(before, written), uuid.uuid4().hex,
+                                                command[:200], offline, at)
+                if made is not None:
+                    self._record(made)
+        except (ValueError, OSError, EngineStopped):
+            log.exception("could not make %s's change again after missing_blob", self.doc_id)
+            return False
+        return True
 
     def _renamed(self, before: dict, name: str, live: dict) -> dict | None:
         d = copy.deepcopy(before)
@@ -850,7 +914,7 @@ class DocClient:
             theirs = {f2.get("id"): f2 for f2 in confirmed.get("features") or []}
             for sketch, old, new in renamed:
                 for f in self.doc.features:  # (features our pending changes wrote: theirs keep their own D<n>)
-                    if isinstance(f.get("params"), dict) and plain(f) != theirs.get(f.get("id")):
+                    if isinstance(f.get("params"), dict) and plain(self.blobs.externalize(f)) != theirs.get(f.get("id")):
                         rename_dimension_refs(f["params"], sketch, old, new)
                 for attr in ("variables", "configurations", "tolerances", "design_table"):
                     v = getattr(self.doc, attr, None)
@@ -878,7 +942,7 @@ class DocClient:
         """Each feature as JSON before a command (once after each remote change): what it wrote is what differs
         after it."""
         if self._feature_json is None:
-            self._feature_json = _feature_strings(self.doc.features)
+            self._feature_json = _feature_strings(self.blobs.externalize(self.doc.features))
 
     def _written(self, after: dict) -> tuple[set[str], dict[str, str]]:
         now = _feature_strings(after.get("features") or [])
@@ -908,7 +972,12 @@ class DocClient:
     def _local(self, command: str) -> None:
         """Record what the last command did to the open part as one change (APP.lock held)."""
         doc = self.doc
-        after = plain(doc.to_dict())
+        try:  # (each new blob on disk before the record that refers to it)
+            after = plain(self.blobs.externalize(doc.to_dict(), full=True))
+        except OSError as exc:
+            self._reload()
+            raise DocumentError(f"this change to the cloud part {doc.name} could not be written to disk ({exc}); it "
+                                f"was undone") from exc
         written, strings = self._written(after)
         if self.foreign:
             with self.mu:
@@ -1001,7 +1070,11 @@ class DocClient:
             return
         with self.mu:  # (a failed command that left something changed: back to what the engine has)
             live = self.engine.live()
-        cur = plain(self.doc.to_dict())
+        try:
+            cur = plain(self.blobs.externalize(self.doc.to_dict(), full=True))
+        except OSError:
+            self._reload()
+            return
         if {k: v for k, v in cur.items() if k not in PROTECTED} != {k: v for k, v in live.items() if k not in PROTECTED}:
             self._reload()
 
@@ -1047,7 +1120,7 @@ class DocClient:
                 self._switch_id()
         path = None
         try:
-            path = copies.keep(before, self.part_name())
+            path = copies.keep(self.blobs.internalize(before, strict=False), self.part_name())
         except OSError:
             log.exception("could not keep a copy of %s", self.doc_id)
         self._reload()
@@ -1257,7 +1330,8 @@ class DocClient:
         with self.mu:
             if self.engine is None or not self.welcomed:
                 return None
-            return self.engine.seq, {**self.engine.confirmed(), "name": self.part_name()}
+            seq, confirmed = self.engine.seq, self.engine.confirmed()
+        return seq, {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
 
     def status(self) -> dict:
         with self.mu:
@@ -1272,6 +1346,10 @@ class DocClient:
                 summary = f"Read only: {held} changes held"
             elif self.read_only:
                 summary = "Read only"
+            elif self.transfer is not None and self.transfer[0] == "downloading":
+                summary = "Downloading imported bodies"
+            elif self.transfer is not None and pending:
+                summary = f"Uploading imported bodies: {pending} changes waiting"
             elif not online and pending:
                 summary = f"Offline: {pending} changes waiting"
             elif not online:
@@ -1288,6 +1366,8 @@ class DocClient:
                 "read_only_reason": self.read_only_reason, "you": dict(self.you), "pending": pending, "held": held,
                 "summary": summary, "up_to_date": online and not pending and not self.inbox,
                 "offline_store": self.store is not None, "store_note": self.store_note,
+                "transfer": self.transfer[0] if self.transfer else None,
+                "transfer_error": self.transfer[1] if self.transfer else None,
                 "peers": [{**p, "you": p.get("client_id") == me} for p in self.peers.values()],
                 "locks": {k: {**v, "mine": v.get("client_id") == me} for k, v in self.locks.items()},
                 "broken": dict(self.broken),
@@ -1312,6 +1392,8 @@ class DocClient:
                 self.store = None
             self.state = "closed"
             self.cond.notify_all()
+        if self.blobs is not None:
+            self.blobs.close()  # (a temporary folder goes; the store's stays)
         if self.doc is not None and getattr(self.doc, "_collab", None) is self:
             self.doc._collab = None
         if CLIENTS.get(self.doc_id) is self:

@@ -245,14 +245,20 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     if client.client_for(doc) is not None:
         raise DocumentError(f"{doc.name} is already a cloud document")
     url = auth.server()
+    from openswx.collab import blobs
     with _server(unlock=False) as s:  # (the document is read and sent: nobody may change it meanwhile)
         p = _project(s, project)
-        content = client.plain(doc.to_dict())
+        sink: dict[str, bytes] = {}  # (long strings, imported bodies, travel as blobs: uploaded first)
+        content = client.plain(blobs.externalize(doc.to_dict(), sink))
+        try:
+            blobs.upload(s, p["id"], sink)
+        except blobs.TransferError as exc:
+            raise DocumentError(f"could not share {doc.name}: {exc}") from exc
         info = _ok(s.post(f"/api/projects/{p['id']}/documents", json={"name": name or doc.name, "content": content}),
                    "creating the cloud document")
     meta = {**info, "project_name": p["name"]}
     client.DocClient.open(url, info["id"], meta, network=client.network(), doc=doc, content=content,
-                          seq=int(info.get("seq") or 0))
+                          seq=int(info.get("seq") or 0), blobs=sink)
     c = client.client_for(doc)
     return {"document_id": info["id"], "name": info["name"], "project": p["name"], **_brief(c)}
 

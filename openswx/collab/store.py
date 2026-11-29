@@ -5,6 +5,8 @@ Kept in `<home>/collab/docs/<server host>/<document id>/` (home: OPENSWX_HOME, e
     snapshot.bin   the engine's `save()` state; replaced whole (temporary file, fsync, rename)
     queue.bin      the records of local changes made since the snapshot, each `>II` length, CRC32, bytes
     meta.json      name, project id, project name, role, client id, format version
+    blobs/<sha>    the bytes of each large string (blobs.py) the part's records, snapshot and document refer
+                   to; each written and fsynced before the record that refers to it is appended
 
 and, per server, `<host>/listings.json`: the last organisations, projects and documents the Cloud tab saw.
 
@@ -137,6 +139,11 @@ class DocStore:
             self.close()
         except Exception:
             pass
+
+    @property
+    def blob_folder(self) -> Path:
+        """Where the part's blobs are kept (blobs.Blobs writes them; `remove` deletes them with the rest)."""
+        return self.dir / "blobs"
 
     @property
     def _snapshot(self) -> Path:

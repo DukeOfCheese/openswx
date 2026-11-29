@@ -482,7 +482,9 @@ def test_what_each_close_means():
     for code in (4400, 1002, 1008):
         assert N.decide(code) == ("stop", "error", f"protocol error (close {code}); update openswx")
     assert N.decide(1009)[:2] == ("stop", "error") and "too large" in N.decide(1009)[2]
-    stop = N.decide(4429, "too_many_connections")
+    for refused in range(N.TOO_MANY_RETRIES):  # (the account's cap: a few retries with back-off, then stop)
+        assert N.decide(4429, "too_many_connections", refused) == ("wait", None, None)
+    stop = N.decide(4429, "too_many_connections", N.TOO_MANY_RETRIES)
     assert stop[:2] == ("stop", "error") and "reconnecting will not help" in stop[2]
     assert N.decide(4429, "server_full") == ("wait", None, None)
     assert N.decide(4429) == ("wait", None, None)
@@ -493,11 +495,11 @@ def test_what_each_close_means():
 
 
 @pytest.mark.parametrize("error,stops", [("too_many_connections", True), ("server_full", False)])
-def test_4429_stops_only_for_the_accounts_own_cap(server, make_net, error, stops):
+def test_4429_stops_only_for_the_accounts_own_cap_after_three_retries(server, make_net, error, stops):
     net = make_net()
 
     async def full(n, conn):
-        if n == 0:
+        if n <= N.TOO_MANY_RETRIES:
             await conn["ws"].send(msgpack.packb({"t": "error", "code": error, "message": "full"}))
             await conn["ws"].close(4429)
 
@@ -508,10 +510,30 @@ def test_4429_stops_only_for_the_accounts_own_cap(server, make_net, error, stops
         wait_for(lambda: c.states and c.states[-1][0] == "error", what="the stop")
         assert "reconnecting will not help" in c.states[-1][1]
         time.sleep(0.2)
-        assert len(server.conns) == 1
+        assert len(server.conns) == 1 + N.TOO_MANY_RETRIES  # (the first attempt and three retries)
+        assert [d for _, d in net.waits] == [0.01, 0.02, 0.04]  # (with back-off)
     else:
-        connected(server, 1, c)
-        assert [d for _, d in net.waits] == [0.01]
+        connected(server, N.TOO_MANY_RETRIES + 1, c)
+        time.sleep(0.1)
+        assert not any(s == "error" for s, _ in c.states)
+
+
+def test_too_many_connections_counts_only_refusals_in_a_row(server, make_net):
+    net = make_net()
+
+    async def script(n, conn):
+        if n in (0, 1, 3, 4, 5):  # (a welcome at 2 starts the count again)
+            await conn["ws"].send(msgpack.packb({"t": "error", "code": "too_many_connections", "message": "full"}))
+            await conn["ws"].close(4429)
+        elif n == 2:
+            await conn["ws"].send(welcome())
+            await conn["ws"].close(1011)
+
+    server.script = script
+    c = FakeClient(server.url)
+    net.attach(c)
+    connected(server, 6, c)
+    assert not any(s == "error" for s, _ in c.states)
 
 
 def test_an_unexpected_error_reconnects_with_back_off(server, make_net):

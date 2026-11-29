@@ -8,6 +8,7 @@ as it does alone: nothing here but ids.py is imported until a collab_* command r
     doc.py               one client per cloud part: the sync engine, the local store, the command hook, the applier
     net.py               the network thread: every cloud part's WebSocket, reconnecting with back-off
     store.py             each cloud part's saved state and queue of changes on disk
+    blobs.py             long strings (imported bodies) as blobs: references, the local cache, uploads and downloads
     patch.py             applies the engine's operations to an open part in place
     copies.py            kept copies of your edits after a rollback ("Sync copies")
     backup.py            local .oswprt snapshots of every cloud document
