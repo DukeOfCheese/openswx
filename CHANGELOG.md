@@ -6,6 +6,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+## 0.5.0 (2026-11-29)
+
+Document tabs over the 3D view, a progress bar while a SOLIDWORKS part's history is rebuilt, file formats from
+plugins, a tray icon to quit the background MCP server, and more SOLIDWORKS parts opening with an editable
+feature tree, sooner.
+
 ### Added
 
 - **Document tabs** over the 3D view, where the document's name used to sit: one tab per open part or assembly,
@@ -37,9 +43,6 @@ formats or commands; files are migrated automatically and the change is listed h
   and in the desktop app's dialog.
 - `export_file` takes `format` as a plain string (a plugin's format id is accepted); an unknown format is an
   error that lists the valid ones.
-
-### Changed
-
 - Closing a document that has unsaved changes now asks whether to save it first (Save, Don't Save, Cancel),
   whether you close it from its tab, File › Close, Window › Close or Ctrl+W. Before, the changes were discarded
   without asking.
