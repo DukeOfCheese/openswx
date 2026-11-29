@@ -91,32 +91,37 @@ def _sw_properties(doc, info: dict) -> None:
 def _open_sldasm_native(p: Path):
     """A SOLIDWORKS assembly as an openswx assembly without SOLIDWORKS: the component tree from the file's
     XML summary, each part's B-rep from its embedded Parasolid data (the component's configuration), placed
-    at its saved position. Mates are not decoded, so every component comes in fixed."""
+    at its saved position, then the mates. Returns (assembly, notes, failed): failed lists "component: why" for
+    each component that could not be opened. In a job, progress names the component being read (N of M)."""
     import numpy as np
     from scipy.spatial.transform import Rotation
     from openswx.core.assembly import AssemblyDocument
     from openswx.exchange.sldprt import assembly_tree
+    from openswx.system import jobs
     tree = assembly_tree(str(p))
     asm = AssemblyDocument(p.stem)
     asm.live_docs = APP.documents
-    parts, notes, placed = {}, [], {}
-    for c in tree["components"]:
-        if c["suppressed"]:
-            continue
+    parts, notes, placed, failed = {}, [], {}, []
+    comps = [c for c in tree["components"] if not c["suppressed"]]
+    for i, c in enumerate(comps):
+        jobs.progress(i / len(comps), f"reading component {c['name']} ({i + 1} of {len(comps)})")
         if c["type"] != "PART" or not c["path"]:
-            notes.append(f"{c['name']}: {'file not found: ' + str(c['stored_path']) if not c['path'] else 'not a part'}")
+            failed.append(f"{c['name']}: {'file not found: ' + str(c['stored_path']) if not c['path'] else 'not a part'}")
             continue
         key = (c["path"], c["configuration_id"])
         if key not in parts:
             part = PartDocument(Path(c["path"]).stem)
             try:
                 _import_file(part, c["path"], c["configuration_id"])
+            except jobs.Cancelled:
+                raise
             except Exception as exc:
-                notes.append(f"{c['name']}: {exc}")
+                failed.append(f"{c['name']}: {exc}")
                 parts[key] = None
                 continue
             parts[key] = part
         if parts[key] is None:
+            failed.append(f"{c['name']}: {Path(c['path']).name} could not be read (as above)")
             continue
         R = np.array(c["rotation"])
         comp = asm.insert(parts[key], None, [float(v) for v in c["translation"]], [0, 0, 0], True)
@@ -124,11 +129,12 @@ def _open_sldasm_native(p: Path):
         comp.name = c["name"]  # keep the SOLIDWORKS component name (mates refer to it)
         placed[c["name"]] = (key, R, np.array(c["translation"]))
     if not asm.components:
-        raise DocumentError("no component could be read" + (f" ({'; '.join(notes[:3])})" if notes else ""))
+        raise DocumentError("no component could be read" + (f" ({'; '.join(failed[:3])})" if failed else ""))
+    jobs.progress(1.0, "reading the mates")
     notes += _import_sldasm_mates(asm, p, placed)
     APP.documents[asm.name] = asm
     APP.active = asm.name
-    return asm, notes
+    return asm, notes, failed
 
 
 def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:

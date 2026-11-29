@@ -128,7 +128,7 @@ def start_job(name: str, args: dict | None = None) -> dict:
     return jobs.public(jobs.get(jid))
 
 
-@command(mutates=False, category="tools")
+@command(mutates=False, category="tools", lock=False)  # (answers while the job's own command holds the lock)
 def job_status(id: str | None = None) -> dict:
     """A background job's state (running / done / error / cancelled), progress (0-1, when the solver reports
     it), seconds so far and - once done - its result. Without an id: every job of this session."""
@@ -141,7 +141,7 @@ def job_status(id: str | None = None) -> dict:
     return jobs.public(job)
 
 
-@command(mutates=False, category="tools")
+@command(mutates=False, category="tools", lock=False)
 def cancel_job(id: str) -> dict:
     """Cancel a running job. Solvers that report progress stop at their next step; others finish their
     current computation and the result is discarded."""
