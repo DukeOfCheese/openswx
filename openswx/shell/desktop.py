@@ -446,6 +446,8 @@ def run(port: int = 8765, file: str | None = None) -> int:
             if server.started:
                 break
             time.sleep(0.05)
+        from openswx.server import windows
+        windows.register(p, "desktop")  # (`openswx mcp` finds this window by it, whatever port it got)
         show(100, "Starting the user interface")
         window.load_url(f"http://127.0.0.1:{p}/?token={token}")  # (kept as a cookie; the page reloads without it)
         print(f"openswx: agents can connect over MCP at http://127.0.0.1:{p}/mcp "

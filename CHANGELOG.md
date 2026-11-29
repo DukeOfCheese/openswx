@@ -6,6 +6,13 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Changed
+
+- `openswx mcp` finds the open openswx window wherever its port is (before, only on 8765), so the agent works in it
+  and the parts it makes appear as document tabs. With no window, or several, the agent is told to ask you which
+  you want instead of working out of sight. When a window opens after the agent started, it is told and asks
+  whether to move there with its new `connect_window` tool.
+
 ## 0.5.0 (2026-11-29)
 
 Document tabs over the 3D view, a progress bar while a SOLIDWORKS part's history is rebuilt, file formats from

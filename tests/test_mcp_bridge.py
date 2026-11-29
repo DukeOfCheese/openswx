@@ -71,7 +71,7 @@ def test_stdio_client_works_in_the_running_openswx(server):
                 more = {t.name for t in (await s.list_tools()).tools}
                 return tools, r, more
     tools, r, more = asyncio.run(go())
-    assert "extrude" in tools and not getattr(r, "isError", False)
+    assert "extrude" in tools and "connect_window" in tools and not getattr(r, "isError", False)
     assert "add_mate" in more  # enable_toolset reached the running server's session
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/command",
                                  data=json.dumps({"name": "list_documents", "args": {}}).encode(),
@@ -85,6 +85,92 @@ def test_a_failed_relay_answers_the_request():
     b.send({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
     reply = json.loads(b.out.getvalue())
     assert reply["id"] == 7 and "openswx relay" in reply["error"]["message"]
+    # the window the agent worked in is gone: it is told to ask the user, not to carry on somewhere else
+    assert "Ask the user" in reply["error"]["message"] and "connect_window" in reply["error"]["message"]
+
+
+def test_the_window_registers_itself_and_stale_entries_are_dropped(server, monkeypatch, tmp_path):
+    from openswx.server import windows
+    port, env = server
+    monkeypatch.setenv("OPENSWX_HOME", env["OPENSWX_HOME"])
+    found = windows.list_windows()
+    assert [w["port"] for w in found] == [port] and found[0]["kind"] == "serve"
+    # a window that crashed left its file behind: it is not offered, and its file goes
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+    (tmp_path / "windows").mkdir()
+    stale = tmp_path / "windows" / "999999.json"
+    stale.write_text(json.dumps({"port": dead, "pid": 999999, "kind": "desktop", "started": 1}))
+    assert windows.list_windows() == [] and not stale.exists()
+
+
+def test_notes_and_connect_window_are_added_to_replies():
+    b = mcp_bridge.Bridge("http://127.0.0.1:9/mcp", "x", out=io.StringIO(), kind="headless", notes=["ask them"])
+    init = {"result": {"protocolVersion": "x", "instructions": "base"}}
+    b._decorate("initialize", init)
+    assert init["result"]["instructions"].startswith("base") and "ask them" in init["result"]["instructions"]
+    listed = {"result": {"tools": [{"name": "extrude"}]}}
+    b._decorate("tools/list", listed)
+    assert [t["name"] for t in listed["result"]["tools"]] == ["extrude", "connect_window"]
+    first, second = {"result": {"content": []}}, {"result": {"content": []}}
+    b._decorate("tools/call", first)
+    b._decorate("tools/call", second)
+    assert first["result"]["content"] == [{"type": "text", "text": "[openswx] ask them"}]
+    assert second["result"]["content"] == []  # (said once)
+
+
+def test_headless_agent_is_told_to_ask_then_moves_into_a_window(server, tmp_path):
+    """No window when the agent starts: its first tool result tells it to ask the user. A window opens: the next
+    result says so. connect_window refuses to leave unsaved work behind unless told, then moves the agent into
+    the window, where what it makes next appears."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    port, server_env = server
+    home = tmp_path / "home"
+    home.mkdir()
+    env = dict(server_env, OPENSWX_HOME=str(home))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        own = s.getsockname()[1]
+    entry = next(Path(server_env["OPENSWX_HOME"], "windows").glob("*.json")).read_text()
+
+    def text(r):
+        return " ".join(c.text for c in r.content if getattr(c, "type", "") == "text")
+
+    async def go():
+        params = StdioServerParameters(command=sys.executable, args=["-m", "openswx", "mcp", "--port", str(own), "--no-ui"],
+                                       env=env, cwd=str(ROOT))
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as s:
+                init = await s.initialize()
+                out = {"instructions": init.instructions or ""}
+                out["tools"] = {t.name for t in (await s.list_tools()).tools}
+                out["first"] = text(await s.call_tool("new_part", {"name": "Headless"}))
+                await s.call_tool("create_sketch", {"plane": "Front"})  # (unsaved work in it)
+                out["no_window"] = await s.call_tool("connect_window", {})
+                (home / "windows").mkdir()
+                (home / "windows" / "1.json").write_text(entry)  # (the window "opens")
+                await asyncio.sleep(mcp_bridge.Bridge.SCAN_EVERY + 0.5)
+                out["opened"] = text(await s.call_tool("list_documents", {}))
+                out["unsaved"] = await s.call_tool("connect_window", {})
+                out["moved"] = await s.call_tool("connect_window", {"leave_unsaved": True})
+                out["made"] = await s.call_tool("new_part", {"name": "InTheWindow"})
+                return out
+    out = asyncio.run(go())
+    assert "Do not guess" in out["instructions"] and "connect_window" in out["tools"]
+    assert "running without a window" in out["first"] and "ask the user" in out["first"]
+    assert out["no_window"].is_error and "Ask the user to open openswx" in text(out["no_window"])
+    assert "window has opened" in out["opened"]
+    assert out["unsaved"].is_error and "Headless" in text(out["unsaved"])
+    assert not out["moved"].is_error and f"port {port}" in text(out["moved"])
+    assert not out["made"].is_error
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/command",
+                                 data=json.dumps({"name": "list_documents", "args": {}}).encode(),
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"})
+    docs = json.dumps(json.load(urllib.request.urlopen(req, timeout=30))["result"])
+    assert "InTheWindow" in docs and "Headless" not in docs
 
 
 def test_agent_connection_info_names_this_installation():
