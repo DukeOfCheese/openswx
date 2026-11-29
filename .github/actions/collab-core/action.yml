@@ -22,9 +22,6 @@ runs:
     - name: Build and install the wheel
       shell: bash
       run: |
-        # the pinned commit is a development version (0.2.0-dev), which `openswx-collab-core>=0.2` does not accept;
-        # the checkout is throwaway, so call it 0.2.0 (a published wheel is a real 0.2.x)
-        sed -i.bak 's/^version = "0.2.0-dev"/version = "0.2.0"/' .openswx-collab-src/crates/core-py/Cargo.toml
         python -m pip install maturin
         maturin build --release -m .openswx-collab-src/crates/core-py/Cargo.toml -o .collab-wheel
         python -m pip install .collab-wheel/openswx_collab_core-*.whl
