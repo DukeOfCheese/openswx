@@ -111,6 +111,22 @@ def network() -> Network:
         return NETWORK[0]
 
 
+def shutdown() -> None:
+    """The app is ending: stop syncing every cloud part (their stores keep what waits) and stop the network."""
+    for c in list(CLIENTS.values()):
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001 - exiting must go on
+            log.exception("closing %s failed", c.doc_id)
+    net = NETWORK[0]
+    stop = getattr(net, "stop", None)
+    if stop is not None:
+        try:
+            stop(2.0)
+        except Exception:  # noqa: BLE001
+            log.exception("stopping the network failed")
+
+
 def changed() -> None:
     REVISION[0] += 1
 
@@ -452,8 +468,10 @@ class DocClient:
     def on_state(self, state: str, message: str | None = None) -> None:
         """What the network says of the connection: connecting, offline, or one it stops in (FATAL): signed_out,
         gone (the document was deleted or is no longer yours: its store is removed), server_too_old, replaced,
-        error."""
+        error. A connection report (connecting, offline) never replaces a state the client stopped in."""
         with self.cond:
+            if state not in FATAL and (self.state in FATAL or self.state == "closed"):
+                return
             self.state, self.error = state, message
             self.cond.notify_all()
         with self._in_cond:

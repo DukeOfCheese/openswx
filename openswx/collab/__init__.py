@@ -29,3 +29,12 @@ def available() -> bool:
     except ImportError:
         return False
     return True
+
+
+def shutdown() -> None:
+    """The app is ending: stop every cloud part's sync and the network thread. Imports nothing when no collab_*
+    command ran (doc.py was never loaded)."""
+    import sys
+    doc = sys.modules.get("openswx.collab.doc")
+    if doc is not None:
+        doc.shutdown()

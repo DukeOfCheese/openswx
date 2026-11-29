@@ -10,9 +10,12 @@ take `APP.lock`, keep frames across a drop (`send` drops a frame while the docum
 next welcome the engine resends every change not yet answered, so a queued copy would go twice), or log a
 token or a frame.
 
-Reconnecting: back-off from 0.5 s, doubling to 30 s, with jitter; back to the start after a connection that was
-welcomed. `reconnect` (a desync) and the close codes 4403 and 4410 connect again at once (once; a second one in a
-row waits). The codes it stops on are in STOP; every other close, and any network failure, reconnects.
+Reconnecting: back-off from 0.5 s, doubling to 30 s, with jitter; back to the start once a connection's welcome
+arrives (the network looks at the first frame of each connection: the welcome, or an `error` before a close).
+`reconnect` (a desync) and the close codes 4403 and 4410 connect again at once (once; a second one in a row
+waits). `decide` says which closes stop the document (signed out, gone, server too old, replaced, a protocol
+error, a change too large, too many connections for the account); every other close, any network failure and
+any unexpected error reconnect with back-off.
 
 The client's callbacks run in worker threads (`asyncio.to_thread`), one at a time per document and in order, so a
 client lock held elsewhere never stalls the other documents' sockets, and a callback may call `detach` (a client
@@ -25,6 +28,7 @@ and `_incoming` (fetch the blobs a frame refers to that are not here, before the
 from __future__ import annotations
 
 import asyncio
+import atexit
 import collections
 import logging
 import random
@@ -43,6 +47,7 @@ MAX_DELAY = 30.0
 PING_EVERY = 15.0  # (protocol: a client silent for 45 s loses its locks)
 OPEN_TIMEOUT = 15.0
 MAX_FRAME = 64 * 2**20  # (a welcome carries the whole document)
+PEEK_MAX = 64 * 1024  # (a first frame longer than this is a welcome: an error is short)
 
 # close code -> (the state the client is told, what the user reads); the network stops on these
 STOP = {
@@ -51,13 +56,57 @@ STOP = {
     4426: ("server_too_old", "the collaboration server is too old for this openswx"),
     4409: ("replaced", "another connection of this openswx took the part over"),
 }
+PROTOCOL_ERROR = (4400, 1002, 1008)  # (bad hello; a frame far too large or not WebSocket; change ids reused)
 AT_ONCE = frozenset({4403, 4410})  # (your role changed; the document was reloaded: connect again at once)
 
 
+def decide(code, error: str | None = None) -> tuple[str, str | None, str | None]:
+    """What a close means: ("stop", state, message), ("now", None, None) or ("wait", None, None).
+    `error` is the code of an `error` frame that came first on that connection, if one did."""
+    if code in STOP:
+        return ("stop", *STOP[code])
+    if code in PROTOCOL_ERROR:
+        return "stop", "error", f"protocol error (close {code}); update openswx"
+    if code == 1009:
+        return "stop", "error", "a change to this part is too large for the collaboration server (close 1009)"
+    if code == 4429 and error == "too_many_connections":
+        return ("stop", "error", "your account has too many cloud parts open at once; close one and open this "
+                                 "part again (reconnecting will not help)")
+    if code in AT_ONCE:
+        return "now", None, None
+    return "wait", None, None
+
+
 def default_token(server: str) -> str | None:
-    """The saved session token (auth.py)."""
+    """The saved session token (auth.py), only for the server that gave it (None for any other, which counts as
+    signed out: a token is never sent to another host)."""
     from openswx.collab import auth
+    saved = auth.server()
+    if not saved or not server:
+        return None
+    try:
+        if auth.normalise(server).lower() != auth.normalise(saved).lower():
+            return None
+    except ValueError:
+        return None
     return auth.token()
+
+
+def _peek(frame: bytes) -> tuple[str | None, str | None]:
+    """The kind of a connection's first frame ("welcome", "error" or None) and an error's code. A long one is a
+    welcome (errors are short): it is not decoded twice."""
+    if len(frame) > PEEK_MAX:
+        return "welcome", None
+    try:
+        from openswx_collab_core import decode_server
+        m = decode_server(frame)
+    except (ValueError, ImportError):
+        return None, None
+    t = m.get("t")
+    if t == "error":
+        c = m.get("code")
+        return "error", c if isinstance(c, str) else None
+    return ("welcome" if t == "welcome" else None), None
 
 
 def ws_url(server: str, doc_id: str) -> str:
@@ -108,6 +157,8 @@ class Network:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ping: bytes | None = None
+        self._tasks: set[asyncio.Task] = set()  # (tasks made on the loop, kept until done)
+        self._atexit = False
 
     # ------------------------------------------------------------------------------------------ the thread
 
@@ -126,6 +177,9 @@ class Network:
             self._loop = loop
             self._thread = threading.Thread(target=run, name="openswx-collab-net", daemon=True)
             self._thread.start()
+            if not self._atexit:
+                atexit.register(self.stop, 2.0)
+                self._atexit = True
         started.wait(5)
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -149,7 +203,7 @@ class Network:
             loop.stop()
 
         if thread is not None and thread is threading.current_thread():
-            loop.create_task(end())
+            self._keep(loop.create_task(end()))
             return
         asyncio.run_coroutine_threadsafe(end(), loop)
         if thread is not None:
@@ -165,9 +219,17 @@ class Network:
         self.detach(client.doc_id)
         conn = _Conn(client)
         with self._mu:
-            self._conns[conn.doc_id] = conn
             loop = self._loop
-        loop.call_soon_threadsafe(self._begin, conn)
+            if loop is None or loop.is_closed():  # (stop() ran meanwhile)
+                log.warning("collab: %s not connected: the network was stopped", conn.doc_id)
+                return
+            self._conns[conn.doc_id] = conn
+        try:
+            loop.call_soon_threadsafe(self._begin, conn)
+        except RuntimeError:  # (the loop closed just now)
+            with self._mu:
+                if self._conns.get(conn.doc_id) is conn:
+                    del self._conns[conn.doc_id]
 
     def detach(self, doc_id: str) -> None:
         """Stop the document: close its socket and forget it. Never blocks, so it is safe from inside one of the
@@ -182,7 +244,10 @@ class Network:
             conn.live = False
             conn.out.clear()
         if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(self._end, conn)
+            try:
+                loop.call_soon_threadsafe(self._end, conn)
+            except RuntimeError:  # (the loop closed just now: its tasks went with it)
+                pass
 
     def send(self, doc_id: str, frame: bytes) -> None:
         """Queue a frame on the document's socket, in order; dropped when there is no socket (never blocks)."""
@@ -195,7 +260,10 @@ class Network:
             if not conn.live:
                 return
             conn.out.append(frame)
-        loop.call_soon_threadsafe(self._ready, conn)
+        try:
+            loop.call_soon_threadsafe(self._ready, conn)
+        except RuntimeError:  # (stopped)
+            pass
 
     def online(self, doc_id: str) -> bool:
         conn = self._conns.get(doc_id)
@@ -209,7 +277,10 @@ class Network:
         if conn is None or loop is None:
             return
         conn.at_once = True
-        loop.call_soon_threadsafe(self._kick, conn)
+        try:
+            loop.call_soon_threadsafe(self._kick, conn)
+        except RuntimeError:  # (stopped)
+            pass
 
     # ----------------------------------------------------------------------------- on the loop's thread
 
@@ -217,7 +288,12 @@ class Network:
         if conn.stopped:
             return
         conn.ready, conn.wake = asyncio.Event(), asyncio.Event()
-        conn.task = asyncio.get_running_loop().create_task(self._run(conn), name=f"collab {conn.doc_id}")
+        conn.task = self._keep(asyncio.get_running_loop().create_task(self._run(conn), name=f"collab {conn.doc_id}"))
+
+    def _keep(self, task: asyncio.Task) -> asyncio.Task:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def _end(self, conn: _Conn) -> None:
         if conn.task is not None and not conn.task.done():
@@ -232,7 +308,7 @@ class Network:
             conn.wake.set()
         ws = conn.ws
         if ws is not None:
-            asyncio.get_running_loop().create_task(ws.close(1000, "reconnecting"))
+            self._keep(asyncio.get_running_loop().create_task(ws.close(1000, "reconnecting")))
 
     def backoff(self, attempt: int) -> float:
         """The wait before attempt `attempt` + 1 after failures (0.5 s doubling to 30 s, times the jitter)."""
@@ -252,30 +328,32 @@ class Network:
         attempt = 0
         quick = True  # (one reconnect at once is allowed until the next welcome)
         while not conn.stopped:
-            code, reason, welcomed = await self._session(conn)
+            try:
+                code, reason, welcomed, error = await self._session(conn)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - anything unexpected: try again later, never give up silently
+                log.warning("collab: the connection of %s failed: %s", conn.doc_id, type(exc).__name__)
+                code, reason, welcomed, error = None, "the connection failed", False, None
             if conn.stopped:
                 return
-            if code in STOP:
-                state, text = STOP[code]
-                log.warning("collaboration on %s stopped (close %s)", conn.doc_id, code)
-                conn.stopped = True
-                with self._mu:
-                    if self._conns.get(conn.doc_id) is conn:
-                        del self._conns[conn.doc_id]
-                await self._call(conn, "on_state", state, text)
-                return
             if code == "signed_out":
+                what = ("stop", "signed_out", "not signed in to the collaboration server")
+            else:
+                what = decide(code, error)
+            if what[0] == "stop":
+                log.warning("collaboration on %s stopped (%s)", conn.doc_id, code)
                 conn.stopped = True
                 with self._mu:
                     if self._conns.get(conn.doc_id) is conn:
                         del self._conns[conn.doc_id]
-                await self._call(conn, "on_state", "signed_out", "not signed in to the collaboration server")
+                await self._call(conn, "on_state", what[1], what[2])
                 return
             if welcomed:
                 attempt, quick = 0, True
             if conn.at_once:
                 conn.at_once, delay = False, 0.0
-            elif code in AT_ONCE and quick:
+            elif what[0] == "now" and quick:
                 delay, quick = 0.0, False
             else:
                 delay = self.backoff(attempt)
@@ -294,19 +372,22 @@ class Network:
                 conn.at_once = False
 
     async def _session(self, conn: _Conn):
-        """One connection, from connecting to its end: (close code or None, a reason for the user, welcomed)."""
+        """One connection, from connecting to its end: (close code or None, a reason for the user, welcomed, the
+        code of an `error` frame that came first)."""
         from websockets.asyncio.client import connect
         from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
         client = conn.client
         token = await self._token(conn)
         if not token:
-            return "signed_out", None, False
+            return "signed_out", None, False, None
         if conn.stopped:
-            return None, None, False
+            return None, None, False, None
         await self._call(conn, "on_state", "connecting", None)
         hello_sent = False
         welcomed = False
+        first = True
+        error: str | None = None
         code: int | None = None
         reason = "could not reach the collaboration server"
         ws = None
@@ -318,7 +399,7 @@ class Network:
                 hello = await self._call(conn, "hello", token, self.app)
                 del token
                 if hello is None or conn.stopped:
-                    return None, None, False
+                    return None, None, False, None
                 await ws.send(hello)
                 hello_sent = True
                 with conn.lock:
@@ -327,13 +408,16 @@ class Network:
                     conn.ws = ws
                 if conn.at_once:  # (asked for while the hello was made: _kick found no socket to close)
                     await ws.close(1000, "reconnecting")
-                writer = asyncio.get_running_loop().create_task(self._write(conn, ws))
+                writer = self._keep(asyncio.get_running_loop().create_task(self._write(conn, ws)))
                 async for frame in ws:
                     if isinstance(frame, str):
                         continue  # (the server sends binary frames only)
+                    if first:
+                        first = False
+                        kind, error = _peek(frame)
+                        welcomed = kind == "welcome"
                     frame = await self._incoming(conn, frame)
                     await self._call(conn, "on_frame", frame)
-                    welcomed = welcomed or bool(getattr(client, "welcomed", False))
             code, reason = ws.close_code, ws.close_reason or "the connection closed"
         except ConnectionClosed as exc:
             rcvd = exc.rcvd
@@ -349,13 +433,11 @@ class Network:
                 conn.live = False
                 conn.ws = None
                 conn.out.clear()
-            if writer is not None:
+            if writer is not None and not writer.done():
                 writer.cancel()
-            if hello_sent:
-                welcomed = welcomed or bool(getattr(client, "welcomed", False))
-                if not conn.stopped:
-                    await self._call(conn, "on_disconnected")
-        return code, reason, welcomed
+            if hello_sent and not conn.stopped:
+                await self._call(conn, "on_disconnected")
+        return code, reason, welcomed, error
 
     async def _token(self, conn: _Conn) -> str | None:
         try:
@@ -387,6 +469,14 @@ class Network:
                     await ws.send(frame)
         except ConnectionClosed:
             pass  # (the reader sees the close)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a writer that cannot go on: close, so the reader reconnects
+            log.warning("collab: sending on %s failed: %s", conn.doc_id, type(exc).__name__)
+            with conn.lock:
+                conn.live = False
+                conn.out.clear()
+            await ws.close(1011, "the client could not send")
 
     def _ping_frame(self) -> bytes:
         if self._ping is None:

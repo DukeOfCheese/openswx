@@ -127,6 +127,7 @@ class FakeClient:
         self.disconnects = 0
         self.states: list[tuple[str, str | None]] = []
         self.threads: set[str] = set()
+        self.track = True  # (welcomed follows the welcome frame)
 
     def hello(self, token, app):
         self.threads.add(threading.current_thread().name)
@@ -137,7 +138,7 @@ class FakeClient:
     def on_frame(self, frame):
         m = msgpack.unpackb(frame)
         self.frames.append(m)
-        if m["t"] == "welcome":
+        if m["t"] == "welcome" and self.track:
             self.welcomed = True
 
     def on_disconnected(self):
@@ -206,7 +207,7 @@ def test_connects_sends_the_clients_hello_first_and_hands_frames_over(server, ma
 
 
 def test_frames_sent_without_a_socket_are_dropped_the_engine_resends_them(server, make_net):
-    net = make_net()
+    net = make_net(first_delay=30.0, max_delay=30.0)  # (the reconnect waits until the test asks for it)
     c = FakeClient(server.url)
     net.send("doc1", b"\x81\xa1t\xa4ping")  # (not attached: nothing happens)
     net.attach(c)
@@ -214,8 +215,10 @@ def test_frames_sent_without_a_socket_are_dropped_the_engine_resends_them(server
     server.send(0, welcome(0))
     wait_for(lambda: c.welcomed)
     server.close(0, 1011)
-    wait_for(lambda: c.disconnects == 1, what="the drop")
-    net.send("doc1", msgpack.packb({"t": "change", "change_id": "while-offline"}))  # (dropped, if still down)
+    wait_for(lambda: c.disconnects == 1 and len(net.waits) == 1, what="the drop")
+    assert not net.online("doc1")
+    net.send("doc1", msgpack.packb({"t": "change", "change_id": "while-offline"}))  # (no socket: dropped)
+    net.reconnect("doc1")
     connected(server, 1, c)
     server.send(1, welcome(0))
     wait_for(lambda: c.welcomed)
@@ -249,12 +252,14 @@ def test_back_off_doubles_to_the_cap_and_starts_again_after_a_welcome(server, ma
 
     server.script = refuse
     c = FakeClient(server.url)
+    c.track = False  # (the client never says it was welcomed: the network sees the welcome frame itself)
     net.attach(c)
     connected(server, 6, c)
     delays = [d for _, d in net.waits]
     assert delays[:6] == [0.01, 0.02, 0.04, 0.08, 0.08, 0.08]
     server.send(6, welcome(0))
-    wait_for(lambda: c.welcomed)
+    wait_for(lambda: c.frames, what="the welcome")
+    assert not c.welcomed
     server.close(6, 1011)
     connected(server, 7, c)
     assert [d for _, d in net.waits][6] == 0.01  # (a welcomed connection starts the back-off again)
@@ -269,7 +274,8 @@ def test_default_back_off_is_half_a_second_doubling_to_thirty_with_jitter():
 
 
 @pytest.mark.parametrize("code,state", [(4426, "server_too_old"), (4401, "signed_out"), (4409, "replaced"),
-                                        (4404, "gone")])
+                                        (4404, "gone"), (4400, "error"), (1002, "error"), (1008, "error"),
+                                        (1009, "error")])
 def test_stop_codes_stop_and_tell_the_client(server, make_net, code, state):
     net = make_net()
     c = FakeClient(server.url, net=net)
@@ -470,3 +476,184 @@ def test_a_cloud_part_resends_its_unanswered_changes_after_the_welcome_in_order(
     depths = [next(op["value"] for op in m["ops"] if op["path"][-1] == "depth") for m in changes]
     assert depths == [20, 30, 40]
     assert server.frames(0, "change")[0]["change_id"] == sent and len(server.frames(0, "change")) == 1
+
+
+def test_what_each_close_means():
+    for code in (4400, 1002, 1008):
+        assert N.decide(code) == ("stop", "error", f"protocol error (close {code}); update openswx")
+    assert N.decide(1009)[:2] == ("stop", "error") and "too large" in N.decide(1009)[2]
+    stop = N.decide(4429, "too_many_connections")
+    assert stop[:2] == ("stop", "error") and "reconnecting will not help" in stop[2]
+    assert N.decide(4429, "server_full") == ("wait", None, None)
+    assert N.decide(4429) == ("wait", None, None)
+    for code in (4408, 1001, 1011, 1000, 4999, None):
+        assert N.decide(code) == ("wait", None, None)
+    assert N.decide(4410) == N.decide(4403) == ("now", None, None)
+    assert N.decide(4426) == ("stop", *N.STOP[4426])
+
+
+@pytest.mark.parametrize("error,stops", [("too_many_connections", True), ("server_full", False)])
+def test_4429_stops_only_for_the_accounts_own_cap(server, make_net, error, stops):
+    net = make_net()
+
+    async def full(n, conn):
+        if n == 0:
+            await conn["ws"].send(msgpack.packb({"t": "error", "code": error, "message": "full"}))
+            await conn["ws"].close(4429)
+
+    server.script = full
+    c = FakeClient(server.url)
+    net.attach(c)
+    if stops:
+        wait_for(lambda: c.states and c.states[-1][0] == "error", what="the stop")
+        assert "reconnecting will not help" in c.states[-1][1]
+        time.sleep(0.2)
+        assert len(server.conns) == 1
+    else:
+        connected(server, 1, c)
+        assert [d for _, d in net.waits] == [0.01]
+
+
+def test_an_unexpected_error_reconnects_with_back_off(server, make_net):
+    class Failing(N.Network):
+        fails = 2
+
+        async def _incoming(self, conn, frame):
+            if Failing.fails:
+                Failing.fails -= 1
+                raise RuntimeError("blob fetch failed")
+            return frame
+
+    net = Failing(token_fn=lambda srv: TOKEN, first_delay=0.01, max_delay=0.08, jitter=lambda: 1.0)
+    try:
+        c = FakeClient(server.url)
+        net.attach(c)
+        for n in range(3):
+            connected(server, n, c)
+            server.send(n, welcome(0))
+        wait_for(lambda: c.welcomed, what="the third welcome")
+        assert [d for _, d in net.waits] == [0.01, 0.02]
+        assert net.online("doc1")
+    finally:
+        net.stop()
+
+
+def test_a_bad_address_keeps_trying_instead_of_ending(make_net):
+    net = make_net()
+    c = FakeClient("not a server address")
+    net.attach(c)
+    wait_for(lambda: len(net.waits) >= 3, what="three attempts")
+    assert [d for _, d in list(net.waits)[:3]] == [0.01, 0.02, 0.04]
+
+
+def test_a_writer_that_fails_closes_the_socket_and_reconnects(server, make_net):
+    class Failing(N.Network):
+        fails = 1
+
+        async def _outgoing(self, conn, frame):
+            if Failing.fails:
+                Failing.fails -= 1
+                raise RuntimeError("blob upload failed")
+            return frame
+
+    net = Failing(token_fn=lambda srv: TOKEN, first_delay=0.01, max_delay=0.08, jitter=lambda: 1.0)
+    try:
+        c = FakeClient(server.url)
+        net.attach(c)
+        connected(server, 0, c)
+        server.send(0, welcome(0))
+        wait_for(lambda: c.welcomed)
+        net.send("doc1", msgpack.packb({"t": "change", "change_id": "x"}))
+        wait_for(lambda: server.conns[0]["closed"] is not None, what="the close")
+        assert server.conns[0]["closed"] == 1011
+        connected(server, 1, c)
+        server.send(1, welcome(0))
+        wait_for(lambda: c.welcomed)
+        net.send("doc1", msgpack.packb({"t": "change", "change_id": "y"}))
+        wait_for(lambda: server.frames(1, "change"))
+        assert server.frames(1, "change")[0]["change_id"] == "y"
+    finally:
+        net.stop()
+
+
+def test_the_default_token_goes_only_to_the_server_that_gave_it(monkeypatch):
+    from openswx.collab import auth
+    monkeypatch.setattr(auth, "server", lambda: "https://collab.example.com")
+    monkeypatch.setattr(auth, "token", lambda: "tok")
+    assert N.default_token("https://collab.example.com") == "tok"
+    assert N.default_token("https://Collab.Example.com/") == "tok"
+    assert N.default_token("https://other.example.com") is None
+    assert N.default_token("http://collab.example.com") is None
+    assert N.default_token("") is None
+    monkeypatch.setattr(auth, "server", lambda: None)
+    assert N.default_token("https://collab.example.com") is None
+
+
+def test_attach_racing_a_stop_does_nothing(server, make_net, monkeypatch):
+    net = make_net()
+    net.start()
+    net.stop()
+    monkeypatch.setattr(net, "start", lambda: None)  # (stop ran between attach's start and its use of the loop)
+    net.attach(FakeClient(server.url))
+    assert not net.online("doc1") and net._conns == {}
+
+
+def test_stop_closes_every_socket_and_ends_the_thread(server, make_net):
+    net = make_net()
+    a, b = FakeClient(server.url, "doc1"), FakeClient(server.url, "doc2")
+    net.attach(a)
+    net.attach(b)
+    connected(server, 1)
+    wait_for(lambda: net.online("doc1") and net.online("doc2"))
+    thread = net._thread
+    net.stop()
+    wait_for(lambda: all(c["closed"] is not None for c in server.conns), what="both closes")
+    assert not thread.is_alive()
+
+
+def _open_part(server, net):
+    S.new_part()
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [50, 30])
+    S.extrude(sk, depth=10)
+    doc = S.APP.doc
+    D.DocClient.open(server.url, "doc1", {"name": "Block", "project_id": "p1", "role": "editor"}, network=net,
+                     doc=doc, content=D.plain(doc.to_dict()), seq=0)
+    c = D.client_for(doc)
+    connected(server, 0)
+    server.send(0, _welcome_for(server.url, 0))
+    wait_for(lambda: c.welcomed and c.status()["online"], what="online")
+    return c
+
+
+def test_signing_out_closes_every_cloud_parts_socket(server, make_net, signed_in):
+    from openswx.collab import commands_collab
+    ids.set_user("u1", server.url)
+    net = make_net()
+    c = _open_part(server, net)
+    commands_collab.collab_sign_out()
+    wait_for(lambda: server.conns[0]["closed"] is not None, what="the close")
+    time.sleep(0.2)
+    assert len(server.conns) == 1 and c.closed and not net.online("doc1")
+
+
+def test_app_exit_closes_the_parts_and_stops_the_network(server, make_net, signed_in, monkeypatch):
+    from openswx import collab
+    ids.set_user("u1", server.url)
+    net = make_net()
+    monkeypatch.setattr(D, "NETWORK", [net])
+    c = _open_part(server, net)
+    thread = net._thread
+    collab.shutdown()
+    assert c.closed and not thread.is_alive()
+    wait_for(lambda: server.conns[0]["closed"] is not None, what="the close")
+
+
+def test_a_connection_report_never_replaces_a_stop_state(server, make_net, signed_in):
+    ids.set_user("u1", server.url)
+    net = make_net()
+    c = _open_part(server, net)
+    c.on_state("server_too_old", "too old")
+    c.on_state("offline", "dropped")
+    c.on_state("connecting")
+    assert (c.state, c.error) == ("server_too_old", "too old")

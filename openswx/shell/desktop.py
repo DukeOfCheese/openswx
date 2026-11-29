@@ -456,6 +456,8 @@ def run(port: int = 8765, file: str | None = None) -> int:
     webview.start(boot, private_mode=False)
     for server in servers:
         server.should_exit = True
+    from openswx import collab
+    collab.shutdown()  # (cloud parts: stores closed, sockets closed)
     from openswx.system import recovery
     recovery.clean_exit()  # (the window was closed by the user: nothing to recover next time)
     return 0

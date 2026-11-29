@@ -119,6 +119,11 @@ def shutdown(app=None, exit: Callable[[int], object] = os._exit) -> None:
             recovery.clean_exit()
     except Exception as exc:  # noqa: BLE001 - quitting must work even if recovery cannot be written
         print(f"openswx: recovery copies not written ({exc})", file=sys.stderr)
+    try:
+        from openswx import collab
+        collab.shutdown()  # (cloud parts: stores closed, sockets closed; os._exit skips atexit)
+    except Exception as exc:  # noqa: BLE001
+        print(f"openswx: collaboration not stopped cleanly ({exc})", file=sys.stderr)
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
