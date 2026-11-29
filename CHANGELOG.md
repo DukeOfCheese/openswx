@@ -8,6 +8,13 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Part files are format 2 (older parts are migrated when opened; earlier openswx versions cannot open parts saved
+  by this one). A sketch keeps what you drew apart from what the solver made of it: points and radii stay as
+  placed or drawn, and the solved geometry is stored beside them, so changing a dimension or dragging a point
+  changes only that dimension or point. Every sketch point now carries its short label (`P4`).
+- Sketch commands and MCP tools return sketch items by their short labels (`Line3`, `P4`, `R2`) and accept a label
+  or an id. Axes and directions given as `Sketch1/Line3` are stored by the line's id, so they stay on the same
+  line. A revolved surface about a line of another sketch no longer leaves out the profile's line of the same name.
 - `openswx mcp` finds the open openswx window wherever its port is (before, only on 8765), so the agent works in it
   and the parts it makes appear as document tabs. With no window, or several, the agent is told to ask you which
   you want instead of working out of sight. When a window opens after the agent started, it is told and asks

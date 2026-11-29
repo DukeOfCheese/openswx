@@ -18,7 +18,7 @@ from openswx.core.sketch import Sketch, SketchError, dim_name
 from openswx.system import snapshots  # noqa: E402
 
 FORMAT = "openswx-part"
-VERSION = 1  # (migrate.CURRENT[FORMAT]; see migrate.py before changing it)
+VERSION = 2  # (migrate.CURRENT[FORMAT]; see migrate.py before changing it)
 _KNOWN_KEYS = {"format", "version", "name", "units", "material", "appearance", "properties", "drawing", "study", "features",
                "rollback", "counters", "next_id", "variables", "configurations", "active_config", "folders",
                "design_table", "named_views", "pmi", "render", "tolerances", "journal", "requirements", "blocks", "display_states", "display_state"}
@@ -64,17 +64,27 @@ def _ctx_copy(ctx: Ctx) -> Ctx:
     return out
 
 def _keep_solved(f: dict, solved: dict, ev) -> None:
-    """A sketch feature keeps its solved geometry (points, status, radii, driven dimensions); its expressions
-    stay as written."""
+    """A sketch feature keeps the solver's answer under params.sketch["~solved"] (points, radii, dimension
+    values, status), never over its input; each dimension's value is published as `<label>@<feature>`."""
     orig = f["params"].setdefault("sketch", {})
-    orig["points"], orig["status"] = solved.get("points", {}), solved.get("status", {})
-    for eid, e in solved.get("entities", {}).items():
-        if "r" in e and eid in orig.get("entities", {}):
-            orig["entities"][eid]["r"] = e["r"]
-    for d_new, d_old in zip(solved.get("dimensions", []), orig.get("dimensions", [])):
-        if d_old.get("driven") or not d_old.get("expr"):
-            d_old["value"] = d_new["value"] if d_old.get("driven") else d_old["value"]
-        ev.values[f"{dim_name(d_new)}@{f['name']}"] = d_new["value"]
+    out = solved.get("~solved")
+    if out is not None:
+        orig["~solved"] = out
+    values = (out or {}).get("values", {})
+    for d in solved.get("dimensions", []):
+        ev.values[f"{dim_name(d)}@{f['name']}"] = values.get(d["id"], d["value"])
+
+
+def _sketch_input(data):
+    """A sketch given whole (a new sketch feature, an edit replacing it, an importer's dictionary) in the stored
+    form: point maps with labels, labels on everything. A dictionary that is not a sketch is left for the
+    rebuild to refuse."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        return Sketch(data).to_dict()
+    except (SketchError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return data
 
 
 class PartDocument:
@@ -285,8 +295,11 @@ class PartDocument:
         if ftype not in BUILDERS:
             raise DocumentError(f"unknown feature type {ftype!r}")
         self._checkpoint()
+        params = copy.deepcopy(params)
+        if ftype == "sketch" and "sketch" in params:
+            params["sketch"] = _sketch_input(params["sketch"])
         feat = {"id": self._new_id(), "name": name or self._new_name(ftype), "type": ftype,
-                "params": copy.deepcopy(params), "suppressed": False}
+                "params": params, "suppressed": False}
         at = len(self.features) if self.rollback is None else self.rollback
         self.features.insert(at, feat)
         if self.rollback is not None:
@@ -308,7 +321,10 @@ class PartDocument:
         feat = self.find(name)
         self._checkpoint()
         old = copy.deepcopy(feat["params"])
-        feat["params"] = copy.deepcopy(params) if replace else {**feat["params"], **copy.deepcopy(params)}
+        params = copy.deepcopy(params)
+        if feat["type"] == "sketch" and "sketch" in params:
+            params["sketch"] = _sketch_input(params["sketch"])
+        feat["params"] = params if replace else {**feat["params"], **params}
         self.rebuild()
         err = self.state.get(feat["name"], {}).get("error")
         if err:
@@ -689,6 +705,8 @@ class PartDocument:
         p = copy.deepcopy(f["params"])
         name, overrides = f["name"], cfg.get("values", {})
         if f["type"] == "sketch":
+            if isinstance(p.get("sketch"), dict):
+                p["sketch"].pop("~solved", None)  # (the solver starts from the input; its last answer is not input)
             for d in p.get("sketch", {}).get("dimensions", []):
                 key = f"{dim_name(d)}@{name}"
                 val = overrides.get(key, d.get("expr"))
@@ -899,8 +917,7 @@ class PartDocument:
         out = copy.deepcopy(f)
         out["state"] = self.state.get(f["name"], {})
         if f["type"] == "sketch":
-            out["sketch"] = Sketch(f["params"].get("sketch")).summary()
-            out["sketch"]["status"] = f["params"].get("sketch", {}).get("status", {})
+            out["sketch"] = Sketch(f["params"].get("sketch")).summary()  # (as solved: ~solved, with labels)
         return out
 
     def face_features(self) -> dict[str, str]:

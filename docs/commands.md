@@ -536,7 +536,7 @@ Edit Sketch Plane: move a sketch to another plane ('Front', 'Plane1') or planar 
 sketch_line(sketch: str, start: Vec2 | str, end: Vec2 | str, construction: bool = False)
 ```
 
-Add a line. Endpoints are [x, y] in sketch coordinates (mm) or existing point ids (e.g. 'P3', 'ORIGIN') to connect to them. Returns the entity id and its point ids.
+Add a line. Endpoints are [x, y] in sketch coordinates (mm) or existing points (a label such as 'P3', an id, or 'ORIGIN') to connect to them. Returns the entity's label and its points' labels.
 
 ### `sketch_centerline`
 
@@ -608,7 +608,7 @@ Add a sketch point (e.g. hole centres).
 sketch_relation(sketch: str, relation: Literal['coincident', 'horizontal', 'vertical', 'parallel', 'perpendicular', 'collinear', 'equal', 'tangent', 'concentric', 'midpoint', 'fix', 'symmetric'], refs: list[str])
 ```
 
-Add a geometric relation between sketch items (entity ids like 'Line3', point ids like 'P2', or 'ORIGIN'). symmetric takes [point, point, line].
+Add a geometric relation between sketch items (entities like 'Line3', points like 'P2', by label or id, or 'ORIGIN'). symmetric takes [point, point, line].
 
 ### `sketch_dimension`
 
@@ -640,7 +640,7 @@ Change a dimension value, e.g. set_dimension('D1@Sketch1', 42). Rebuilds the mod
 sketch_delete(sketch: str, item: str)
 ```
 
-Delete a sketch entity, relation (R#) or dimension (D#).
+Delete a sketch entity, relation (R#) or dimension (D#), by label or id.
 
 ### `sketch_ellipse`
 

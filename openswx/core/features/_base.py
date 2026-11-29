@@ -108,18 +108,23 @@ def resolve_plane(ctx: Ctx, spec) -> Plane:
     raise FeatureError(f"cannot interpret plane reference {spec!r}")
 
 
+def sketch_line_ref(ctx: Ctx, spec: str) -> tuple[str, str]:
+    """`Sketch1/<label or id>` -> (sketch name, the item's id in that sketch)."""
+    sk_name, ent = spec.split("/", 1)
+    if sk_name not in ctx.sketches:
+        raise FeatureError(f"unknown sketch {sk_name}")
+    return sk_name, ctx.sketches[sk_name][0].resolve(ent)
+
+
 def resolve_axis(ctx: Ctx, spec) -> Axis:
     if isinstance(spec, str):
         if spec in ctx.axes:
             return ctx.axes[spec]
         if spec.upper() in STD_AXES:
             return STD_AXES[spec.upper()]
-        if "/" in spec:  # Sketch1/Line3
-            sk_name, ent = spec.split("/", 1)
-            if sk_name not in ctx.sketches:
-                raise FeatureError(f"unknown sketch {sk_name}")
+        if "/" in spec:  # Sketch1/<id> (or a label: Sketch1/Line3)
+            sk_name, ent = sketch_line_ref(ctx, spec)
             sk, pl = ctx.sketches[sk_name]
-            ent = sk.resolve(ent)  # (a label or an id)
             axes = sk.axes(pl)
             if ent not in axes:
                 raise FeatureError(f"{spec} is not a sketch line")

@@ -42,32 +42,117 @@ class SketchError(ValueError):
     pass
 
 
+def shown_points(data: dict) -> dict[str, list[float]]:
+    """A stored sketch's points as shown: solved ("~solved") where there is an answer, else as placed."""
+    solved = (data.get("~solved") or {}).get("points") or {}
+    return {pid: list(solved.get(pid) or (v["xy"] if isinstance(v, dict) else v)) for pid, v in (data.get("points") or {}).items()}
+
+
 def _pt(v) -> list[float]:
     return [float(v[0]), float(v[1])]
 
 
 _PROFILES: dict = {}  # (sketch contents, plane) -> regions, oldest first
+_SIZE = {"circle": "r", "ellipse": "b"}  # the size an entity's type gives the solver as an unknown
 
 
 class Sketch:
+    """A sketch keeps what the user gave apart from what the solver made of it (part format 2):
+
+    - input, stored as params["sketch"] and synced: points as placed or dragged (`{"xy": [x, y], "label"}`),
+      entities as drawn (a circle's `r`, an ellipse's `b`), dimensions with their values, relations;
+    - output, stored under `"~solved"`: the solved points, radii (`r`, `b`), every dimension's value and the
+      status. The solver starts from the input, never from `~solved`, so every client solves from the same start.
+
+    In memory `points`, a circle's `r`, an ellipse's `b` and a dimension's `value` are the current geometry:
+    solved (or `~solved` when read), then whatever an edit changes. An edit is told from the solver's work by
+    comparing with the geometry as last solved (`_seen`): what an edit changed becomes input (_commit), the
+    rest of the input stays as it was."""
+
     def __init__(self, data: dict | None = None):
         d = copy.deepcopy(data) if data else {}
-        self.points: dict[str, list[float]] = d.get("points", {})
+        out = d.get("~solved") if isinstance(d.get("~solved"), dict) else {}
+        legacy_labels = d.get("labels", {})  # (format 1: point labels beside bare [x, y] points)
+        out_pts, out_r, out_b, out_v = (out.get(k) or {} for k in ("points", "r", "b", "values"))
+        self.points: dict[str, list[float]] = {}
+        self.point_labels: dict[str, str] = {}
+        self._input: dict[str, list[float]] = {}  # point id -> [x, y] as placed
+        for pid, v in d.get("points", {}).items():
+            xy = v.get("xy") if isinstance(v, dict) else v
+            label = v.get("label") if isinstance(v, dict) else legacy_labels.get(pid)
+            self._input[pid] = _pt(xy)
+            if label:
+                self.point_labels[pid] = label
+            self.points[pid] = _pt(out_pts[pid]) if pid in out_pts else list(self._input[pid])
         self.entities: dict[str, dict] = d.get("entities", {})
+        self._input_size: dict[tuple, float] = {}  # (entity id, "r" / "b") -> as drawn
+        for eid, e in self.entities.items():
+            for comp, solved in (("r", out_r), ("b", out_b)):
+                if _SIZE.get(e.get("type")) == comp and comp in e:
+                    self._input_size[(eid, comp)] = e[comp]
+                    e[comp] = solved.get(eid, e[comp])
         self.relations: list[dict] = d.get("relations", [])
         self.dimensions: list[dict] = d.get("dimensions", [])
+        self._input_value: dict[str, float] = {}  # dimension id -> value as given (driven: as first measured)
+        for dim in self.dimensions:
+            self._input_value[dim["id"]] = dim.get("value")
+            if dim.get("driven") and dim["id"] in out_v:
+                dim["value"] = out_v[dim["id"]]
         self.counter: int = d.get("counter", 0)  # (old files: ids no longer count from it)
-        self.status: dict = d.get("status", {})
-        self.labels: dict[str, str] = d.get("labels", {})  # point id -> label (points are bare [x, y])
+        self.status: dict = out.get("status") or d.get("status") or {}
+        self._solved = bool(out)  # (to_dict writes "~solved" once there is an answer to write)
+        self._seen = self._current()
         self._fresh: dict[str, str] = {}  # id -> label of an item being made
         self._tops: dict[str, int] = {}  # label sequence ("" shared, "D") -> highest number in use (see _next_number)
 
+    def _current(self) -> tuple[dict, dict, dict]:
+        """The current geometry: points, sizes (r, b), dimension values (copies)."""
+        return ({pid: list(xy) for pid, xy in self.points.items()},
+                {(eid, comp): e[comp] for eid, e in self.entities.items()
+                 for comp in (_SIZE.get(e.get("type")),) if comp and comp in e},
+                {dim["id"]: dim.get("value") for dim in self.dimensions})
+
+    def _commit(self) -> None:
+        """What an edit changed since the last solve becomes input; input of deleted items goes."""
+        pts, sizes, values = self._seen
+        self._input = {pid: (list(xy) if pts.get(pid) != xy else self._input.get(pid, list(xy)))
+                       for pid, xy in self.points.items()}
+        cur = self._current()
+        self._input_size = {k: (v if sizes.get(k) != v else self._input_size.get(k, v)) for k, v in cur[1].items()}
+        self._input_value = {k: (v if values.get(k) != v else self._input_value.get(k, v)) for k, v in cur[2].items()}
+
     def to_dict(self) -> dict:
-        return copy.deepcopy({
-            "points": self.points, "entities": self.entities, "relations": self.relations,
-            "dimensions": self.dimensions, "counter": self.counter, "status": self.status,
-            "labels": {k: v for k, v in self.labels.items() if k in self.points},
-        })
+        """The stored form: the input, and under "~solved" the solver's answer (once there is one)."""
+        self._commit()
+        ents = {}
+        for eid, e in self.entities.items():
+            n = {"label": eid, **e}
+            comp = _SIZE.get(e.get("type"))
+            if (eid, comp) in self._input_size:
+                n[comp] = self._input_size[(eid, comp)]
+            ents[eid] = n
+        out = {
+            "points": {pid: {"xy": list(self._input[pid]), "label": self.point_labels.get(pid, pid)} for pid in self.points},
+            "entities": ents,
+            "relations": [{"label": r["id"], **r} for r in self.relations],
+            "dimensions": [{"label": dim["id"], **dim, "value": self._input_value.get(dim["id"], dim.get("value"))}
+                           for dim in self.dimensions],
+            "counter": self.counter,
+        }
+        if self._solved:
+            out["~solved"] = self.solved()
+        return copy.deepcopy(out)
+
+    def solved(self) -> dict:
+        """The solver's answer as stored under "~solved": points, radii, dimension values (by id), status."""
+        out = {"points": {pid: list(xy) for pid, xy in self.points.items()},
+               "r": {eid: e["r"] for eid, e in self.entities.items() if e.get("type") == "circle" and "r" in e},
+               "values": {dim["id"]: dim.get("value") for dim in self.dimensions},
+               "status": copy.deepcopy(self.status)}
+        b = {eid: e["b"] for eid, e in self.entities.items() if e.get("type") == "ellipse" and "b" in e}
+        if b:
+            out["b"] = b
+        return out
 
     def _id(self, prefix: str) -> str:
         """A new id (`<user id>.<client id>.<n>`); its label (`prefix` and the next number of its sequence in
@@ -101,7 +186,7 @@ class Sketch:
             labels = [d.get("label", d["id"]) for d in self.dimensions]
             top = 0
         else:
-            labels = [self.labels.get(pid, pid) for pid in self.points]
+            labels = [self.point_labels.get(pid, pid) for pid in self.points]
             labels += [e.get("label", eid) for eid, e in self.entities.items()]
             labels += [r.get("label", r["id"]) for r in self.relations]
             top = self.counter if isinstance(self.counter, int) and not isinstance(self.counter, bool) else 0
@@ -119,7 +204,7 @@ class Sketch:
     def label(self, item_id: str) -> str:
         """The short name shown for a point, entity, relation or dimension (its id when it has none)."""
         if item_id in self.points:
-            return self.labels.get(item_id, item_id)
+            return self.point_labels.get(item_id, item_id)
         if item_id in self.entities:
             return self.entities[item_id].get("label", item_id)
         for c in self.relations + self.dimensions:
@@ -134,7 +219,7 @@ class Sketch:
         if any(c["id"] == name for c in self.relations + self.dimensions):
             return name
         for pid in self.points:
-            if self.labels.get(pid) == name:
+            if self.point_labels.get(pid) == name:
                 return pid
         for eid, e in self.entities.items():
             if e.get("label") == name:
@@ -153,7 +238,7 @@ class Sketch:
             return p
         pid = self._id("P")
         self.points[pid] = _pt(p)
-        self.labels[pid] = self._take(pid)
+        self.point_labels[pid] = self._take(pid)
         return pid
 
     def add_point(self, p, construction: bool = False) -> str:
@@ -301,7 +386,7 @@ class Sketch:
             return mapping[pid]
 
         created = []
-        for eid in entity_ids:
+        for eid in self._ids(entity_ids):
             e = self.entities.get(eid)
             if e is None:
                 raise SketchError(f"unknown entity {eid}")
@@ -361,6 +446,7 @@ class Sketch:
     def add_tangent_arc(self, start: str, end, construction: bool = False) -> str:
         """Tangent Arc: from `start` (the end point of a line or arc) to `end`, leaving tangent to that entity;
         a tangent relation is added."""
+        start = self.resolve(start)
         if start not in self.points:
             raise SketchError("a tangent arc starts at the end point of a line or arc")
         owner = next(((eid, e) for eid, e in self.entities.items()
@@ -391,7 +477,7 @@ class Sketch:
 
     def _entity_point_ids(self, entity_ids: list[str]) -> list[str]:
         out = []
-        for eid in entity_ids:
+        for eid in self._ids(entity_ids):
             if eid not in self.entities:
                 raise SketchError(f"unknown entity {eid}")
             for q in _entity_points(self.entities[eid]):
@@ -429,6 +515,7 @@ class Sketch:
         then shift by `move`. copy=True leaves the originals; otherwise they move (with the points they share)."""
         if scale <= 0:
             raise SketchError("scale factor must be positive")
+        entity_ids = self._ids(entity_ids)
         c = np.array(self.coords(center) if isinstance(center, str) else _pt(center), float)
         a = math.radians(rotate)
         R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
@@ -461,6 +548,7 @@ class Sketch:
 
     def split_entity(self, eid: str, at) -> list[str]:
         """Split Entities: cut a line or arc in two at the point `at` (projected onto it); the halves share it."""
+        eid = self.resolve(eid)
         e = self.entities.get(eid)
         if e is None:
             raise SketchError(f"unknown entity {eid}")
@@ -494,6 +582,7 @@ class Sketch:
 
     def mirror_entities(self, entity_ids: list[str], about: str) -> list[str]:
         """Mirror entities about a line; mirrored points get symmetric relations (Mirror Entities)."""
+        about, entity_ids = self.resolve(about), self._ids(entity_ids)
         if self.entities.get(about, {}).get("type") != "line":
             raise SketchError("mirror about a sketch line or centerline")
         a = np.array(self.coords(self.entities[about]["p1"])); b = np.array(self.coords(self.entities[about]["p2"]))
@@ -538,6 +627,7 @@ class Sketch:
     def offset_entities(self, entity_ids: list[str], distance: float) -> list[str]:
         """Offset Entities: circles/arcs become concentric; a closed loop of lines is offset outward
         (positive distance) or inward (negative), with parallel relations and driving distances."""
+        entity_ids = self._ids(entity_ids)
         created = []
         lines = [e for e in entity_ids if self.entities.get(e, {}).get("type") == "line"]
         for eid in entity_ids:
@@ -642,6 +732,7 @@ class Sketch:
     def trim(self, eid: str, pick) -> list[str]:
         """Power trim: remove the part of entity `eid` around `pick` [x, y] bounded by the nearest intersections.
         No intersections: the entity is deleted. Returns ids of the remaining pieces."""
+        eid = self.resolve(eid)
         if eid not in self.entities:
             raise SketchError(f"unknown entity {eid}")
         e = self.entities[eid]
@@ -712,6 +803,7 @@ class Sketch:
 
     def extend(self, eid: str, pick) -> str:
         """Extend the end of line `eid` nearest to `pick` to the next entity it would meet."""
+        eid = self.resolve(eid)
         e = self.entities.get(eid)
         if not e or e["type"] != "line":
             raise SketchError("extend works on lines")
@@ -742,6 +834,7 @@ class Sketch:
 
     def fillet_corner(self, point: str, radius: float) -> str:
         """Sketch Fillet: round the corner where two lines meet at `point` with a tangent arc."""
+        point = self.resolve(point)
         if radius <= 0:
             raise SketchError("fillet radius must be positive")
         lines = [eid for eid, e in self.entities.items() if e["type"] == "line" and point in (e["p1"], e["p2"])]
@@ -778,6 +871,7 @@ class Sketch:
     def chamfer_corner(self, point: str, distance: float, distance2: float | None = None, angle: float | None = None) -> str:
         """Sketch Chamfer: cut the corner where two lines meet at `point` with a line, `distance` back along
         the first line and `distance2` (default: equal) along the second - or at `angle` degrees to the first."""
+        point = self.resolve(point)
         if distance <= 0:
             raise SketchError("chamfer distance must be positive")
         lines = [eid for eid, e in self.entities.items() if e["type"] == "line" and point in (e["p1"], e["p2"])]
@@ -814,7 +908,7 @@ class Sketch:
     def remove_entities(self, entity_ids: list[str]) -> None:
         """Delete entities together with the relations and dimensions on points no entity uses any more
         (Mirror / Move without Copy: nothing dangles where the originals were)."""
-        for eid in entity_ids:
+        for eid in self._ids(entity_ids):
             self.delete(eid)
         used = {pid for e in self.entities.values() for pid in _entity_points(e)} | {ORIGIN}
         orphans = {pid for pid in self.points if pid not in used}
@@ -906,7 +1000,14 @@ class Sketch:
         return {k: (list(self.points[v]) if isinstance(v, str) and v in self.points else v) for k, v in e.items()}
 
     def coords(self, pid: str) -> list[float]:
-        return [0.0, 0.0] if pid == ORIGIN else self.points[pid]
+        if pid == ORIGIN:
+            return [0.0, 0.0]
+        p = self.points.get(pid)
+        return p if p is not None else self.points[self.resolve(pid)]  # (a label or an id)
+
+    def _ids(self, names) -> list[str]:
+        """The ids a list of labels or ids name."""
+        return [self.resolve(n) for n in names]
 
     def measure(self, dim: dict) -> float:
         x, idx = self._vector()
@@ -977,6 +1078,46 @@ class Sketch:
         return pat
 
     def solve(self) -> dict:
+        """Solve from the input (never from an earlier answer): the same input gives every client the same
+        geometry. What an edit changed is input from here on (_commit)."""
+        self._commit()
+        self.points = {pid: list(xy) for pid, xy in self._input.items()}
+        for (eid, comp), v in self._input_size.items():
+            self.entities[eid][comp] = v
+        key = self._solve_key()
+        hit = _SOLVES.get(key)
+        if hit is not None:  # (solved before: the same input gives the same answer)
+            _SOLVES[key] = _SOLVES.pop(key)
+            pts, sizes, values, status = copy.deepcopy(hit)
+            self.points = pts
+            for (eid, comp), v in sizes.items():
+                self.entities[eid][comp] = v
+            for dim in self.dimensions:
+                if dim["id"] in values:
+                    dim["value"] = values[dim["id"]]
+            self.status = status
+        else:
+            self._solve()
+            cur = self._current()
+            _SOLVES[key] = copy.deepcopy((cur[0], cur[1], {d["id"]: d["value"] for d in self.dimensions if d["driven"]},
+                                          self.status))
+            while len(_SOLVES) > _SOLVES_KEPT:
+                _SOLVES.pop(next(iter(_SOLVES)))
+        self._seen = self._current()
+        self._solved = True
+        return self.status
+
+    def _solve_key(self) -> str:
+        """Everything the answer depends on (the input, in order)."""
+        import hashlib
+        import json
+        blob = json.dumps([self.points, self.entities, self.relations,
+                           [{k: v for k, v in d.items() if k not in ("label", "pos") and not (k == "value" and d.get("driven"))}
+                            for d in self.dimensions],
+                           _LEGACY, _sparse_from()], default=str)
+        return hashlib.sha1(blob.encode()).hexdigest()
+
+    def _solve(self) -> None:
         x0, idx = self._vector()
         res0, owners = self._residuals(x0, idx)
         n = len(x0)
@@ -1033,7 +1174,6 @@ class Sketch:
                 ent_state[eid] = "over_defined"
         self.status = {"state": state, "dof": n - rank, "failing": failing, "redundant": max(redundant, 0),
                        "entities": ent_state}
-        return self.status
 
     def to_edges(self, plane: Plane, construction: bool = False) -> list[tuple[str, Edge]]:
         out = []
@@ -1164,12 +1304,15 @@ class Sketch:
         return out
 
     def summary(self) -> dict:
+        """What the sketch looks like now (points, radii and driven values as solved), with labels."""
         return {
             "status": self.status,
-            "entities": {k: dict(v) for k, v in self.entities.items()},
+            "entities": {k: {"label": k, **v} for k, v in self.entities.items()},
             "points": self.points,
+            "point_labels": {pid: self.point_labels.get(pid, pid) for pid in self.points},
             "relations": self.relations,
             "dimensions": self.dimensions,
+            "~solved": self.solved(),
         }
 
 
@@ -1364,6 +1507,8 @@ def _dim_target(sk: Sketch, d: dict, g: _Getter) -> float:
     return v
 
 
+_SOLVES: dict = {}  # solve key (Sketch._solve_key) -> (points, sizes, driven values, status), oldest first
+_SOLVES_KEPT = 256
 SOLVE_SECONDS = 4.0  # time box for one sketch solve (plus 20 ms per unknown)
 
 

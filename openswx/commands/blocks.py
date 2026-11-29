@@ -45,10 +45,11 @@ def sketch_make_block(sketch: str, entities: list[str], name: str, insertion_poi
             points[pid] = [float(x) - ox, float(y) - oy]
         return pid
 
-    for eid in entities:
+    for name_ in entities:
+        eid = sk.resolve(name_)  # (a label or an id)
         e = sk.entities.get(eid)
         if e is None:
-            raise DocumentError(f"no entity {eid!r} in {sketch}")
+            raise DocumentError(f"no entity {name_!r} in {sketch}")
         t = e["type"]
         if t == "spline":
             rec = {"type": t, "pts": [rel(p) for p in e["pts"]], "closed": bool(e.get("closed"))}

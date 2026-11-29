@@ -5,7 +5,7 @@ from build123d import Location, Shape, Solid
 
 from openswx.core.geom import resolve_face, vec
 
-from ._base import Ctx, FeatureError, _path_wire, _sketch, apply_op, resolve_axis, resolve_plane
+from ._base import Ctx, FeatureError, _path_wire, _sketch, apply_op, resolve_axis, resolve_plane, sketch_line_ref
 
 
 def _sketch_wires(ctx: Ctx, name: str):
@@ -58,9 +58,11 @@ def build_revolved_surface(ctx: Ctx, p: dict, name: str) -> None:
     ax = resolve_axis(ctx, p["axis"])
     ang = float(p.get("angle", 360.0))
     sk, plane = _sketch(ctx, p["sketch"])
-    axes = set()
+    axes = set()  # (an axis drawn in the profile sketch is not revolved itself)
     if isinstance(p["axis"], str) and "/" in p["axis"]:
-        axes.add(sk.resolve(p["axis"].split("/", 1)[1]))  # (a label or an id)
+        axis_sketch, line = sketch_line_ref(ctx, p["axis"])
+        if axis_sketch == p["sketch"]:
+            axes.add(line)
     faces = []
     from build123d import Face as _F
     for eid, e in sk.to_edges(plane):

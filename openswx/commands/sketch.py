@@ -59,8 +59,8 @@ def edit_sketch_plane(sketch: str, plane: str | dict) -> dict:
 
 @command(category="sketch")
 def sketch_line(sketch: str, start: Vec2 | str, end: Vec2 | str, construction: bool = False) -> dict:
-    """Add a line. Endpoints are [x, y] in sketch coordinates (mm) or existing point ids (e.g. 'P3',
-    'ORIGIN') to connect to them. Returns the entity id and its point ids."""
+    """Add a line. Endpoints are [x, y] in sketch coordinates (mm) or existing points (a label such as 'P3',
+    an id, or 'ORIGIN') to connect to them. Returns the entity's label and its points' labels."""
     def f(sk):
         eid = sk.add_line(start, end, construction)
         return {"entity": eid, "points": [sk.entities[eid]["p1"], sk.entities[eid]["p2"]]}
@@ -138,8 +138,8 @@ def sketch_point(sketch: str, position: Vec2) -> dict:
 
 @command(category="sketch")
 def sketch_relation(sketch: str, relation: Literal["coincident", "horizontal", "vertical", "parallel", "perpendicular", "collinear", "equal", "tangent", "concentric", "midpoint", "fix", "symmetric"], refs: list[str]) -> dict:
-    """Add a geometric relation between sketch items (entity ids like 'Line3', point ids like 'P2',
-    or 'ORIGIN'). symmetric takes [point, point, line]."""
+    """Add a geometric relation between sketch items (entities like 'Line3', points like 'P2', by label or
+    id, or 'ORIGIN'). symmetric takes [point, point, line]."""
     return _sk(sketch, lambda sk: {"relation": sk.add_relation(relation, refs)})
 
 
@@ -191,7 +191,7 @@ def set_dimension(dimension: str, value: float, sketch: str | None = None,
 
 @command(category="sketch")
 def sketch_delete(sketch: str, item: str) -> dict:
-    """Delete a sketch entity, relation (R#) or dimension (D#)."""
+    """Delete a sketch entity, relation (R#) or dimension (D#), by label or id."""
     return _sk(sketch, lambda sk: sk.delete(item))
 
 
@@ -438,7 +438,7 @@ def sketch_extend(sketch: str, entity: str, pick: Vec2) -> dict:
 def sketch_set_construction(sketch: str, entities: list[str], construction: bool = True) -> dict:
     """Toggle 'For construction' on sketch entities (construction geometry is ignored by features)."""
     def f(sk):
-        for eid in entities:
+        for eid in sk._ids(entities):
             if eid not in sk.entities:
                 raise SketchError(f"unknown sketch entity {eid}")
             sk.entities[eid]["construction"] = construction
@@ -456,9 +456,10 @@ def sketch_drag_entity(sketch: str, entity: str, frm: Vec2, to: Vec2) -> dict:
 def sketch_move_point(sketch: str, point: str, position: Vec2) -> dict:
     """Drag a sketch point to a new position and re-solve (used by the UI)."""
     def f(sk):
-        if point not in sk.points:
+        pid = sk.resolve(point)
+        if pid not in sk.points:
             raise SketchError(f"unknown point {point}")
-        sk.points[point] = [float(position[0]), float(position[1])]
+        sk.points[pid] = [float(position[0]), float(position[1])]
         return None
     return _sk(sketch, f)
 

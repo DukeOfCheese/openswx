@@ -142,28 +142,29 @@ def test_sketch_tangent_arc_circle_3pt_split_transform():
     S.new_part()
     sk = S.create_sketch("Front")["sketch"]
     X = lambda: S.APP.doc.ctx.sketches[sk][0]  # noqa: E731 (the sketch is rebuilt after each edit)
+    E = lambda label: X().entities[X().resolve(label)]  # noqa: E731 (commands give labels)
     r = S.sketch_line(sk, [0, 0], [40, 0])["result"]
     arc = S.sketch_tangent_arc(sk, r["points"][1], [40, 20])["result"]["entity"]
-    assert X().coords(X().entities[arc]["c"]) == pytest.approx([40, 10])
-    assert any(rel["type"] == "tangent" and arc in rel["refs"] for rel in X().relations)
-    assert X().coords(X().entities[arc]["e"]) == pytest.approx([40, 20])  # counterclockwise round the right
-    S.sketch_line(sk, X().entities[arc]["e"], [0, 20])
+    assert X().coords(E(arc)["c"]) == pytest.approx([40, 10])
+    assert any(rel["type"] == "tangent" and X().resolve(arc) in rel["refs"] for rel in X().relations)
+    assert X().coords(E(arc)["e"]) == pytest.approx([40, 20])  # counterclockwise round the right
+    S.sketch_line(sk, E(arc)["e"], [0, 20])
     S.sketch_line(sk, [0, 20], r["points"][0])
     S.extrude(sk, depth=1)
     assert S.APP.doc.body.volume == pytest.approx(40 * 20 + PI * 100 / 2)  # rectangle + half disc
 
     sk = S.create_sketch("Front")["sketch"]
     c = S.sketch_circle_3pt(sk, [100, 0], [120, 20], [100, 40])["result"]["entity"]
-    assert X().coords(X().entities[c]["c"]) == pytest.approx([100, 20]) and X().entities[c]["r"] == pytest.approx(20)
+    assert X().coords(E(c)["c"]) == pytest.approx([100, 20]) and E(c)["r"] == pytest.approx(20)
     ln = S.sketch_line(sk, [0, -50], [40, -50])["result"]["entity"]
-    assert S.sketch_split(sk, ln, [10, -50])["result"]["entities"][0] == ln
-    assert X().coords(X().entities[ln]["p2"]) == pytest.approx([10, -50])
+    assert S.sketch_split(sk, ln, [10, -50])["result"]["entities"][0] == ln  # (the first half keeps the line)
+    assert X().coords(E(ln)["p2"]) == pytest.approx([10, -50])
     cp = S.sketch_transform(sk, [c], move=[0, 50], copy=True)["result"]["entities"][0]
-    assert X().coords(X().entities[cp]["c"]) == pytest.approx([100, 70])
+    assert X().coords(E(cp)["c"]) == pytest.approx([100, 70])
     S.sketch_transform(sk, [c], rotate=90, center=[0, 0])
-    assert X().coords(X().entities[c]["c"]) == pytest.approx([-20, 100])
+    assert X().coords(E(c)["c"]) == pytest.approx([-20, 100])
     S.sketch_transform(sk, [c], scale=2, center=[0, 0])
-    assert X().coords(X().entities[c]["c"]) == pytest.approx([-40, 200]) and X().entities[c]["r"] == pytest.approx(40)
+    assert X().coords(E(c)["c"]) == pytest.approx([-40, 200]) and E(c)["r"] == pytest.approx(40)
 
 
 def test_curves_sweep_twist_guide_loft_centerline_sketch_chamfer_conic():
@@ -258,8 +259,9 @@ def test_smart_dimension_placement_and_supplementary_angle():
     d = S.sketch_dimension(sk, "angle", [a["entity"], b["entity"]], position=[-10, 5], supplement=True)["result"]
     assert d["value"] == pytest.approx(135) and not d["driven"]
     S.set_dimension(d["dimension"], 120)
-    pts = S.get_feature(sk)["params"]["sketch"]["points"]
-    end = pts[b["points"][1]]
+    det = S.get_feature(sk)["sketch"]
+    by_label = {label: det["points"][pid] for pid, label in det["point_labels"].items()}
+    end = by_label[b["points"][1]]
     assert math.degrees(math.atan2(end[1], end[0])) == pytest.approx(60, abs=1e-4)
     S.sketch_move_dimension(sk, d["dimension"], [-20, 8])
     dims = S.get_feature(sk)["params"]["sketch"]["dimensions"]
@@ -268,7 +270,8 @@ def test_smart_dimension_placement_and_supplementary_angle():
     h = S.sketch_dimension(sk, "hdistance", c["points"], position=[65, 30])["result"]
     assert h["value"] == pytest.approx(30)
     S.set_dimension(h["dimension"], 45)
-    pts = S.get_feature(sk)["params"]["sketch"]["points"]
+    det = S.get_feature(sk)["sketch"]
+    pts = {label: det["points"][pid] for pid, label in det["point_labels"].items()}
     assert pts[c["points"][1]][0] - pts[c["points"][0]][0] == pytest.approx(45, abs=1e-6)
 
 
@@ -297,8 +300,141 @@ def test_converted_entity_dangles_when_its_edge_goes():
     circle = next(e["id"] for e in S.get_topology()["edges"] if e["type"] == "circle")
     sk2 = S.create_sketch("Front")["sketch"]
     made = S.sketch_convert_entities(sk2, edges=[circle])["result"]["entities"]
-    st = S.get_feature(sk2)["params"]["sketch"]["status"]
+    st = S.get_feature(sk2)["sketch"]["status"]
     assert not st.get("dangling")
     S.suppress_feature(hole_name, True)
-    st = S.get_feature(sk2)["params"]["sketch"]["status"]
-    assert st["dangling"] == made and st["entities"][made[0]] == "dangling"
+    det = S.get_feature(sk2)["sketch"]
+    st, ids = det["status"], [next(k for k, e in det["entities"].items() if e["label"] == m) for m in made]
+    assert st["dangling"] == ids and st["entities"][ids[0]] == "dangling"
+
+
+# --- input and solved output apart (part format 2) ---------------------------------------------------------
+
+def _changed(a, b, path=()):
+    """The paths at which two JSON values differ."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = []
+        for k in set(a) | set(b):
+            out += _changed(a.get(k), b.get(k), path + (k,)) if k in a and k in b else [path + (k,)]
+        return out
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        return [p for i, (x, y) in enumerate(zip(a, b)) for p in _changed(x, y, path + (i,))]
+    return [] if a == b else [path]
+
+
+def _sketch_input(name="Sketch1"):
+    import copy
+    return copy.deepcopy(S.APP.doc.find(name)["params"]["sketch"])
+
+
+def _dimensioned_rectangle():
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [30, 20])
+    S.sketch_dimension(sk, "length", ["Line5"], 40)
+    S.sketch_dimension(sk, "length", ["Line6"], 25)
+    return sk
+
+
+def test_a_dimension_edit_writes_only_that_dimension():
+    sk = _dimensioned_rectangle()
+    before = _sketch_input(sk)
+    S.set_dimension(f"D1@{sk}", 50)
+    after = _sketch_input(sk)
+    i = next(n for n, d in enumerate(after["dimensions"]) if d["label"] == "D1")
+    changed = _changed(before, after)
+    assert ("dimensions", i, "value") in changed
+    assert all(p == ("dimensions", i, "value") or p[0] == "~solved" for p in changed), changed
+    # the solver's answer is output: the rectangle is 50 wide there, the drawn points stay as drawn
+    xs = [q[0] for q in after["~solved"]["points"].values()]
+    assert max(xs) - min(xs) == pytest.approx(50)
+    assert sorted({q["xy"][0] for q in after["points"].values()}) == pytest.approx([0, 30])
+
+
+def test_dragging_a_point_writes_that_point():
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [30, 20])
+    before = _sketch_input(sk)
+    S.sketch_move_point(sk, "P3", [35, 25])  # (a label)
+    after = _sketch_input(sk)
+    pid = next(k for k, q in after["points"].items() if q["label"] == "P3")
+    changed = _changed(before, after)
+    assert changed and all(p[:3] == ("points", pid, "xy") or p[0] == "~solved" for p in changed), changed
+    assert after["points"][pid]["xy"] == [35.0, 25.0]
+
+
+def test_points_are_maps_with_labels_and_the_solver_starts_from_input():
+    s = Sketch()
+    line = s.add_line([0, 0], [10, 0])
+    d = s.to_dict()
+    p1 = s.entities[line]["p1"]
+    assert d["points"][p1] == {"xy": [0.0, 0.0], "label": "P2"} and "labels" not in d and "status" not in d
+    assert d["entities"][line]["label"] == "Line1"
+    s.add_dimension("length", [line], 20)
+    d = s.to_dict()
+    assert d["points"][s.entities[line]["p2"]]["xy"] == [10.0, 0.0]  # input: as drawn
+    sp = d["~solved"]["points"]
+    assert sp[s.entities[line]["p2"]][0] - sp[s.entities[line]["p1"]][0] == pytest.approx(20)
+    assert d["~solved"]["status"]["state"] == "under_defined"
+    # a sketch read back shows the solved geometry and solves from the drawn one: the same answer
+    t = Sketch(d)
+    assert t.points[s.entities[line]["p2"]] == pytest.approx(sp[s.entities[line]["p2"]], abs=1e-9)
+    t.solve()
+    assert t.to_dict() == d
+    # circles: the radius drawn is input, the solved one output
+    c = s.add_circle([50, 0], 5)
+    s.add_dimension("radius", [c], 8)
+    d = s.to_dict()
+    assert d["entities"][c]["r"] == 5.0 and d["~solved"]["r"][c] == pytest.approx(8)
+
+
+def test_expressions_name_dimensions_by_label():
+    sk = _dimensioned_rectangle()
+    d1 = next(d for d in _sketch_input(sk)["dimensions"] if d["label"] == "D1")
+    assert d1["id"].count(".") == 2  # a new-form id; its name in expressions is its label
+    out = _sketch_input(sk)["~solved"]["values"]
+    assert out[d1["id"]] == pytest.approx(40)  # (output keyed by id)
+    s2 = S.create_sketch("Front")["sketch"]
+    c = S.sketch_circle(s2, [100, 0], 5)["result"]["entity"]
+    S.sketch_dimension(s2, "radius", [c], 5)
+    S.set_equation(f"D1@{s2}", f'"D1@{sk}" / 4')
+    assert S.APP.doc.dim_values[f"D1@{s2}"] == pytest.approx(10)
+    S.set_dimension(f"D1@{sk}", 60)
+    assert S.APP.doc.dim_values[f"D1@{s2}"] == pytest.approx(15)
+    assert _sketch_input(s2)["~solved"]["r"][S.APP.doc.find(s2)["params"]["sketch"]["dimensions"][0]["refs"][0]] == pytest.approx(15)
+
+
+def test_sketch_commands_accept_labels_and_return_them():
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    r = S.sketch_rectangle(sk, [0, 0], [40, 20])["result"]
+    assert r["entities"][:4] == ["Line5", "Line6", "Line7", "Line8"] and r["points"] == ["P1", "P2", "P3", "P4"]
+    assert S.sketch_line(sk, "P1", [-10, -10])["result"] == {"entity": "Line13", "points": ["P1", "P14"]}
+    S.sketch_set_construction(sk, ["Line13"])
+    S.sketch_fillet(sk, "P3", 3)
+    cl = S.sketch_centerline(sk, [-20, -5], [-20, 30])["result"]["entity"]
+    assert S.sketch_mirror(sk, ["Line5"], cl)["result"]["entities"]
+    S.sketch_delete(sk, "Line13")
+    S.sketch_transform(sk, ["Line5"], move=[0, 0], center="P1")
+    det = S.get_feature(sk)["sketch"]
+    assert {e["label"] for e in det["entities"].values()} >= {"Line5", "Line6", "Line7", "Line8"}
+    assert "Line13" not in {e["label"] for e in det["entities"].values()}
+
+
+def test_axis_references_are_stored_as_ids():
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    cl = S.sketch_centerline(sk, [0, -10], [0, 30])["result"]["entity"]
+    S.sketch_rectangle(sk, [5, 0], [15, 20])
+    S.revolve(sk, axis=f"{sk}/{cl}", angle=90)
+    eid = S.APP.doc.find(sk)["params"]["sketch"]["entities"]
+    cid = next(k for k, e in eid.items() if e["label"] == cl)
+    assert S.APP.doc.find("Revolve1")["params"]["axis"] == f"{sk}/{cid}"
+    assert vol() == pytest.approx(PI / 4 * (15 ** 2 - 5 ** 2) * 20, rel=1e-6)
+    # a revolved surface about a line of another sketch, named by its label
+    s2 = S.create_sketch("Front")["sketch"]
+    S.sketch_line(s2, [20, 0], [20, 10])
+    S.revolved_surface(s2, f"{sk}/{cl}", 360)
+    f = S.APP.doc.find(S.get_model()["features"][-1]["name"])
+    assert f["params"]["axis"] == f"{sk}/{cid}" and S.APP.doc.state[f["name"]]["status"] == "ok"

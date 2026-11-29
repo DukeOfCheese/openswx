@@ -8,13 +8,14 @@ from openswx.core.document import DocumentError, PartDocument
 
 from ._base import RebuildError, _Oracle, _check_time, _log, _plane, _try, _volume
 from .sketches import _around_origin, _section_sketches
+from openswx.core.sketch import shown_points
 
 def _path_lines(doc: PartDocument, path: str, psk: dict) -> list:
     """A 2D path sketch's lines as (entity id, start, end) in model coordinates."""
     import numpy as np
     R, t0 = psk["R"], psk["t"]
     data = copy.deepcopy(doc.find(path)["params"]["sketch"])
-    pts = data["points"]
+    pts = shown_points(data)
     # path lines: the decoded lines not flagged as construction in their records (a lone line, which the
     # sketch otherwise takes for a centerline, is a path here)
     key = lambda xy: (round(xy[0], 6), round(xy[1], 6))  # noqa: E731

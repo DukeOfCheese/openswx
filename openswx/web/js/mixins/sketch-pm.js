@@ -6,10 +6,11 @@ import { $ } from "../lib/dom.js";
 const MIXIN = {
   sketchSel() { return this.selection.filter((s) => s.kind === "sketch").map((s) => s.id); },
 
-  // the short label (Line3, P4) a sketch entity is shown by; its id is what commands are sent
+  // the short label (Line3, P4) a sketch entity or point is shown by; its id is what commands are sent
   skLabel(id, sketch) {
-    const E = this.sk?.detail?.sketch?.entities;
-    if (E?.[id]?.label && (!sketch || sketch === this.sk?.name)) return E[id].label;
+    const D = this.sk?.detail?.sketch, E = D?.entities, own = !sketch || sketch === this.sk?.name;
+    if (E?.[id]?.label && own) return E[id].label;
+    if (D?.point_labels?.[id] && own) return D.point_labels[id];
     const o = (this.vp?.sketchEnts || []).find((x) => x.userData.id === id && (!sketch || x.userData.sketch === sketch));
     return o?.userData.label || id;
   },

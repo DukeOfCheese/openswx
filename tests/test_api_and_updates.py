@@ -21,9 +21,10 @@ def test_object_api_builds_a_bracket(tmp_path):
     part.fillet(2, [e for e in part.edges(type="line") if e["length"] == pytest.approx(10)])
     assert part.volume < v and part.features[-1].startswith("Fillet")
     sk = part.sketch("Front")
-    assert sk.line([200, 0], [210, 0]).status == "under_defined" and len(sk.last["entity"].split(".")) == 3
+    assert sk.line([200, 0], [210, 0]).status == "under_defined" and sk.last["entity"] == "Line1"  # (a label)
     ents = S.APP.doc.find(sk.name)["params"]["sketch"]["entities"]
-    assert ents[sk.last["entity"]]["label"].startswith("Line")
+    eid = next(k for k, e in ents.items() if e["label"] == "Line1")
+    assert len(eid.split(".")) == 3  # (its id has the protocol form)
     part.undo().material("Plain Carbon Steel")
     assert part.mass == pytest.approx(part.volume * 7.8e-3, rel=0.02)
     assert part.image(width=120, height=90)[:4] == b"\x89PNG" and part._repr_png_()[:4] == b"\x89PNG"

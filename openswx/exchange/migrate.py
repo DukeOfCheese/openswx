@@ -11,12 +11,52 @@ opening (tests/test_migrate.py opens every file there).
 
 from __future__ import annotations
 
+import copy
 from typing import Callable
 
-CURRENT = {"openswx-part": 1, "openswx-assembly": 1, "openswx-drawing": 1}
+CURRENT = {"openswx-part": 2, "openswx-assembly": 1, "openswx-drawing": 1}
+
+
+def _part_1_to_2(d: dict) -> dict:
+    """Part format 2 keeps a sketch's input apart from the solver's output (openswx/core/sketch.py):
+
+    - points: bare [x, y] -> {"xy": [x, y], "label": ...}, the label from the old `labels` map or the id;
+    - entities, relations and dimensions get `label` = their id where they have none;
+    - the solved geometry format 1 stored becomes the input (points, a circle's r, an ellipse's b, dimension
+      values stay as they are) and is also kept as the first `~solved` (with the status), shown until the
+      sketch is solved again."""
+    d = copy.deepcopy(d)
+    for f in d.get("features") or []:
+        sk = f.get("params", {}).get("sketch") if isinstance(f, dict) and f.get("type") == "sketch" else None
+        if not isinstance(sk, dict):
+            continue
+        labels = sk.pop("labels", None) or {}
+        points = sk.get("points") or {}
+        solved_pts = {}
+        for pid, v in points.items():
+            if isinstance(v, (list, tuple)):
+                points[pid] = {"xy": [float(v[0]), float(v[1])], "label": labels.get(pid, pid)}
+            solved_pts[pid] = list(points[pid].get("xy", []))
+        for eid, e in (sk.get("entities") or {}).items():
+            e.setdefault("label", eid)
+        for c in (sk.get("relations") or []) + (sk.get("dimensions") or []):
+            if isinstance(c, dict) and "id" in c:
+                c.setdefault("label", c["id"])
+        if "~solved" not in sk:
+            ents = sk.get("entities") or {}
+            out = {"points": solved_pts,
+                   "r": {eid: e["r"] for eid, e in ents.items() if e.get("type") == "circle" and "r" in e},
+                   "values": {c["id"]: c["value"] for c in sk.get("dimensions") or [] if "id" in c and "value" in c},
+                   "status": sk.pop("status", None) or {}}
+            b = {eid: e["b"] for eid, e in ents.items() if e.get("type") == "ellipse" and "b" in e}
+            if b:
+                out["b"] = b
+            sk["~solved"] = out
+    return d
+
 
 # (format, from_version) -> function(dict) -> dict of version from_version + 1
-STEPS: dict[tuple[str, int], Callable[[dict], dict]] = {}
+STEPS: dict[tuple[str, int], Callable[[dict], dict]] = {("openswx-part", 1): _part_1_to_2}
 
 
 class FormatError(ValueError):

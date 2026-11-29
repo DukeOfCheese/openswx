@@ -63,11 +63,22 @@ def _plane_spec(doc: PartDocument, plane):
     return plane
 
 
-def _axis_spec(doc: PartDocument, axis):
+def _axis_spec(doc: PartDocument, axis, sketch: str | None = None):
+    """An axis or direction as stored: an edge or face reference, or a sketch line `Sketch1/<id>` (a label
+    given, `Sketch1/Line3`, is stored as the line's id, so relabelling a line never moves an axis). A bare
+    line name is looked up in `sketch` (revolve: the profile sketch)."""
     if _is_edge_sel(axis):
         return _edge(doc, axis)
     if _is_face_sel(axis):
         return _face(doc, axis)
+    if isinstance(axis, str):
+        head, sep, item = axis.partition("/")
+        if sep and head in doc.ctx.sketches:
+            return f"{head}/{doc.ctx.sketches[head][0].resolve(item)}"
+        if not sep and sketch in doc.ctx.sketches and axis not in doc.ctx.axes:
+            sk = doc.ctx.sketches[sketch][0]
+            ref = sk.resolve(axis)
+            return ref if ref in sk.entities else axis
     return axis
 
 
@@ -877,7 +888,21 @@ _BOLT_LENGTHS = [6, 8, 10, 12, 16, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 8
 
 
 def _sk(sketch: str, fn):
-    return APP.doc.edit_sketch(sketch, fn)
+    """Run fn(Sketch) on a sketch and rebuild. The sketch items in its result are given by label (`Line3`,
+    `P4`): what users and agents see and type; every sketch command also takes the id."""
+    def run(sk):
+        return _labelled(sk, fn(sk))
+    return APP.doc.edit_sketch(sketch, run)
+
+
+def _labelled(sk, v):
+    if isinstance(v, str):
+        return sk.label(v)
+    if isinstance(v, list):
+        return [_labelled(sk, x) for x in v]
+    if isinstance(v, dict):
+        return {k: _labelled(sk, x) for k, x in v.items()}
+    return v
 
 
 def _add_projected(sk, plane, edges, body=None) -> list[str]:

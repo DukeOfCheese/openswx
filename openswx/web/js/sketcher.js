@@ -38,7 +38,15 @@ export class Sketcher {
   w(u, v) { return [0, 1, 2].map((i) => this.O[i] + this.X[i] * u + this.Y[i] * v); }
   uvAt(sx, sy) { return this.vp.screenToPlane(sx, sy, this.O, this.X, this.Z); }
   scr(u, v) { return this.vp.toScreen(this.w(u, v)); }
-  pts() { const p = { ORIGIN: [0, 0], ...(this.detail?.sketch?.points || {}) }; return p; }
+  // the solver's answer (params.sketch["~solved"]): points, radii and dimension values as shown; the input
+  // (points as placed, radii as drawn) is only the solver's start
+  solved() { return this.detail?.sketch?.["~solved"] || {}; }
+  pts() { return { ORIGIN: [0, 0], ...(this.detail?.sketch?.points || {}), ...(this.solved().points || {}) }; }
+  rad(id, e) { return this.solved().r?.[id] ?? e?.r; }
+  dimValue(d) { return d.id !== undefined ? this.solved().values?.[d.id] ?? d.value : d.value; }
+  // the short label (P4, Line3) of a sketch point or entity, or the name itself when it is one
+  label(id) { const sk = this.detail?.sketch; return sk?.point_labels?.[id] || sk?.entities?.[id]?.label || id; }
+  samePoint(a, b) { return a === b || (typeof a === "string" && typeof b === "string" && this.label(a) === this.label(b)); }
 
   snap(sx, sy) {
     let best = null, bd = SNAP_PX;
@@ -61,7 +69,7 @@ export class Sketcher {
     for (const [id, e] of Object.entries(E)) {
       if (e.type === "line" && P[e.p1] && P[e.p2]) tryPt(mid(P[e.p1], P[e.p2]), { rel: { type: "midpoint", target: id }, cue: "midpoint" });
       if ((e.type === "circle" || e.type === "arc") && P[e.c]) {
-        const c = P[e.c], R = e.r ?? dist(c, P[e.s]);
+        const c = P[e.c], R = this.rad(id, e) ?? dist(c, P[e.s]);
         for (let k = 0; k < 4; k++) {
           const q = [c[0] + R * Math.cos(k * Math.PI / 2), c[1] + R * Math.sin(k * Math.PI / 2)];
           if (e.type !== "arc" || onArc(c, P[e.s], P[e.e], q)) tryPt(q, { rel: { type: "coincident", target: id }, cue: "quadrant" });
@@ -74,7 +82,7 @@ export class Sketcher {
     if (e && (e.type === "line" || e.type === "circle" || e.type === "arc")) { // onto the entity: coincident with it
       let q;
       if (e.type === "line") { const a = P[e.p1], d = sub(P[e.p2], a), L2 = d[0] * d[0] + d[1] * d[1] || 1, t = Math.max(0, Math.min(1, ((uv[0] - a[0]) * d[0] + (uv[1] - a[1]) * d[1]) / L2)); q = [a[0] + t * d[0], a[1] + t * d[1]]; }
-      else { const c = P[e.c], R = e.r ?? dist(c, P[e.s]), v = sub(uv, c), L = Math.hypot(...v) || 1; q = [c[0] + v[0] / L * R, c[1] + v[1] / L * R]; }
+      else { const c = P[e.c], R = this.rad(pk.id, e) ?? dist(c, P[e.s]), v = sub(uv, c), L = Math.hypot(...v) || 1; q = [c[0] + v[0] / L * R, c[1] + v[1] / L * R]; }
       return { uv: q.map(r4), ref: q.map(r4), snapped: true, rel: { type: "coincident", target: pk.id }, cue: "coincident" };
     }
     // dotted inference lines (no relation): in line horizontally or vertically with an existing point
@@ -150,7 +158,7 @@ export class Sketcher {
           const res = r?.result?.result; // {entity, points} from the sketch command
           if (res && inf.rel && !c[1].snapped) await run("sketch_relation", { relation: inf.rel, refs: [res.entity] });
           if (this.gen !== gen) { /* the tool changed while the line was being added: no chain */ }
-          else if (t === "line" && res && !(c[1].snapped && c[1].ref === this.chainStart)) {
+          else if (t === "line" && res && !(c[1].snapped && this.samePoint(c[1].ref, this.chainStart))) {
             this.clicks = [{ uv: inf.uv, ref: res.points[1], snapped: true }]; // continue the chain
             this.chainStart ??= res.points[0];
           } else this.reset();
@@ -462,8 +470,8 @@ export class Sketcher {
     const E = this.detail.sketch.entities, P = this.pts();
     const pt = (r) => P[r] ?? (E[r]?.c ? P[E[r].c] : E[r]?.p ? P[E[r].p] : null);
     if (type === "length") { const e = E[refs[0]]; return dist(P[e.p1], P[e.p2]); }
-    if (type === "diameter") return 2 * (E[refs[0]].r ?? dist(P[E[refs[0]].c], P[E[refs[0]].s]));
-    if (type === "radius") return E[refs[0]].r ?? dist(P[E[refs[0]].c], P[E[refs[0]].s]);
+    if (type === "diameter") return 2 * (this.rad(refs[0], E[refs[0]]) ?? dist(P[E[refs[0]].c], P[E[refs[0]].s]));
+    if (type === "radius") return this.rad(refs[0], E[refs[0]]) ?? dist(P[E[refs[0]].c], P[E[refs[0]].s]);
     if (type === "angle") {
       const d = (id) => { const e = E[id]; return sub(P[e.p2], P[e.p1]); }, u = d(refs[0]), v = d(refs[1]);
       const a = Math.abs(Math.atan2(crs(u, v), u[0] * v[0] + u[1] * v[1])) * 180 / Math.PI;
@@ -624,7 +632,7 @@ export class Sketcher {
         if (d.type === "length" || (d.type === "distance" && r.length === 1)) {
           const e = E[r[0]]; at = pos ? placed(P[e.p1], P[e.p2], pos, c, "aligned") : linear(S(P[e.p1]), S(P[e.p2]), c, "aligned");
         } else if (d.type === "radius" || d.type === "diameter") {
-          const e = E[r[0]], cc = P[e.c], rad = e.r ?? dist(cc, P[e.s]);
+          const e = E[r[0]], cc = P[e.c], rad = this.rad(r[0], e) ?? dist(cc, P[e.s]);
           const C = S(cc), Q = S([cc[0] + rad, cc[1]]), R = Math.hypot(Q[0] - C[0], Q[1] - C[1]);  // (screen radius)
           let u = [Math.SQRT1_2, -Math.SQRT1_2];
           if (pos) { const q = S(pos), L = Math.hypot(q[0] - C[0], q[1] - C[1]); if (L > 1) u = [(q[0] - C[0]) / L, (q[1] - C[1]) / L]; }
@@ -666,14 +674,14 @@ export class Sketcher {
       if (!at) continue;
       const [x, y] = at;
       const label = el("div", "dim-label" + (d.driven ? " driven" : "") + (d.preview ? " preview" : ""));
-      const lv = UNITS.len(+d.value);
-      const val = d.type === "angle" ? `${(+d.value).toFixed(2)}°` : d.type === "diameter" ? `Ø${fmt(lv)}` : d.type === "radius" ? `R${fmt(lv)}` : fmt(lv);
+      const value = this.dimValue(d), lv = UNITS.len(+value);
+      const val = d.type === "angle" ? `${(+value).toFixed(2)}°` : d.type === "diameter" ? `Ø${fmt(lv)}` : d.type === "radius" ? `R${fmt(lv)}` : fmt(lv);
       label.textContent = d.driven ? `(${val})` : val;
       label.style.left = `${x}px`; label.style.top = `${y}px`;
       if (d.preview) { host.append(label); continue; }
       label.title = `${d.label || d.id}@${skName}`;
       if (this.app.selDims?.has(d.id)) label.classList.add("sel");
-      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.label || d.id}@${skName}`, d.value, d.type === "angle", (v, sc) => this.app.run("set_dimension", { dimension: `${d.label || d.id}@${skName}`, value: v, configurations: sc }), `${d.label || d.id}@${skName}`); };
+      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.label || d.id}@${skName}`, value, d.type === "angle", (v, sc) => this.app.run("set_dimension", { dimension: `${d.label || d.id}@${skName}`, value: v, configurations: sc }), `${d.label || d.id}@${skName}`); };
       if (this.displayOnly) { label.onclick = (e) => { e.stopPropagation(); edit(); }; host.append(label); continue; }
       label.onpointerdown = (e) => this.dragDimLabel(e, d);
       label.onclick = (e) => { e.stopPropagation(); if (this.labelDragged) return; if (this.tool === "smart_dim") edit(); else this.app.selectDim(d.id, e.ctrlKey); };
