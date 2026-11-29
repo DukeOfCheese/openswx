@@ -21,6 +21,13 @@ const MIXIN = {
       if (opts.error) { const b = el("span", "badge", "!"); b.title = opts.error; r.append(b); }
       if (opts.title) r.title = opts.title;
       if (opts.selected) r.classList.add("selected");
+      if (opts.eye) { // shown / hidden in the graphics area: an eye at the end of the row, a click toggles it
+        const tip = opts.eye.hidden ? "Hidden: click to show" : "Shown: click to hide";
+        const b = el("button", "vis", icon(opts.eye.hidden ? "eye_off" : "eye")); b.title = tip; b.setAttribute("aria-label", tip);
+        b.setAttribute("aria-pressed", opts.eye.hidden ? "false" : "true");
+        b.onclick = (e) => { e.stopPropagation(); opts.eye.toggle(); }; b.onpointerdown = (e) => e.stopPropagation(); b.ondblclick = (e) => e.stopPropagation();
+        r.classList.add(opts.eye.hidden ? "is-hidden" : "is-shown"); r.append(b);
+      }
       r.onclick = (e) => opts.click?.(e); r.ondblclick = (e) => opts.dbl?.(e); r.oncontextmenu = (e) => { e.preventDefault(); opts.ctx?.(e); };
       if (opts.hover) { r.onmouseenter = () => opts.hover(true); r.onmouseleave = () => opts.hover(false); }
       if (opts.feature) { r.dataset.feature = opts.feature; r.onpointerdown = (e) => this.treeDragStart(e, opts.feature); }
@@ -48,7 +55,9 @@ const MIXIN = {
       const label = prefix + f.name;
       if (filter && !label.toLowerCase().includes(filter)) return;
       const cls = [f.suppressed ? "suppressed" : "", f.rolled_back ? "rolled" : "", f.status === "error" ? "error" : ""].join(" ");
-      const r = row({ icon: f.suppressed ? "suppress" : TYPE_ICON[f.type] || "part", label, depth, error: f.error, title: f.error || f.type,
+      const eye = f.type === "sketch" && f.hidden != null ? { hidden: f.hidden, toggle: () => this.toggleSketchVisibility(f.name) } : null;
+      const r = row({ icon: f.suppressed ? "suppress" : TYPE_ICON[f.type] || "part", label, depth, error: f.error, eye,
+        title: f.error || (eye ? `${f.type} (${f.hidden ? "hidden" : "shown"})` : f.type),
         children: kids.length > 0, open, toggle: () => { open ? this.expanded.delete(f.name) : this.expanded.add(f.name); this.renderTree(); },
         selected: this.selection.some((s) => s.kind === "feature" && s.id === f.name), feature: depth < 1 ? f.name : null,
         cls: [cls, this.relatedFeatures?.has(f.name) ? "related" : ""].join(" "),
@@ -575,7 +584,7 @@ const MIXIN = {
     if (f.type !== "sketch") add("edit", "Edit Feature", () => this.editFeature(f.name));
     if (sk) add("sketch", "Edit Sketch", () => this.enterSketch(sk));
     add(f.suppressed ? "eye" : "suppress", f.suppressed ? "Unsuppress" : "Suppress", () => this.run("suppress_feature", { name: f.name, suppressed: !f.suppressed }));
-    if (f.type === "sketch") add("eye", "Hide / Show", () => this.toggleSketchVisibility(f.name));
+    if (f.type === "sketch") add(f.hidden ? "eye" : "eye_off", f.hidden ? "Show" : "Hide", () => this.toggleSketchVisibility(f.name));
     if (f.type === "plane") add("eye", "Hide / Show", () => this.togglePlane(f.name));
     add("rollback", "Rollback", () => this.rollbackAbove(f.name));
     const g = this.graphics.getBoundingClientRect(), r = e.currentTarget?.getBoundingClientRect?.() || { right: g.left, top: e.clientY };
@@ -634,7 +643,7 @@ const MIXIN = {
     items.push(["rollback", "Rollback", () => this.rollbackAbove(f.name)], ["rollback", "Roll to Previous", () => this.rollToPrevious()]);
     items.push(["folder", "Add to New Folder", () => this.addToNewFolder(f.name)]);
     if (this.model.rollback != null) items.push(["rollback", "Roll to End", () => this.run("rollback", {})]);
-    if (f.type === "sketch") items.push(["eye", "Hide / Show", () => this.toggleSketchVisibility(f.name)]);
+    if (f.type === "sketch") items.push([f.hidden ? "eye" : "eye_off", f.hidden ? "Show" : "Hide", () => this.toggleSketchVisibility(f.name)]);
     if (f.type === "sketch3d") items.splice(0, 1, ["sketch3d", "Edit 3D Sketch", () => this.sketch3dDialog(f.name)]);
     if (f.type === "plane") items.push(["eye", "Hide / Show", () => this.togglePlane(f.name)]);
     if (["ref_axis", "ref_point", "csys", ...CURVE_TYPES].includes(f.type)) items.push(["eye", "Hide / Show", () => this.run("set_feature_visibility", { name: f.name, hidden: !(this.mesh.refs || []).find((r) => r.name === f.name)?.hidden })]);
@@ -675,8 +684,8 @@ const MIXIN = {
     this.run("rollback", { to_feature: visible[i - 1].name });
   },
 
-  async toggleSketchVisibility(name) {
-    const f = (this.mesh.sketches || []).find((s) => s.name === name);
+  async toggleSketchVisibility(name) { // (the tree's state: an absorbed sketch is hidden until shown)
+    const f = this.model.features.find((x) => x.name === name) || (this.mesh?.sketches || []).find((s) => s.name === name);
     await this.run("set_sketch_visibility", { sketch: name, hidden: !(f && f.hidden) });
   },
 

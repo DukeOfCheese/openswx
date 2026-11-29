@@ -504,6 +504,30 @@ def test_save_on_a_never_saved_part_is_save_as(page, tmp_path):
     assert not page.evaluate("T.open()") and target.stat().st_mtime_ns > before - 10**9
 
 
+def test_sketch_rows_show_and_toggle_visibility(page):
+    """Issue #51: a sketch row says whether the sketch is shown or hidden (an eye at its end); the profile under
+    its extrude is hidden, an unused sketch is shown; the eye and the context menu's Show / Hide change it."""
+    page.evaluate("""async () => { T.close();
+        await T.run('new_part', {name: 'SkVis'}); await T.run('create_sketch', {plane: 'Top'});
+        await T.run('sketch_rectangle', {sketch: 'Sketch1', corner1: [0, 0], corner2: [10, 10]});
+        await T.run('extrude', {sketch: 'Sketch1', depth: 2});
+        await T.run('create_sketch', {plane: 'Front'}); await T.run('sketch_circle', {sketch: 'Sketch2', center: [30, 30], radius: 3});
+        await window.app.refresh(); window.app.expanded.add('Boss-Extrude1'); window.app.renderTree(); }""")
+    js_row = "[...document.querySelectorAll('#tree .t-row')].find(r => r.querySelector('.lbl')?.textContent.endsWith(%r))"
+    state = lambda n: page.evaluate(f"(() => {{ const r = {js_row % n}; return r && [r.classList.contains('is-hidden'), r.querySelector('.vis')?.title]; }})()")  # noqa: E731
+    assert state("Sketch1") == [True, "Hidden: click to show"]  # absorbed by Boss-Extrude1, nested under it
+    assert state("Sketch2") == [False, "Shown: click to hide"]
+    assert page.evaluate(f"parseFloat({js_row % 'Sketch1'}.style.paddingLeft) > parseFloat({js_row % 'Boss-Extrude1'}.style.paddingLeft)")
+    page.evaluate(f"{js_row % 'Sketch1'}.querySelector('.vis').click()")
+    page.wait_for_function(f"(() => {{ const r = {js_row % 'Sketch1'}; return r && r.classList.contains('is-shown'); }})()")
+    assert page.evaluate("window.app.mesh.sketches.find(s => s.name === 'Sketch1').hidden") is False
+    page.evaluate(f"(() => {{ const r = {js_row % 'Sketch1'}; r.dispatchEvent(new MouseEvent('contextmenu', {{bubbles: true, clientX: 50, clientY: 50}})); }})()")
+    items = page.evaluate("[...document.querySelectorAll('#ctxmenu .cx-item')].map(i => i.innerText.trim())")
+    assert "Hide" in items and "Show" not in items
+    page.evaluate("[...document.querySelectorAll('#ctxmenu .cx-item')].find(i => i.innerText.trim() === 'Hide').click()")
+    page.wait_for_function(f"(() => {{ const r = {js_row % 'Sketch1'}; return r && r.classList.contains('is-hidden'); }})()")
+
+
 def test_no_script_errors(page):
     assert page.errors == []
 

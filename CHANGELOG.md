@@ -25,6 +25,14 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Opened SOLIDWORKS parts: a sketch now sits under the feature made from it in the FeatureManager and is hidden,
+  as in SOLIDWORKS, also when that feature had to be read off the stored body instead of rebuilt (before, those
+  sketches were separate items and all of them showed). Sketches nothing uses stay shown; the file's own
+  hidden/shown state for each sketch is not decoded yet (#51).
+- Each sketch row in the FeatureManager shows whether the sketch is shown or hidden: an eye at the end of the row,
+  which also toggles it, and a dimmed row while hidden. The context menu and toolbar say Show or Hide to match. A
+  sketch under a feature can now be shown (before, Hide / Show had no effect on it); hiding it again returns it to
+  the default (#51).
 - Windows: closing the app with its own close button could end in a crash ("Unhandled Exception:
   Python.Runtime.InternalPythonnetException ... InvalidAsynchronousStateException") instead of a clean exit.
 - Closing the window while the splash screen was still showing printed an error.

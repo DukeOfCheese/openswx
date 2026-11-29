@@ -464,8 +464,15 @@ def sketch_move_point(sketch: str, point: str, position: Vec2) -> dict:
 
 @command(category="sketch")
 def set_sketch_visibility(sketch: str, hidden: bool) -> dict:
-    """Show or hide a sketch in the graphics area."""
-    APP.doc.edit_feature(sketch, {"hidden": hidden})
+    """Show or hide a sketch in the graphics area (Hide / Show on a sketch in the FeatureManager). hidden=True
+    hides it, False shows it. By default a sketch that a feature absorbs (an extrude's or revolve's profile,
+    which sits under that feature in the tree) is hidden and a sketch nothing uses is shown, as in SOLIDWORKS;
+    this overrides that. A sketch's current state is the `hidden` field of its entry in the model's features.
+    Returns the model summary."""
+    name = APP.doc.find(sketch)["name"]
+    # the state that matches the default is stored as no choice, so the sketch keeps following it (shown again
+    # and then absorbed by a new feature, it hides as SOLIDWORKS does)
+    APP.doc.edit_feature(name, {"hidden": None if APP.doc.sketch_default_hidden(name) == bool(hidden) else bool(hidden)})
     return APP.doc.summary()
 
 

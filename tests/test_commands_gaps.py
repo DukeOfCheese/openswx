@@ -200,6 +200,30 @@ def test_sketch_move_point_construction_and_visibility():
     assert sk in [s["name"] for s in S.get_mesh()["sketches"] if not s.get("hidden")]
 
 
+def test_absorbed_sketch_hidden_by_default_and_can_be_shown():
+    """A sketch a feature absorbs is hidden (SOLIDWORKS default) and the tree says so; Show overrides that,
+    Hide goes back to the default; an unused sketch is shown; an absorbing feature that fails shows it again."""
+    S.new_part("Absorb")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 10])
+    state = lambda n: {f["name"]: f for f in S.get_model()["features"]}[n]["hidden"]  # noqa: E731
+    assert state(sk) is False  # nothing uses it yet
+    ext = S.extrude(sk, depth=5)["feature"]
+    assert state(sk) is True and {s["name"]: s for s in S.get_mesh()["sketches"]}[sk]["hidden"]
+    S.set_sketch_visibility(sk, False)
+    assert state(sk) is False and S.APP.doc.find(sk)["params"]["hidden"] is False
+    S.set_sketch_visibility(sk, True)
+    assert state(sk) is True and S.APP.doc.find(sk)["params"]["hidden"] is None
+    S.undo()  # one Undo step: shown again
+    assert state(sk) is False
+    S.set_sketch_visibility(sk, True)
+    free = S.create_sketch("Front")["sketch"]
+    S.sketch_circle(free, [50, 50], 2)
+    assert state(free) is False
+    S.suppress_feature(ext, True)  # (its feature no longer builds: the sketch shows, as in SOLIDWORKS)
+    assert state(sk) is False
+
+
 # ------------------------------------------------------------------ deletes leave a document that still works
 def test_delete_configuration_variable_equation(tmp_path):
     block("DelCfg")

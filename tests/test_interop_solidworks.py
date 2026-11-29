@@ -185,6 +185,73 @@ def test_sw_rebuild_imports_undecoded_feature(tmp_path, monkeypatch):
         rebuild_part(_sw_part(tmp_path, "fil_r5"), PartDocument("t"))
 
 
+def test_sw_import_sketches_nest_and_hide(tmp_path):
+    """Issue #51: an opened SOLIDWORKS part's profile sketches sit under the features made from them and are
+    hidden, as in SOLIDWORKS; Show / Hide changes and reports the state."""
+    S.new_part()
+    r = S.open_part(_sw_part(tmp_path, "cut_thru"))
+    assert r["geometry"].startswith("feature history rebuilt")
+    tree = {f["name"]: f for f in S.get_model()["features"]}
+    assert (tree["Sketch1"]["absorbed_by"], tree["Sketch2"]["absorbed_by"]) == ("Boss-Extrude1", "Cut-Extrude1")
+    assert tree["Sketch1"]["hidden"] is True and tree["Sketch2"]["hidden"] is True
+    assert tree["Boss-Extrude1"]["hidden"] is None  # (not a sketch)
+    shown = lambda: {s["name"] for s in S.get_mesh()["sketches"] if not s["hidden"]}  # noqa: E731
+    assert shown() == set()
+    S.set_sketch_visibility("Sketch2", False)
+    assert {f["name"]: f for f in S.get_model()["features"]}["Sketch2"]["hidden"] is False and shown() == {"Sketch2"}
+    S.set_sketch_visibility("Sketch2", True)
+    assert shown() == set() and S.APP.doc.find("Sketch2")["params"].get("hidden") is None  # (back to the default)
+
+
+@pytest.mark.parametrize("how", ["out of time", "trials fail"])
+def test_sw_rebuild_imported_feature_keeps_its_sketch(tmp_path, monkeypatch, how):
+    """Issue #51: a feature read off the stored body instead of rebuilt still owns the sketch SOLIDWORKS made it
+    from: the sketch nests under it and is hidden, as under a rebuilt feature. A feature that is not made from
+    a profile (a fillet after an unused sketch) does not take the sketch."""
+    import sys
+    from openswx.core.document import PartDocument
+    from openswx.exchange.sw_rebuild import RebuildError, rebuild_part
+    rb = sys.modules["openswx.exchange.sw_rebuild.rebuild"]
+    if how == "out of time":  # (the path a part takes when trials run out of time or crash the kernel)
+        monkeypatch.setattr(rb, "_AVOID", [{"Cut-Extrude1"}])
+    else:
+        real = rb._try_kinds
+
+        def trial(doc, oracle, kinds, name, variants):
+            if name == "Cut-Extrude1":
+                raise RebuildError("not this time")
+            return real(doc, oracle, kinds, name, variants)
+        monkeypatch.setattr(rb, "_try_kinds", trial)
+    doc = PartDocument("t")
+    r = rebuild_part(_sw_part(tmp_path, "cut_blind8"), doc)
+    assert r["imported"] == ["Cut-Extrude1"] and doc.find("Cut-Extrude1")["type"] == "import"
+    assert abs(r["volume"] - r["stored_volume"]) <= 1e-3 * r["stored_volume"]
+    tree = {f["name"]: f for f in doc.tree()}
+    assert (tree["Sketch1"]["absorbed_by"], tree["Sketch2"]["absorbed_by"]) == ("Boss-Extrude1", "Cut-Extrude1")
+    assert all(s["hidden"] for s in doc.sketch_overlays()) and tree["Sketch2"]["hidden"] is True
+    # saved and opened again, the imported feature still owns it
+    again = PartDocument("t2")
+    again.load_dict(doc.to_dict())
+    assert {f["name"]: f for f in again.tree()}["Sketch2"]["absorbed_by"] == "Cut-Extrude1"
+    # deleting the imported feature takes its sketch along, as for any feature that absorbs one
+    assert again.delete_feature("Cut-Extrude1") == ["Cut-Extrude1", "Sketch2"]
+
+
+def test_sw_absorb_only_profile_features():
+    """_absorb names sketches on imported features only, and only sketches the part has."""
+    from build123d import Box
+    from openswx.core.document import PartDocument
+    from openswx.core.features import encode_shape
+    rb = __import__("sys").modules["openswx.exchange.sw_rebuild.rebuild"]
+    doc = PartDocument("t")
+    sk = doc.add_feature("sketch", {"plane": "Top", "sketch": {}})["name"]
+    doc.add_feature("import", {"brep": encode_shape(Box(10, 10, 10)), "op": "add", "source": "stored body"}, name="F1")
+    rb._absorb(doc, "F1", [None, "NoSuchSketch", sk])
+    assert doc.find("F1")["params"]["absorbs"] == [sk]
+    assert {f["name"]: f for f in doc.tree()}[sk]["absorbed_by"] == "F1"
+    assert "moFillet_c" not in rb.PROFILE_CLASSES and "moICE_c" in rb.PROFILE_CLASSES
+
+
 @pytest.mark.parametrize("name, cls", [("Flat-Pattern1", "moFlatPattern_c"),
                                        ("Flat-Pattern1", "moTemplateFlatPattern_c"),
                                        ("Flatten-<EdgeBend1>1", "moUiBend_c")])
