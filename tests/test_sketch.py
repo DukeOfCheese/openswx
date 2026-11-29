@@ -612,3 +612,76 @@ def test_a_fillet_and_a_trim_leave_unconnected_geometry_alone(tmp_path):
     S.sketch_trim(sk, "Line7", [p1[0] + 50, p3[1]])
     assert _input_of(sk, OTHER) == other
     _reopens_the_same(sk, tmp_path)
+
+
+def _same_points(a, b, tol=1e-9):
+    assert set(a) == set(b)
+    for k in a:
+        assert a[k] == pytest.approx(b[k], abs=tol), k
+
+
+def _xs(sk, labels):
+    q = _shown(sk)
+    return sorted({round(q[name][0], 6) for name in labels})
+
+
+def test_deleting_a_dimension_keeps_what_it_moved(tmp_path):
+    """A 10 wide rectangle dimensioned to 50 is shown 50 wide; deleting the dimension leaves it 50 wide (it does
+    not snap back to as drawn), and the part saved and opened afresh shows the same."""
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 5])
+    S.sketch_dimension(sk, "length", ["Line5"], 50)  # (the bottom edge, P1-P2)
+    shown = _shown(sk)
+    xs = _xs(sk, ("P1", "P2", "P3", "P4"))
+    assert xs[-1] - xs[0] == pytest.approx(50)
+    S.sketch_delete(sk, "D1")
+    _same_points(_shown(sk), shown)
+    S.APP.doc._rb_cache.clear()
+    S.APP.doc.rebuild()
+    assert _xs(sk, ("P1", "P2", "P3", "P4")) == pytest.approx(xs, abs=1e-6)
+    _reopens_the_same(sk, tmp_path)
+
+
+def test_deleting_a_relation_keeps_what_it_moved(tmp_path):
+    """A line (0,0)-(10,3) made horizontal sits at y = 1.5; deleting the relation leaves it there."""
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_line(sk, [0, 0], [10, 3])  # Line1: P2, P3
+    rel = S.sketch_relation(sk, "horizontal", ["Line1"])["result"]["relation"]
+    q = _shown(sk)
+    assert q["P2"][1] == pytest.approx(1.5) and q["P3"][1] == pytest.approx(1.5)
+    S.sketch_delete(sk, rel)
+    _same_points(_shown(sk), q)
+    S.APP.doc._rb_cache.clear()
+    S.APP.doc.rebuild()
+    assert _shown(sk)["P3"] == pytest.approx(q["P3"], abs=1e-6)
+    _reopens_the_same(sk, tmp_path)
+
+
+def test_deleting_an_entity_with_its_dimension_keeps_the_rest(tmp_path):
+    """Deleting a dimensioned rectangle side removes its dimension too; the rest of the rectangle stays where
+    the dimension had put it."""
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 5])
+    S.sketch_dimension(sk, "length", ["Line5"], 50)
+    S.sketch_dimension(sk, "length", ["Line6"], 30)
+    shown = _shown(sk)
+    S.sketch_delete(sk, "Line6")
+    d = S.get_feature(sk)["sketch"]
+    assert [x["label"] for x in d["dimensions"]] == ["D1"]
+    _same_points(_shown(sk), shown)  # (all four corners are still used, and stay put)
+    _reopens_the_same(sk, tmp_path)
+
+
+def test_removing_entities_keeps_what_their_relations_moved():
+    s = Sketch()
+    a = s.add_line([0, 0], [10, 3])
+    b = s.add_line([20, 0], [30, 0])
+    s.add_relation("parallel", [a, b])
+    s.solve()
+    shown = {p: list(s.points[p]) for p in (s.entities[a]["p1"], s.entities[a]["p2"])}
+    s.remove_entities([b])
+    s.solve()
+    _same_points({p: s.points[p] for p in shown}, shown)

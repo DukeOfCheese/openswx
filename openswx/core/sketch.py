@@ -1024,14 +1024,19 @@ class Sketch:
             self.delete(eid)
         used = {pid for e in self.entities.values() for pid in _entity_points(e)} | {ORIGIN}
         orphans = {pid for pid in self.points if pid not in used}
+        self.settle([r for c in self.relations + self.dimensions if orphans & set(c["refs"]) for r in c["refs"]])
         self.relations = [r for r in self.relations if not orphans & set(r["refs"])]
         self.dimensions = [d for d in self.dimensions if not orphans & set(d["refs"])]
         for pid in orphans:
             del self.points[pid]
 
     def delete(self, item_id: str) -> None:
+        """Delete an entity (with the relations and dimensions on it), a relation or a dimension. What is
+        connected to what goes is settled first: the solve that follows starts from the input, and without
+        this the geometry a removed relation or dimension had moved would snap back to where it was drawn."""
         item_id = self.resolve(item_id)
         if item_id in self.entities:
+            self.settle([item_id, *(r for c in self.relations + self.dimensions if item_id in c["refs"] for r in c["refs"])])
             del self.entities[item_id]
             self.relations = [r for r in self.relations if item_id not in r["refs"]]
             self.dimensions = [d for d in self.dimensions if item_id not in d["refs"]]
@@ -1041,6 +1046,7 @@ class Sketch:
                 del self.points[pid]
             return
         n = len(self.relations) + len(self.dimensions)
+        self.settle([r for c in self.relations + self.dimensions if c["id"] == item_id for r in c["refs"]])
         self.relations = [r for r in self.relations if r["id"] != item_id]
         self.dimensions = [d for d in self.dimensions if d["id"] != item_id]
         if len(self.relations) + len(self.dimensions) == n:
