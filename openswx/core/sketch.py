@@ -60,7 +60,7 @@ class Sketch:
         self.status: dict = d.get("status", {})
         self.labels: dict[str, str] = d.get("labels", {})  # point id -> label (points are bare [x, y])
         self._fresh: dict[str, str] = {}  # id -> label of an item being made
-        self._issued: dict[str, int] = {}  # label sequence ("" shared, "D") -> highest number handed out here
+        self._tops: dict[str, int] = {}  # label sequence ("" shared, "D") -> highest number in use (see _next_number)
 
     def to_dict(self) -> dict:
         return copy.deepcopy({
@@ -82,9 +82,21 @@ class Sketch:
     def _next_number(self, prefix: str) -> int:
         """The next number for a label, numbered as ids always were: dimensions (D1, D2...) count on their own;
         points, entities and relations share one sequence (Line1, P2, P3, Line4...). Next = 1 + the highest
-        number among the sketch's labels of that sequence, the legacy `counter` (read only) for the shared one,
-        and what this object already handed out (a label taken but not yet stored)."""
+        number among the sketch's labels of that sequence and, for the shared one, the legacy `counter` (read
+        only, never written).
+
+        The highest number is found by one scan per sequence per Sketch object, then counted on as labels are
+        handed out (it also covers a label taken but not yet stored: a line takes its label before its points
+        are made). Making n items is therefore linear (a DXF import adds thousands). Labels come from outside
+        only through the constructor (a new object, an empty cache); deleting items never lowers a number, as
+        numbers are not reused; anything else that adds labelled items directly must call _labels_changed."""
         seq = "D" if prefix == "D" else ""
+        if seq not in self._tops:
+            self._tops[seq] = self._scan_top(seq)
+        self._tops[seq] += 1
+        return self._tops[seq]
+
+    def _scan_top(self, seq: str) -> int:
         if seq:
             labels = [d.get("label", d["id"]) for d in self.dimensions]
             top = 0
@@ -93,13 +105,16 @@ class Sketch:
             labels += [e.get("label", eid) for eid, e in self.entities.items()]
             labels += [r.get("label", r["id"]) for r in self.relations]
             top = self.counter if isinstance(self.counter, int) and not isinstance(self.counter, bool) else 0
+        labels += list(self._fresh.values())
         for lab in labels:
             m = _LABEL.fullmatch(lab) if isinstance(lab, str) else None
             if m and (m.group(1) == "D") == bool(seq):
                 top = max(top, int(m.group(2)))
-        n = max(top, self._issued.get(seq, 0)) + 1
-        self._issued[seq] = n
-        return n
+        return top
+
+    def _labels_changed(self) -> None:
+        """(Call after adding labelled items other than through this class: the next label scans again.)"""
+        self._tops.clear()
 
     def label(self, item_id: str) -> str:
         """The short name shown for a point, entity, relation or dimension (its id when it has none)."""

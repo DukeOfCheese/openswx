@@ -205,3 +205,18 @@ def test_the_viewport_gets_sketch_labels(home):
     (ov,) = [o for o in S.APP.doc.sketch_overlays() if o["name"] == sk]
     assert {e["label"] for e in ov["entities"]} == {"Line1", "Point4"}
     assert all(len(e["id"].split(".")) == 3 for e in ov["entities"])
+
+
+def test_labelling_stays_linear_for_a_large_import(home):
+    """A DXF import adds every entity through add_line & co.: 3,000 lines must not cost a scan each."""
+    import time
+    from openswx.core.sketch import Sketch
+
+    sk = Sketch()
+    t0 = time.perf_counter()
+    made = [sk.add_line([i, 0], [i, 1]) for i in range(3000)]
+    took = time.perf_counter() - t0
+    assert took < 2.0, f"3,000 lines took {took:.2f} s"
+    assert sk.entities[made[0]]["label"] == "Line1"  # (Line1 P2 P3, Line4 P5 P6, ...)
+    assert sk.entities[made[999]]["label"] == "Line2998"
+    assert sk.entities[made[-1]]["label"] == "Line8998" and sk.label(sk.entities[made[-1]]["p2"]) == "P9000"
