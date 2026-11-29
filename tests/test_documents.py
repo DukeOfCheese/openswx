@@ -151,12 +151,16 @@ def test_persistent_names_follow_moved_edges():
     S.sketch_rectangle(sk2, [40, 0], [50, 10])
     e2 = S.extrude(sk2, depth=40)["feature"]
     doc = S.APP.active_doc
+
+    def top(name):  # (faces are named by the sketch entity's id: the rectangle's third line is its top)
+        ents = doc.find(name)["params"]["sketch"]["entities"]
+        return next(eid for eid, e in ents.items() if e.get("label") == "Line3")
     names = set(labels_of(doc.body).values())
     assert {"Boss-Extrude1:cap0", "Boss-Extrude2:cap+"} <= names
-    assert "Boss-Extrude2:Sketch2.Line7" not in names  # the high step's top lies on the low step's top plane: it keeps that name
+    assert f"Boss-Extrude2:Sketch2.{top(sk2)}" not in names  # the high step's top lies on the low step's top plane: it keeps that name
     edges = doc.body.edges()
     i = min(range(len(edges)), key=lambda k: (edges[k].center() - Vector(45, 10, 40)).length)
-    assert edge_ref(edges[i], doc.body)["faces"] == ["Boss-Extrude1:Sketch1.Line7", "Boss-Extrude2:cap+"]
+    assert edge_ref(edges[i], doc.body)["faces"] == [f"Boss-Extrude1:Sketch1.{top(sk)}", "Boss-Extrude2:cap+"]
     fil = S.fillet(3, edges=[f"Edge{i}"])["feature"]
     # the steps swap heights: the stored edge position (z 40) is now nearest the low step's edge (z 38)
     S.edit_feature(e1, {"depth": 38})

@@ -493,7 +493,7 @@ export class Sketcher {
       const dd = this.dimDrag;
       if (moved && dd) {
         this.labelDragged = true; setTimeout(() => { this.labelDragged = false; });
-        await this.app.run("sketch_move_dimension", { sketch: this.name, dimension: `${d.id}@${this.name}`, position: dd.uv.map(r4) }).catch(() => {});
+        await this.app.run("sketch_move_dimension", { sketch: this.name, dimension: `${d.label || d.id}@${this.name}`, position: dd.uv.map(r4) }).catch(() => {});
       }
       this.dimDrag = null; this.vp.dirty = true;
     };
@@ -671,9 +671,9 @@ export class Sketcher {
       label.textContent = d.driven ? `(${val})` : val;
       label.style.left = `${x}px`; label.style.top = `${y}px`;
       if (d.preview) { host.append(label); continue; }
-      label.title = `${d.id}@${skName}`;
+      label.title = `${d.label || d.id}@${skName}`;
       if (this.app.selDims?.has(d.id)) label.classList.add("sel");
-      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.id}@${skName}`, d.value, d.type === "angle", (v, sc) => this.app.run("set_dimension", { dimension: `${d.id}@${skName}`, value: v, configurations: sc }), `${d.id}@${skName}`); };
+      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.label || d.id}@${skName}`, d.value, d.type === "angle", (v, sc) => this.app.run("set_dimension", { dimension: `${d.label || d.id}@${skName}`, value: v, configurations: sc }), `${d.label || d.id}@${skName}`); };
       if (this.displayOnly) { label.onclick = (e) => { e.stopPropagation(); edit(); }; host.append(label); continue; }
       label.onpointerdown = (e) => this.dragDimLabel(e, d);
       label.onclick = (e) => { e.stopPropagation(); if (this.labelDragged) return; if (this.tool === "smart_dim") edit(); else this.app.selectDim(d.id, e.ctrlKey); };

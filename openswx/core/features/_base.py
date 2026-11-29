@@ -119,6 +119,7 @@ def resolve_axis(ctx: Ctx, spec) -> Axis:
             if sk_name not in ctx.sketches:
                 raise FeatureError(f"unknown sketch {sk_name}")
             sk, pl = ctx.sketches[sk_name]
+            ent = sk.resolve(ent)  # (a label or an id)
             axes = sk.axes(pl)
             if ent not in axes:
                 raise FeatureError(f"{spec} is not a sketch line")

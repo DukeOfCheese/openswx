@@ -99,7 +99,7 @@ def test_undo_asks_the_hooks_first(hook):
 def test_without_hooks_nothing_is_watched():
     assert S.COMMAND_HOOKS == []
     _, ext = _block()
-    assert S.APP.doc.find(ext)["id"].startswith("f")
+    assert len(S.APP.doc.find(ext)["id"].split(".")) == 3  # (an id of its own, <user>.<client>.<n>)
 
 
 def test_an_allocator_hands_out_feature_ids_and_names():

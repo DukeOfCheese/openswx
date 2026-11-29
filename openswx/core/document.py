@@ -12,7 +12,8 @@ from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, featu
 from openswx.core import naming
 from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, mass_properties
 from openswx.core.geom import edge_info, face_info, tessellate
-from openswx.core.sketch import Sketch, SketchError
+from openswx.collab.ids import new_id
+from openswx.core.sketch import Sketch, SketchError, dim_name
 
 from openswx.system import snapshots  # noqa: E402
 
@@ -73,7 +74,7 @@ def _keep_solved(f: dict, solved: dict, ev) -> None:
     for d_new, d_old in zip(solved.get("dimensions", []), orig.get("dimensions", [])):
         if d_old.get("driven") or not d_old.get("expr"):
             d_old["value"] = d_new["value"] if d_old.get("driven") else d_old["value"]
-        ev.values[f"{d_new['id']}@{f['name']}"] = d_new["value"]
+        ev.values[f"{dim_name(d_new)}@{f['name']}"] = d_new["value"]
 
 
 class PartDocument:
@@ -267,9 +268,7 @@ class PartDocument:
     def _new_id(self) -> str:
         if self.allocator is not None:
             return self.allocator.take_id(self)
-        fid = f"f{self.next_id}"
-        self.next_id += 1
-        return fid
+        return new_id()  # <user id>.<client id>.<n> (next_id is no longer used: kept in old files)
 
     def _new_name(self, ftype: str) -> str:
         prefix = NAME_PREFIX[ftype]
@@ -461,7 +460,7 @@ class PartDocument:
         feat = self.find(owner)
         if feat["type"] == "sketch":
             for d in feat["params"].get("sketch", {}).get("dimensions", []):
-                if d["id"] == key:
+                if dim_name(d) == key or d["id"] == key:
                     return feat, ("dim", d)
             raise DocumentError(f"{owner} has no dimension {key}")
         return feat, ("param", feature_param_path(feat["type"], key))
@@ -505,8 +504,8 @@ class PartDocument:
             if f["type"] == "sketch":
                 for d in f["params"].get("sketch", {}).get("dimensions", []):
                     if d.get("expr"):
-                        eqs.append({"target": f"{d['id']}@{f['name']}", "expression": d["expr"],
-                                    "value": self.dim_values.get(f"{d['id']}@{f['name']}")})
+                        eqs.append({"target": f"{dim_name(d)}@{f['name']}", "expression": d["expr"],
+                                    "value": self.dim_values.get(f"{dim_name(d)}@{f['name']}")})
             else:
                 for i, path in enumerate(FEATURE_DIMS.get(f["type"], []), 1):
                     v = get_path(f["params"], path)
@@ -691,7 +690,7 @@ class PartDocument:
         name, overrides = f["name"], cfg.get("values", {})
         if f["type"] == "sketch":
             for d in p.get("sketch", {}).get("dimensions", []):
-                key = f"{d['id']}@{name}"
+                key = f"{dim_name(d)}@{name}"
                 val = overrides.get(key, d.get("expr"))
                 if val is not None and not d.get("driven"):
                     d["value"] = ev.eval(val)

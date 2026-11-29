@@ -57,10 +57,10 @@ def build_revolved_surface(ctx: Ctx, p: dict, name: str) -> None:
     from build123d import Shell
     ax = resolve_axis(ctx, p["axis"])
     ang = float(p.get("angle", 360.0))
+    sk, plane = _sketch(ctx, p["sketch"])
     axes = set()
     if isinstance(p["axis"], str) and "/" in p["axis"]:
-        axes.add(p["axis"].split("/", 1)[1])
-    sk, plane = _sketch(ctx, p["sketch"])
+        axes.add(sk.resolve(p["axis"].split("/", 1)[1]))  # (a label or an id)
     faces = []
     from build123d import Face as _F
     for eid, e in sk.to_edges(plane):

@@ -2,11 +2,12 @@
 
 Optional: it needs the `collab` extra (`pip install openswx[collab]`: the sync engine package
 `openswx-collab-core` and `websockets`). Without it, or while no document is shared, openswx works exactly
-as it does alone: nothing here is imported until a collab_* command runs.
+as it does alone: nothing here but ids.py is imported until a collab_* command runs.
 
     auth.py              server address, sign-in (password, or Google / GitHub in the browser), the saved token
     client.py            one connection per cloud document: sends local changes, applies everyone else's
     backup.py            local .oswprt snapshots of every cloud document
+    ids.py               new ids (<user id>.<client id>.<n>) and the installation id (stdlib only: core uses it)
     commands_collab.py   the collab_* commands
 """
 

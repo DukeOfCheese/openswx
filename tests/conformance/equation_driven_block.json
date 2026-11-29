@@ -43,7 +43,7 @@
     "sketch": "Sketch1",
     "kind": "length",
     "refs": [
-     "Line5"
+     "Line1"
     ],
     "value": 30
    }
@@ -54,7 +54,7 @@
     "sketch": "Sketch1",
     "kind": "length",
     "refs": [
-     "Line6"
+     "Line2"
     ],
     "value": 15
    }

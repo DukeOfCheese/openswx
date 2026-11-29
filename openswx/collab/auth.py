@@ -139,6 +139,7 @@ def _remember(url: str, got: dict) -> dict:
     d = config()
     d.update(server=url, user=got.get("user") or {})
     _save_config(d)
+    _new_ids_for(got.get("user") or {}, url)
     return {"server": url, "user": got.get("user") or {}}
 
 
@@ -354,4 +355,15 @@ def sign_out(transport=None) -> bool:
     d = config()
     d.pop("user", None)
     _save_config(d)
+    _new_ids_for({}, None)
     return tok is not None
+
+
+def _new_ids_for(user: dict, url: str | None) -> None:
+    """New ids in parts belong to the signed-in user (or to `local` when no one is)."""
+    from openswx.collab import ids
+    uid = user.get("id") if isinstance(user, dict) else None
+    try:
+        ids.set_user(uid if isinstance(uid, str) and url else None, url)
+    except ValueError:  # (a user id that cannot be part of an id: new ids stay local)
+        ids.set_user(None, None)

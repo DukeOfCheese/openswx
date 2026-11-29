@@ -16,12 +16,22 @@ from OCP.BRepClass import BRepClass_FaceClassifier
 from OCP.TopAbs import TopAbs_IN
 from scipy.optimize import least_squares
 
+from openswx.collab.ids import new_id
+
 ORIGIN = "ORIGIN"
 RELATIONS = {
     "coincident", "horizontal", "vertical", "parallel", "perpendicular", "collinear", "equal",
     "tangent", "concentric", "midpoint", "fix", "symmetric",
 }
 DIMENSIONS = {"distance", "hdistance", "vdistance", "length", "radius", "diameter", "angle"}
+# the label prefix of each kind of entity (a point's own label is P<n>)
+TYPE_PREFIX = {"point": "Point", "line": "Line", "circle": "Circle", "arc": "Arc", "ellipse": "Ellipse",
+               "spline": "Spline", "conic": "Conic", "text": "Text"}
+
+
+def dim_name(d: dict) -> str:
+    """A sketch dimension's name in expressions (`<name>@Sketch1`): its label, else its id."""
+    return d.get("label") or d["id"]
 
 
 class SketchError(ValueError):
@@ -42,37 +52,96 @@ class Sketch:
         self.entities: dict[str, dict] = d.get("entities", {})
         self.relations: list[dict] = d.get("relations", [])
         self.dimensions: list[dict] = d.get("dimensions", [])
-        self.counter: int = d.get("counter", 0)
+        self.counter: int = d.get("counter", 0)  # (old files: ids no longer count from it)
         self.status: dict = d.get("status", {})
+        self.labels: dict[str, str] = d.get("labels", {})  # point id -> label (points are bare [x, y])
+        self._fresh: dict[str, str] = {}  # id -> label of an item being made
+        self._tops: dict[str, int] = {}  # label prefix -> highest number in use (found once, then counted on)
 
     def to_dict(self) -> dict:
         return copy.deepcopy({
             "points": self.points, "entities": self.entities, "relations": self.relations,
             "dimensions": self.dimensions, "counter": self.counter, "status": self.status,
+            "labels": {k: v for k, v in self.labels.items() if k in self.points},
         })
 
     def _id(self, prefix: str) -> str:
-        self.counter += 1
-        return f"{prefix}{self.counter}"
+        """A new id (`<user id>.<client id>.<n>`); its label (`prefix` and the next free number in this sketch)
+        waits in _fresh for the item it names (_take)."""
+        nid = new_id()
+        self._fresh[nid] = f"{prefix}{self._next_number(prefix)}"
+        return nid
+
+    def _take(self, nid: str) -> str:
+        return self._fresh.pop(nid)
+
+    def _next_number(self, prefix: str) -> int:
+        """The next free number for a label: one above the highest in this sketch. (Found by a scan the first
+        time; labels are made only here, so after that it counts on: a sketch of thousands of items is made
+        in linear time.)"""
+        if prefix not in self._tops:
+            top = 0
+            for lab in self._all_labels():
+                if lab.startswith(prefix) and lab[len(prefix):].isdigit():
+                    top = max(top, int(lab[len(prefix):]))
+            self._tops[prefix] = top
+        self._tops[prefix] += 1
+        return self._tops[prefix]
+
+    def _all_labels(self):
+        yield from (self.labels.get(pid, pid) for pid in self.points)
+        yield from (e.get("label", eid) for eid, e in self.entities.items())
+        yield from (c.get("label", c["id"]) for c in self.relations + self.dimensions)
+        yield from self._fresh.values()
+
+    def label(self, item_id: str) -> str:
+        """The short name shown for a point, entity, relation or dimension (its id when it has none)."""
+        if item_id in self.points:
+            return self.labels.get(item_id, item_id)
+        if item_id in self.entities:
+            return self.entities[item_id].get("label", item_id)
+        for c in self.relations + self.dimensions:
+            if c["id"] == item_id:
+                return c.get("label", item_id)
+        return item_id
+
+    def resolve(self, name: str) -> str:
+        """The id of the item a label or id names (a name it does not know comes back as it is)."""
+        if not isinstance(name, str) or name == ORIGIN or name in self.points or name in self.entities:
+            return name
+        if any(c["id"] == name for c in self.relations + self.dimensions):
+            return name
+        for pid in self.points:
+            if self.labels.get(pid) == name:
+                return pid
+        for eid, e in self.entities.items():
+            if e.get("label") == name:
+                return eid
+        for c in self.relations + self.dimensions:
+            if c.get("label") == name:
+                return c["id"]
+        return name
 
     def point_id(self, p) -> str:
-        """Accept an existing point id or coordinates; return a point id."""
+        """Accept an existing point id (or label) or coordinates; return a point id."""
         if isinstance(p, str):
+            p = self.resolve(p)
             if p != ORIGIN and p not in self.points:
                 raise SketchError(f"unknown sketch point {p!r}")
             return p
         pid = self._id("P")
         self.points[pid] = _pt(p)
+        self.labels[pid] = self._take(pid)
         return pid
 
     def add_point(self, p, construction: bool = False) -> str:
         eid = self._id("Point")
-        self.entities[eid] = {"type": "point", "p": self.point_id(p), "construction": construction}
+        self.entities[eid] = {"label": self._take(eid), "type": "point", "p": self.point_id(p), "construction": construction}
         return eid
 
     def add_line(self, a, b, construction: bool = False) -> str:
         eid = self._id("Line")
-        self.entities[eid] = {"type": "line", "p1": self.point_id(a), "p2": self.point_id(b), "construction": construction}
+        self.entities[eid] = {"label": self._take(eid), "type": "line", "p1": self.point_id(a), "p2": self.point_id(b), "construction": construction}
         return eid
 
     def add_centerline(self, a, b) -> str:
@@ -82,13 +151,13 @@ class Sketch:
         if radius <= 0:
             raise SketchError("circle radius must be positive")
         eid = self._id("Circle")
-        self.entities[eid] = {"type": "circle", "c": self.point_id(center), "r": float(radius), "construction": construction}
+        self.entities[eid] = {"label": self._take(eid), "type": "circle", "c": self.point_id(center), "r": float(radius), "construction": construction}
         return eid
 
     def add_arc(self, center, start, end, construction: bool = False) -> str:
         """Centre-point arc, counter-clockwise from start to end."""
         eid = self._id("Arc")
-        self.entities[eid] = {"type": "arc", "c": self.point_id(center), "s": self.point_id(start),
+        self.entities[eid] = {"label": self._take(eid), "type": "arc", "c": self.point_id(center), "s": self.point_id(start),
                               "e": self.point_id(end), "construction": construction}
         return eid
 
@@ -110,7 +179,7 @@ class Sketch:
         c, m = self.point_id(center), self.point_id(major_end)
         if np.linalg.norm(np.array(self.coords(m)) - np.array(self.coords(c))) < 1e-9:
             raise SketchError("ellipse major axis has zero length")
-        self.entities[eid] = {"type": "ellipse", "c": c, "m": m, "b": float(minor_radius), "construction": construction}
+        self.entities[eid] = {"label": self._take(eid), "type": "ellipse", "c": c, "m": m, "b": float(minor_radius), "construction": construction}
         return eid
 
     def add_spline(self, points: list, closed: bool = False, construction: bool = False) -> str:
@@ -118,7 +187,7 @@ class Sketch:
         if len(points) < 2:
             raise SketchError("a spline needs at least two points")
         eid = self._id("Spline")
-        self.entities[eid] = {"type": "spline", "pts": [self.point_id(q) for q in points], "closed": bool(closed),
+        self.entities[eid] = {"label": self._take(eid), "type": "spline", "pts": [self.point_id(q) for q in points], "closed": bool(closed),
                               "construction": construction}
         return eid
 
@@ -132,7 +201,7 @@ class Sketch:
         if abs(_cross(b - a, c - a)) < 1e-9:
             raise SketchError("the conic's apex must not lie on the line through its ends")
         eid = self._id("Conic")
-        self.entities[eid] = {"type": "conic", "s": s, "e": e, "m": m, "rho": float(rho), "construction": construction}
+        self.entities[eid] = {"label": self._take(eid), "type": "conic", "s": s, "e": e, "m": m, "rho": float(rho), "construction": construction}
         return eid
 
     def add_text(self, position, text: str, height: float = 10.0, font: str = "Arial", angle: float = 0.0) -> str:
@@ -142,7 +211,7 @@ class Sketch:
         if height <= 0:
             raise SketchError("text height must be positive")
         eid = self._id("Text")
-        self.entities[eid] = {"type": "text", "p": self.point_id(position), "text": text, "height": float(height),
+        self.entities[eid] = {"label": self._take(eid), "type": "text", "p": self.point_id(position), "text": text, "height": float(height),
                               "font": font, "angle": float(angle), "construction": False}
         return eid
 
@@ -222,7 +291,8 @@ class Sketch:
                 n["pts"] = [mp(q) for q in n["pts"]]
             if n["type"] == "text":
                 n["angle"] = n.get("angle", 0.0) + math.degrees(rot)
-            new = self._id(eid.rstrip("0123456789") or "Entity")
+            new = self._id(TYPE_PREFIX.get(n["type"], "Entity"))
+            n["label"] = self._take(new)
             self.entities[new] = n
             created.append(new)
         return created
@@ -311,6 +381,7 @@ class Sketch:
         """Drag an entity with the mouse, as SOLIDWORKS does in an under-defined sketch: a circle or arc grabbed
         on its curve changes size (it passes through `to`), anything else moves by to - frm. The solve that
         follows keeps the relations and dimensions (fully defined geometry does not move)."""
+        entity_id = self.resolve(entity_id)
         if entity_id not in self.entities:
             raise SketchError(f"unknown entity {entity_id}")
         e = self.entities[entity_id]
@@ -518,8 +589,10 @@ class Sketch:
             a, b = ids[i], ids[(i + 1) % len(ids)] if closed else ids[i + 1]
             new = self.add_line(a, b)
             created.append(new)
-            self.relations.append({"id": self._id("R"), "type": "parallel", "refs": [order[i], new]})
-            self.dimensions.append({"id": self._next_dim_id(), "type": "distance", "refs": [order[i], new],
+            rid = self._id("R")
+            self.relations.append({"id": rid, "label": self._take(rid), "type": "parallel", "refs": [order[i], new]})
+            did = self._id("D")
+            self.dimensions.append({"id": did, "label": self._take(did), "type": "distance", "refs": [order[i], new],
                                     "driven": False, "value": abs(distance)})
         return created
 
@@ -645,12 +718,6 @@ class Sketch:
         for pid in [p for p in self.points if p not in used]:
             del self.points[pid]
 
-    def _next_dim_id(self) -> str:
-        k = len(self.dimensions) + 1
-        while any(d["id"] == f"D{k}" for d in self.dimensions):
-            k += 1
-        return f"D{k}"
-
     def fillet_corner(self, point: str, radius: float) -> str:
         """Sketch Fillet: round the corner where two lines meet at `point` with a tangent arc."""
         if radius <= 0:
@@ -735,6 +802,7 @@ class Sketch:
             del self.points[pid]
 
     def delete(self, item_id: str) -> None:
+        item_id = self.resolve(item_id)
         if item_id in self.entities:
             del self.entities[item_id]
             self.relations = [r for r in self.relations if item_id not in r["refs"]]
@@ -753,10 +821,12 @@ class Sketch:
     def add_relation(self, kind: str, refs: list[str]) -> str:
         if kind not in RELATIONS:
             raise SketchError(f"unknown relation {kind!r}; expected one of {sorted(RELATIONS)}")
+        refs = [self.resolve(r) for r in refs]  # (a label or an id)
         for r in refs:
             if r != ORIGIN and r not in self.points and r not in self.entities:
                 raise SketchError(f"unknown reference {r!r}")
-        rel = {"id": self._id("R"), "type": kind, "refs": list(refs)}
+        rid = self._id("R")
+        rel = {"id": rid, "label": self._take(rid), "type": kind, "refs": list(refs)}
         if kind == "fix":
             rel["values"] = {r: self._snapshot(r) for r in refs}
         self.relations.append(rel)
@@ -768,13 +838,13 @@ class Sketch:
         of the lines (180 - the angle between their directions), as SOLIDWORKS picks by where it is placed."""
         if kind not in DIMENSIONS:
             raise SketchError(f"unknown dimension {kind!r}; expected one of {sorted(DIMENSIONS)}")
-        dim = {"id": f"D{sum(1 for _ in self.dimensions) + 1}", "type": kind, "refs": list(refs), "driven": False}
+        refs = [self.resolve(r) for r in refs]  # (a label or an id)
+        did = self._id("D")
+        dim = {"id": did, "label": self._take(did), "type": kind, "refs": list(refs), "driven": False}
         if position is not None:
             dim["pos"] = [float(position[0]), float(position[1])]
         if supplement and kind == "angle":
             dim["supplement"] = True
-        while any(d["id"] == dim["id"] for d in self.dimensions):
-            dim["id"] = f"D{int(dim['id'][1:]) + 1}"
         dim["value"] = float(value) if value is not None else self.measure(dim)
         dof_before = self.solve()["dof"]
         self.dimensions.append(dim)
@@ -788,6 +858,7 @@ class Sketch:
 
     def move_dimension(self, dim_id: str, position: list[float]) -> None:
         """Move a dimension's label (display only: the geometry does not change)."""
+        dim_id = self.resolve(dim_id)
         for d in self.dimensions:
             if d["id"] == dim_id:
                 d["pos"] = [float(position[0]), float(position[1])]
@@ -795,10 +866,11 @@ class Sketch:
         raise SketchError(f"no dimension {dim_id!r}")
 
     def set_dimension(self, dim_id: str, value: float) -> None:
+        dim_id = self.resolve(dim_id)
         for d in self.dimensions:
             if d["id"] == dim_id:
                 if d["driven"]:
-                    raise SketchError(f"{dim_id} is a driven (reference) dimension")
+                    raise SketchError(f"{dim_name(d)} is a driven (reference) dimension")
                 d["value"] = float(value)
                 return
         raise SketchError(f"no dimension {dim_id!r}")

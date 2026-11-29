@@ -16,6 +16,7 @@ from openswx.commands.support import (
     _plane_spec,
     _sk,
 )
+from openswx.core.sketch import dim_name
 from openswx.session import (
     APP,
     DocumentError,
@@ -151,7 +152,7 @@ def sketch_dimension(sketch: str, kind: Literal["distance", "hdistance", "vdista
     side of the lines (180 minus the angle between their directions)."""
     def f(sk):
         d = sk.add_dimension(kind, refs, value, position, supplement)
-        return {"dimension": f"{d['id']}@{sketch}", "value": d["value"], "driven": d["driven"]}
+        return {"dimension": f"{dim_name(d)}@{sketch}", "value": d["value"], "driven": d["driven"]}
     return _sk(sketch, f)
 
 
