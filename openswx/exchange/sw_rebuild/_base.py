@@ -114,15 +114,64 @@ def _triangles(shape, tol: float | None = None):
         if tol is None:
             bb = shape.bounding_box()
             tol = max(1e-3 * (bb.max - bb.min).length, 1e-3)
-        v, t = _tessellate(shape, tol, 0.2)
+        tri = _stl_triangles(shape, tol, 0.2)
     except Exception:
+        tri = None
+    if tri is None:  # (the writer failed: read the triangulation face by face)
+        try:
+            v, t = _tessellate(shape, tol, 0.2)
+        except Exception:
+            return None
+        return v[t] if len(t) else None
+    return tri if len(tri) else None
+
+
+def _stl_triangles(shape, tol: float, angular: float):
+    """The same triangulation as _tessellate, as an (n, 3, 3) array, written out by OCC in one call (binary
+    STL) instead of read node by node from Python, ten times faster on freeform parts. The STL format keeps
+    single-precision coordinates: about 1e-7 of the part's size, far below the mesh's own deviation from
+    the faces (`tol`), so points are classified the same. Raises ValueError for a face with no triangulation
+    (the writer would leave a hole); None if the writer fails."""
+    import os
+    import tempfile
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRepTools import BRepTools
+    from OCP.StlAPI import StlAPI_Writer
+    from OCP.TopLoc import TopLoc_Location
+    from build123d.topology.shape_core import _topods_entities, downcast
+    if not BRepTools.Triangulation_s(shape.wrapped, tol):
+        BRepMesh_IncrementalMesh(shape.wrapped, tol, True, angular, True)
+    for f in _topods_entities(shape.wrapped, "Face"):
+        if BRep_Tool.Triangulation_s(downcast(f), TopLoc_Location()) is None:
+            raise ValueError("a face has no triangulation")
+    w = StlAPI_Writer()
+    w.ASCIIMode = False
+    fd, path = tempfile.mkstemp(suffix=".stl", prefix="openswx-")
+    os.close(fd)
+    try:
+        if not w.Write(shape.wrapped, path):
+            return None
+        raw = np.fromfile(path, dtype=np.uint8)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if len(raw) < 84:
         return None
-    return v[t] if len(t) else None
+    n = int(raw[80:84].view(np.uint32)[0])
+    if len(raw) < 84 + 50 * n:
+        return None
+    # (each 50-byte record: normal, three vertices, attribute)
+    return raw[84:84 + 50 * n].reshape(n, 50)[:, 12:48].copy().view(np.float32).reshape(n, 3, 3).astype(float)
 
 
-def _inside_mesh(tri, pts):
-    """Points inside a closed triangle mesh (ray parity along a skew direction), vectorised. Triangles are
-    binned on a grid across the ray direction, so each point is tested only against those its ray can meet."""
+def _mesh_grid(tri):
+    """What _inside_mesh prepares from the triangles alone (kept with a mesh that is tested again and again,
+    such as the stored body's): the ray direction's cross-plane, each triangle's terms of the ray test, and
+    the triangles binned on a grid over that plane, sorted by cell. None for a mesh with no usable triangle."""
     import numpy as np
     d = np.array([0.5773, 0.5779, 0.5767])
     d /= np.linalg.norm(d)
@@ -131,21 +180,21 @@ def _inside_mesh(tri, pts):
     det = np.einsum("ij,ij->i", e1, pv)
     ok = np.abs(det) > 1e-14
     tri, v0, e1, e2, pv, inv = tri[ok], v0[ok], e1[ok], e2[ok], pv[ok], 1.0 / det[ok]
-    out = np.zeros(len(pts), bool)
     if not len(tri):
-        return out
-    # the plane across the ray: axes a, b; each triangle's extent there, each point's position
+        return None
+    # the plane across the ray: axes a, b; each triangle's extent there
     a = np.cross(d, [1.0, 0.0, 0.0])
     a /= np.linalg.norm(a)
     b = np.cross(d, a)
     ta, tb = tri @ a, tri @ b  # (n, 3)
     lo_a, hi_a, lo_b, hi_b = ta.min(1), ta.max(1), tb.min(1), tb.max(1)
-    pa, pb = pts @ a, pts @ b
     g = max(1, min(64, int(np.sqrt(len(tri) / 8))))
-    a0, a1 = min(lo_a.min(), pa.min()), max(hi_a.max(), pa.max())
-    b0, b1 = min(lo_b.min(), pb.min()), max(hi_b.max(), pb.max())
+    # (the grid covers the triangles: a point beyond it falls in an edge cell and is still tested exactly)
+    a0, a1, b0, b1 = lo_a.min(), hi_a.max(), lo_b.min(), hi_b.max()
     sa, sb = max(a1 - a0, 1e-12) / g, max(b1 - b0, 1e-12) / g
-    cell = lambda x, x0, s_: np.clip(((x - x0) / s_).astype(int), 0, g - 1)  # noqa: E731
+
+    def cell(x, x0, s_):
+        return np.clip(((x - x0) / s_).astype(int), 0, g - 1)
     ia0, ia1, ib0, ib1 = cell(lo_a, a0, sa), cell(hi_a, a0, sa), cell(lo_b, b0, sb), cell(hi_b, b0, sb)
     # every (cell, triangle) pair, built with array operations and sorted by cell
     na, nb = ia1 - ia0 + 1, ib1 - ib0 + 1
@@ -154,9 +203,29 @@ def _inside_mesh(tri, pts):
     local = np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt)
     keys = (ia0[owner] + local // nb[owner]) * g + ib0[owner] + local % nb[owner]
     order = np.argsort(keys, kind="stable")
-    keys, owner = keys[order], owner[order]
-    pkey = cell(pa, a0, sa) * g + cell(pb, b0, sb)
-    porder = np.argsort(pkey, kind="stable")
+    return dict(d=d, v0=v0, e1=e1, e2=e2, pv=pv, inv=inv, a=a, b=b, g=g, cell=cell, a0=a0, b0=b0, sa=sa, sb=sb,
+                a1=a1, b1=b1, keys=keys[order], owner=owner[order])
+
+
+def _inside_mesh(tri, pts, grid=None):
+    """Points inside a closed triangle mesh (ray parity along a skew direction), vectorised. Triangles are
+    binned on a grid across the ray direction, so each point is tested only against those its ray can meet.
+    `grid`: _mesh_grid(tri), when the caller keeps it."""
+    import numpy as np
+    out = np.zeros(len(pts), bool)
+    grid = grid if grid is not None else _mesh_grid(tri)
+    if grid is None:
+        return out
+    d, v0, e1, e2, pv, inv = (grid[k] for k in ("d", "v0", "e1", "e2", "pv", "inv"))
+    keys, owner, cell, g = grid["keys"], grid["owner"], grid["cell"], grid["g"]
+    pa, pb = pts @ grid["a"], pts @ grid["b"]
+    # (a ray that passes beside every triangle's extent meets none of them: that point is outside)
+    eps = 1e-9 * (grid["a1"] - grid["a0"] + grid["b1"] - grid["b0"] + 1.0)
+    near = np.flatnonzero((pa >= grid["a0"] - eps) & (pa <= grid["a1"] + eps)
+                          & (pb >= grid["b0"] - eps) & (pb <= grid["b1"] + eps))
+    pkey = np.full(len(pts), -1)
+    pkey[near] = cell(pa[near], grid["a0"], grid["sa"]) * g + cell(pb[near], grid["b0"], grid["sb"])
+    porder = near[np.argsort(pkey[near], kind="stable")]
     ukeys, starts = np.unique(pkey[porder], return_index=True)
     ends = np.append(starts[1:], len(porder))
     for c, s0, s1 in zip(ukeys, starts, ends):
@@ -283,12 +352,17 @@ class _Oracle:
         ins = pts[_inside_mesh(mine, pts)]
         if not len(ins):
             return 0.0
-        return vol * float(_inside_mesh(self._tris(), ins).mean())
+        return vol * float(_inside_mesh(self._tris(), ins, self._grid()).mean())
 
     def _tris(self):
         if not hasattr(self, "_mesh"):
             self._mesh = _triangles(self.shape)
         return self._mesh
+
+    def _grid(self):
+        if not hasattr(self, "_mesh_grid"):
+            self._mesh_grid = _mesh_grid(self._tris()) if self._tris() is not None else None
+        return self._mesh_grid
 
     def on_boundary(self, pnt) -> bool:
         from build123d import Vertex
