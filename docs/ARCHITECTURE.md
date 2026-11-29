@@ -117,8 +117,8 @@ touching the real document, the undo stack or the journal.
   later start can offer them back; a clean exit removes the folder.
 - **Isolated readers.** `openswx/system/isolated.py` reads foreign CAD files in a child process (so a kernel
   crash or hang costs one file, not the application); `OPENSWX_ISOLATE=off` keeps it in-process for tests.
-- **Collaboration.** Each cloud document has a network thread and a view thread in `openswx/collab/client.py`
-  (see below).
+- **Collaboration.** One network thread holds the WebSocket of every cloud part (`openswx/collab/net.py`), and
+  one applier thread shows what arrives under `APP.lock` (`openswx/collab/doc.py`; see below).
 - **Tests.** `tests/conftest.py` sets `OPENSWX_ISOLATE=off`, `OPENSWX_PLUGINS=off`, `OPENSWX_AUTOSAVE=off`,
   `OPENSWX_LOG=off`, `OPENSWX_TRAY=off` (no tray icon from `openswx mcp`) and a temporary `OPENSWX_HOME`, and
   clears `APP.documents` before each test.
@@ -183,22 +183,44 @@ touching the real document, the undo stack or the journal.
 
 ## Collaboration
 
-Live collaboration lives in `openswx/collab/` and is optional (`openswx[collab]`, sync engine
-`openswx_collab_core`).
+Live collaboration lives in `openswx/collab/` and is optional (`openswx[collab]`: the sync engine
+`openswx_collab_core` and `websockets`). It speaks protocol 2 of an openswx-collab server 0.2 or later; the protocol
+and the server live in the separate `openswx-collab` repository (`docs/protocol.md` there is the contract).
 
-- `commands_collab.py` adds the `collab_*` commands (sign in, share, open, lock, history, presence).
-- `client.py` holds one `DocClient` per open cloud document. A network thread keeps `confirmed`, the document
-  as the server has it; a view thread applies `confirmed` plus local pending changes to the open document under
-  `APP.lock`, so another user's change never lands mid-command.
-- `session.COMMAND_HOOKS` is the integration point: hooks are registered while a cloud document is open and
-  see the outermost mutating commands (`before` / `after`, plus optional `redirect` used by undo). The client
-  diffs `to_dict()` before and after and sends one change; the command waits for the server's answer.
-- Feature ids and names for cloud documents are allocated by the server through `PartDocument.allocator`
-  (`take_id` / `take_name`).
+- `commands_collab.py` adds the `collab_*` commands (sign in, share, open, lock, history, revert, presence, the
+  Cloud tab's lists). Every network wait runs inside `session.unlocked()`, never holding `APP.lock`.
+- `doc.py` holds one `DocClient` per open cloud part around the sync **engine** (`openswx_collab_core.Engine`),
+  which keeps the confirmed document, the queue of changes not yet answered, undo, and what each server answer
+  means. It never touches the open `PartDocument`.
+- `session.COMMAND_HOOKS` is the integration point. After each outermost mutating command, still under
+  `APP.lock`, the hook hands `doc.to_dict()` to the engine (`local_change`), appends the record to the local
+  store (fsync) and queues the frame. **Nothing waits for the server**: a change the server refuses comes back
+  later as a rollback, shown as a toast. Undo and redo on a cloud part go to the engine (`redirect`) and work
+  offline.
+- The **applier** (one thread) takes `APP.lock`, hands the frames that arrived to the engine (`receive`), patches
+  the open part in place with the operations that come back (`patch.py`) and rebuilds from the first feature
+  they touch (the rebuild cache keeps everything before it), so another user's change never lands mid-command
+  and a one-feature change rebuilds only from that feature.
+- `net.py`: one asyncio thread for every cloud part's socket, reconnecting with back-off (0.5 s doubling to 30 s);
+  frames are never queued across a drop (the engine resends what is pending after the next welcome).
+- `store.py`: each cloud part's snapshot and queue of changes on disk (`<home>/collab/docs/<host>/<id>/`), so a
+  part opened on this computer before opens offline, even after a crash, and sends its changes when the
+  connection is back. Home's Cloud tab shows the lists last seen there.
+- Feature ids are made by the client (`<user id>.<client id>.<n>`, `ids.py`), so features are created offline;
+  a feature name someone took meanwhile is refused (`name_taken`) and renamed to the next free one without a
+  toast, and two people's items in one sketch with one label are relabelled by the side still pending.
+- `copies.py`: when changes made offline or more than 30 s earlier are rolled back, the part as it was is kept
+  as `<documents>/Sync copies/<part> (your edits, <YYYY-MM-DD HH-MM>).oswprt`.
+- `blobs.py`: strings of 16 KB or more (imported bodies) travel as content-addressed blobs, uploaded before the
+  change that names them and fetched before a frame that refers to them is applied.
 - The web server exposes `GET /api/collab` and `POST /api/collab/presence`; presence is handled without the
-  command lock so moving a pointer does not wait for a rebuild. The SSE stream carries a `collab` revision.
-- `auth.py` handles accounts/tokens, `backup.py` local copies; the protocol and server live in the separate
-  `openswx-collab` repository.
+  command lock so moving a pointer does not wait for a rebuild. The SSE stream carries a `collab` revision and
+  the status fields that changed.
+- `auth.py` handles accounts and tokens, `backup.py` local copies.
+- Tests: `tests/test_collab_live.py`, `test_collab_cloud_home.py` and `test_collab_e2e.py` run two openswx
+  processes (`tests/collab_peer.py`) against the built Rust server (`tests/collab_server.py`), the e2e ones
+  through relays the test cuts (offline, restart, kept copies, 20 drops in a row); `test_collab_speed.py`
+  (marked slow) times a 5 MB part.
 
 ## Web UI
 

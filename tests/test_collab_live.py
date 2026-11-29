@@ -15,9 +15,9 @@ pytest.importorskip("websockets")
 pytest.importorskip("openswx_collab_core")
 httpx = pytest.importorskip("httpx")
 
-from collab_server import SERVER_BIN, SKIP_REASON, Peer, Server, fingerprint  # noqa: E402
+from collab_server import (SERVER_BIN, SKIP_REASON, Peer, Server, agree, settled_conflict, status,  # noqa: E402
+                           wait_for)
 
-SAME = ("doc", "names", "faces", "volume", "features", "seq")
 PW = "correct horse"
 
 pytestmark = pytest.mark.skipif(SERVER_BIN is None, reason=SKIP_REASON)
@@ -48,70 +48,6 @@ def world():
         for p in peers:
             p.close()
         server.remove()
-
-
-def server_doc(w) -> dict:
-    doc = w["state"]["doc"]
-    return w["http"].get(f"/api/documents/{doc}/content", headers=w["ada"]).json()
-
-
-def agree(w) -> tuple[dict, dict]:
-    """Both peers up to date: nothing of theirs waiting, the same seq, the same model as each other and as the
-    server."""
-    sa = w["a"].ask(settle=None)["digest"]["seq"]
-    sb = w["b"].ask(settle=None)["digest"]["seq"]
-    seq = max(sa, sb)
-    da = w["a"].ask(settle=seq)["digest"]
-    db = w["b"].ask(settle=seq)["digest"]
-    for k in SAME:
-        assert da[k] == db[k], f"{k}: Ada {da[k]!r} / Bob {db[k]!r}" + (differ(w) if k == "doc" else "")
-    assert da["doc"] == da["confirmed"] and db["doc"] == db["confirmed"], differ(w)
-    on_server = server_doc(w)
-    assert on_server["seq"] == da["seq"]
-    assert da["doc"] == fingerprint(on_server["content"]), "the server has another document"
-    return da, db
-
-
-def differ(w) -> str:
-    """Where the two peers' documents (shown and confirmed) differ, for a failing check."""
-    def walk(x, y, path, out):
-        if len(out) > 12:
-            return
-        if isinstance(x, dict) and isinstance(y, dict):
-            for k in sorted(set(x) | set(y), key=str):
-                walk(x.get(k, "<absent>"), y.get(k, "<absent>"), f"{path}/{k}", out)
-        elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
-            for i, (u, v) in enumerate(zip(x, y)):
-                walk(u, v, f"{path}[{i}]", out)
-        elif x != y:
-            out.append(f"{path}: {str(x)[:120]} != {str(y)[:120]}")
-    da, db = w["a"].ask(dump=True), w["b"].ask(dump=True)
-    out: list[str] = []
-    for name, x, y in (("Ada live/Bob live", da["live"], db["live"]), ("Ada live/confirmed", da["live"], da["confirmed"]),
-                       ("Bob live/confirmed", db["live"], db["confirmed"])):
-        part: list[str] = []
-        walk(x, y, "", part)
-        out += [f"{name} {line}" for line in part]
-    return "\n" + "\n".join(out)
-
-
-def status(peer) -> dict:
-    return peer.call("collab_status")["documents"][0]
-
-
-def wait_for(fn, timeout=15.0, what="the condition"):
-    end = time.time() + timeout
-    while time.time() < end:
-        got = fn()
-        if got:
-            return got
-        time.sleep(0.1)
-    raise AssertionError(f"{what} did not happen in {timeout} s")
-
-
-def settled_conflict(peer, before: int) -> dict | None:
-    cs = status(peer)["conflicts"]
-    return cs[-1] if len(cs) > before else None
 
 
 # ---------------------------------------------------------------------- the steps, in order

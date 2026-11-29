@@ -1,5 +1,6 @@
-"""The collaboration server for the live tests (test_collab_live.py, test_collab_cloud_home.py, tests/ui/test_ui_collab.py)
-and the openswx processes that use it.
+"""The collaboration server for the live tests (test_collab_live.py, test_collab_cloud_home.py, test_collab_e2e.py,
+test_collab_speed.py, tests/ui/test_ui_collab.py), the openswx processes that use it (Peer), a relay a test can
+cut to take a peer offline (Proxy), and the checks they share (agree: both peers equal each other and the server).
 
 The server is the Rust openswx-collab server (protocol 2), as a built program: OPENSWX_COLLAB_SERVER_BIN, else
 ../openswx-collab/target/{release,debug}/openswx-collab-server(.exe) beside this repository (build it there with
@@ -120,9 +121,11 @@ def remove_tree(path: Path) -> None:
 class Peer:
     """One openswx in its own process (tests/collab_peer.py), driven over stdin / stdout."""
 
-    def __init__(self, label: str, seed: str):
-        self.home = Path(tempfile.mkdtemp(prefix=f"openswx-{label}-"))
-        env = dict(os.environ, PYTHONHASHSEED=seed, OPENSWX_HOME=str(self.home),
+    def __init__(self, label: str, seed: str, home: Path | None = None):
+        """`home`: an openswx folder to start in again (a restart: its sign-in and kept parts), else a new one."""
+        self.home = home or Path(tempfile.mkdtemp(prefix=f"openswx-{label}-"))
+        self.documents = self.home / "Documents"  # (kept copies go to <documents>/Sync copies, never the user's)
+        env = dict(os.environ, PYTHONHASHSEED=seed, OPENSWX_HOME=str(self.home), OPENSWX_DOCUMENTS=str(self.documents),
                    PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))
         self.label = label
         self.err = tempfile.TemporaryFile("w+")
@@ -174,6 +177,12 @@ class Peer:
         assert "error" in out, f"{self.label} {command} should have been refused: {out}"
         return out["error"]
 
+    def kill(self) -> None:
+        """End the process at once, as a crash or a power cut would; its openswx folder stays (Peer(home=...))."""
+        self.p.kill()
+        self.p.wait(timeout=20)
+        self.err.close()
+
     def close(self) -> None:
         """End the process and remove its openswx folder."""
         try:
@@ -184,3 +193,154 @@ class Peer:
             self.p.wait(timeout=20)
         self.err.close()
         remove_tree(self.home)
+
+
+class Proxy:
+    """A TCP relay between openswx processes and the server that a test can cut: down() drops every connection
+    through it (WebSocket and HTTP alike) and refuses new ones until up(). Each peer signs in through its own, so
+    one can be offline while the other is not."""
+
+    def __init__(self, target_port: int):
+        self.target = target_port
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(64)
+        self.port = self.sock.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.is_up = True
+        self.cuts = 0  # (connections dropped by down())
+        self.mu = threading.Lock()
+        self.pairs: set[tuple[socket.socket, socket.socket]] = set()
+        self.closed = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while not self.closed:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            if not self.is_up:
+                c.close()
+                continue
+            try:
+                s = socket.create_connection(("127.0.0.1", self.target), timeout=5)
+                s.settimeout(None)
+            except OSError:
+                c.close()
+                continue
+            pair = (c, s)
+            with self.mu:
+                self.pairs.add(pair)
+            for a, b in ((c, s), (s, c)):
+                threading.Thread(target=self._pump, args=(a, b, pair), daemon=True).start()
+
+    def _pump(self, a: socket.socket, b: socket.socket, pair) -> None:
+        try:
+            while True:
+                data = a.recv(65536)
+                if not data:
+                    break
+                b.sendall(data)
+        except OSError:
+            pass
+        finally:
+            self._drop(pair)
+
+    def _drop(self, pair) -> bool:
+        with self.mu:
+            if pair not in self.pairs:
+                return False
+            self.pairs.discard(pair)
+        for x in pair:
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            x.close()
+        return True
+
+    def down(self) -> int:
+        """Drop every connection and refuse new ones; how many were dropped."""
+        self.is_up = False
+        with self.mu:
+            pairs = list(self.pairs)
+        n = sum(self._drop(p) for p in pairs)
+        self.cuts += n
+        return n
+
+    def up(self) -> None:
+        self.is_up = True
+
+    def close(self) -> None:
+        self.closed = True
+        self.down()
+        self.sock.close()
+
+
+# ---------------------------------------------------------------------- checks shared by the live tests
+SAME = ("doc", "names", "faces", "volume", "features", "seq")
+
+
+def server_doc(w) -> dict:
+    doc = w["state"]["doc"]
+    return w["http"].get(f"/api/documents/{doc}/content", headers=w["ada"]).json()
+
+
+def agree(w) -> tuple[dict, dict]:
+    """Both peers up to date: nothing of theirs waiting, the same seq, the same model as each other and as the
+    server."""
+    sa = w["a"].ask(settle=None)["digest"]["seq"]
+    sb = w["b"].ask(settle=None)["digest"]["seq"]
+    seq = max(sa, sb)
+    da = w["a"].ask(settle=seq)["digest"]
+    db = w["b"].ask(settle=seq)["digest"]
+    for k in SAME:
+        assert da[k] == db[k], f"{k}: Ada {da[k]!r} / Bob {db[k]!r}" + (differ(w) if k == "doc" else "")
+    assert da["doc"] == da["confirmed"] and db["doc"] == db["confirmed"], differ(w)
+    on_server = server_doc(w)
+    assert on_server["seq"] == da["seq"]
+    assert da["doc"] == fingerprint(on_server["content"]), "the server has another document"
+    return da, db
+
+
+def differ(w) -> str:
+    """Where the two peers' documents (shown and confirmed) differ, for a failing check."""
+    def walk(x, y, path, out):
+        if len(out) > 12:
+            return
+        if isinstance(x, dict) and isinstance(y, dict):
+            for k in sorted(set(x) | set(y), key=str):
+                walk(x.get(k, "<absent>"), y.get(k, "<absent>"), f"{path}/{k}", out)
+        elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+            for i, (u, v) in enumerate(zip(x, y)):
+                walk(u, v, f"{path}[{i}]", out)
+        elif x != y:
+            out.append(f"{path}: {str(x)[:120]} != {str(y)[:120]}")
+    da, db = w["a"].ask(dump=True), w["b"].ask(dump=True)
+    out: list[str] = []
+    for name, x, y in (("Ada live/Bob live", da["live"], db["live"]), ("Ada live/confirmed", da["live"], da["confirmed"]),
+                       ("Bob live/confirmed", db["live"], db["confirmed"])):
+        part: list[str] = []
+        walk(x, y, "", part)
+        out += [f"{name} {line}" for line in part]
+    return "\n" + "\n".join(out)
+
+
+def status(peer) -> dict:
+    return peer.call("collab_status")["documents"][0]
+
+
+def wait_for(fn, timeout=15.0, what="the condition"):
+    end = time.time() + timeout
+    while time.time() < end:
+        got = fn()
+        if got:
+            return got
+        time.sleep(0.1)
+    raise AssertionError(f"{what} did not happen in {timeout} s")
+
+
+def settled_conflict(peer, before: int) -> dict | None:
+    cs = status(peer)["conflicts"]
+    return cs[-1] if len(cs) > before else None

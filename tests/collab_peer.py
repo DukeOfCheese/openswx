@@ -2,13 +2,16 @@
 stdin/stdout (tests/collab_server.py starts it).
 
 Requests are JSON lines:
-    {"call": name, "args": {...}}       run a command as the UI would; -> {"result": ...} or {"error": "..."}
+    {"call": name, "args": {...}}       run a command as the UI would; -> {"result": ...} or {"error": "..."},
+                                        with "seconds": how long the command took in this process
     {"settle": seq, "timeout": s}       wait until the active cloud document is up to date with the server (at
                                         least at `seq`, nothing pending, nothing received waiting to be shown);
                                         -> {"digest": ...}
     {"digest": true}                    -> {"digest": ...} now
     {"offline": s}                      wait until the connection is seen to be lost; -> {"state": ...}
     {"dump": true}                      -> {"live": the shown part, "confirmed": the engine's} as the server keeps them
+    {"builds": true}                    -> {"builds": {feature name: times built}} since the last such request
+                                        (features rebuilt from cache are not counted)
 Every answer is one JSON line.
 
 The digest compares documents as the server keeps them: without the keys each user keeps for themself (rollback
@@ -35,6 +38,20 @@ from openswx import session as S  # noqa: E402
 
 OUT = sys.stdout
 sys.stdout = sys.stderr  # (only answers on the real stdout)
+BUILDS: dict[str, int] = {}
+
+
+def _count_builds() -> None:
+    """Count each feature built (PartDocument.rebuild calls its builder only for a feature not in its cache)."""
+    from openswx.core.features import BUILDERS
+
+    def counted(fn):
+        def build(ctx, params, name):
+            BUILDS[name] = BUILDS.get(name, 0) + 1
+            return fn(ctx, params, name)
+        return build
+    for kind, fn in list(BUILDERS.items()):
+        BUILDERS[kind] = counted(fn)
 
 
 def _client():
@@ -90,6 +107,7 @@ def settle(seq: int | None, timeout: float) -> dict:
 
 
 def main() -> None:
+    _count_builds()
     OUT.write(json.dumps({"ready": True}) + "\n")
     OUT.flush()
     for line in sys.stdin:
@@ -97,10 +115,12 @@ def main() -> None:
         faulthandler.dump_traceback_later(150, file=sys.stderr)  # (stuck: show where, for the test's report)
         try:
             if "call" in req:
+                t0 = time.perf_counter()
                 try:
                     out = {"result": S.call(req["call"], req.get("args") or {}, origin="ui")}
                 except S.CommandError as exc:
                     out = {"error": str(exc)}
+                out["seconds"] = time.perf_counter() - t0
             elif "settle" in req:
                 out = {"digest": settle(req["settle"], req.get("timeout", 60))}
             elif "offline" in req:
@@ -110,6 +130,10 @@ def main() -> None:
                 out = {"state": _client().state if _client() else None}
             elif "dump" in req:
                 out = dump()
+            elif "builds" in req:
+                with S.APP.lock:
+                    out = {"builds": dict(BUILDS)}
+                    BUILDS.clear()
             else:
                 out = {"digest": digest()}
         except Exception as exc:  # noqa: BLE001

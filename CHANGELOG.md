@@ -8,12 +8,20 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
-- Live collaboration speaks protocol 2 (the Rust openswx-collab server): an edit to a cloud part never waits for
+- Live collaboration speaks protocol 2 and **needs openswx-collab server 0.2** (the Rust server); a 0.1.x server
+  is named as too old, and openswx 0.5 or earlier cannot use a 0.2 server. An edit to a cloud part never waits for
   the server, and a change the server refuses is undone a moment later with a toast saying who changed it first.
-  A cloud part opened on this computer before opens offline too, says how many changes wait ("Offline: 3 changes
-  waiting"), and sends them when the server is back; Home's Cloud tab shows the lists last seen. Changes held while
-  a part is read-only for you can be given up, with a copy kept that the toast opens. History can take back one
-  change (`collab_revert`). A server too old for this openswx is named as such.
+- **Offline editing.** A cloud part opened on this computer before opens with the server out of reach (or after
+  openswx was closed or crashed while offline), keeps every edit on disk, says how many wait ("Offline: 3 changes
+  waiting"), and sends them when the connection is back, however often it drops meanwhile. Undo and redo work
+  offline too. Home's Cloud tab shows the lists last seen; new cloud parts are made only while connected.
+- **Kept copies.** When the server refuses changes you made offline or more than half a minute before (someone
+  changed the same thing first), the part as you had it is saved as
+  `Documents/openswx/Sync copies/<part> (your edits, <date> <time>).oswprt`, and the toast opens it. Changes held
+  while a part is read-only for you can be given up the same way. A feature you made offline whose name someone
+  took meanwhile is renamed to the next free name without a toast, and two people drawing in one sketch at once
+  get distinct labels (`P4`, `Line3`, `D2`).
+- History can take back one change from anyone (`collab_revert`). Imported bodies travel as blobs, uploaded once.
 
 - Part files are format 2 (older parts are migrated when opened; earlier openswx versions cannot open parts saved
   by this one). A sketch keeps what you drew apart from what the solver made of it: points and radii stay as

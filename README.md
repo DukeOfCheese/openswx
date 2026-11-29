@@ -224,10 +224,11 @@ scripted agent that does exactly that. Every command and its arguments: [`docs/c
 Several people can edit the same part at the same time. It is built into the desktop app (from source:
 `pip install openswx[collab]`) and is off until you sign in to a server.
 
-1. Run an [openswx-collab](https://github.com/DukeOfCheese/openswx-collab) server, or use one your team runs:
-   `pip install openswx-collab-server`, or the Docker image `ghcr.io/dukeofcheese/openswx-collab-server`. It
-   is small (it never runs a geometry kernel: each person's openswx applies the edits locally) and stores
-   everything in SQLite or PostgreSQL. The first account on a server is its admin; others join by invitation.
+1. Run an [openswx-collab](https://github.com/DukeOfCheese/openswx-collab) server 0.2 or later (the Rust
+   server: one program, `openswx-collab-server`), or use one your team runs. This openswx speaks collaboration
+   protocol 2 and names an older (0.1.x) server as too old. The server is small (it never runs a geometry
+   kernel: each person's openswx applies the edits locally) and stores everything in SQLite or PostgreSQL, with
+   files in a folder or an S3 bucket. The first account on a server is its admin; others join by invitation.
 2. In openswx, open **Home → Cloud** and sign in with the server's address (email and password, Google or
    GitHub). Your organisations, projects and parts are listed there, with who is in each part right now.
 3. **New Cloud Part**, or **Collaborate → Move to Cloud** on a part you have open. Everyone in the project can
@@ -236,7 +237,18 @@ Several people can edit the same part at the same time. It is built into the des
 While you work, each change reaches the others as it is made and their pointers glide over the model with a
 name bubble. The **People** pane in the Task Pane on the right (its tab shows how many are in the part) lists
 everyone, with what each is editing; click someone to follow their view. A sketch or feature someone has open is locked for everyone else, and Undo takes back only your
-own changes. **Collaborate → History** lists every change with its author; name a version, or restore one.
+own changes. **Collaborate → History** lists every change with its author; name a version, restore one, or take
+back one change.
+
+Your edits never wait for the server. If someone changed the same thing first, yours is undone a moment later
+and a toast says who. A cloud part you have opened on this computer before also opens and edits **offline**:
+the People pane says how many changes wait ("Offline: 3 changes waiting"), they are kept on disk (closing
+openswx, or a crash, loses none), and they go in when the connection is back. If the server refuses changes you
+made offline, the part as you had it is kept as a file in `Documents/openswx/Sync copies`, named
+`<part> (your edits, <date> <time>).oswprt`, and the toast opens it. A feature you made offline whose name
+someone took meanwhile gets the next free name, and two people drawing in one sketch at once get distinct
+labels (`P4`, `Line3`, `D2`). Cloud parts and kept copies are in part format 2, which openswx 0.5 and earlier
+cannot open.
 
 Roles decide who can do what: an organisation has owners, admins and members, and each project gives people
 the role of owner, editor or viewer (a viewer follows along but cannot change the part). Invitations go by
