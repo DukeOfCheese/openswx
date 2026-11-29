@@ -86,9 +86,44 @@ class App {
     }
   }
 
+  // Sketch items go to commands by label (Line3, P4, D1; "Sketch1/Line3"), never by their long ids
+  // (<user>.<client>.<n>): what a person sees, and what a recorded macro replays in another part, where the ids
+  // differ. Every command takes a label or an id, and what it stores is resolved to ids. A label two items of a
+  // sketch share (a clash not yet relabelled) keeps the id. Face and edge names are not sketch items: untouched.
+  byLabel(args) {
+    const names = new Map(), count = new Map(); // id -> [sketch, label]; sketch + label -> how many items have it
+    const add = (sketch, id, label) => {
+      if (typeof id !== "string" || typeof label !== "string" || !label || label === id || names.has(id)) return;
+      names.set(id, [sketch, label]);
+      const k = `${sketch}\u0000${label}`; count.set(k, (count.get(k) || 0) + 1);
+    };
+    const D = this.sk?.active ? this.sk.detail?.sketch : null;
+    if (D) {
+      const s = this.sk.name;
+      for (const [id, l] of Object.entries(D.point_labels || {})) add(s, id, l);
+      for (const [id, e] of Object.entries(D.entities || {})) add(s, id, e?.label);
+      for (const c of [...(D.relations || []), ...(D.dimensions || [])]) add(s, c?.id, c?.label);
+    }
+    for (const o of this.vp?.sketchEnts || []) add(o.userData?.sketch, o.userData?.id, o.userData?.label);
+    if (!names.size) return args;
+    const one = (id) => { const n = names.get(id); return n && count.get(`${n[0]}\u0000${n[1]}`) === 1 ? n : null; };
+    const fix = (v, depth) => {
+      if (typeof v === "string") {
+        const n = one(v); if (n) return n[1];
+        const i = v.indexOf("/"), m = i > 0 ? one(v.slice(i + 1)) : null;
+        return m && m[0] === v.slice(0, i) ? `${m[0]}/${m[1]}` : v;
+      }
+      if (depth > 8 || v === null || typeof v !== "object") return v;
+      if (Array.isArray(v)) return v.map((x) => fix(x, depth + 1));
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fix(x, depth + 1)]));
+    };
+    return fix(args, 0);
+  }
+
   // Long solves run as background jobs (start_job): a progress toast with Cancel, and the UI stays usable. A job that
   // is usually quick (most opens) shows its toast only after JOB_TOAST_DELAY, so it does not flash.
   async commandOrJob(name, args = {}) {
+    args = this.byLabel(args);
     if (!LONG_JOBS.has(name)) return this.api("/api/command", { name, args });
     const started = await this.api("/api/command", { name: "start_job", args: { name, args } });
     if (!started.ok) return started;

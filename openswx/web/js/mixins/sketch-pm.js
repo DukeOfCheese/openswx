@@ -6,7 +6,7 @@ import { $ } from "../lib/dom.js";
 const MIXIN = {
   sketchSel() { return this.selection.filter((s) => s.kind === "sketch").map((s) => s.id); },
 
-  // the short label (Line3, P4) a sketch entity or point is shown by; its id is what commands are sent
+  // the short label (Line3, P4) a sketch entity or point is shown by (and sent to commands by: app.byLabel)
   skLabel(id, sketch) {
     const D = this.sk?.detail?.sketch, E = D?.entities, own = !sketch || sketch === this.sk?.name;
     if (E?.[id]?.label && own) return E[id].label;
