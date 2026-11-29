@@ -8,6 +8,16 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Saving an assembly saves each of its parts to its own `.oswprt` file beside the `.oswasm` (or to the file the part
+  already has), and the assembly refers to those files. Opening the assembly reads each part from its file, so
+  changes saved to a part show in every assembly that uses it. The assembly still keeps a copy of each part, used when
+  a part's file is missing (the open result lists them), and older assembly files open as before. Pack and Go points
+  the packed assembly at the packed parts.
+- Agents build multi-part designs as assemblies: the basic assembly tools (`new_assembly`, `insert_component`,
+  `add_mate`, `move_component`, `activate_document`) are among the tools an agent sees first, and its instructions say
+  to make one part per piece (each a document tab) and put them together in an assembly, instead of one part with
+  several bodies.
+
 - `openswx mcp` finds the open openswx window wherever its port is (before, only on 8765), so the agent works in it
   and the parts it makes appear as document tabs. With no window, or several, the agent is told to ask you which
   you want instead of working out of sight. When a window opens after the agent started, it is told and asks
