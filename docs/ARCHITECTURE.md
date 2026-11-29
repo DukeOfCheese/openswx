@@ -165,8 +165,11 @@ touching the real document, the undo stack or the journal.
 - **Resources.** `openswx://model`, `openswx://commands` and `openswx://feature/{name}` are resources in
   `build_mcp`.
 - **HTTP and stdio.** `python -m openswx serve` mounts the streamable-HTTP app at `/mcp`. `python -m openswx
-  mcp` either serves MCP over stdio itself (and starts a UI) or, when an openswx is already running on the
-  port, relays JSON-RPC through `openswx/server/mcp_bridge.py` so the agent edits the open window.
+  mcp` relays JSON-RPC through `openswx/server/mcp_bridge.py`: to the one open window (each window records its
+  port in `~/.openswx/windows/`, `openswx/server/windows.py`), else to a server in its own process. The bridge adds a
+  `connect_window` tool that replays the client's `initialize` on another server to move the agent, and notes on
+  tool results that tell the agent to ask the user when there is no window, several, or a new one. `--standalone`,
+  `--workspace` and `--toolsets` serve MCP over stdio from the process itself, as before.
 - **Plugins.** Commands that came from a plugin carry a `plugin` marker in `COMMANDS`; they appear in the
   `plugins` toolset (`toolset_commands("plugins")`), which also shows up in `list_toolsets` when non-empty.
 - **File formats.** `openswx/exchange/formats.py` is the one list of formats openswx opens, imports and exports.

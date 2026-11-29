@@ -162,7 +162,9 @@ Windows installer can also add openswx to PATH, after which `openswx-cli token` 
 
 **Claude Desktop** (and other chat apps that start local MCP servers): add openswx to its config (Claude
 Desktop: *Settings → Desktop App → Extensions → Manage → Edit Config*) and restart it. While openswx is open, `openswx mcp` relays to
-the open window, so you watch the agent's edits live; without it, it starts its own copy and UI.
+the open window, so you watch the agent's edits live, and the parts it makes appear as document tabs. Without a window, it
+starts its own copy, and the agent asks you whether to work in a window instead; if you open openswx later, the agent is
+told and asks whether to move there (its `connect_window` tool). With several windows open, it asks which one.
 
 ```json
 { "mcpServers": { "openswx": { "command": "openswx-cli", "args": ["mcp"] } } }

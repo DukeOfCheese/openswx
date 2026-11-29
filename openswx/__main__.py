@@ -40,9 +40,11 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("mcp", help="run the MCP server over stdio")
     m.add_argument("--host", default="127.0.0.1")
     m.add_argument("--port", type=int, default=8765)
-    m.add_argument("--no-ui", action="store_true", help="do not start the web UI alongside")
+    m.add_argument("--no-ui", action="store_true",
+                   help="do not offer the live web UI (with --standalone, do not start it at all)")
     m.add_argument("--standalone", action="store_true",
-                   help="always serve MCP from this process (by default it relays to an openswx already running on --port)")
+                   help="always serve MCP from this process over stdio (by default it relays to the openswx window open on "
+                        "this computer, and the agent can move to one later with connect_window)")
     m.add_argument("--workspace", help="folder agents (MCP) may read and write files in; elsewhere is refused")
     m.add_argument("--toolsets", help="MCP tools listed at first: core (default), all, or e.g. core,assembly,drawing")
     i = sub.add_parser("sldinfo", help="inspect a SOLIDWORKS file container")
@@ -97,6 +99,9 @@ def main(argv: list[str] | None = None) -> int:
         if view:
             print(f"view-only link: {url}?view={view}" + ("" if remote else "   (this computer only; for others add --host and --allow-remote)"),
                   file=sys.stderr)
+        if token:  # (agents' `openswx mcp` relays with the user's token: a --no-token server is not offered to them)
+            from openswx.server import windows
+            windows.register(a.port, "serve")
         run(a.host, a.port, token=token, view_token=view)
         return 0
 
@@ -106,14 +111,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if a.cmd == "mcp":
-        from openswx.server import mcp_bridge
         from openswx.shell import tray  # (MCP clients start this in the background: the tray icon shows it and quits it)
-        running = None if a.standalone or a.workspace or a.toolsets else mcp_bridge.find_running(a.port)
-        if running:  # an openswx window is open: the agent works in it (its edits show there, live)
-            from openswx.server import security
-            print(f"openswx: relaying MCP to the running openswx at {running}", file=sys.stderr)
-            tray.start("openswx MCP server (relaying to the open window)")
-            mcp_bridge.run(running + "/mcp", security.user_token())
+        if not (a.standalone or a.workspace or a.toolsets):  # (those options are this process's own: never relayed)
+            from openswx.server import mcp_bridge, security
+            if not security.is_loopback(a.host):
+                print("openswx: the live UI of `mcp` is for this computer only (use `serve --allow-remote`)", file=sys.stderr)
+                return 2
+            mcp_bridge.main(a.host, a.port, quiet=a.no_ui)  # (the open window, or headless with the agent told to ask)
             return 0
         from openswx.server.mcp_server import build_mcp
         if not a.no_ui:
