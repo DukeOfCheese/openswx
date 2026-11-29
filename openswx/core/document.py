@@ -75,6 +75,18 @@ def _keep_solved(f: dict, solved: dict, ev) -> None:
         ev.values[f"{dim_name(d)}@{f['name']}"] = values.get(d["id"], d["value"])
 
 
+def _input_only(ftype: str, params: dict) -> dict:
+    """A feature's parameters without a sketch's last answer ("~solved"): what a rebuild depends on. (The
+    builder still gets the answer: when its key matches the input it is taken instead of solving again.)"""
+    if ftype != "sketch" or not isinstance(params.get("sketch"), dict) or "~solved" not in params["sketch"]:
+        return params
+    return {**params, "sketch": {k: v for k, v in params["sketch"].items() if k != "~solved"}}
+
+
+# parameters naming a sketch line ("Sketch1/<label or id>") as an axis or direction
+_LINE_KEYS = ("axis", "direction", "angle_axis", "reference", "x_axis", "y_axis")
+
+
 def _sketch_input(data):
     """A sketch given whole (a new sketch feature, an edit replacing it, an importer's dictionary) in the stored
     form: point maps with labels, labels on everything. A dictionary that is not a sketch is left for the
@@ -291,11 +303,53 @@ class PartDocument:
         self.counters[prefix] = n
         return f"{prefix}{n}"
 
+    def _sketch_ref(self, sketch: str, name):
+        """The id of the sketch item `name` (a label or an id) in the sketch feature `sketch`, read from its
+        parameters (it need not be built: rolled back, suppressed); `name` itself when it names nothing there."""
+        f = next((x for x in self.features if x["name"] == sketch and x["type"] == "sketch"), None)
+        data = f["params"].get("sketch") if f else None
+        if not isinstance(name, str) or not isinstance(data, dict):
+            return name
+        if name in (data.get("points") or {}) or name in (data.get("entities") or {}):
+            return name
+        for pid, v in (data.get("points") or {}).items():
+            if isinstance(v, dict) and v.get("label") == name:
+                return pid
+        for eid, e in (data.get("entities") or {}).items():
+            if isinstance(e, dict) and e.get("label") == name:
+                return eid
+        return name
+
+    def _stored_refs(self, ftype: str, params: dict) -> dict:
+        """Sketch lines named as axes, directions or segments are stored by id: a label given
+        ("Sketch1/Line3") becomes the line's id, so relabelling a line (after an offline clash) never moves an
+        axis. Every path that stores parameters (add_feature, edit_feature) goes through here."""
+        def line(spec, own_sketch=None):
+            if not isinstance(spec, str):
+                return spec
+            head, sep, item = spec.partition("/")
+            if sep:
+                return f"{head}/{self._sketch_ref(head, item)}" if any(
+                    f["name"] == head and f["type"] == "sketch" for f in self.features) else spec
+            if own_sketch:  # (revolve: a bare name is a line of the profile sketch)
+                return self._sketch_ref(own_sketch, spec)
+            return spec
+        for key in _LINE_KEYS:
+            if key in params:
+                own = params.get("sketch") if key == "axis" and ftype in ("revolve", "cut_revolve") else None
+                params[key] = line(params[key], own if isinstance(own, str) else None)
+        d2 = params.get("direction2")
+        if isinstance(d2, dict) and "direction" in d2:
+            params["direction2"] = {**d2, "direction": line(d2["direction"])}
+        if ftype == "structural_member" and isinstance(params.get("segments"), list) and isinstance(params.get("sketch"), str):
+            params["segments"] = [self._sketch_ref(params["sketch"], x) for x in params["segments"]]
+        return params
+
     def add_feature(self, ftype: str, params: dict, name: str | None = None, rebuild: bool = True) -> dict:
         if ftype not in BUILDERS:
             raise DocumentError(f"unknown feature type {ftype!r}")
         self._checkpoint()
-        params = copy.deepcopy(params)
+        params = self._stored_refs(ftype, copy.deepcopy(params))
         if ftype == "sketch" and "sketch" in params:
             params["sketch"] = _sketch_input(params["sketch"])
         feat = {"id": self._new_id(), "name": name or self._new_name(ftype), "type": ftype,
@@ -324,7 +378,7 @@ class PartDocument:
         params = copy.deepcopy(params)
         if feat["type"] == "sketch" and "sketch" in params:
             params["sketch"] = _sketch_input(params["sketch"])
-        feat["params"] = params if replace else {**feat["params"], **params}
+        feat["params"] = self._stored_refs(feat["type"], params if replace else {**feat["params"], **params})
         self.rebuild()
         err = self.state.get(feat["name"], {}).get("error")
         if err:
@@ -705,8 +759,6 @@ class PartDocument:
         p = copy.deepcopy(f["params"])
         name, overrides = f["name"], cfg.get("values", {})
         if f["type"] == "sketch":
-            if isinstance(p.get("sketch"), dict):
-                p["sketch"].pop("~solved", None)  # (the solver starts from the input; its last answer is not input)
             for d in p.get("sketch", {}).get("dimensions", []):
                 key = f"{dim_name(d)}@{name}"
                 val = overrides.get(key, d.get("expr"))
@@ -840,7 +892,7 @@ class PartDocument:
             key = None
             try:
                 params = self._effective_params(f, ev, cfg)
-                chain.update(json.dumps([f["name"], f["type"], params], sort_keys=True, default=str).encode())
+                chain.update(json.dumps([f["name"], f["type"], _input_only(f["type"], params)], sort_keys=True, default=str).encode())
                 key = chain.hexdigest()
                 hit = cache.get(key) if reuse else None
                 if hit is not None:

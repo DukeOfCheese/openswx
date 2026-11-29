@@ -456,10 +456,7 @@ def sketch_drag_entity(sketch: str, entity: str, frm: Vec2, to: Vec2) -> dict:
 def sketch_move_point(sketch: str, point: str, position: Vec2) -> dict:
     """Drag a sketch point to a new position and re-solve (used by the UI)."""
     def f(sk):
-        pid = sk.resolve(point)
-        if pid not in sk.points:
-            raise SketchError(f"unknown point {point}")
-        sk.points[pid] = [float(position[0]), float(position[1])]
+        sk.move_point(point, position)  # (what the point is tied to follows it)
         return None
     return _sk(sketch, f)
 

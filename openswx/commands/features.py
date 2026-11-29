@@ -139,7 +139,7 @@ def revolve(sketch: str, axis: str | None = None, angle: float = 360.0,
             reverse: bool = False, merge: bool = True) -> dict:
     """Revolved Boss/Base. axis: a line entity id in the sketch (default: its first centerline),
     'Sketch2/Line1', 'X'/'Y'/'Z' or an edge id."""
-    p = {"sketch": sketch, "axis": _axis_spec(APP.doc, axis, sketch), "angle": angle, "type": type,
+    p = {"sketch": sketch, "axis": _axis_spec(APP.doc, axis), "angle": angle, "type": type,
          "reverse": reverse, "merge": merge}
     if angle2 is not None:
         p["angle2"] = angle2
@@ -152,7 +152,7 @@ def cut_revolve(sketch: str, axis: str | None = None, angle: float = 360.0,
                 type: Literal["OneDirection", "MidPlane", "TwoDirection"] = "OneDirection",
                 angle2: float | None = None, reverse: bool = False) -> dict:
     """Revolved Cut (same axis rules as revolve)."""
-    p = {"sketch": sketch, "axis": _axis_spec(APP.doc, axis, sketch), "angle": angle, "type": type, "reverse": reverse}
+    p = {"sketch": sketch, "axis": _axis_spec(APP.doc, axis), "angle": angle, "type": type, "reverse": reverse}
     if angle2 is not None:
         p["angle2"] = angle2
     feat = APP.doc.add_feature("cut_revolve", p)
@@ -454,9 +454,8 @@ def structural_member(sketch: str, profile: Literal["square_tube", "rect_tube", 
         if not profile_sketch:
             raise ValueError("profile='sketch' needs profile_sketch")
         p["profile_sketch"] = profile_sketch
-    if segments:  # (stored as ids: a label given, 'Line3', names the line in `sketch`)
-        layout = APP.doc.ctx.sketches.get(sketch)
-        p["segments"] = [layout[0].resolve(s) for s in segments] if layout else list(segments)
+    if segments:  # (labels or ids; stored as ids)
+        p["segments"] = list(segments)
     feat = APP.doc.add_feature("structural_member", p)
     return {"feature": feat["name"], "model": APP.doc.summary()}
 

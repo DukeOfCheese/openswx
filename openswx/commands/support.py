@@ -63,22 +63,13 @@ def _plane_spec(doc: PartDocument, plane):
     return plane
 
 
-def _axis_spec(doc: PartDocument, axis, sketch: str | None = None):
-    """An axis or direction as stored: an edge or face reference, or a sketch line `Sketch1/<id>` (a label
-    given, `Sketch1/Line3`, is stored as the line's id, so relabelling a line never moves an axis). A bare
-    line name is looked up in `sketch` (revolve: the profile sketch)."""
+def _axis_spec(doc: PartDocument, axis):
+    """An axis or direction as given: an edge or face reference (a sketch line by label, `Sketch1/Line3`, is
+    stored by id by PartDocument._stored_refs)."""
     if _is_edge_sel(axis):
         return _edge(doc, axis)
     if _is_face_sel(axis):
         return _face(doc, axis)
-    if isinstance(axis, str):
-        head, sep, item = axis.partition("/")
-        if sep and head in doc.ctx.sketches:
-            return f"{head}/{doc.ctx.sketches[head][0].resolve(item)}"
-        if not sep and sketch in doc.ctx.sketches and axis not in doc.ctx.axes:
-            sk = doc.ctx.sketches[sketch][0]
-            ref = sk.resolve(axis)
-            return ref if ref in sk.entities else axis
     return axis
 
 

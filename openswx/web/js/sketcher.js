@@ -89,7 +89,7 @@ export class Sketcher {
     const wpp = this.vp.worldPerPixel || 1, skip = new Set(this.clicks.map((k) => k.ref).filter((x) => typeof x === "string"));
     let u = uv[0], v = uv[1], au = null, av = null, bu = SNAP_PX * 0.7, bv = SNAP_PX * 0.7;
     for (const [id, q] of Object.entries(P)) {
-      if (skip.has(id)) continue;
+      if (skip.has(id) || skip.has(this.label(id))) continue; // (the chain's points come back as labels)
       const du = Math.abs(uv[0] - q[0]) / wpp, dv = Math.abs(uv[1] - q[1]) / wpp;
       if (du < bu) { bu = du; u = q[0]; au = q; }
       if (dv < bv) { bv = dv; v = q[1]; av = q; }

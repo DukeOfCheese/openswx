@@ -352,16 +352,97 @@ def test_a_dimension_edit_writes_only_that_dimension():
 
 
 def test_dragging_a_point_writes_that_point():
+    """An undimensioned sketch: dragging a line's end writes that point (and the answer), nothing else; geometry
+    not tied to it (the rectangle) is not touched."""
     S.new_part()
     sk = S.create_sketch("Front")["sketch"]
     S.sketch_rectangle(sk, [0, 0], [30, 20])
+    S.sketch_line(sk, [50, 0], [60, 5])  # Line13: P14, P15
     before = _sketch_input(sk)
-    S.sketch_move_point(sk, "P3", [35, 25])  # (a label)
+    S.sketch_move_point(sk, "P15", [65, 8])  # (a label)
     after = _sketch_input(sk)
-    pid = next(k for k, q in after["points"].items() if q["label"] == "P3")
+    pid = next(k for k, q in after["points"].items() if q["label"] == "P15")
     changed = _changed(before, after)
     assert changed and all(p[:3] == ("points", pid, "xy") or p[0] == "~solved" for p in changed), changed
-    assert after["points"][pid]["xy"] == [35.0, 25.0]
+    assert after["points"][pid]["xy"] == [65.0, 8.0]
+
+
+def _big_rectangle():
+    """A 30 x 20 rectangle drawn at the origin, dimensioned to 400 x 250: its input is far from what is shown."""
+    sk = _dimensioned_rectangle()
+    S.set_dimension(f"D1@{sk}", 400)
+    S.set_dimension(f"D2@{sk}", 250)
+    return sk
+
+
+def _shown(sk):
+    d = S.get_feature(sk)["sketch"]
+    return {label: d["points"][pid] for pid, label in d["point_labels"].items()}
+
+
+def test_a_drag_moves_what_is_tied_to_the_point_with_it():
+    """Dragging a corner of a dimensioned rectangle moves the rectangle by the drag (the corner lands where it
+    was put); it does not jump back towards where the rectangle was first drawn."""
+    sk = _big_rectangle()
+    p1, p3 = _shown(sk)["P1"], _shown(sk)["P3"]
+    assert p3[0] - p1[0] == pytest.approx(400) and p3[1] - p1[1] == pytest.approx(250)
+    S.sketch_move_point(sk, "P3", [p3[0] + 10, p3[1] + 10])
+    q = _shown(sk)
+    assert q["P3"] == pytest.approx([p3[0] + 10, p3[1] + 10], abs=1e-6)
+    assert q["P1"] == pytest.approx([p1[0] + 10, p1[1] + 10], abs=1e-6)
+    # and the answer holds when the part is rebuilt (solved from the input again)
+    S.APP.doc._rb_cache.clear()
+    S.APP.doc.rebuild()
+    assert _shown(sk)["P3"] == pytest.approx([p3[0] + 10, p3[1] + 10], abs=1e-6)
+
+
+def test_fillet_and_trim_on_a_far_dimensioned_sketch_keep_its_place():
+    sk = _big_rectangle()
+    p1, p3 = _shown(sk)["P1"], _shown(sk)["P3"]
+    S.sketch_fillet(sk, "P4", 10)  # (the corner of the two undimensioned sides)
+    q = _shown(sk)
+    assert q["P1"] == pytest.approx(p1, abs=1e-6) and q["P3"] == pytest.approx(p3, abs=1e-6)
+    sk = _big_rectangle()
+    S.sketch_line(sk, [p1[0] + 100, p1[1] - 50], [p1[0] + 100, p3[1] + 50])  # a line across the rectangle
+    S.sketch_trim(sk, "Line7", [p1[0] + 50, p3[1]])  # the top edge, left of that line
+    q = _shown(sk)  # (within the solver's tolerance: the first answer was 1e-5 short of exact)
+    assert q["P1"] == pytest.approx(p1, abs=1e-4) and q["P3"] == pytest.approx(p3, abs=1e-4)
+
+
+def test_opening_a_saved_part_does_not_solve_its_sketches_again(tmp_path, monkeypatch):
+    from openswx.core import sketch as sketch_mod
+    _big_rectangle()
+    S.save_part(str(tmp_path / "solved.oswprt"))
+    sketch_mod._SOLVES.clear()
+    sketch_mod._SOLVES_HELD[0] = 0
+    calls = []
+    real = sketch_mod.Sketch._solve
+    monkeypatch.setattr(sketch_mod.Sketch, "_solve", lambda self: calls.append(1) or real(self))
+    S.open_part(str(tmp_path / "solved.oswprt"))
+    assert not calls and S.get_model()["volume_mm3"] == 0  # (the answer stored with the sketch is for its input)
+    S.set_dimension("D1@Sketch1", 300)  # (an edit does solve)
+    assert calls
+
+
+def test_the_solve_memo_is_bounded_by_points(monkeypatch):
+    from openswx.core import sketch as sketch_mod
+    monkeypatch.setattr(sketch_mod, "_SOLVES", {})
+    monkeypatch.setattr(sketch_mod, "_SOLVES_HELD", [0])
+    monkeypatch.setattr(sketch_mod, "_SOLVES_POINTS", 50)
+    for i in range(4):
+        s = Sketch()
+        for k in range(5):
+            s.add_line([i * 100 + k, 0], [i * 100 + k, 10])  # 10 points
+        s.add_dimension("length", [next(iter(s.entities))], 12)
+    assert sum(len(v[0]) for v in sketch_mod._SOLVES.values()) <= 50 == sketch_mod._SOLVES_POINTS
+    assert sketch_mod._SOLVES_HELD[0] == sum(len(v[0]) for v in sketch_mod._SOLVES.values())
+    # an answer cut short by the time limit is not kept
+    monkeypatch.setattr(sketch_mod, "_SOLVES", {})
+    monkeypatch.setattr(sketch_mod.Sketch, "_solve", lambda self: True)
+    s = Sketch()
+    s.add_line([0, 0], [1, 1])
+    s.solve()
+    assert not sketch_mod._SOLVES and "key" not in s.to_dict()["~solved"]
 
 
 def test_points_are_maps_with_labels_and_the_solver_starts_from_input():
@@ -438,3 +519,22 @@ def test_axis_references_are_stored_as_ids():
     S.revolved_surface(s2, f"{sk}/{cl}", 360)
     f = S.APP.doc.find(S.get_model()["features"][-1]["name"])
     assert f["params"]["axis"] == f"{sk}/{cid}" and S.APP.doc.state[f["name"]]["status"] == "ok"
+
+
+def test_axis_references_are_ids_on_every_path():
+    S.new_part()
+    sk = S.create_sketch("Front")["sketch"]
+    cl = S.sketch_centerline(sk, [0, -10], [0, 30])["result"]["entity"]
+    other = S.sketch_centerline(sk, [-30, -10], [-30, 30])["result"]["entity"]
+    S.sketch_rectangle(sk, [5, 0], [15, 20])
+    S.revolve(sk, axis=cl, angle=90)  # (a bare label: a line of the profile sketch)
+    ents = S.APP.doc.find(sk)["params"]["sketch"]["entities"]
+    ids = {e["label"]: k for k, e in ents.items()}
+    assert S.APP.doc.find("Revolve1")["params"]["axis"] == ids[cl]
+    S.edit_feature("Revolve1", {"axis": f"{sk}/{other}"})  # (edit_feature stores parameters as given, but by id)
+    assert S.APP.doc.find("Revolve1")["params"]["axis"] == f"{sk}/{ids[other]}"
+    # a sketch that is not built (rolled back) still resolves, from its parameters
+    S.APP.doc.rollback = 0
+    S.APP.doc.rebuild()
+    S.APP.doc.edit_feature("Revolve1", {"axis": f"{sk}/{cl}"})
+    assert S.APP.doc.find("Revolve1")["params"]["axis"] == f"{sk}/{ids[cl]}"
