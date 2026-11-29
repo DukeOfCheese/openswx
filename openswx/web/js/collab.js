@@ -648,6 +648,7 @@ const MIXIN = {
   // shown once as a toast; refusals are the conflict toasts already
   collabNotices() {
     const cl = this.cl;
+    for (const key of Object.keys(cl.noticed)) if (!cl.byId.has(key)) cl.noticed[key] = 0; // (closed: a reopened part's notices are all news)
     for (const d of cl.all) {
       const key = d.document_id, list = d.notices || [];
       const last = cl.noticed[key];

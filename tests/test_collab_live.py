@@ -47,7 +47,7 @@ def world():
     finally:
         for p in peers:
             p.close()
-        server.stop()
+        server.remove()
 
 
 def server_doc(w) -> dict:

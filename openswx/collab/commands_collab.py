@@ -87,7 +87,8 @@ def collab_sign_in(server: str, email: str | None = None, password: str | None =
     if not email or not password:
         raise DocumentError("give email and password, or provider='google' / 'github'")
     try:
-        return auth.sign_in_password(server, email, password)
+        with unlocked():  # (talks to the server only: other commands run meanwhile)
+            return auth.sign_in_password(server, email, password)
     except Exception as exc:  # noqa: BLE001 - network trouble, said plainly
         if isinstance(exc, (DocumentError, ValueError)):
             raise
@@ -104,7 +105,7 @@ def collab_server_info(server: str) -> dict:
     auth, _ = _need()
     try:
         url = auth.normalise(server)
-        with auth.http(url, "") as c:
+        with unlocked(), auth.http(url, "") as c:  # (a slow server never holds up other commands)
             r = c.get("/api/server")
     except httpx.HTTPError as exc:
         raise DocumentError(f"cannot reach the collaboration server at {server}: {exc}") from exc
@@ -128,10 +129,12 @@ PROTOCOL = 2  # the collaboration protocol this openswx speaks (docs/protocol.md
 
 
 def _auth_call(fn, *args, **kw):
-    """Run an auth call, saying network and server refusals plainly."""
+    """Run an auth call (it only talks to the server: without the command lock), saying network and server
+    refusals plainly."""
     auth, _ = _need()
     try:
-        return fn(*args, **kw)
+        with unlocked():
+            return fn(*args, **kw)
     except auth.AuthError as exc:
         raise DocumentError(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - network trouble
@@ -155,8 +158,7 @@ def collab_link_provider(provider: Literal["google", "github"], password: str | 
     without one needs a sign-in from the last ten minutes instead). Afterwards that provider signs in to this
     account. Returns {linked, user}."""
     auth, _ = _need()
-    with unlocked():  # (the user is busy in the browser: openswx stays usable meanwhile)
-        return _auth_call(auth.link_provider, provider, password)
+    return _auth_call(auth.link_provider, provider, password)  # (the user is busy in the browser: openswx stays usable)
 
 
 @command(mutates=False, category="collab")
@@ -175,7 +177,9 @@ def collab_sign_out() -> dict:
     stopped = [c.doc.name for c in list(client.CLIENTS.values())]
     for c in list(client.CLIENTS.values()):
         c.close()
-    return {"signed_out": auth.sign_out(), "stopped": stopped}
+    with unlocked():  # (ending the session on the server: other commands run meanwhile)
+        out = auth.sign_out()
+    return {"signed_out": out, "stopped": stopped}
 
 
 @command(mutates=False, category="collab")

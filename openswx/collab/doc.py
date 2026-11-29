@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import itertools
 import json
 import logging
 import re
@@ -69,6 +70,7 @@ from openswx.core.document import (VERSION, DocumentError, PartDocument, consume
 log = logging.getLogger("openswx.collab")
 
 CLIENTS: dict[str, "DocClient"] = {}  # cloud document id -> its client
+_NOTICE_IDS = itertools.count(1)  # notice ids, unique for this run across every client (a reopened part's go on)
 REVISION = [0]  # goes up whenever anything a screen shows about collaboration changes
 
 # top-level keys the server owns and the engine never writes (oswx-core op::PROTECTED): this user's own
@@ -240,7 +242,6 @@ class DocClient:
         self.records_since = 0  # records appended since the last snapshot
         self._feature_json: dict[str, str] | None = None  # (each feature as JSON when the last command began)
         self._kept = False
-        self._notice_n = 0
         self.want: str | None = None  # (<user id>.<installation id>: the id this part moves to once its queue is empty)
         self.mint: ids.Installation | None = None  # (a kept client id still in use: new ids for this part come from it)
         self.foreign = False  # (the store's queue was made by another account: held, never sent)
@@ -1405,8 +1406,7 @@ class DocClient:
 
     def _notice(self, kind: str, text: str, path) -> None:
         with self.mu:
-            self._notice_n += 1
-            self.notices.append({"id": self._notice_n, "time": time.time(), "kind": kind, "text": text,
+            self.notices.append({"id": next(_NOTICE_IDS), "time": time.time(), "kind": kind, "text": text,
                                  "copy": str(path) if path else None})
             self.notices = self.notices[-50:]
         changed()

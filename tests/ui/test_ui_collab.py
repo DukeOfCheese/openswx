@@ -27,7 +27,7 @@ httpx = pytest.importorskip("httpx")
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-from collab_server import SERVER_BIN, SKIP_REASON, Server, free_port, wait_http  # noqa: E402
+from collab_server import SERVER_BIN, SKIP_REASON, Server, free_port, remove_tree, wait_http  # noqa: E402
 
 TOKEN = "ui-collab-token-0123456789abcdefghijklmnopqrstuv"
 PASSWORD = "correct horse"
@@ -49,7 +49,7 @@ window.T = {
 
 @pytest.fixture(scope="module")
 def world(tmp_path_factory):
-    procs = []
+    procs, homes = [], []
     server = Server()
     try:
         server.start()
@@ -57,7 +57,8 @@ def world(tmp_path_factory):
         apps = {}
         for who in ("ada", "bob"):
             p = free_port()
-            env = dict(os.environ, OPENSWX_HOME=tempfile.mkdtemp(prefix=f"openswx-ui-{who}-"), OPENSWX_TOKEN=TOKEN,
+            homes.append(tempfile.mkdtemp(prefix=f"openswx-ui-{who}-"))
+            env = dict(os.environ, OPENSWX_HOME=homes[-1], OPENSWX_TOKEN=TOKEN,
                        OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_UI_EVAL="1",
                        OPENSWX_COLLAB_PAGE_GRACE="1",
                        PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))
@@ -93,7 +94,9 @@ def world(tmp_path_factory):
         for p in procs:
             p.kill()
             p.wait(20)
-        server.stop()
+        server.remove()
+        for h in homes:
+            remove_tree(Path(h))
 
 
 def shot(page, name: str) -> None:
@@ -622,6 +625,25 @@ def test_changes_made_while_read_only_are_held_and_can_be_given_up_with_a_kept_c
     assert b.evaluate("async () => (await T.run('get_feature', {name: 'Boss-Extrude1'})).result.params.depth") == 18
     _bob_role(world, "editor")
     b.evaluate("async () => { await window.app.switchDocument('Bracket'); }")
+    b.wait_for_function("window.app.collabDoc()?.read_only === false && window.app.collabDoc().state === 'online'", timeout=20000)
+
+
+def test_a_reopened_part_s_notices_still_show(world):
+    """A part stopped and opened again has a new client: its notices (a kept copy here) are news on the page."""
+    b = world["b"]
+    doc_id = b.evaluate("window.app.collabDoc().document_id")
+    b.evaluate("async () => { await window.app.run('collab_disable'); await window.app.run('close_document'); }")
+    b.evaluate("async (id) => { await window.app.run('collab_open', {document_id: id}); }", doc_id)
+    b.wait_for_function("window.app.collabDoc()?.document === 'Bracket' && window.app.collabDoc().state === 'online'", timeout=20000)
+    b.evaluate("document.querySelectorAll('#toasts .toast').forEach((t) => t.remove())")
+    _bob_role(world, "viewer")
+    b.wait_for_function("window.app.collabDoc()?.read_only === true && window.app.collabDoc().state === 'online'", timeout=20000)
+    b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 19}}); }")
+    b.wait_for_function("window.app.collabDoc().held === 1")
+    r = b.evaluate("async () => T.run('collab_discard_held')")  # (not through the dialog: the notice alone says it)
+    assert r["ok"] and r["result"]["copy"]
+    b.wait_for_selector("#toasts .cl-notice[data-kind='discarded'] .cl-open-copy", timeout=10000)
+    _bob_role(world, "editor")
     b.wait_for_function("window.app.collabDoc()?.read_only === false && window.app.collabDoc().state === 'online'", timeout=20000)
 
 

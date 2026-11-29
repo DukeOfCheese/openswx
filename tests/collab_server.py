@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import queue
+import shutil
 import socket
 import subprocess
 import sys
@@ -92,7 +93,11 @@ class Server:
         self.log = open(self.log_path, "a")
         self.p = subprocess.Popen([str(SERVER_BIN), "serve", "--port", str(self.port)], env=env, cwd=str(self.work),
                                   stdout=self.log, stderr=self.log)
-        wait_http(self.url + "/api/health", self.p, "the collaboration server", self.log_path)
+        try:
+            wait_http(self.url + "/api/health", self.p, "the collaboration server", self.log_path)
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self.p is not None:
@@ -101,12 +106,23 @@ class Server:
             self.p = None
             self.log.close()
 
+    def remove(self) -> None:
+        """Stop it and remove its folder (database, storage, log)."""
+        self.stop()
+        remove_tree(self.work)
+
+
+def remove_tree(path: Path) -> None:
+    """Remove a temporary folder; a file still held (Windows) is left, the rest goes."""
+    shutil.rmtree(path, ignore_errors=True)
+
 
 class Peer:
     """One openswx in its own process (tests/collab_peer.py), driven over stdin / stdout."""
 
     def __init__(self, label: str, seed: str):
-        env = dict(os.environ, PYTHONHASHSEED=seed, OPENSWX_HOME=tempfile.mkdtemp(prefix=f"openswx-{label}-"),
+        self.home = Path(tempfile.mkdtemp(prefix=f"openswx-{label}-"))
+        env = dict(os.environ, PYTHONHASHSEED=seed, OPENSWX_HOME=str(self.home),
                    PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))
         self.label = label
         self.err = tempfile.TemporaryFile("w+")
@@ -159,8 +175,12 @@ class Peer:
         return out["error"]
 
     def close(self) -> None:
+        """End the process and remove its openswx folder."""
         try:
             self.p.stdin.close()
             self.p.wait(timeout=20)
         except Exception:  # noqa: BLE001
             self.p.kill()
+            self.p.wait(timeout=20)
+        self.err.close()
+        remove_tree(self.home)

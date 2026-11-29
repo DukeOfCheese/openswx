@@ -34,7 +34,7 @@ def world():
     finally:
         for p in peers:
             p.close()
-        server.stop()
+        server.remove()
 
 
 def test_ada_makes_an_organisation_and_a_project(world):

@@ -197,3 +197,51 @@ def test_the_event_stream_sends_only_what_changed():
     st["documents"] = st["documents"][1:]
     assert collab_changes(sent, st) == {"documents": {}, "gone": ["d1"]}
     json.dumps(first)  # (as it goes on the stream)
+
+
+def test_a_server_that_does_not_answer_holds_up_no_other_command():
+    """collab_server_info, sign-in and the account's sign-in methods talk to the server without the command
+    lock: a hanging server never freezes the rest of openswx."""
+    import socket
+    import threading
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    url = f"http://127.0.0.1:{srv.getsockname()[1]}"
+    held, conns = [], []
+
+    def accept():
+        try:
+            c = srv.accept()
+        except OSError:
+            return
+        held.append(c)
+        conns.append(c[0])
+    threading.Thread(target=accept, daemon=True).start()
+    calls = [("collab_server_info", {"server": url}),
+             ("collab_sign_in", {"server": url, "email": "a@example.com", "password": "pw"})]
+    done = []
+    try:
+        for name, args in calls:
+            t = threading.Thread(target=lambda n=name, a=args: done.append(_try(n, a)), daemon=True)
+            t.start()
+            deadline = time.time() + 5
+            while not held and time.time() < deadline:
+                time.sleep(0.02)
+            time.sleep(0.2)  # (the command is now waiting on the server)
+            t0 = time.time()
+            S.call("new_part", {"name": "Meanwhile"})  # (another command: runs at once)
+            assert time.time() - t0 < 3 and t.is_alive()
+            held.clear()
+            threading.Thread(target=accept, daemon=True).start()
+    finally:
+        srv.close()
+        for c in conns:  # (the waiting commands end now, with a plain error)
+            c.close()
+
+
+def _try(name, args):
+    try:
+        return S.call(name, args)
+    except Exception as exc:  # noqa: BLE001 - the hanging server is closed at the end
+        return exc
