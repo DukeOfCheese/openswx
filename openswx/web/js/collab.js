@@ -12,7 +12,11 @@
 //     (drafts can be switched off in the menu);
 //   * locks taken while a sketch or a feature's panel is open, lock and "broken by" badges in the FeatureManager,
 //     conflict toasts, and the list of changes refused after a reconnect.
-// The state comes from GET /api/collab, fetched when the "collab" revision on the event stream moves.
+//   * the connection's summary ("Offline: 3 changes waiting", "Read only: 2 changes held"), held changes and
+//     the action that gives them up, and the notices of the cloud part (kept copies, with Open);
+//   * offline, Home's Cloud tab shows the lists last seen on this computer, and parts kept here open.
+// The state comes from the event stream: its first event carries everything, the later ones only the fields that
+// changed (GET /api/collab gives all of it, after a command of this page).
 
 import * as THREE from "three";
 import { SPECS, el, escapeHtml } from "./propman.js";
@@ -32,8 +36,8 @@ const PREVIEWS_KEY = "openswx.collab.previews";
 const GHOST_EXTRA = ["variable_fillet"]; // (a panel's other command: Fillet's commandFor)
 const BIG_COUNT = /count|number|instances|copies|segments|steps|^n\d?$/i; // (pattern sizes: a ghost stays cheap)
 const STATE_LABEL = { online: "Online", connecting: "Connecting…", offline: "Offline", signed_out: "Signed out: sign in again",
-  gone: "Removed from the server", error: "Not connected", closed: "Stopped", protocol: "Needs a newer openswx",
-  bad_hello: "Refused by the server", replaced: "Opened elsewhere with this account" };
+  gone: "Removed from the server", error: "Not connected", closed: "Stopped",
+  server_too_old: "The collaboration server is too old for this openswx", replaced: "Opened elsewhere with this account" };
 const LOCK_SVG = '<svg viewBox="0 0 12 12"><rect x="2.5" y="5.5" width="7" height="5" rx="1" fill="#fff"/><path d="M4 5.5V4a2 2 0 0 1 4 0v1.5" stroke="#fff" stroke-width="1.4" fill="none"/></svg>';
 const esc = (s) => escapeHtml(String(s ?? ""));
 const colour = (c) => (typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c) ? c : "#7a8594"); // (a person's colour, from the server)
@@ -62,13 +66,14 @@ const MIXIN = {
   initCollab() {
     const groups = {};
     for (const k of ["sel", "drafts", "ghost"]) { groups[k] = new THREE.Group(); this.vp.scene.add(groups[k]); }
-    this.cl = { rev: -1, all: [], groups, markers: new Map(), ghosts: new Map(), held: { sketch: null, pm: null },
+    this.cl = { rev: -1, all: [], byId: new Map(), noticed: {}, since: Date.now() / 1000, groups, markers: new Map(), ghosts: new Map(), held: { sketch: null, pm: null },
       page: (crypto.randomUUID?.() || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`), // (this page: its locks)
       pointer: null, mouse: null, mouseMoved: false, skDraft: null, pmDraft: null, sentP: "", sentD: "null", inFlight: false,
       follow: null, followCam: null, seen: {}, primed: new Set(), drops: {}, texts: new Map(), active: new Map(),
       previews: storage.get(PREVIEWS_KEY) !== "off" };
     const pane = $("#tp-people"); this.cl.pane = pane; this.cl.tab = $('.tp-tab[data-pane="people"]');
     pane.onclick = (e) => {
+      if (e.target.closest(".cl-discard")) return this.collabDiscardDialog();
       const row = e.target.closest(".pp-person[data-client]"); if (row) return this.collabFollow(this.cl.follow === row.dataset.client ? null : row.dataset.client);
       if (e.target.closest(".cl-stop")) this.collabFollow(null);
     };
@@ -114,10 +119,27 @@ const MIXIN = {
       do {
         cl.again = false;
         const st = await this.api("/api/collab");
-        cl.rev = st.revision; cl.all = st.documents || [];
+        if (typeof st.revision === "number" && st.revision < cl.rev) continue; // (the stream already brought newer)
+        cl.rev = st.revision; cl.byId = new Map((st.documents || []).map((d) => [d.document_id, d])); cl.all = [...cl.byId.values()];
         this.collabApply(); // (each time: what is shown never lags behind cl.all)
       } while (cl.again);
     } catch { /* (the event stream says when to try again) */ } finally { cl.fetching = false; }
+  },
+
+  // the event stream's collaboration fields: everything (reset) or only what changed, per cloud document
+  collabMerge(rev, ch) {
+    const cl = this.cl;
+    if (!cl) return;
+    if (ch.reset) cl.byId = new Map();
+    for (const [id, fields] of Object.entries(ch.documents || {})) {
+      const d = { ...(cl.byId.get(id) || {}) };
+      for (const [k, v] of Object.entries(fields)) { if (v === null) delete d[k]; else d[k] = v; }
+      cl.byId.set(id, d);
+    }
+    for (const id of ch.gone || []) cl.byId.delete(id);
+    cl.all = [...cl.byId.values()];
+    if (typeof rev === "number") cl.rev = rev;
+    this.collabApply();
   },
 
   // everything on screen that comes from the collaboration state
@@ -129,6 +151,7 @@ const MIXIN = {
     const sig = d ? JSON.stringify([d.locks, d.broken, (d.peers || []).map((p) => [p.client_id, p.colour])]) : "";
     if (sig !== this.cl.treeSig) { this.cl.treeSig = sig; if (this.model) this.renderTree(); }
     this.collabConflicts(d);
+    this.collabNotices();
     if (d) this.collabNames().then((names) => this.collabDrawPeers(this.collabDoc(), names)).catch(() => {});
     else this.collabDrawPeers(null, null);
     if (this.cl.follow) {
@@ -181,7 +204,7 @@ const MIXIN = {
     if (pane.classList.contains("hidden")) return; // (drawn when it is open: showTask draws it then)
     const st = d.state;
     let state = STATE_LABEL[st] || st;
-    if (d.pending) state += st === "online" ? ` · sending ${d.pending}` : ` · ${d.pending} change${d.pending > 1 ? "s" : ""} waiting`;
+    if (d.summary && !["Up to date", "Closed"].includes(d.summary) && (st === "online" || st === "offline" || st === "connecting")) state = d.summary;
     const locks = Object.values(d.locks || {});
     const person = (p) => {
       const you = !!p.you, follow = !you && p.client_id === cl.follow;
@@ -205,6 +228,7 @@ const MIXIN = {
     const html = `<div class="tp-h">${icon("people")} People</div>`
       + `<div class="pp-status"><span class="cl-state cl-${esc(st)}" title="${esc(d.error || `${d.cloud_name}: live collaboration`)}"><i></i>${esc(state)}</span>`
       + (d.read_only ? `<span class="cl-ro" title="You can watch, not change">Read-only${d.read_only_reason ? `: ${esc(d.read_only_reason)}` : ""}</span>` : "") + `</div>`
+      + this.collabHeldHtml(d)
       + (followed ? `<div class="cl-following" style="--c:${colour(followed.colour)}"><span>Following <b>${esc(followed.name)}</b></span><button class="cl-stop">Stop</button></div>` : "")
       + `<div class="pp-list" role="list">${others.map((p) => `<div role="listitem">${person(p)}</div>`).join("")}<div role="listitem">${person(me)}</div></div>`
       + (others.length ? `<p class="muted pp-hint">Click someone to follow their view. Turning the view yourself stops following.</p>`
@@ -339,7 +363,7 @@ const MIXIN = {
     if (!d) return true;
     const f = this.model.features.find((x) => x.name === name);
     if (!f) return true;
-    const target = `f:${f.id}`, held = this.cl.held[slot];
+    const target = f.id, held = this.cl.held[slot]; // (locked by id: the lock path is ["features", id])
     if (held && held.target === target && held.doc === d.document_id) return true;
     if (d.read_only) { this.toast(`This cloud document is read-only for you${d.read_only_reason ? ` (${d.read_only_reason})` : ""}: ${name} cannot be changed`, "err"); return false; }
     const r = await this.api("/api/command", { name: "collab_lock", args: { features: [target], document: d.document_id, owner: this.cl.page } })
@@ -374,7 +398,7 @@ const MIXIN = {
     if (!d || !f.id) return;
     const kids = this.expanded.has(f.name) ? [] : (this.model.features || []).filter((k) => k.absorbed_by === f.name);
     for (const g of [f, ...kids]) {
-      const lk = d.locks?.[`f:${g.id}`];
+      const lk = d.locks?.[`features/${g.id}`];
       if (!lk || lk.mine) continue;
       const peer = (d.peers || []).find((p) => p.client_id === lk.client_id);
       const b = el("span", "cl-lock", LOCK_SVG);
@@ -605,17 +629,79 @@ const MIXIN = {
     cl.texts.set(text, Date.now());
     for (const [t, at] of cl.texts) if (Date.now() - at > 60000) cl.texts.delete(t);
     for (const t of document.querySelectorAll("#toasts .toast.err:not(.cl-conflict)")) if (t.textContent === text) t.remove();
-    const who = (c.who || []).join(" and ") || "Someone", what = (c.features || []).join(", ") || "the same thing";
-    const head = c.code === "locked" ? `${who} is editing ${what}` : c.code === "read_only" ? "This document is read-only for you" : `${who} changed ${what} first`;
-    const t = el("div", "toast err cl-conflict", `<b>Not applied: ${esc(head)}</b><div>${esc(text)}</div>`);
+    const what = (c.commands || []).filter(Boolean).join(", ");
+    const head = c.code === "read_only" ? "This document is read-only for you" : `Not applied${what ? `: your ${what}` : ""}`;
+    const t = el("div", "toast err cl-conflict", `<b>${esc(head)}</b><div>${esc(text)}</div>`);
+    if (c.copy) this.collabOpenButton(t, c.copy);
     $("#toasts").append(t);
-    setTimeout(() => t.remove(), 9000);
+    setTimeout(() => t.remove(), c.copy ? 20000 : 9000);
+  },
+
+  // a kept copy's toast: Open opens the file (the part as it was with your edits)
+  collabOpenButton(t, path) {
+    const b = el("button", "btn cl-open-copy", "Open"); b.title = path;
+    b.onclick = () => { t.remove(); this.run("open_part", { path }).then(() => this.vp.zoomFit(false)).catch(() => {}); };
+    t.append(b);
+  },
+
+  // the cloud part's notices (a kept copy, the disk, held changes, the part gone, the saved changes damaged): each
+  // shown once as a toast; refusals are the conflict toasts already
+  collabNotices() {
+    const cl = this.cl;
+    for (const key of Object.keys(cl.noticed)) if (!cl.byId.has(key)) cl.noticed[key] = 0; // (closed: a reopened part's notices are all news)
+    for (const d of cl.all) {
+      const key = d.document_id, list = d.notices || [];
+      let last = cl.noticed[key];
+      const top = list.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
+      if (last === undefined) { // (a part first seen: notices from before this page opened are not news; one made
+        // while it opened, a damaged store, is)
+        last = list.filter((n) => !(Number(n.time) > cl.since)).reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
+      }
+      for (const n of list) {
+        if (!(Number(n.id) > last)) continue;
+        if (["refused", "too_old"].includes(n.kind) && (d.conflicts || []).some((c) => c.text === n.text)) continue;
+        const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
+        t.dataset.kind = n.kind || "";
+        if (n.copy) this.collabOpenButton(t, n.copy);
+        $("#toasts").append(t);
+        setTimeout(() => t.remove(), n.copy ? 20000 : 9000);
+      }
+      cl.noticed[key] = Math.max(last, top);
+    }
+  },
+
+  // held changes (read-only for you, or the server refused an imported body) and why the part has no offline queue
+  collabHeldHtml(d) {
+    const held = Number(d.held) || 0;
+    let html = "";
+    if (held || d.held_reason) {
+      const why = d.held_reason ? `The server refused an imported body (${esc(d.held_reason)}): ` : d.read_only ? "You can only look at this part now: " : "";
+      html += `<div class="cl-held cl-warn">${why}${held} change${held === 1 ? "" : "s"} of yours ${held === 1 ? "is" : "are"} kept on this computer and not sent.
+        <button class="btn cl-discard">Give Them Up…</button></div>`;
+    }
+    if (d.store_note) html += `<p class="muted cl-store-note">${esc(d.store_note)}</p>`;
+    if (d.state === "server_too_old") html += `<p class="cl-warn">The collaboration server is too old for this openswx: ask whoever runs it to update it.</p>`;
+    return html;
+  },
+
+  collabDiscardDialog() {
+    const d = this.collabDoc();
+    if (!d) return;
+    const n = Number(d.held) || Number(d.pending) || 0;
+    this.modal("Give Up Held Changes", `<p>Give up the ${n} change${n === 1 ? "" : "s"} of yours that <b>${esc(d.cloud_name || d.document)}</b> holds and has not sent?</p>
+      <p class="muted">The part as it is with them is kept first as a file in the Sync copies folder; then it shows the server's state.</p>`, async () => {
+      const r = await this.run("collab_discard_held");
+      const t = el("div", "toast cl-notice", `<div>${esc(`${r.result.discarded} change${r.result.discarded === 1 ? "" : "s"} given up`)}${r.result.copy ? `; a copy was kept: ${esc(r.result.copy)}` : ""}</div>`);
+      if (r.result.copy) this.collabOpenButton(t, r.result.copy);
+      $("#toasts").append(t); setTimeout(() => t.remove(), 20000);
+      this.refreshCollab();
+    }, "cancel");
   },
 
   collabRefusedDialog(list) {
-    const rows = list.map((c) => `<tr><td>${esc(c.command || "change")}</td><td>${esc((c.who || []).join(", ") || "-")}</td><td>${esc(c.text || c.message)}</td></tr>`).join("");
+    const rows = list.map((c) => `<tr><td>${esc((c.commands || []).filter(Boolean).join(", ") || c.command || "change")}</td><td>${esc(c.code || "-")}</td><td>${esc(c.text || c.message)}</td></tr>`).join("");
     this.modal("Changes not applied", `<p>While you were offline, others changed the same things. These changes of yours were not applied;
-      the model shows their version:</p><table class="dw-bom cl-refused"><tr><th>Your change</th><th>Changed first by</th><th>Why</th></tr>${rows}</table>`, null, "warning");
+      the model shows their version:</p><table class="dw-bom cl-refused"><tr><th>Your change</th><th>Refused</th><th>Why</th></tr>${rows}</table>`, null, "warning");
   },
 
   // (signing in, opening and creating cloud parts, and the team are on Home's Cloud tab)
@@ -681,16 +767,20 @@ const MIXIN = {
     if (!r?.ok) { fail(r?.error || "no answer", !!had); return false; }
     const sig = JSON.stringify(r.result);
     if (!had || had.sig !== sig) { m.set(k, { value: r.result, sig }); draw(r.result); }
-    this.collabHomeOffline(null);
+    this.collabHomeOffline(r.result?.offline ? (r.result.error || "the server cannot be reached") : null, r.result?.saved_at);
     return true;
   },
 
   // the server could not be reached: say so next to the account, over what was last loaded (null: it can)
-  collabHomeOffline(error) {
+  collabHomeOffline(error, savedAt = null) {
     const n = document.querySelector("#home .cl-stale");
     if (!n) return;
+    if (!error) this.cl.homeSavedAt = null;
+    else if (savedAt) this.cl.homeSavedAt = savedAt;
+    else savedAt = this.cl.homeSavedAt; // (another list that could not be fetched: what the saved ones said stays)
     n.classList.toggle("hidden", !error);
-    n.textContent = error ? "Offline: showing what was last loaded" : "";
+    n.textContent = !error ? "" : savedAt ? `Offline: showing the lists saved on this computer (${when(savedAt)}); parts kept here open`
+      : "Offline: showing what was last loaded";
     n.title = error || "";
   },
 
@@ -829,7 +919,7 @@ const MIXIN = {
         + (more ? `<span class="muted">+${more}</span>` : "");
     };
     box.innerHTML = `<table class="hm-files cl-doctable"><thead><tr><th>Part</th><th>Here now</th><th>Last changed</th><th>Changes</th><th></th></tr></thead><tbody>${docs.map((x) =>
-      `<tr class="cl-doc hm-file" data-id="${esc(x.id)}"><td><span class="hm-name">${icon("part")}${esc(x.name)}</span></td><td><div class="cl-here">${people(x)}</div></td>
+      `<tr class="cl-doc hm-file${x.kept ? " cl-kept" : ""}" data-id="${esc(x.id)}"><td><span class="hm-name">${icon("part")}${esc(x.name)}${x.kept ? ' <span class="muted cl-kept-tag" title="Kept on this computer: opens offline too">kept here</span>' : ""}</span></td><td><div class="cl-here">${people(x)}</div></td>
         <td class="hm-when">${esc(when(x.updated_at))}</td><td>${esc(N(x.seq ?? x.head_seq))}</td><td><button class="btn cl-open">Open</button></td></tr>`).join("")}</tbody></table>`;
     for (const tr of box.querySelectorAll(".cl-doc")) {
       if (tr.dataset.id === picked) tr.classList.add("picked");
@@ -1016,6 +1106,7 @@ const MIXIN = {
     const r = await this.api("/api/command", { name: "collab_server_info", args: { server } }).catch(() => null);
     if ($("#cl-srv")?.value.trim() !== server) return; // (typed on meanwhile)
     if (!r?.ok) { box.innerHTML = `<p class="muted">${esc(r?.error || "No answer from that address.")}</p>`; return; }
+    if (r.result.too_old) { box.innerHTML = `<p class="cl-warn cl-too-old">${esc(r.result.message)}</p>`; return; }
     const names = { google: "Google", github: "GitHub" };
     box.innerHTML = (r.result.oauth || []).map((p) => `<button class="btn cl-provider" data-p="${esc(p)}">Sign in with ${esc(names[p] || p)}</button>`).join("")
       + `<p class="muted">${esc(r.result.name)} ${esc(r.result.version || "")}${(r.result.oauth || []).length ? " - or with email and password:" : ""}</p>`;
@@ -1156,7 +1247,8 @@ const MIXIN = {
     const N = (v) => (Number.isFinite(Number(v)) ? Number(v) : "?"); // (numbers from the server: only numbers go in)
     const rows = (h.history || []).map((x) => `<tr><td>${N(x.seq)}</td><td>${esc(when(x.time))}</td><td>${esc(x.author?.name || "")}</td>
       <td>${esc(x.command || "")}${x.reverts ? ` <span class="muted">(undoes ${N(x.reverts)})</span>` : ""}${x.reverted_by ? ` <span class="muted">(undone by ${N(x.reverted_by)})</span>` : ""}${x.broke && Object.keys(x.broke).length ? ' <span class="cl-warn">broke features</span>' : ""}</td>
-      <td>${N(x.seq) < h.seq ? `<button class="btn cl-restore" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})">Restore</button>` : '<span class="muted">now</span>'}</td></tr>`).join("");
+      <td>${!x.reverted_by && !d.read_only ? `<button class="btn cl-revert" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})" title="Take back this change alone, for everyone">Undo</button>` : ""}
+        ${N(x.seq) < h.seq ? `<button class="btn cl-restore" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})">Restore</button>` : '<span class="muted">now</span>'}</td></tr>`).join("");
     const vers = (h.versions || []).map((v) => `<tr><td><b>${esc(v.name)}</b>${v.note ? `<div class="muted">${esc(v.note)}</div>` : ""}</td><td>${N(v.seq)}</td><td>${esc(v.author?.name || "")}</td><td>${esc(when(v.created_at))}</td>
       <td><button class="btn cl-restore" data-version="${esc(v.name)}" data-label="version ${esc(v.name)}">Restore</button></td></tr>`).join("");
     this.modal(`History and Versions - ${d.cloud_name}`, `
@@ -1171,6 +1263,13 @@ const MIXIN = {
       const v = await this.collabCmd("collab_name_version", { name, note: $("#cl-vnote").value.trim() });
       if (v) { this.toast(`Version <b>${esc(v.name)}</b> is the state after change ${esc(v.seq)}`); this.collabHistoryDialog(); }
     };
+    for (const b of document.querySelectorAll("#modal-box .cl-revert")) {
+      b.onclick = () => this.modal("Undo a Change", `<p>Take back ${esc(b.dataset.label)}, for everyone?</p>
+        <p class="muted">The rest of the history stays. It is refused if someone changed the same thing since, or has it open.</p>`, async () => {
+        await this.run("collab_revert", { seq: Number(b.dataset.seq) });
+        this.toast(`Took back ${esc(b.dataset.label)}`);
+      }, "rollback");
+    }
     for (const b of document.querySelectorAll("#modal-box .cl-restore")) {
       b.onclick = () => this.modal("Restore", `<p>Put <b>${esc(d.cloud_name)}</b> back to ${esc(b.dataset.label)}, for everyone?</p>
         <p class="muted">Nothing is lost: the restore is itself a new change in the history, and can be restored away. It is refused while someone else has a sketch or feature open.</p>`, async () => {

@@ -263,9 +263,11 @@ def test_feature_reorder_folders_and_entity_drag():
     line = S.sketch_line(sk3, [20, 0], [30, 0])["result"]
     S.sketch_drag_entity(sk3, c, [5, 0], [8, 0])
     sketch = S.get_feature(sk3)["params"]["sketch"]
-    assert sketch["entities"][c]["r"] == pytest.approx(8)
+    cid = next(k for k, e in sketch["entities"].items() if e["label"] == c)
+    assert sketch["entities"][cid]["r"] == pytest.approx(8)  # (the radius dragged to is input)
     S.sketch_drag_entity(sk3, line["entity"], [25, 0], [25, 4])
-    pts = S.get_feature(sk3)["params"]["sketch"]["points"]
+    det = S.get_feature(sk3)["sketch"]
+    pts = {label: det["points"][pid] for pid, label in det["point_labels"].items()}
     assert pts[line["points"][0]] == pytest.approx([20, 4]) and pts[line["points"][1]] == pytest.approx([30, 4])
 
 

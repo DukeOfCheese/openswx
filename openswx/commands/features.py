@@ -454,7 +454,7 @@ def structural_member(sketch: str, profile: Literal["square_tube", "rect_tube", 
         if not profile_sketch:
             raise ValueError("profile='sketch' needs profile_sketch")
         p["profile_sketch"] = profile_sketch
-    if segments:
+    if segments:  # (labels or ids; stored as ids)
         p["segments"] = list(segments)
     feat = APP.doc.add_feature("structural_member", p)
     return {"feature": feat["name"], "model": APP.doc.summary()}

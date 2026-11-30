@@ -12,6 +12,8 @@ from xml.sax.saxutils import escape
 
 from build123d import Vector
 
+from openswx.core.sketch import dim_name
+
 SHEETS = {"A4": (297, 210), "A3": (420, 297), "A2": (594, 420), "A1": (841, 594), "A0": (1189, 841),
           "A4 portrait": (210, 297), "ANSI A": (279.4, 215.9), "ANSI B": (431.8, 279.4), "ANSI C": (558.8, 431.8),
           "ANSI D": (863.6, 558.8), "ANSI E": (1117.6, 863.6)}  # width, height mm
@@ -276,7 +278,7 @@ def _dim_aligned(a, b, text: str, offset: float = 7.0) -> list[str]:
 def _tol_text(doc, sketch: str, d: dict, base: str) -> str:
     """A model dimension's text with the tolerance set on it (set_dimension_tolerance), if any."""
     from openswx.analysis import tolerance
-    tol = getattr(doc, "tolerances", {}).get(f"{d['id']}@{sketch}")
+    tol = getattr(doc, "tolerances", {}).get(f"{dim_name(d)}@{sketch}")
     try:
         return tolerance.text(base, float(d["value"]), tol)
     except tolerance.ToleranceError:

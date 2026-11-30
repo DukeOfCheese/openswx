@@ -16,6 +16,34 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Live collaboration speaks protocol 2 and **needs openswx-collab server 0.2** (the Rust server); a 0.1.x server
+  is named as too old, and openswx 0.5 or earlier cannot use a 0.2 server. An edit to a cloud part never waits for
+  the server, and a change the server refuses is undone a moment later with a toast saying who changed it first.
+- **Offline editing.** A cloud part opened on this computer before opens with the server out of reach (or after
+  openswx was closed or crashed while offline), keeps every edit on disk, says how many wait ("Offline: 3 changes
+  waiting"), and sends them when the connection is back, however often it drops meanwhile. Undo and redo work
+  offline too. Home's Cloud tab shows the lists last seen; new cloud parts are made only while connected.
+- **Kept copies.** When the server refuses changes you made offline or more than half a minute before (someone
+  changed the same thing first), the part as you had it is saved as
+  `Documents/openswx/Sync copies/<part> (your edits, <date> <time>).oswprt`, and the toast opens it. Changes held
+  while a part is read-only for you can be given up the same way. A feature you made offline whose name someone
+  took meanwhile is renamed to the next free name without a toast, and two people drawing in one sketch at once
+  get distinct labels (`P4`, `Line3`, `D2`).
+- History can take back one change from anyone (`collab_revert`). Imported bodies travel as blobs, uploaded once.
+
+- Part files are format 2 (older parts are migrated when opened; earlier openswx versions cannot open parts saved
+  by this one). A sketch keeps what you drew apart from what the solver made of it: points and radii stay as
+  placed or drawn, and the solved geometry is stored beside them, so changing a dimension changes only that
+  dimension, and dragging a point writes only the points and sizes connected to it (what moves with it), never the
+  rest of the sketch. Deleting a relation or dimension leaves the geometry where it was shown. Every sketch point
+  now carries its short label (`P4`).
+- Sketch commands and MCP tools return sketch items by their short labels (`Line3`, `P4`, `R2`) and accept a label
+  or an id. Axes and directions given as `Sketch1/Line3` are stored by the line's id, so they stay on the same
+  line. A revolved surface about a line of another sketch no longer leaves out the profile's line of the same name.
+  The window sends sketch items to commands by label too, so a macro recorded from it replays in another part.
+- New ids are longer (`<user id>.<client id>.<n>`), and face and edge names built from sketch entities carry them:
+  `get_topology` names such as `Boss-Extrude1:Sketch1.<id>` are longer than before (agents: use them as given;
+  they stay the same when a sketch item is relabelled).
 - Dialogs can be dragged by their title bar, so the Section View dialog (and any other) can be moved off the part.
   A dialog stays inside the window, reopens where you left it for the rest of the session, and goes back to the
   middle when you double-click its title (#50).

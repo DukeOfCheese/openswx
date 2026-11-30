@@ -36,8 +36,9 @@ def roundtrip(tmp_path):
 
 
 def sketch(sk):
-    """The sketch's geometry with point ids resolved: {entity id: {type, p1, p2, center, radius, ...}}."""
-    d = S.get_feature(sk)["params"]["sketch"]
+    """The sketch's geometry as shown (solved), points resolved, by label (what commands return):
+    {entity label: {type, p1, p2, center, radius, ...}}."""
+    d = S.get_feature(sk)["sketch"]
     pts = d["points"]
     out = {}
     for eid, e in d["entities"].items():
@@ -45,7 +46,7 @@ def sketch(sk):
         for k in ("p1", "p2", "center", "start", "end", "p"):
             if isinstance(e.get(k), str) and e[k] in pts:
                 r[k] = pts[e[k]]
-        out[eid] = r
+        out[e["label"]] = r
     return out
 
 
@@ -443,7 +444,8 @@ def test_equation_driven_curve():
     sk = S.create_sketch("Top")["sketch"]
     # a parabola y = x^2 / a from x = -10 to 10, closed by a chord: area = (2/3) * width * height
     r = S.sketch_equation_curve(sk, "t", 't^2/"a"', -10, 10, points=41)["result"]
-    pts = S.get_feature(sk)["params"]["sketch"]["points"]
+    det = S.get_feature(sk)["sketch"]
+    pts = {label: det["points"][pid] for pid, label in det["point_labels"].items()}
     first, last = pts[r["points"][0]], pts[r["points"][-1]]
     assert first == pytest.approx([-10, 5]) and last == pytest.approx([10, 5])
     S.sketch_line(sk, r["points"][-1], r["points"][0])

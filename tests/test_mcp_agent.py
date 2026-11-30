@@ -121,3 +121,30 @@ def test_resources():
     model, feat, cmds = (json.loads(x) for x in run(go()))
     assert model["name"] == "Res" and feat["name"] == "Sketch1"
     assert "extrude" in cmds["core"] and "base_flange" in cmds["sheet_metal"]
+
+
+def test_mcp_sketch_tools_accept_labels():
+    """Sketch items have long ids and short labels: agents are told about labels, get labels back and may name
+    items by either."""
+    assert "labels" in M.INSTRUCTIONS and "entity ids ('Line3'" not in M.INSTRUCTIONS
+    server = M.build_mcp("core,sketch")
+
+    async def go():
+        async def call(name, args):
+            r = await server.call_tool(name, args)
+            assert not getattr(r, "isError", False), r
+            return json.loads(r.content[0].text) if r.content else None
+        await call("new_part", {"name": "Labels"})
+        sk = (await call("create_sketch", {"plane": "Top"}))["sketch"]
+        rect = (await call("sketch_rectangle", {"sketch": sk, "corner1": [0, 0], "corner2": [30, 20]}))["result"]
+        dim = (await call("sketch_dimension", {"sketch": sk, "kind": "length", "refs": [rect["entities"][0]], "value": 40}))
+        await call("sketch_relation", {"sketch": sk, "relation": "coincident", "refs": [rect["points"][0], "ORIGIN"]})
+        await call("set_dimension", {"dimension": dim["result"]["dimension"], "value": 45})
+        line = (await call("sketch_line", {"sketch": sk, "start": "P3", "end": [50, 50]}))["result"]
+        await call("sketch_delete", {"sketch": sk, "item": line["entity"]})
+        await call("extrude", {"sketch": sk, "depth": 10})
+        return rect, dim, line
+    rect, dim, line = run(go())
+    assert rect["entities"][:4] == ["Line5", "Line6", "Line7", "Line8"] and rect["points"][0] == "P1"
+    assert dim["result"]["dimension"] == "D1@Sketch1" and line["points"] == ["P3", "P15"]  # (R13: the coincident relation)
+    assert S.get_mass_properties()["volume"] == pytest.approx(45 * 20 * 10)
