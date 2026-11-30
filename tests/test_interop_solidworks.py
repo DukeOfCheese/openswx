@@ -375,7 +375,7 @@ def test_sw_rebuild_inferred_relations():
     from openswx.exchange import sw_rebuild as rb
     from openswx.core.sketch import Sketch
     sk = {"points": {1: (0, 0), 2: (3, 4), 3: (-4, 3),       # two perpendicular slanted lines from 1
-                     10: (20, 0), 11: (25, 0), 12: (30, 0),   # arc A: centre 10 from 11 ... ; arc B: centre 13
+                     10: (20, 0), 11: (20, 10), 12: (30, 0),  # arc A: centre 10 from 12 to 11; arc B: centre 13
                      13: (35, 0), 14: (40, 0),
                      20: (50, 50), 21: (52, 50), 22: (50, 50), 23: (55, 50)},
           "lines": [(1, 2), (1, 3)], "arcs": [(10, 12, 11), (13, 12, 14), (20, 21, 21), (22, 23, 23)],
@@ -384,7 +384,7 @@ def test_sw_rebuild_inferred_relations():
     types = sorted(r["type"] for r in data["relations"])
     assert types.count("perpendicular") == 1 and types.count("concentric") == 1 and types.count("tangent") == 1
     s = Sketch(data)
-    before = dict(s.points)
+    before = {k: list(v) for k, v in s.points.items()}  # (a copy: solving makes new point lists)
     s.solve()
     assert all(abs(a - b) < 1e-6 for k in before for a, b in zip(before[k], s.points[k]))
 

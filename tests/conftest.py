@@ -26,3 +26,10 @@ def _fresh_application():
     S.APP.context = None
     S.APP.macro = None
     yield
+
+
+def pytest_configure(config):
+    """Under pytest-xdist (-n), each test file runs on one worker, its tests in order (the live collaboration tests
+    share one server per file and their steps follow each other)."""
+    if getattr(config.option, "dist", None) == "load":
+        config.option.dist = "loadfile"

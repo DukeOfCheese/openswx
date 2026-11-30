@@ -45,7 +45,9 @@ Typical part workflow:
 1. create_sketch(plane) -> sketch name, e.g. 'Sketch1'. Planes: 'Front'|'Top'|'Right', 'Plane1', or a
    planar face from get_topology.
 2. Add geometry: sketch_rectangle / sketch_circle / sketch_line / sketch_arc / sketch_polygon / sketch_slot.
-   Results return entity ids ('Line3', 'Circle5') and point ids ('P2'); 'ORIGIN' is the sketch origin.
+   Results name sketch items by their short labels: entities ('Line3', 'Circle5'), points ('P2'),
+   relations ('R4') and dimensions ('D1'); use the labels to refer to them ('ORIGIN' is the sketch origin).
+   Each item also has a long id ('<user>.<client>.<n>', seen in get_feature); either is accepted.
 3. Constrain: sketch_relation (coincident, horizontal, ...) and sketch_dimension (Smart Dimension).
    get_feature('Sketch1') shows solve status: under_defined / fully_defined / over_defined.
 4. Features: extrude, cut_extrude, revolve, cut_revolve, fillet, chamfer, shell, hole,

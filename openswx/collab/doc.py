@@ -1,0 +1,1716 @@
+"""The client of one cloud part on protocol 2: the sync engine (openswx-collab-core), the local store, the
+command hook and the applier. Replaces the document half of the 0.1.x client.
+
+Who does what
+-------------
+* The **engine** keeps the sync rules: the confirmed document, the queue of changes not yet answered, undo,
+  and what each answer means. It never touches openswx's document.
+* The **hook** (`Hook`, a session command hook) runs after each outermost mutating command, still under
+  `APP.lock`: it hands `doc.to_dict()` to the engine (`local_change`), appends the record to the local store
+  (fsync) and queues the frame on the network. Nothing waits for the server: a command never fails because
+  of it. Undo and redo on a cloud part go to the engine (`redirect`) and work offline.
+* The **network** (`Network`: net.py, one thread for every cloud part) owns the sockets. It calls `hello`, `on_frame`,
+  `on_disconnected` and `on_state`, and sends what it is given with `send` (dropping frames while no socket
+  is open: the engine resends every pending change after the next welcome).
+* The **applier** (one thread for every cloud part) takes `APP.lock`, hands the frames that arrived to the
+  engine (`receive`), patches the open part in place with the operations that come back (`patch.apply_ops`)
+  and rebuilds from the first feature they touch, then shows what happened (toasts, kept copies).
+
+Locks
+-----
+The engine contract's same-lock rule (`after` must be `live()` plus this command's edit, read under the
+lock that guards `receive` and applying its operations) is kept with `APP.lock`: frames are received only by
+the applier holding `APP.lock`, and the hook calls `local_change` holding it too, so a remote change is never
+between reading the document and diffing it. The applier also stays away while a hooked command is between
+`before` and `after` (`busy`: it may have let go of the lock in `session.unlocked()`), and a preview holds
+`APP.lock` for as long as its clone is in `APP.documents`, so a remote change never lands on the clone.
+
+`DocClient.mu` guards every engine call (calls must not overlap) and the client's own state; it is taken
+inside `APP.lock`, never the other way round, and is never held during a rebuild. The network thread takes
+only `mu`, briefly (`hello`, `on_disconnected`, soft frames), never `APP.lock`.
+
+Presence, drafts, peers and lock messages ("soft" frames, which no document depends on) are handled on the
+network thread as they come, without waiting for a command; everything else goes through the engine.
+
+Blobs
+-----
+Long strings (imported bodies) travel as blob references (blobs.py). The engine only ever holds references: the
+document is externalized (`DocClient.blobs`) before every `local_change`, which first writes each new blob to the
+store's `blobs/` folder (fsync), so no record refers to bytes that are not on disk. The open part only ever holds
+strings: operations and `live()` are internalized just before they are applied to it. The network uploads a
+change's blobs before sending it and fetches a frame's blobs before handing it over, so every reference the
+applier meets is here. A `missing_blob` refusal (the server lost a blob) is not shown as a rollback: the change
+is made again at once (once: a second one is an ordinary refusal) and its blobs uploaded again. A blob the server
+refuses for good (too large, no access) holds the part (`on_held`): its changes stay on disk, unsent, until
+collab_discard_held gives them up with a kept copy. Kept copies and backups are internalized too.
+"""
+
+from __future__ import annotations
+
+import collections
+import copy
+import itertools
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from typing import Protocol
+
+from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode_server, encode_client
+
+from openswx import session as S
+from openswx.collab import blobs as B
+from openswx.collab import copies, ids, patch
+from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
+from openswx.core.document import (VERSION, DocumentError, PartDocument, consumed_sketches, feature_refs,
+                                   rename_dimension_refs, rename_refs)
+
+log = logging.getLogger("openswx.collab")
+
+CLIENTS: dict[str, "DocClient"] = {}  # cloud document id -> its client
+_NOTICE_IDS = itertools.count(1)  # notice ids, unique for this run across every client (a reopened part's go on)
+REVISION = [0]  # goes up whenever anything a screen shows about collaboration changes
+
+# top-level keys the server owns and the engine never writes (oswx-core op::PROTECTED): this user's own
+PROTECTED = ("rollback", "active_config", "display_state", "journal", "name", "next_id", "counters")
+ROLLBACK_EVENTS = ("refused", "name_taken", "too_old")
+FATAL = ("signed_out", "gone", "server_too_old", "replaced", "error")  # (states the network stops in)
+DIRECT = frozenset({"peer.joined", "peer.left", "presence", "draft", "presence.batch", "peer.list", "lock.result",
+                    "lock.changed", "pong", "version.created"})  # (frames no document depends on)
+DIRECT_MAX = 256 * 1024  # (larger frames are never soft ones: not worth decoding twice)
+# The snapshot (engine.save(): the whole document) is rewritten after SNAPSHOT_EVERY records appended or changes
+# received since the last one, after a rollback (the engine contract), on close, and once the part has been
+# quiet for SNAPSHOT_IDLE seconds (the applier) - never once per accepted change: on a large part it is the
+# slow part of handling an answer, and it runs under APP.lock.
+SNAPSHOT_EVERY = 50
+SNAPSHOT_IDLE = 2.0
+MAX_READS = 1000
+HELD_REASON_MAX = 200  # characters of the server's reason shown for a held part
+_LABEL = re.compile(r"([A-Za-z]+)(\d+)")
+
+
+class Network(Protocol):
+    """What the client needs of the network thread (net.Network). Calls are made with `DocClient.mu` held, so none
+    may block: `send` queues the frame (or drops it while the document has no open socket)."""
+
+    def attach(self, client: "DocClient") -> None:
+        """Start connecting `client.doc_id` (to `client.server`), calling the client's hello, on_frame,
+        on_disconnected and on_state as the connection goes."""
+
+    def detach(self, doc_id: str) -> None:
+        """Stop: close the document's socket and forget it."""
+
+    def send(self, doc_id: str, frame: bytes) -> None:
+        """Send a frame on the document's socket; dropped when no socket is open."""
+
+    def online(self, doc_id: str) -> bool:
+        """Is the document's socket open?"""
+
+    def reconnect(self, doc_id: str) -> None:
+        """Close the socket and connect again at once (after a desync: the next hello asks for the whole
+        document). Calls on_disconnected for the old socket as usual."""
+
+
+NETWORK: list[Network | None] = [None]  # the app's network (net.Network), made by network() when first needed
+_NET_MU = threading.Lock()
+
+
+def set_network(net: Network | None) -> None:
+    NETWORK[0] = net
+
+
+def network() -> Network:
+    """The app's network: one thread holding every cloud part's socket (net.py), started the first time."""
+    with _NET_MU:
+        if NETWORK[0] is None:
+            from openswx.collab.net import Network as _Net
+            n = _Net()
+            n.start()
+            NETWORK[0] = n
+        return NETWORK[0]
+
+
+def shutdown() -> None:
+    """The app is ending: stop syncing every cloud part (their stores keep what waits) and stop the network."""
+    for c in list(CLIENTS.values()):
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001 - exiting must go on
+            log.exception("closing %s failed", c.doc_id)
+    net = NETWORK[0]
+    stop = getattr(net, "stop", None)
+    if stop is not None:
+        try:
+            stop(2.0)
+        except Exception:  # noqa: BLE001
+            log.exception("stopping the network failed")
+
+
+def changed() -> None:
+    REVISION[0] += 1
+
+
+def plain(d: dict) -> dict:
+    """The document as it travels: JSON values only (tuples become lists)."""
+    return json.loads(json.dumps(d, default=str))
+
+
+def client_for(doc) -> "DocClient | None":
+    c = getattr(doc, "_collab", None)
+    return c if isinstance(c, DocClient) and not c.closed else None
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _user_id() -> str:
+    who = ids._signed_in()
+    if who is None:
+        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+    return who[0]
+
+
+def _key(path) -> str:
+    return "/".join(str(p) for p in path) if isinstance(path, (list, tuple)) else str(path)
+
+
+def _n(count: int) -> str:
+    return f"{count} change{'' if count == 1 else 's'}"
+
+
+def _next_free(name: str, taken: set[str]) -> str:
+    m = re.fullmatch(r"(.*?)(\d+)", name)
+    base, n = (m.group(1), int(m.group(2)) + 1) if m else (name, 2)
+    while f"{base}{n}" in taken:
+        n += 1
+    return f"{base}{n}"
+
+
+def _sketch_item_ids(doc: dict, fid) -> set:
+    """The ids of the points, entities, relations and dimensions of sketch feature `fid` in `doc`."""
+    for f in doc.get("features") or []:
+        if isinstance(f, dict) and f.get("id") == fid:
+            sk = (f.get("params") or {}).get("sketch") or {}
+            out = set(sk.get("points") or {}) | set(sk.get("entities") or {})
+            out |= {x.get("id") for x in (sk.get("relations") or []) + (sk.get("dimensions") or [])
+                    if isinstance(x, dict)}
+            return out
+    return set()
+
+
+def _feature_strings(features) -> dict[str, str]:
+    return {f.get("id"): json.dumps(f, sort_keys=True, default=str) for f in features if isinstance(f, dict)}
+
+
+class DocClient:
+    """One open cloud part: its engine, store and connection. Make one with `DocClient.open`."""
+
+    def __init__(self, server: str, doc_id: str, meta: dict, network: Network | None = None):
+        self.server = server.rstrip("/")
+        self.host = ids.host_of(self.server)
+        self.doc_id = doc_id
+        self.meta = dict(meta or {})
+        self.network = network if network is not None else NETWORK[0]
+        self.mu = threading.RLock()  # (every engine call; the client's state)
+        self.cond = threading.Condition(self.mu)  # (answers to requests: locks)
+        self._in_cond = threading.Condition()  # (frames waiting, while the part opens)
+        self.engine: Engine | None = None
+        self.store: DocStore | None = None
+        self.store_note: str | None = None  # (why there is no offline queue, or what happened to it)
+        self.blobs: B.Blobs | None = None  # (the part's blobs: in the store's folder, else a temporary one)
+        self.transfer: tuple[str, str | None] | None = None  # ("uploading" / "downloading", why it waits)
+        self.held_reason: str | None = None  # (the server refused a blob for good: changes are held, not sent)
+        self._reblobbed: set[str] = set()  # (changes made again after missing_blob: never made again twice)
+        self.doc: PartDocument | None = None
+        self.inbox: collections.deque = collections.deque()  # (connection generation, frame)
+        self.gen = 0  # goes up when a connection drops: frames of an older one are dropped
+        self.busy = False  # a hooked command is between before and after
+        self.closed = False
+        self.shown = False  # the part has been seen in APP.documents (only then does leaving it close us)
+        self.state, self.error = "connecting", None
+        self.welcomed = False  # on this connection
+        self._live_conn = False
+        self.needs_reconnect = False  # a desync: the network must connect again (the next hello asks for all)
+        self.read_only, self.read_only_reason = False, None
+        self.role = self.meta.get("role")
+        self.project_id = self.meta.get("project_id")
+        self.you: dict = {}
+        self.peers: dict[str, dict] = {}
+        self.locks: dict[str, dict] = {}
+        self.broken: dict = {}
+        self.conflicts: list[dict] = []
+        self.notices: list[dict] = []
+        self.recent: list[dict] = []
+        self.versions: list[dict] = []
+        self.requests: dict[str, dict | None] = {}
+        self.report_due = False
+        self.last_report = -1
+        self.records_since = 0  # records appended and changes received since the last snapshot
+        self._unsaved_at: float | None = None  # (monotonic time of the last engine change no snapshot holds yet)
+        self._feature_json: dict[str, str] | None = None  # (each feature as JSON when the last command began)
+        self._kept = False
+        self.want: str | None = None  # (<user id>.<installation id>: the id this part moves to once its queue is empty)
+        self.mint: ids.Installation | None = None  # (a kept client id still in use: new ids for this part come from it)
+        self.foreign = False  # (the store's queue was made by another account: held, never sent)
+        self._my_sketches: set = set()  # (sketches our pending changes wrote: checked for duplicate labels)
+        self._reload_due = False
+        self.diverged = False  # (the open part could not be shown as the engine has it: reloaded before any diff)
+        self.backed_up_seq: int | None = None  # (backup.py)
+        self.undo_n = self.redo_n = 0  # (this session's changes of ours that undo / redo can take back: the page's buttons)
+
+    # ------------------------------------------------------------------------------------------- opening
+
+    @classmethod
+    def open(cls, server: str, doc_id: str, meta: dict, network: Network | None = None, timeout: float = 30.0,
+             doc: PartDocument | None = None, content: dict | None = None, seq: int = 0,
+             blobs: dict[str, bytes] | None = None) -> PartDocument:
+        """Open a cloud part and return the PartDocument that shows it (the caller puts it in APP.documents).
+
+        From its store when there is one (offline too: changes queue up); otherwise after the server's welcome
+        (waiting at most `timeout` seconds, with the command lock let go). `content` and `doc`: a part just
+        shared (collab_enable): the engine starts from `content` at `seq` (externalized, as it was sent), and
+        `doc`, which shows it, stays; `blobs` (sha -> bytes) are the blobs `content` refers to."""
+        old = CLIENTS.get(doc_id)
+        if old is not None:
+            old.close()  # (its store is let go before this one opens it)
+        c = cls(server, doc_id, meta, network)
+        try:
+            c._start(timeout, doc, content, seq, blobs or {})
+        except BaseException:
+            c._abort()
+            raise
+        return c.doc
+
+    def _start(self, timeout: float, doc: PartDocument | None, content: dict | None, seq: int,
+               blobs: dict[str, bytes]) -> None:
+        inst = ids.installation(self.server)
+        want = self.want = f"{_user_id()}.{inst.client_id}"
+        self._open_store()
+        self.blobs = B.Blobs(self.store.blob_folder if self.store is not None else None)
+        if content is not None:
+            if doc is None:
+                raise ValueError("content without the document that shows it")
+            for sha, data in blobs.items():  # (on disk before the snapshot that refers to them)
+                self.blobs.put(sha, data)
+            content = self.blobs.externalize(content)  # (long strings, if the caller left any)
+            self.engine = Engine(want, content, seq)
+            self._snapshot()  # (the initial snapshot: the store can take records from now on)
+            self.doc = doc
+        elif self.store is not None:
+            self.engine = self._load_store(want)
+        waiting = self.engine is None
+        if waiting:
+            if self.network is None:
+                raise DocumentError("could not open the cloud part: no connection to the collaboration server")
+            self.engine = Engine(want, {}, 0)
+        self._write_meta()
+        CLIENTS[self.doc_id] = self
+        S.add_command_hook(HOOK)
+        if self.network is not None and not self.foreign:
+            self.network.attach(self)
+        if waiting:
+            self._wait_welcome(timeout)
+            self._snapshot()
+        if self.doc is None:
+            self.doc = PartDocument(self.meta.get("name") or "Part")
+            self._fill(self.doc)
+        self.doc._collab = self
+        self.doc.dirty = False
+        APPLIER.start()
+        changed()
+
+    def _open_store(self) -> None:
+        try:
+            self.store = DocStore(self.host, self.doc_id)
+        except StoreInUse:
+            self.store = None
+            self.store_note = ("this part is open in another openswx window: here it is online only (no offline "
+                               "queue for this window)")
+            log.info("store of %s in use elsewhere: online only", self.doc_id)
+
+    def _load_store(self, want: str) -> Engine | None:
+        try:
+            loaded = self.store.load()
+        except StoreCorrupt as exc:
+            loaded = (exc.snapshot, exc.records)
+            self._damaged(exc)
+        if loaded is None:
+            return None
+        try:
+            eng = Engine.load(*loaded)
+        except StateVersionError as exc:  # (kept as it is: a newer openswx wrote it)
+            raise DocumentError("this cloud part was saved on this computer by a newer openswx; update openswx to "
+                                "open it") from exc
+        except RuntimeError as exc:  # (unreadable: never deleted; this window works without it)
+            log.warning("store of %s unreadable: %s", self.doc_id, exc)
+            self.store.close()
+            self.store = None
+            self.store_note = ("the saved state of this part could not be read (it was left as it is); here it is "
+                               "online only")
+            return None
+        if eng.client_id != want and not eng.has_pending:  # (nothing queued under the old id: use ours)
+            eng = Engine(want, eng.confirmed(), eng.seq)
+            self.engine = eng
+            self._snapshot()
+        elif eng.client_id != want:
+            self._kept_id(eng)
+        return eng
+
+    def _damaged(self, exc: StoreCorrupt) -> None:
+        self.store_note = (f"the saved changes of this part were damaged: what could be read was kept, and the "
+                           f"whole file was copied to {exc.copy}")
+        log.warning("store of %s damaged; kept %s", self.doc_id, exc.copy)
+        self._notice("damaged", "The changes of this part saved on this computer were damaged: what could be read "
+                                f"was kept, and the whole file was copied to {exc.copy}", None)  # (not a part: no Open)
+
+    def _kept_id(self, eng: Engine) -> None:
+        """The stored queue carries another client id. The same account's: it is used (new ids of this part come
+        from it) until the queue is empty. Another account's: the changes are held, never sent; the part is read
+        only here until they are given up (collab_discard_held, which keeps a copy)."""
+        user, _, cid = eng.client_id.partition(".")
+        if user != self.want.partition(".")[0]:
+            self.foreign = True
+            self.read_only = True
+            self.store_note = (f"{eng.pending_count} changes saved on this computer by another account are held "
+                               f"(never sent): give them up with collab_discard_held (a copy is kept) to edit this "
+                               f"part")
+            log.warning("store of %s holds another account's queue", self.doc_id)
+            return
+        try:
+            self.mint = ids.kept(self.server, cid)
+        except (ids.CounterLost, ValueError, OSError) as exc:
+            log.warning("cannot mint from the kept id of %s: %s", self.doc_id, exc)
+
+    def _write_meta(self) -> None:
+        if self.store is None:
+            return
+        fields = {k: self.meta[k] for k in ("name", "project_id", "project_name", "role") if self.meta.get(k)}
+        try:
+            self.store.write_meta(client_id=self.engine.client_id, **fields)
+        except OSError:
+            log.exception("could not write the store meta of %s", self.doc_id)
+
+    def _wait_welcome(self, timeout: float) -> None:
+        """Hand frames to the engine here (the part is not shown yet) until the welcome, with APP.lock let go."""
+        end = time.monotonic() + timeout
+        with S.unlocked():
+            while not self.welcomed:
+                if self.closed:  # (stopped meanwhile: signed out, or the part closed)
+                    raise DocumentError("could not open the cloud part: it was stopped (signed out?)")
+                if self.state in FATAL:
+                    raise DocumentError(f"could not open the cloud part: {self.error or self.state}")
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise DocumentError("could not open the cloud part: the server did not answer")
+                try:
+                    gen, frame = self.inbox.popleft()
+                except IndexError:
+                    with self._in_cond:
+                        self._in_cond.wait(min(left, 0.1))
+                    continue
+                with self.mu:
+                    out = self._receive_locked(frame) if gen == self.gen else None
+                if out is not None:
+                    self._after_receive(out)
+
+    def _fill(self, doc: PartDocument) -> None:
+        """Show the engine's live document in `doc` (whole: load_dict), keeping this user's own keys."""
+        with self.mu:
+            live = self.engine.live()
+        target = dict(self.blobs.internalize(live))  # (MissingBlob: nothing changed)
+        for k in PROTECTED:
+            target.pop(k, None)
+        target["name"] = doc.name
+        for k in ("rollback", "active_config", "display_state"):
+            v = getattr(doc, k, None)
+            if v is not None:
+                target[k] = v
+        if isinstance(target.get("rollback"), int):
+            target["rollback"] = min(target["rollback"], len(target.get("features") or []))
+        cfgs = target.get("configurations")
+        if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
+            target.pop("active_config")
+        doc.load_dict(target)
+        doc.dirty = False
+        self._feature_json = None
+
+    def _abort(self) -> None:
+        self.closed = True
+        if self.network is not None:
+            try:
+                self.network.detach(self.doc_id)
+            except Exception:  # noqa: BLE001
+                log.exception("detach failed")
+        if self.store is not None:
+            self.store.close()
+            self.store = None
+        if self.blobs is not None:
+            self.blobs.close()
+        if CLIENTS.get(self.doc_id) is self:
+            del CLIENTS[self.doc_id]
+        if not CLIENTS:
+            S.remove_command_hook(HOOK)
+
+    # --------------------------------------------------------------------------------- what the network calls
+
+    def hello(self, token: str, app: str = "openswx") -> bytes:
+        """The hello frame for a new connection (call on_disconnected for the old one first)."""
+        if self._live_conn:
+            self.on_disconnected()
+        with self.mu:
+            self.needs_reconnect = False
+            self._live_conn = True
+            if self.want and self.engine.client_id != self.want and not self.engine.has_pending and not self.foreign:
+                self._switch_id()
+            return self.engine.hello(token, VERSION, app)
+
+    def _switch_id(self) -> None:
+        """The queue made with a kept client id is empty: go on with this installation's id (call with mu held;
+        the undo history goes, the document and seq stay)."""
+        self.engine = Engine(self.want, self.engine.confirmed(), self.engine.seq)
+        self.undo_n = self.redo_n = 0
+        self.mint = None
+        self._snapshot()
+        self._write_meta()
+
+    def on_frame(self, frame: bytes) -> None:
+        """A frame from the server (network thread): soft frames are handled now, the rest queued for the
+        applier."""
+        if self.closed:
+            return
+        if self.welcomed and len(frame) <= DIRECT_MAX:
+            try:
+                m = decode_server(frame)
+            except ValueError:
+                m = None
+            if m is not None and m.get("t") in DIRECT:
+                with self.cond:
+                    if self.welcomed:
+                        self._other(m)
+                        return
+        self.inbox.append((self.gen, frame))
+        with self._in_cond:
+            self._in_cond.notify_all()
+        APPLIER.poke()
+
+    def on_disconnected(self) -> None:
+        """The socket dropped (network thread). Frames of that connection not yet handled are dropped (the
+        next hello catches up from the seq reached)."""
+        with self.cond:
+            self.gen += 1
+            self.inbox.clear()
+            self.welcomed = self._live_conn = False
+            if self.state == "online":
+                self.state = "offline"
+            self.peers.clear()
+            try:
+                self.engine.disconnected()
+            except EngineStopped:
+                log.error("the sync engine of %s stopped", self.doc_id)
+            self.cond.notify_all()
+        changed()
+
+    def on_state(self, state: str, message: str | None = None) -> None:
+        """What the network says of the connection: connecting, offline, or one it stops in (FATAL): signed_out,
+        gone (the document was deleted or is no longer yours: its store is removed), server_too_old, replaced,
+        error. A connection report (connecting, offline) never replaces a state the client stopped in."""
+        with self.cond:
+            if state not in FATAL and (self.state in FATAL or self.state == "closed"):
+                return
+            self.state, self.error = state, message
+            self.cond.notify_all()
+        with self._in_cond:
+            self._in_cond.notify_all()
+        if state == "gone" and self.doc is not None:
+            self._gone()
+        changed()
+
+    def on_transfer(self, kind: str | None, message: str | None = None) -> None:
+        """What holds a frame on the network (network thread): "uploading" or "downloading" a blob that did not
+        go (`message` says why; tried again with back-off), or None once it went."""
+        with self.mu:
+            self.transfer = (kind, message) if kind else None
+        changed()
+
+    def on_held(self, reason: str) -> None:
+        """The server refused one of this part's blobs for good (network thread): nothing more of ours is sent until
+        the changes are given up (collab_discard_held, which keeps a copy)."""
+        reason = str(reason)
+        if len(reason) > HELD_REASON_MAX:  # (the server's words, shown as they are: kept short)
+            reason = reason[:HELD_REASON_MAX - 3] + "..."
+        with self.mu:
+            first = self.held_reason is None
+            self.held_reason = reason
+        if first:
+            self._notice("held", f"The collaboration server refused an imported body of this part ({reason}): your "
+                                 f"changes are kept on this computer and not sent; give them up with "
+                                 f"collab_discard_held (a copy is kept)", None)
+        changed()
+
+    def _gone(self) -> None:
+        with self.mu:
+            pending = self.engine.has_pending
+            live = self.engine.live() if pending else None
+            store, self.store = self.store, None
+        if live is not None:
+            live = self.blobs.internalize(live, strict=False)  # (before the store and its blobs go)
+        path = None
+        if live is not None:
+            try:
+                path = copies.keep(live, self.part_name())
+            except OSError:
+                log.exception("could not keep a copy of %s", self.doc_id)
+        if store is not None:
+            try:
+                store.remove()
+            except OSError:
+                log.exception("could not remove the store of %s", self.doc_id)
+            store.close()
+        self._notice("gone", "This cloud part was deleted or you no longer have access to it; it stays open as a "
+                             "local copy" + (f". Your unsent edits were kept: {path}" if path else ""), path)
+        self.close()
+        if self.doc is not None:
+            self.doc.dirty = True  # (a local copy now, saved nowhere: closing it asks)
+
+    # ------------------------------------------------------------------------------------------- the applier
+
+    def pump(self, wait: float | None = None) -> bool:
+        """Apply what arrived, now (the applier calls it; tests too). True when work is left for later (the
+        command lock was busy, or a hooked command is running)."""
+        if self.closed or self.doc is None:
+            return False
+        if not S.APP.lock.acquire(timeout=30 if wait is None else wait):
+            return True
+        gone = False
+        try:
+            if self.closed:
+                return False
+            if self.busy or getattr(S._TL, "preview", False):
+                return True
+            here = any(d is self.doc for d in list(S.APP.documents.values()))
+            if not here:
+                gone = self.shown
+                return False
+            self.shown = True
+            self._pump_locked()
+            return False
+        finally:
+            S.APP.lock.release()
+            if gone:
+                self.close()
+
+    def _pump_locked(self) -> None:
+        applied = rebuild = False
+        while self.inbox:
+            gen, frame = self.inbox.popleft()
+            with self.mu:
+                out = self._receive_locked(frame) if gen == self.gen else None
+            if out is None:
+                continue
+            try:
+                a, r = self._after_receive(out)
+            except Exception:  # noqa: BLE001 - the engine moved on: never leave the open part behind it
+                log.exception("applying a frame to %s failed; reloading it", self.doc_id)
+                self._reload()
+                a, r = True, None
+            applied, rebuild = applied or a, (rebuild or r) if r is not None else False
+        if self._reload_due:  # (the engine was loaded again from the store)
+            self._reload_due = False
+            self._reload()
+            applied, rebuild = True, False
+        if rebuild:
+            try:
+                self.doc.rebuild()
+            except Exception:  # noqa: BLE001 - never leave a half-built part: the whole document again
+                log.exception("rebuild of %s after a remote change failed; reloading it", self.doc_id)
+                self._reload()
+        if applied:
+            self._feature_json = None
+            self.doc.dirty = False
+            S.APP.bump("collab_sync", {"document": self.doc.name, "seq": self.engine.seq}, True, "", "collab")
+            changed()
+        if self.records_since >= SNAPSHOT_EVERY:  # (keep the queue short, the snapshot not far behind)
+            with self.mu:
+                self._snapshot()
+        self._report()
+
+    def _receive_locked(self, frame: bytes) -> dict | None:
+        """engine.receive (call with mu held): the snapshot after a rollback, state from the welcome and other
+        messages, and the frames to send. Returns the outcome for _after_receive."""
+        try:
+            out = self.engine.receive(frame)
+        except ValueError as exc:
+            log.warning("a frame for %s was not a server message: %s", self.doc_id, exc)
+            return None
+        except EngineStopped:
+            self._stopped()
+            return None
+        events = out["events"]
+        if any(ev["kind"] in ROLLBACK_EVENTS for ev in events):
+            if not self._snapshot():  # (the engine contract: on disk before the user is told, or a copy kept)
+                self._notice("disk", "This part's changes could not be saved on this computer after a change was "
+                                     "undone: if openswx closes now, the undone change may be sent again", None)
+            for ev in events:
+                if ev["kind"] in ROLLBACK_EVENTS:
+                    self.undo_n = max(0, self.undo_n - len(ev.get("rolled_back") or []))
+        for ev in events:
+            kind = ev["kind"]
+            if kind == "welcome":
+                self.welcomed, self.read_only = True, bool(ev["read_only"])
+                self.state, self.error = "online", None
+                self.report_due = True
+                self._unsaved(0)
+            elif kind == "accepted":
+                self.report_due = True
+                self._unsaved(1)
+            elif kind == "remote":
+                self.report_due = True
+                self._unsaved(1)
+            elif kind == "desync":
+                self.needs_reconnect = True
+                log.warning("resynchronising %s: %s", self.doc_id, ev.get("reason"))
+        if out["other"]:
+            self._other(out["other"])
+        for f in out["send"]:
+            self._send(f, change=True)
+        return out
+
+    def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
+        """Apply an outcome to the open part (APP.lock held) and show its events. Returns (anything applied,
+        rebuild needed: True / False, or None when the part was reloaded whole)."""
+        events = out["events"]
+        ops = out["apply"]
+        applied, rebuild = False, False
+        taken = next((ev for ev in events if ev["kind"] == "name_taken"), None)
+        lost = next((ev for ev in events if ev["kind"] == "refused" and ev.get("code") == "missing_blob"
+                     and ev.get("change_id") not in self._reblobbed), None)
+        if lost is not None and self.doc is not None and self._lost_blob(lost):
+            events = [ev for ev in events if ev is not lost]
+            ops = []  # (the open part already shows `before`, which was made again)
+        if self.doc is not None and ops:
+            if taken is not None:
+                applied, rebuild = True, self._name_taken(taken, ops)
+            else:
+                applied, rebuild = True, self._patch(ops)
+        if self.doc is not None:
+            touched = set()
+            if any(ev["kind"] in ("remote", "accepted") for ev in events):
+                touched = self._touched(ops) | self._my_sketches
+            for ev in events:
+                kind = ev["kind"]
+                if kind in ("refused", "too_old"):
+                    self._refused(ev)
+                elif kind == "remote":
+                    self._remote(ev)
+                elif kind == "reverted":
+                    with self.cond:
+                        self.requests[ev["request_id"]] = ev
+                        self.cond.notify_all()
+            if touched and self._fix_labels(touched):
+                applied, rebuild = True, True
+            with self.mu:
+                if not self.engine.has_pending:
+                    self._my_sketches.clear()
+        if any(ev["kind"] == "desync" for ev in events) and self.network is not None:
+            try:
+                self.network.reconnect(self.doc_id)
+            except Exception:  # noqa: BLE001
+                log.exception("reconnect of %s failed", self.doc_id)
+        if events or out["other"]:
+            changed()
+        return applied, rebuild
+
+    def _patch(self, ops: list[dict]) -> bool | None:
+        """Patch the open part; True when a rebuild is due, None when it was reloaded whole instead."""
+        try:
+            first = patch.apply_ops(self.doc, self.blobs.internalize(ops))
+        except (patch.PatchError, B.MissingBlob) as exc:
+            log.warning("operations did not fit %s (%s); reloading it", self.doc_id, exc)
+            self._reload()
+            return None
+        return first is not None
+
+    def _reload(self) -> bool:
+        """Show the engine's live document whole (operations that did not fit, a rebuild that failed). When that
+        fails the part is `diverged`: it may not show what the engine has, so it is never diffed (a diff of it
+        would revert the changes it lacks) until a reload works."""
+        try:
+            self._fill(self.doc)
+        except Exception:  # noqa: BLE001
+            log.exception("could not reload %s from the sync engine", self.doc_id)
+            self.diverged = True
+            return False
+        self.diverged = False
+        return True
+
+    def _catch_up(self) -> bool:
+        """Before a command: a diverged part is reloaded from the engine. False when it is still diverged."""
+        return not self.diverged or self._reload()
+
+    def _touched(self, ops: list[dict]) -> set[str]:
+        out = set()
+        for op in ops:
+            path = op.get("path") or op.get("list") or []
+            if path[:1] == ["features"]:
+                if len(path) > 1:
+                    out.add(path[1])
+                elif op.get("op") == "insert":
+                    out.add((op.get("item") or {}).get("id"))
+                elif op.get("op") in ("set",) and isinstance(op.get("value"), list):
+                    out.update(f.get("id") for f in op["value"] if isinstance(f, dict))
+        return out
+
+    # ------------------------------------------------------------------------------------------- events
+
+    def _refused(self, ev: dict) -> None:
+        now = _now_ms()
+        rolled = ev.get("rolled_back") or []
+        path = None
+        if ev["kind"] == "too_old" or copies.worth_keeping(rolled, now):
+            try:
+                path = copies.keep(self.blobs.internalize(ev["before"], strict=False), self.part_name())
+            except OSError:
+                log.exception("could not keep a copy of %s", self.doc_id)
+        text = self._refusal_text(ev)
+        if path is not None:
+            text += f". A copy of your edits was kept: {path}"
+        with self.mu:
+            self.conflicts.append({"time": time.time(), "change_id": ev.get("change_id"), "code": ev.get("code") or
+                                   ev["kind"], "message": ev.get("message", ""), "text": text,
+                                   "commands": [r.get("command") for r in rolled],
+                                   "conflicts": ev.get("conflicts") or [], "copy": str(path) if path else None})
+            self.conflicts = self.conflicts[-50:]
+        self._notice(ev["kind"], text, path)
+
+    def _refusal_text(self, ev: dict) -> str:
+        if ev["kind"] == "too_old":
+            return "Your change was made on a version too old for the server to judge; your change was undone"
+        conflicts = ev.get("conflicts") or []
+        if conflicts:
+            who = " and ".join(sorted({self._name_of(c.get("by")) for c in conflicts}))
+            what = ", ".join(dict.fromkeys(self._what(c.get("path") or [], ev.get("before")) for c in conflicts))
+            if all(c.get("kind") == "locked" for c in conflicts):
+                return f"{who} is editing {what}; your change was undone"
+            return f"{who} changed {what} first; your change was undone"
+        return f"The server refused your change ({ev.get('message') or ev.get('code')}); your change was undone"
+
+    def _name_of(self, client_id) -> str:
+        p = self.peers.get(client_id)
+        if p and p.get("name"):
+            return str(p["name"])
+        for lock in self.locks.values():
+            if lock.get("client_id") == client_id and lock.get("name"):
+                return str(lock["name"])
+        if client_id and client_id == self.you.get("client_id"):
+            return "You (in another window)"
+        for r in reversed(self.recent):  # (someone who has left since: the name their changes carried)
+            if client_id and r.get("client_id") == client_id and r.get("author_name"):
+                return str(r["author_name"])
+        return "Someone"
+
+    def _what(self, path: list, before: dict | None) -> str:
+        if path[:1] == ["features"]:
+            if len(path) < 2:
+                return "the feature tree"
+            for f in list(self.doc.features if self.doc else []) + list((before or {}).get("features") or []):
+                if f.get("id") == path[1]:
+                    return str(f.get("name") or path[1])
+            return str(path[1])
+        return f"the part's {path[0]}" if path else "the part"
+
+    def _remote(self, ev: dict) -> None:
+        with self.mu:
+            self.recent.append({k: ev.get(k) for k in ("seq", "client_id", "author_name", "command", "undo_of",
+                                                       "reverts")} | {"time": time.time()})
+            self.recent = self.recent[-50:]
+            p = self.peers.get(ev.get("client_id"))
+            if p is not None:
+                p.pop("draft", None)  # (the protocol: a peer's change clears its draft)
+
+    def _name_taken(self, ev: dict, rollback_ops: list[dict]) -> bool | None:
+        """A rolled-back change would have repeated a feature name: make it again with the next free name, as an
+        ordinary local change (no toast). The open part shows `before` (the engine's live before the frame);
+        it is patched to `before` with the rename. Falls back to the rollback when that cannot be done."""
+        before = ev["before"]
+        try:
+            with self.mu:
+                live = self.engine.live()
+            renamed = self._renamed(before, ev["name"], live)
+        except (ValueError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
+            log.exception("could not find a free name for %s's change", self.doc_id)
+            renamed = None
+        if renamed is not None:
+            rolled = ev.get("rolled_back") or []
+            offline = any(r.get("offline") for r in rolled) or not self.online
+            at = min((int(r.get("at_ms") or 0) for r in rolled), default=_now_ms()) or _now_ms()
+            command = (rolled[-1].get("command") if rolled else None) or "rename"
+            live_feats = live.get("features") or []
+            written = {f.get("id") for f in renamed.get("features") or [] if f not in live_feats}
+            reads = self._reads(renamed, written)
+            try:
+                with self.mu:
+                    made = self.engine.local_change(renamed, reads, uuid.uuid4().hex, command, offline, at)
+                    if made is not None:
+                        self._record(made)
+                if made is not None:
+                    ops = self._ops_between(before, renamed)
+                    return self._patch(ops)
+            except (ValueError, OSError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
+                log.exception("could not make %s's change again under a free name", self.doc_id)
+        self._notice("refused", f"{ev['name']} is taken; your change was undone", None)
+        return self._patch(rollback_ops)
+
+    def _lost_blob(self, ev: dict) -> bool:
+        """`missing_blob`: the server lacks a blob the change refers to (it should not happen: blobs go before their
+        change). The engine has rolled the change back (with those that depend on it); it is made again at once
+        from `before` (what the open part still shows), as one new change, and the network asks the server again
+        which blobs it lacks, so they are uploaded before it goes. No toast. False when it cannot be made again."""
+        before = ev["before"]
+        rolled = ev.get("rolled_back") or []
+        offline = any(r.get("offline") for r in rolled) or not self.online
+        at = min((int(r.get("at_ms") or 0) for r in rolled), default=_now_ms()) or _now_ms()
+        command = (rolled[-1].get("command") if rolled else None) or "resend"
+        with self.mu:
+            live = self.engine.live()
+        live_feats = live.get("features") or []
+        written = {f.get("id") for f in before.get("features") or [] if f not in live_feats}
+        forget = getattr(self.network, "forget_blobs", None)
+        if forget is not None:
+            forget(self.doc_id)
+        log.warning("the server lacked a blob of %s; sending the change again", self.doc_id)
+        change_id = uuid.uuid4().hex
+        try:
+            with self.mu:
+                made = self.engine.local_change(before, self._reads(before, written), change_id,
+                                                command[:200], offline, at)
+                if made is not None:
+                    self._reblobbed.add(change_id)  # (a second missing_blob for it is an ordinary refusal)
+                    self._record(made)
+        except (ValueError, OSError, EngineStopped, RecursionError):
+            log.exception("could not make %s's change again after missing_blob", self.doc_id)
+            return False
+        return True
+
+    def _renamed(self, before: dict, name: str, live: dict) -> dict | None:
+        d = copy.deepcopy(before)
+        feats = d.get("features") or []
+        theirs = {f.get("id"): f for f in live.get("features") or []}
+        mine = [f for f in feats if f.get("name") == name and (theirs.get(f.get("id")) or {}).get("name") != name]
+        if not mine:
+            prefix = self.engine.client_id + "."
+            mine = [f for f in feats if f.get("name") == name and str(f.get("id", "")).startswith(prefix)]
+        if not mine:
+            return None
+        changed = [f for f in feats if theirs.get(f.get("id")) != f]  # (what the rolled-back changes wrote)
+        new = _next_free(name, {f.get("name") for f in feats} | {f.get("name") for f in theirs.values()})
+        mine[-1]["name"] = new
+        folders = d.get("folders") if d.get("folders") != live.get("folders") else []  # (ours only if we wrote them)
+        rename_refs(changed, folders, name, new)
+        return d
+
+    def _ops_between(self, a: dict, b: dict) -> list[dict]:
+        """The engine's operations that turn `a` into `b` (from a scratch engine on `b`)."""
+        tmp = Engine(self.engine.client_id, b, 0)
+        if tmp.local_change(a, [], "between-1", "between", False, 0) is None:
+            return []
+        return tmp.undo("between-2", False, 0)[0]
+
+    def _fix_labels(self, fids: set[str]) -> bool:
+        """Two items of one sketch with one label (two people drew in it at once): the client whose item is still
+        pending (not in the confirmed document) relabels it, as an ordinary local change; the one confirmed first
+        never acts, so the two sides never both relabel and chase each other. A dimension's references in
+        expressions follow it, in what our pending changes wrote."""
+        prefix = self.engine.client_id + "."
+        renamed: list[tuple[str, str, str]] = []  # (sketch name, old label, new label) of dimensions
+        touched = False
+        confirmed: dict | None = None
+        for f in self.doc.features:
+            if f.get("id") not in fids or f.get("type") != "sketch":
+                continue
+            sk = (f.get("params") or {}).get("sketch")
+            if not isinstance(sk, dict):
+                continue
+            items = []  # (label, id, the dict holding the label, is a dimension)
+            for pid, p in (sk.get("points") or {}).items():
+                if isinstance(p, dict):
+                    items.append((p.get("label", pid), pid, p, False))
+            for eid, e in (sk.get("entities") or {}).items():
+                if isinstance(e, dict):
+                    items.append((e.get("label", eid), eid, e, False))
+            for r in sk.get("relations") or []:
+                if isinstance(r, dict):
+                    items.append((r.get("label", r.get("id")), r.get("id"), r, False))
+            for dm in sk.get("dimensions") or []:
+                if isinstance(dm, dict):
+                    items.append((dm.get("label", dm.get("id")), dm.get("id"), dm, True))
+            groups: dict[str, list] = collections.defaultdict(list)
+            for it in items:
+                groups[it[0]].append(it)
+            tops = {True: 0, False: 0}
+            for lab, _id, _h, is_dim in items:
+                m = _LABEL.fullmatch(lab) if isinstance(lab, str) else None
+                if m:
+                    tops[is_dim] = max(tops[is_dim], int(m.group(2)))
+            for lab, group in groups.items():
+                if len(group) < 2 or not isinstance(lab, str):
+                    continue
+                own = [g for g in group if str(g[1]).startswith(prefix)]
+                if not own:
+                    continue
+                if confirmed is None:
+                    try:
+                        with self.mu:
+                            confirmed = self.engine.confirmed()
+                    except (RuntimeError, RecursionError):  # (EngineStopped: loaded again; relabelled later)
+                        log.exception("could not read the confirmed document of %s", self.doc_id)
+                        return False
+                held = _sketch_item_ids(confirmed, f.get("id"))
+                own = [g for g in own if g[1] not in held]  # (only an item still pending)
+                if len(own) == len(group):
+                    own = sorted(own, key=lambda g: str(g[1]))[1:]
+                if not own:
+                    continue
+                if not touched:
+                    self._prime()  # (before the edit: the relabel is what differs)
+                m = _LABEL.fullmatch(lab)
+                stem = m.group(1) if m else lab.rstrip("0123456789") or "X"
+                for _lab, _id, holder, is_dim in own:
+                    tops[is_dim] += 1
+                    holder["label"] = f"{stem}{tops[is_dim]}"
+                    touched = True
+                    if is_dim:
+                        renamed.append((f.get("name"), lab, holder["label"]))
+        if not touched:
+            return False
+        if renamed:
+            confirmed = confirmed or {}
+            theirs = {f2.get("id"): f2 for f2 in confirmed.get("features") or []}
+            for sketch, old, new in renamed:
+                for f in self.doc.features:  # (features our pending changes wrote: theirs keep their own D<n>)
+                    if isinstance(f.get("params"), dict) and plain(self.blobs.externalize(f)) != theirs.get(f.get("id")):
+                        rename_dimension_refs(f["params"], sketch, old, new)
+                for attr in ("variables", "configurations", "tolerances", "design_table"):
+                    v = getattr(self.doc, attr, None)
+                    if isinstance(v, (dict, list)) and plain({"v": v})["v"] != confirmed.get(attr):
+                        rename_dimension_refs(v, sketch, old, new)
+        try:
+            self._local("relabel")
+        except (DocumentError, RuntimeError, RecursionError):
+            log.exception("could not send the relabelled sketch of %s", self.doc_id)
+        return True
+
+    # ------------------------------------------------------------------------------------------ local changes
+
+    @property
+    def online(self) -> bool:
+        net = self.network
+        return net is not None and self.welcomed and not self.closed and bool(net.online(self.doc_id))
+
+    connected = online
+
+    def _shown_here(self) -> bool:
+        return self.doc is not None and any(d is self.doc for d in list(S.APP.documents.values()))
+
+    def _prime(self) -> None:
+        """Each feature as JSON before a command (once after each remote change): what it wrote is what differs
+        after it."""
+        if self._feature_json is None:
+            self._feature_json = _feature_strings(self.blobs.externalize(self.doc.features))
+
+    def _written(self, after: dict) -> tuple[set[str], dict[str, str]]:
+        now = _feature_strings(after.get("features") or [])
+        old = self._feature_json or {}
+        return {fid for fid, s in now.items() if old.get(fid) != s}, now
+
+    def _reads(self, after: dict, written: set[str]) -> list[list[str]]:
+        """For each feature written, the features it relies on without writing them: what it consumes and the
+        features its params name (PartDocument.rename's keys)."""
+        feats = after.get("features") or []
+        by_name = {f.get("name"): f.get("id") for f in feats if isinstance(f, dict)}
+        out: dict[str, list[str]] = {}
+        for f in feats:
+            if not isinstance(f, dict) or f.get("id") not in written or not isinstance(f.get("params"), dict):
+                continue
+            names = feature_refs(f)
+            try:
+                names += consumed_sketches(f)
+            except (KeyError, TypeError, AttributeError):
+                pass
+            for n in names:
+                fid = by_name.get(n) if isinstance(n, str) else None
+                if fid and fid not in written:
+                    out.setdefault(fid, ["features", fid])
+        return list(out.values())[:MAX_READS]
+
+    def _local(self, command: str) -> None:
+        """Record what the last command did to the open part as one change (APP.lock held)."""
+        doc = self.doc
+        if self.diverged:  # (the part lacks what the engine has: a diff would revert it; never diff it)
+            if self._reload():
+                raise DocumentError(f"the cloud part {doc.name} was out of date; it was brought up to date and this "
+                                    f"change was undone: make it again")
+            raise DocumentError(f"the cloud part {doc.name} could not be brought up to date with the collaboration "
+                                f"server, so this change was not sent; close and open the part again")
+        try:  # (each new blob on disk before the record that refers to it)
+            after = plain(self.blobs.externalize(doc.to_dict(), full=True))
+        except OSError as exc:
+            self._reload()
+            raise DocumentError(f"this change to the cloud part {doc.name} could not be written to disk ({exc}); it "
+                                f"was undone") from exc
+        written, strings = self._written(after)
+        if self.foreign:
+            with self.mu:
+                live = self.engine.live()
+            if {k: v for k, v in after.items() if k not in PROTECTED} != \
+                    {k: v for k, v in live.items() if k not in PROTECTED}:
+                self._reload()
+                raise DocumentError("this cloud part holds changes saved on this computer by another account: give "
+                                    "them up first (collab_discard_held; a copy is kept)")
+            return
+        reads = self._reads(after, written)
+        offline = not self.online
+        with self.mu:
+            try:
+                made = self.engine.local_change(after, reads, uuid.uuid4().hex, command[:200], offline, _now_ms())
+            except (ValueError, RecursionError) as exc:
+                err = exc
+            except EngineStopped as exc:
+                self._stopped()
+                err = exc
+            else:
+                err = None
+                self._feature_json = strings
+                if made is not None:
+                    self._record(made)
+                    self._my_sketches |= {f.get("id") for f in after.get("features") or []
+                                          if f.get("id") in written and f.get("type") == "sketch"}
+        if err is not None:
+            self._reload()
+            raise DocumentError(f"this change to the cloud part {doc.name} cannot be sent to the collaboration "
+                                f"server ({err}); it was undone") from err
+        doc.dirty = False  # (kept by the server and the store: nothing to save, nothing to recover)
+        changed()
+
+    def _record(self, made) -> None:
+        """A record on disk (fsync), then its frame on the network (call with mu held)."""
+        frame, record = made[-2], made[-1]
+        if len(made) == 2:  # (a new change of ours: undo can take it back, redo has nothing left)
+            self.undo_n, self.redo_n = self.undo_n + 1, 0
+        try:
+            self._append(record)
+        except OSError as exc:  # (never send what is not on disk: a snapshot covers it, else online only)
+            log.error("could not write a change of %s to disk: %s", self.doc_id, exc)
+            try:
+                self.store.snapshot(self.engine.save())
+                self.records_since, self._unsaved_at = 0, None
+            except OSError as exc2:
+                log.error("could not write the snapshot of %s either: %s", self.doc_id, exc2)
+                self.store.close()
+                self.store = None
+                self.store_note = f"the changes of this part could not be written to disk ({exc2}): online only"
+                self._notice("disk", "Changes to this part could not be written to disk: it is online only now, and "
+                                     "changes not yet sent are lost if openswx closes before they reach the server",
+                             None)
+        if frame is not None:
+            self._send(frame, change=True)
+        if not self._kept:
+            try:
+                inst = ids.installation(self.server)
+                if inst.fresh and self.engine.client_id.endswith("." + inst.client_id):
+                    inst.keep()  # (changes are queued under this run's fresh id: keep it for the next run)
+            except OSError as exc:  # (the next run cannot go on with this id: its queue is still sent)
+                log.warning("could not keep the client id of %s: %s", self.doc_id, exc)
+            self._kept = True
+
+    def _append(self, record: bytes) -> None:
+        if self.store is None:
+            return
+        self.store.append(record)
+        self._unsaved(1)
+        if self.records_since >= SNAPSHOT_EVERY and not self.busy:
+            self._snapshot()
+
+    def _unsaved(self, n: int) -> None:
+        """The engine changed (a record appended, a change received): the snapshot is behind it."""
+        self.records_since += n
+        self._unsaved_at = time.monotonic()
+
+    def _snapshot(self) -> bool:
+        """Write the snapshot (call with mu held). True when it is on disk (or there is no store)."""
+        if self.store is None or self.engine is None:
+            return True
+        try:
+            self.store.snapshot(self.engine.save())
+        except OSError:
+            log.exception("could not write the snapshot of %s", self.doc_id)
+            if self._unsaved_at is not None:
+                self._unsaved_at = time.monotonic()  # (the idle snapshot tries again later, not at once)
+            return False
+        self.records_since, self._unsaved_at = 0, None
+        return True
+
+    def idle_snapshot(self) -> bool:
+        """The applier, every second: a part quiet for SNAPSHOT_IDLE seconds whose snapshot is behind writes it,
+        taking APP.lock briefly (never waiting for it: a command holds it, and the next second will do).
+        True when it wrote one."""
+        at = self._unsaved_at
+        if at is None or self.closed or self.busy or time.monotonic() - at < SNAPSHOT_IDLE:
+            return False
+        if not S.APP.lock.acquire(timeout=0.05):
+            return False
+        try:
+            if self.closed or self.busy or self._unsaved_at is None:
+                return False
+            with self.mu:
+                return self._snapshot()
+        finally:
+            S.APP.lock.release()
+
+    def _send(self, frame: bytes, change: bool = False) -> None:
+        if change and self.held_reason is not None:
+            return  # (held: the server refused a blob; the engine resends after collab_discard_held)
+        if self.network is not None:
+            try:
+                self.network.send(self.doc_id, frame)
+            except Exception:  # noqa: BLE001 - the network notices a broken socket and reconnects
+                log.exception("could not queue a frame for %s", self.doc_id)
+
+    def _after_command(self, command: str, ok: bool) -> None:
+        if self.closed or not self._shown_here():
+            return
+        if ok:
+            self._local(command)
+            return
+        with self.mu:  # (a failed command that left something changed: back to what the engine has)
+            live = self.engine.live()
+        try:
+            cur = plain(self.blobs.externalize(self.doc.to_dict(), full=True))
+        except OSError:
+            self._reload()
+            return
+        if {k: v for k, v in cur.items() if k not in PROTECTED} != {k: v for k, v in live.items() if k not in PROTECTED}:
+            self._reload()
+
+    def undo_redo(self, which: str) -> dict:
+        """Undo or redo this user's own change through the engine (APP.lock held, from the undo command)."""
+        offline = not self.online
+        with self.mu:
+            fn = self.engine.undo if which == "undo" else self.engine.redo
+            try:
+                res = fn(uuid.uuid4().hex, offline, _now_ms())
+            except (ValueError, RecursionError) as exc:
+                raise DocumentError(f"cannot {which} in this cloud part: {exc}") from exc
+            except EngineStopped as exc:
+                self._stopped()
+                raise DocumentError(f"cannot {which} in this cloud part: the sync engine stopped and was loaded "
+                                    f"again") from exc
+            if res is None:
+                if which == "undo":
+                    self.undo_n = 0
+                else:
+                    self.redo_n = 0
+                changed()
+                raise DocumentError("nothing of yours to undo in this cloud part" if which == "undo" else
+                                    "nothing to redo in this cloud part")
+            ops = res[0]
+            self._record(res)
+            if which == "undo":
+                self.undo_n, self.redo_n = max(0, self.undo_n - 1), self.redo_n + 1
+            else:
+                self.undo_n, self.redo_n = self.undo_n + 1, max(0, self.redo_n - 1)
+        if self._patch(ops):
+            try:
+                self.doc.rebuild()
+            except Exception:  # noqa: BLE001
+                log.exception("rebuild of %s after %s failed; reloading it", self.doc_id, which)
+                self._reload()
+        self._feature_json = None
+        self.doc.dirty = False
+        changed()
+        return {**self.doc.summary(), "undone" if which == "undo" else "redone": True,
+                "pending": self.engine.pending_count}
+
+    def discard_pending(self) -> dict:
+        """Give up every change waiting for the server (held while read-only, or never answered): the snapshot
+        first, then a kept copy of the part with them, then the part as the server has it (APP.lock held)."""
+        with self.mu:
+            res = self.engine.discard_pending()
+            if res is None:
+                self.held_reason = None
+                return {"discarded": 0, "copy": None}
+            before, rolled = res
+            self.undo_n = max(0, self.undo_n - len(rolled))
+            self._snapshot()
+            self.held_reason = None
+            foreign, self.foreign = self.foreign, False
+            if foreign:  # (another account's queue given up: this account's id from now on)
+                self.read_only = False
+                self.store_note = None
+                self._switch_id()
+        path = None
+        try:
+            path = copies.keep(self.blobs.internalize(before, strict=False), self.part_name())
+        except OSError:
+            log.exception("could not keep a copy of %s", self.doc_id)
+        self._reload()
+        if foreign and self.network is not None:
+            self.network.attach(self)
+        n = len(rolled)
+        self._notice("discarded", f"{n} held change{'s' if n != 1 else ''} given up" +
+                     (f"; a copy of your edits was kept: {path}" if path else ""), path)
+        S.APP.bump("collab_sync", {"document": self.doc.name, "seq": self.engine.seq}, True, "", "collab")
+        return {"discarded": n, "copy": str(path) if path else None}
+
+    def _stopped(self) -> None:
+        """The engine stopped after an internal error: load it again from the store, show its document."""
+        log.error("the sync engine of %s stopped; loading it again", self.doc_id)
+        loaded = None
+        if self.store is not None:
+            try:
+                loaded = self.store.load()
+            except StoreCorrupt as exc:
+                loaded = (exc.snapshot, exc.records)
+                self._damaged(exc)
+            except OSError as exc:
+                log.error("could not read the store of %s: %s", self.doc_id, exc)
+        if loaded is None:
+            self.state, self.error = "error", "the sync engine stopped"
+            return
+        try:
+            self.engine = Engine.load(*loaded)
+        except (RuntimeError, ValueError, RecursionError) as exc:  # (StateVersionError and EngineStopped too)
+            log.error("could not load the sync engine of %s again: %s", self.doc_id, exc)
+            self.state, self.error = "error", "the sync engine stopped"
+            return
+        self._reload_due = True
+        self.gen += 1
+        self.inbox.clear()
+        self.welcomed = False
+        self.needs_reconnect = True
+        if self.network is not None:
+            threading.Thread(target=self.network.reconnect, args=(self.doc_id,), daemon=True).start()
+
+    def _report(self) -> None:
+        """rebuild.report after a rebuild of a server state (no change of ours pending)."""
+        if not self.report_due or not self.online or self.read_only:
+            return
+        with self.mu:
+            if self.engine.has_pending:
+                return
+            seq = self.engine.seq
+        self.report_due = False
+        if seq <= self.last_report:
+            return
+        by_name = {f.get("name"): f.get("id") for f in self.doc.features}
+        errors = {}
+        for name, st in (getattr(self.doc, "state", {}) or {}).items():
+            fid = by_name.get(name)
+            if isinstance(st, dict) and st.get("error") and isinstance(fid, str) and len(fid) <= 200:
+                errors[fid] = str(st["error"])[:500]
+                if len(errors) >= 500:
+                    break
+        try:
+            frame = encode_client({"t": "rebuild.report", "seq": seq, "errors": errors})
+        except ValueError:
+            log.exception("could not encode the rebuild report of %s", self.doc_id)
+            return
+        with self.mu:
+            self._send(frame)
+        self.last_report = seq
+
+    # ------------------------------------------------------------------------- messages the engine passes on
+
+    def _other(self, m: dict) -> None:
+        """A message the engine does not own (call with mu held)."""
+        t = m.get("t")
+        if t == "welcome":
+            self.role = m.get("role")
+            self.read_only_reason = m.get("read_only_reason")
+            self.you = m.get("you") or {}
+            self.project_id = m.get("project_id") or self.project_id
+            me = self.you.get("client_id")
+            self.peers = {p["client_id"]: dict(p) for p in m.get("peers") or [] if p.get("client_id") != me}
+            self.locks = {_key(lk.get("path")): lk for lk in m.get("locks") or []}
+            self.broken = dict(m.get("broken") or {})
+        elif t == "peer.joined":
+            p = m.get("peer") or {}
+            if p.get("client_id") and p.get("client_id") != self.you.get("client_id"):
+                self.peers[p["client_id"]] = dict(p)
+        elif t == "peer.left":
+            self.peers.pop(m.get("client_id"), None)
+        elif t == "peer.list":
+            me = self.you.get("client_id")
+            self.peers = {p["client_id"]: dict(p) for p in m.get("peers") or [] if p.get("client_id") != me}
+        elif t in ("presence", "draft"):
+            self._peer_data(t, m.get("client_id"), m.get("data"))
+        elif t == "presence.batch":
+            for cid, data in (m.get("presence") or {}).items():
+                self._peer_data("presence", cid, data)
+            for cid, data in (m.get("drafts") or {}).items():
+                self._peer_data("draft", cid, data)
+        elif t == "lock.changed":
+            for lk in m.get("locks") or []:
+                self.locks[_key(lk.get("path"))] = lk
+            for path in m.get("released") or []:
+                self.locks.pop(_key(path), None)
+        elif t == "lock.result":
+            rid = m.get("request_id")
+            if rid in self.requests:
+                self.requests[rid] = m
+        elif t == "rebuild.status":
+            self.broken = dict(m.get("broken") or {})
+        elif t == "version.created":
+            self.versions.append({k: m.get(k) for k in ("id", "name", "seq")})
+        elif t == "error":
+            self.error = f"{m.get('code')}: {m.get('message', '')}"
+            rid = m.get("request_id")
+            if rid in self.requests:
+                self.requests[rid] = m
+        self.cond.notify_all()
+        changed()
+
+    def _peer_data(self, kind: str, client_id, data) -> None:
+        p = self.peers.get(client_id)
+        if p is None:
+            return
+        if data is None:
+            p.pop(kind, None)
+        else:
+            p[kind] = data
+
+    # ----------------------------------------------------------------------- presence, drafts, locks (Task 8)
+
+    def presence(self, data: dict) -> bool:
+        return self._soft({"t": "presence", "data": data})
+
+    def draft(self, data: dict | None) -> bool:
+        return self._soft({"t": "draft", "data": data})
+
+    def _soft(self, msg: dict) -> bool:
+        if not self.online:
+            return False
+        try:
+            frame = encode_client(msg)
+        except ValueError as exc:
+            raise DocumentError(f"cannot send that {msg['t']}: {exc}") from exc
+        with self.mu:
+            self._send(frame)
+        return True
+
+    def feature_target(self, name: str) -> list[str]:
+        """A lock path for a feature name or id ('structure': the feature list itself)."""
+        if name == "structure":
+            return ["features"]
+        for f in self.doc.features:
+            if name in (f.get("name"), f.get("id")):
+                return ["features", f["id"]]
+        raise DocumentError(f"no feature named {name!r} (or 'structure' for the feature tree)")
+
+    def lock(self, paths: list[list[str]], timeout: float = 10.0) -> dict:
+        if not self.online:
+            raise DocumentError("locking needs the collaboration server, which is not reachable now")
+        rid = uuid.uuid4().hex[:16]
+        frame = encode_client({"t": "lock.acquire", "request_id": rid, "paths": paths})
+        end = time.monotonic() + timeout
+        with self.cond:
+            self.requests[rid] = None
+            self._send(frame)
+        try:
+            with S.unlocked(), self.cond:
+                while self.requests.get(rid) is None and self.online and time.monotonic() < end:
+                    self.cond.wait(min(0.2, max(0.0, end - time.monotonic())))
+                res = self.requests.get(rid)
+        finally:
+            with self.cond:
+                self.requests.pop(rid, None)
+        if res is None:
+            raise DocumentError("the collaboration server did not answer the lock request; try again")
+        if res.get("t") == "error":
+            raise DocumentError(f"the collaboration server refused the lock: {res.get('message', '')}")
+        return {"granted": list(res.get("granted") or []), "denied": list(res.get("denied") or [])}
+
+    def unlock(self, paths: list[list[str]]) -> None:
+        self._soft({"t": "lock.release", "paths": paths})
+
+    def lock_target(self, path) -> str:
+        """What a lock covers, as a person reads it: a feature's name, 'structure' for the feature list itself."""
+        parts = path.split("/") if isinstance(path, str) else list(path or [])
+        if parts == ["features"]:
+            return "structure"
+        if len(parts) >= 2 and parts[0] == "features":
+            for f in list(self.doc.features if self.doc is not None else []):
+                if f.get("id") == parts[1]:
+                    return str(f.get("name") or parts[1])
+            return str(parts[1])
+        return "/".join(str(x) for x in parts)
+
+    def revert(self, seq: int, timeout: float = 20.0) -> dict:
+        """Revert anyone's change from history (change.revert): the server applies its stored inverse as a new
+        change and answers change.revert.result, which the engine applies (the applier shows it). Waits for the
+        answer with the command lock let go. Returns {ok, seq}; a refusal raises DocumentError with the reason."""
+        if not self.online:
+            raise DocumentError("reverting a change needs the collaboration server, which is not reachable now")
+        if self.read_only:
+            raise DocumentError("this cloud part is read-only for you")
+        rid = uuid.uuid4().hex[:16]
+        frame = encode_client({"t": "change.revert", "request_id": rid, "seq": int(seq)})
+        end = time.monotonic() + timeout
+        with self.cond:
+            self.requests[rid] = None
+            self._send(frame)
+        try:
+            with S.unlocked(), self.cond:
+                while self.requests.get(rid) is None and self.online and time.monotonic() < end:
+                    self.cond.wait(min(0.2, max(0.0, end - time.monotonic())))
+                res = self.requests.get(rid)
+        finally:
+            with self.cond:
+                self.requests.pop(rid, None)
+        if res is None:
+            raise DocumentError("the collaboration server did not answer the revert; look at the history before "
+                                "trying again")
+        if res.get("t") == "error" or not res.get("ok"):
+            raise DocumentError(f"cannot revert change {seq}: {res.get('message') or res.get('code') or 'refused'}")
+        return {"ok": True, "seq": self.seq}
+
+    # ---------------------------------------------------------------------------------------- the rest
+
+    def settled(self) -> bool:
+        """Online, nothing of ours waiting for an answer, nothing received waiting to be applied."""
+        with self.mu:
+            return self.online and not self.engine.has_pending and not self.inbox
+
+    def part_name(self) -> str:
+        return (self.doc.name if self.doc is not None else None) or self.meta.get("name") or "Part"
+
+    @property
+    def document_id(self) -> str:
+        return self.doc_id
+
+    @property
+    def seq(self) -> int | None:
+        with self.mu:
+            return self.engine.seq if self.engine is not None else None
+
+    @property
+    def cloud_name(self) -> str:
+        return self.meta.get("name") or self.part_name()
+
+    def _notice(self, kind: str, text: str, path) -> None:
+        with self.mu:
+            self.notices.append({"id": next(_NOTICE_IDS), "time": time.time(), "kind": kind, "text": text,
+                                 "copy": str(path) if path else None})
+            self.notices = self.notices[-50:]
+        changed()
+
+    def backup_snapshot(self) -> tuple[int, dict] | None:
+        with self.mu:
+            if self.engine is None or not self.welcomed:
+                return None
+            seq, confirmed = self.engine.seq, self.engine.confirmed()
+        return seq, {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
+
+    def status(self) -> dict:
+        with self.mu:
+            eng = self.engine
+            pending = eng.pending_count if eng is not None else 0
+            seq = eng.seq if eng is not None else None
+            online = self.online
+            held = pending if self.read_only or self.held_reason else 0
+            if self.closed:
+                summary = "Closed"
+            elif self.held_reason is not None:
+                summary = f"Held: {_n(pending)} not sent (the server refused an imported body)"
+            elif self.read_only and held:
+                summary = f"Read only: {_n(held)} held"
+            elif self.read_only:
+                summary = "Read only"
+            elif self.transfer is not None and self.transfer[0] == "downloading":
+                summary = "Downloading imported bodies"
+            elif self.transfer is not None and pending:
+                summary = f"Uploading imported bodies: {_n(pending)} waiting"
+            elif not online and pending:
+                summary = f"Offline: {_n(pending)} waiting"
+            elif not online:
+                summary = "Offline"
+            elif pending:
+                summary = f"Sending {_n(pending)}"
+            else:
+                summary = "Up to date"
+            me = self.you.get("client_id")
+            return {
+                "document_id": self.doc_id, "document": self.part_name(), "cloud_name": self.cloud_name,
+                "project_id": self.project_id, "server": self.server, "state": self.state, "error": self.error,
+                "online": online, "connected": online, "seq": seq, "role": self.role, "read_only": self.read_only,
+                "read_only_reason": self.read_only_reason, "you": dict(self.you), "pending": pending, "held": held,
+                "summary": summary, "up_to_date": online and not pending and not self.inbox,
+                "offline_store": self.store is not None, "store_note": self.store_note,
+                "held_reason": self.held_reason,
+                "transfer": self.transfer[0] if self.transfer else None,
+                "transfer_error": self.transfer[1] if self.transfer else None,
+                "can_undo": self.undo_n > 0 and not self.read_only, "can_redo": self.redo_n > 0 and not self.read_only,
+                "peers": [{**p, "you": p.get("client_id") == me} for p in self.peers.values()],
+                "locks": {k: {**v, "mine": v.get("client_id") == me, "target": self.lock_target(k)}
+                          for k, v in self.locks.items()},
+                "broken": dict(self.broken),
+                "conflicts": list(self.conflicts), "notices": list(self.notices), "recent": list(self.recent[-20:]),
+                "versions": list(self.versions),
+            }
+
+    def close(self) -> None:
+        """Stop syncing. The open part stays, as a local copy; the store keeps what waits for the server."""
+        if self.closed:
+            return
+        self.closed = True
+        if self.network is not None:
+            try:
+                self.network.detach(self.doc_id)
+            except Exception:  # noqa: BLE001
+                log.exception("detach of %s failed", self.doc_id)
+        with self.cond:
+            if self.store is not None:
+                self._snapshot()
+                self.store.close()
+                self.store = None
+            self.state = "closed"
+            self.cond.notify_all()
+        if self.blobs is not None:
+            self.blobs.close()  # (a temporary folder goes; the store's stays)
+        if self.doc is not None and getattr(self.doc, "_collab", None) is self:
+            self.doc._collab = None
+        if CLIENTS.get(self.doc_id) is self:
+            del CLIENTS[self.doc_id]
+        if not CLIENTS:
+            S.remove_command_hook(HOOK)
+        changed()
+
+
+class Hook:
+    """Turns each outermost mutating command into one change per cloud part it changed (session.COMMAND_HOOKS),
+    and sends undo / redo on a cloud part to the engine. Never waits for the server."""
+
+    SKIP = {"undo", "redo"}
+
+    def before(self, name: str, arguments):
+        if name in self.SKIP or name.startswith("collab_"):
+            return None
+        cs = [c for c in list(CLIENTS.values()) if not c.closed and c._shown_here()]
+        for c in cs:
+            c.busy = True
+            try:
+                c._catch_up()  # (a diverged part: brought up to date before the command edits it)
+                c._prime()
+            except Exception:  # noqa: BLE001 - reads then name every feature: a change still goes out
+                log.exception("could not note the features of %s", c.doc_id)
+                c._feature_json = {}
+        if not cs:
+            return None
+        mint = None  # (the active part still uses a kept client id: the ids this command makes carry it)
+        active = client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
+        if active is not None and active.mint is not None and active in cs:
+            mint = ids.minting(active.engine.client_id.partition(".")[0], active.mint)
+            mint.__enter__()
+        return cs, name, mint
+
+    def after(self, token, ok: bool) -> None:
+        if token is None:
+            return
+        cs, name, mint = token
+        if mint is not None:
+            mint.__exit__(None, None, None)
+        first: Exception | None = None
+        for c in cs:
+            try:
+                c._after_command(name, ok)
+            except DocumentError as exc:
+                first = first or exc
+            except Exception as exc:  # noqa: BLE001 - never leave an edit on screen that is not on its way
+                log.exception("could not record a change to %s", c.doc_id)
+                first = first or DocumentError(f"the change could not be recorded for the collaboration server "
+                                               f"({type(exc).__name__}: {exc})")
+            finally:
+                c.busy = False
+        APPLIER.poke()
+        if first is not None and ok:
+            raise first
+
+    def redirect(self, name: str, doc):
+        c = client_for(doc)
+        if c is None or name not in self.SKIP:
+            return None
+        return c.undo_redo(name)
+
+
+HOOK = Hook()
+
+
+class _Applier:
+    """One thread for every cloud part: woken when frames arrive or a command ends."""
+
+    def __init__(self):
+        self.wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._mu = threading.Lock()
+
+    def start(self) -> None:
+        with self._mu:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="openswx-collab-applier", daemon=True)
+                self._thread.start()
+
+    def poke(self) -> None:
+        self.wake.set()
+
+    def _run(self) -> None:
+        again = False
+        while True:
+            self.wake.wait(0.05 if again else 1.0)
+            self.wake.clear()
+            again = False
+            for c in list(CLIENTS.values()):
+                try:
+                    again = c.pump(wait=0.2) or again
+                    if not again:
+                        c.idle_snapshot()
+                except Exception:  # noqa: BLE001 - keep applying for the other parts
+                    log.exception("the applier failed on %s", c.doc_id)
+
+
+APPLIER = _Applier()
+
+
+OWNED: dict[str, set[tuple[str, str]]] = {}  # owner (a browser page's id) -> {(cloud document id, lock path key)}
+_OWNED_MU = threading.Lock()
+
+
+def own(owner: str, document_id: str, paths) -> None:
+    with _OWNED_MU:
+        OWNED.setdefault(owner, set()).update((document_id, _key(p)) for p in paths)
+
+
+def disown(owner: str, document_id: str, paths) -> None:
+    with _OWNED_MU:
+        held = OWNED.get(owner)
+        if held is not None:
+            held.difference_update((document_id, _key(p)) for p in paths)
+            if not held:
+                del OWNED[owner]
+
+
+def release_owner(owner: str) -> int:
+    """Free every lock `owner` still holds (its page closed or crashed). Returns how many."""
+    with _OWNED_MU:
+        held = OWNED.pop(owner, set())
+    for document_id, key in held:
+        c = CLIENTS.get(document_id)
+        if c is not None and not c.closed:
+            c.unlock([key.split("/")])
+    return len(held)
+
+
+def status() -> dict:
+    """Everything a screen needs about collaboration, without taking the command lock."""
+    return {"revision": REVISION[0], "documents": [c.status() for c in list(CLIENTS.values())]}

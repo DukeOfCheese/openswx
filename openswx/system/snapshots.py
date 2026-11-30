@@ -44,7 +44,7 @@ def _intern(v, refs: list):
     if isinstance(v, str):
         if len(v) < BLOB_MIN:
             return v
-        sha = hashlib.sha1(v.encode("utf-8", "surrogatepass")).hexdigest()
+        sha = hashlib.sha256(v.encode("utf-8", "surrogatepass")).hexdigest()
         if sha not in _store:
             _store[sha] = [v, 0]
         refs.append(sha)

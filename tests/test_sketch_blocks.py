@@ -23,7 +23,7 @@ def test_make_and_insert_blocks(tmp_path):
     a = S.sketch_insert_block(s2, "Tab", position=[20, 0])["result"]
     assert len(a["entities"]) == 5 and len(a["points"]) == 5
     S.sketch_insert_block(s2, "Tab", position=[60, 0], angle=90, scale=2)
-    pts = S.get_feature(s2)["params"]["sketch"]["points"]
+    pts = S.get_feature(s2)["sketch"]["points"]
     xs, ys = [p[0] for p in pts.values()], [p[1] for p in pts.values()]
     assert min(xs) == pytest.approx(20) and max(ys) == pytest.approx(20)  # the turned copy reaches y = 10 * 2
     assert min(x for x in xs if x > 40) == pytest.approx(60 - 8)  # ... and x = 60 - 4 * 2

@@ -18,6 +18,7 @@ from .features import (_draft_variants, _fillet_radii, _helix, _hole_variants, _
 from .features_weld import _weld_member
 from .patterns import _try_pattern
 from .sketches import _consume, _loose_axes, _orient_arcs, _reach, _revolve_angles, _settle_arcs, _sketch_dict
+from openswx.core.sketch import shown_points
 
 # feature classes made from the sketch right before them (their profile): only these take that sketch along
 # when they are imported instead of rebuilt (a fillet after an unused sketch does not own it)
@@ -101,7 +102,7 @@ def _lines_as_curves(doc: PartDocument, name: str, sk: dict) -> None:
     ents = data["entities"]
     if not ents or any(e["type"] != "line" or not e.get("construction") for e in ents.values()):
         return
-    pts = data["points"]
+    pts = shown_points(data)
     key = lambda xy: (round(xy[0], 6), round(xy[1], 6))  # noqa: E731
     flagged = {frozenset((key(sk["points"][a]), key(sk["points"][b]))) for a, b in sk["lines"]
                if frozenset((a, b)) in sk.get("construction", set())}

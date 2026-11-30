@@ -528,6 +528,43 @@ def test_sketch_rows_show_and_toggle_visibility(page):
     page.wait_for_function(f"(() => {{ const r = {js_row % 'Sketch1'}; return r && r.classList.contains('t-hidden'); }})()")
 
 
+def test_a_macro_of_a_fillet_and_a_trim_from_the_page_replays_in_a_fresh_part(page, tmp_path):
+    """The page sends sketch items by label (P4, Line5), not by their ids, which differ in every part: a macro
+    recorded from the page replays in a new part."""
+    macro = str(tmp_path / "corner.py")
+    r = page.evaluate("""async (macro) => { T.close();
+        await T.run('new_part', {name: 'MacroA'});
+        await T.run('macro_start', {});
+        await T.run('create_sketch', {plane: 'Top'});
+        await T.run('sketch_rectangle', {sketch: 'Sketch1', corner1: [0, 0], corner2: [40, 20]});
+        await T.run('sketch_line', {sketch: 'Sketch1', start: [20, -10], end: [20, 30]});
+        await window.app.refresh(); await window.app.enterSketch('Sketch1');
+        const D = window.app.sk.detail.sketch, byLabel = (l) => Object.keys(D.entities).find((id) => D.entities[id].label === l);
+        const corner = Object.keys(D.point_labels).find((id) => D.point_labels[id] === 'P4');
+        const line = Object.keys(D.entities).find((id) => D.entities[id].type === 'line' && !['Line5', 'Line6', 'Line7', 'Line8'].includes(D.entities[id].label));
+        await window.app.run('sketch_fillet', {sketch: 'Sketch1', point: corner, radius: 3});
+        await window.app.run('sketch_trim', {sketch: 'Sketch1', entity: line, pick: [20, -5]});
+        await window.app.exitSketch(true);
+        const st = await T.run('macro_stop', {path: macro});
+        const ents = (await T.run('get_feature', {name: 'Sketch1'})).result.sketch.entities;
+        return {ok: st.ok, corner, line, ids: [corner, line, byLabel('Line5')], arcs: Object.values(ents).filter((e) => e.type === 'arc').length,
+                lines: Object.values(ents).filter((e) => e.type === 'line').length};
+    }""", macro)
+    assert r["ok"] and r["arcs"] == 1
+    text = open(macro, encoding="utf-8").read()
+    assert "'P4'" in text or '"P4"' in text
+    assert r["corner"] not in text and r["line"] not in text  # (no ids in the macro)
+    out = page.evaluate("""async (macro) => {
+        await T.run('new_part', {name: 'MacroB'});
+        const run = await T.run('run_macro', {path: macro});
+        const ents = (await T.run('get_feature', {name: 'Sketch1'})).result.sketch.entities;
+        return {ok: run.ok, error: run.error, arcs: Object.values(ents).filter((e) => e.type === 'arc').length,
+                lines: Object.values(ents).filter((e) => e.type === 'line').length};
+    }""", macro)
+    assert out["ok"], out
+    assert out["arcs"] == 1 and out["lines"] == r["lines"]
+
+
 def test_no_script_errors(page):
     assert page.errors == []
 

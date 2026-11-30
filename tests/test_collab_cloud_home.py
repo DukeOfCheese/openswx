@@ -1,17 +1,24 @@
 """Cloud-first parts and the team, end to end against a real openswx-collab server (the commands behind Home's
 Cloud tab): Ada makes an organisation, a project and invitations, Bob joins; a part made straight in the cloud
-opens for Bob after Ada's openswx has quit; saving a cloud part writes a local copy; and with the server gone a
-cloud part neither opens nor is made, leaving nothing behind.
+opens for Bob after Ada's openswx has quit; saving a cloud part writes a local copy; and with the server gone the
+lists last seen are shown, a part kept on this computer opens (its changes wait), while a new cloud part is not
+made and one never opened here does not open, leaving nothing behind.
 
-Same requirements as test_collab_live.py (an openswx-collab checkout with its environment). The tests run in
-order and share the server and the two peers.
+Same requirements as test_collab_live.py (the Rust openswx-collab server program; tests/collab_server.py). The
+tests run in order and share the server and the two peers.
 """
+
+import re
 
 import pytest
 
-from test_collab_live import SERVER_PY, Peer, Server, httpx  # noqa: F401 (skips like test_collab_live)
+pytest.importorskip("websockets")
+pytest.importorskip("openswx_collab_core")
+httpx = pytest.importorskip("httpx")
 
-pytestmark = pytest.mark.skipif(not SERVER_PY.exists(), reason="no openswx-collab server")
+from collab_server import SERVER_BIN, SKIP_REASON, Peer, Server  # noqa: E402
+
+pytestmark = pytest.mark.skipif(SERVER_BIN is None, reason=SKIP_REASON)
 PW = "correct horse"
 
 
@@ -29,7 +36,7 @@ def world():
     finally:
         for p in peers:
             p.close()
-        server.stop()
+        server.remove()
 
 
 def test_ada_makes_an_organisation_and_a_project(world):
@@ -118,13 +125,35 @@ def test_saving_a_cloud_part_writes_a_local_copy(world, tmp_path):
     assert b.call("collab_status")["documents"][0]["document"] == "Wheel"  # (still the cloud part)
 
 
-def test_with_the_server_gone_a_cloud_part_neither_opens_nor_is_made(world):
+def test_with_the_server_gone_kept_parts_open_and_nothing_new_is_made(world):
     b, s = world["b"], world["state"]
     b.call("collab_disable")
     b.call("close_document")
+    online_docs = b.call("collab_documents", project="Rover")["documents"]
+    assert [d["kept"] for d in online_docs if d["name"] == "Wheel"] == [True]
     before = b.call("list_documents")["documents"]
     world["server"].stop()
-    for err in (b.fails("collab_open", document_id=s["wheel"]), b.fails("collab_new_part", project="Rover", name="Hub")):
-        assert "cloud parts open only while connected" in err
+    # the Cloud tab's lists: the ones last seen on this computer, said to be so
+    orgs = b.call("collab_projects")
+    assert orgs["offline"] is True and orgs["saved_at"] and [o["name"] for o in orgs["orgs"]] == ["Robotics"]
+    docs = b.call("collab_documents", project="Rover")
+    assert docs["offline"] is True and {d["name"] for d in docs["documents"]} == {d["name"] for d in online_docs}
+    assert docs["project"]["id"] == s["project"]
+    # nothing new is made, and a part never opened here does not open
+    err = b.fails("collab_new_part", project="Rover", name="Hub")
+    assert "made only while connected" in err
+    assert "opens offline only once it has been opened on this computer" in b.fails(
+        "collab_open", document_id="0123456789abcdef0123456789abcdef")
     assert b.call("list_documents")["documents"] == before  # (nothing left behind)
     assert "not a valid document id" in b.fails("collab_open", document_id="../x")
+    # the kept part opens offline, and an edit waits for the server
+    opened = b.call("collab_open", document_id=s["wheel"])
+    assert opened["name"] == "Wheel"
+    assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]
+    b.call("edit_feature", name="Boss-Extrude1", params={"depth": 20})
+    st = b.call("collab_status")["documents"][0]
+    assert st["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", st["summary"])
+    # the server is back: the change goes in
+    world["server"].start()
+    d = b.ask(settle=None, timeout=90)["digest"]
+    assert d["pending"] == 0 and d["seq"] == st["seq"] + 1

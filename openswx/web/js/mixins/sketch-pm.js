@@ -6,10 +6,19 @@ import { $ } from "../lib/dom.js";
 const MIXIN = {
   sketchSel() { return this.selection.filter((s) => s.kind === "sketch").map((s) => s.id); },
 
+  // the short label (Line3, P4) a sketch entity or point is shown by (and sent to commands by: app.byLabel)
+  skLabel(id, sketch) {
+    const D = this.sk?.detail?.sketch, E = D?.entities, own = !sketch || sketch === this.sk?.name;
+    if (E?.[id]?.label && own) return E[id].label;
+    if (D?.point_labels?.[id] && own) return D.point_labels[id];
+    const o = (this.vp?.sketchEnts || []).find((x) => x.userData.id === id && (!sketch || x.userData.sketch === sketch));
+    return o?.userData.label || id;
+  },
+
   // a PropertyManager for a sketch tool: the entity list starts with the selected sketch entities
   sketchPM(spec) {
     if (!this.sk.active) return this.toast("Edit a sketch first.");
-    const ents = this.sketchSel().map((id) => ({ kind: "skent", label: id, value: id }));
+    const ents = this.sketchSel().map((id) => ({ kind: "skent", label: this.skLabel(id), value: id }));
     this.sk.setTool("select"); this.renderCommandManager();
     this.openPM(spec, { initial: { entities: ents, ...(spec.initial ? spec.initial(this) : {}) } });
   },
@@ -73,8 +82,8 @@ const MIXIN = {
     const about = [...sel].reverse().find((id) => E[id]?.type === "line" && E[id]?.construction) || (sel.length > 1 ? [...sel].reverse().find((id) => E[id]?.type === "line") : null);
     const spec = this.skSpec("mirror");
     this.sk.setTool("select"); this.renderCommandManager();
-    this.openPM(spec, { initial: { entities: sel.filter((id) => id !== about).map((id) => ({ kind: "skent", label: id, value: id })),
-      ...(about ? { about: [{ kind: "skline", label: about, value: about }] } : {}) } });
+    this.openPM(spec, { initial: { entities: sel.filter((id) => id !== about).map((id) => ({ kind: "skent", label: this.skLabel(id), value: id })),
+      ...(about ? { about: [{ kind: "skline", label: this.skLabel(about), value: about }] } : {}) } });
   },
 
   sketch3dDialog(name = null) { // 3D Sketch: one chain of [x, y, z] points per segment, blank line between segments

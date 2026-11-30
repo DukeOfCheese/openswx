@@ -121,7 +121,7 @@ const MIXIN = {
     }
     if (this.pm.active) {
       for (const it of items) {
-        if (it.kind === "sketch") this.pm.accept({ kind: "skent", label: it.id, value: it.id });
+        if (it.kind === "sketch") this.pm.accept({ kind: "skent", label: it.label || this.skLabel(it.id, it.sketch), value: it.id });
         else if (it.kind !== "skpoint") this.pm.accept({ kind: it.kind, label: `${cap(it.kind)}<${String(it.id).replace(/\D/g, "")}>`, value: it.id });
       }
       return;
@@ -157,11 +157,12 @@ const MIXIN = {
     const m = $("#ctxmenu"); m.innerHTML = "";
     m.append(el("div", "cx-item cx-title", "<span>Select Other</span>"));
     for (const p of list) {
-      const r = el("div", "cx-item", `${icon(p.kind)}<span>${cap(p.kind)}&lt;${escapeHtml(String(p.id).replace(/^.*?(\d+)$/, "$1"))}&gt;${p.id.includes("/") ? ` (${escapeHtml(p.id.split("/")[0])})` : ""}</span>`);
+      const short = p.kind === "sketch" ? escapeHtml(p.label || this.skLabel(p.id, p.sketch)) : escapeHtml(String(p.id).replace(/^.*?(\d+)$/, "$1"));
+      const r = el("div", "cx-item", `${icon(p.kind)}<span>${cap(p.kind)}&lt;${short}&gt;${p.id.includes("/") ? ` (${escapeHtml(p.id.split("/")[0])})` : ""}</span>`);
       r.onmouseenter = () => this.vp.setHover(p);
       r.onclick = () => {
         m.classList.add("hidden");
-        if (this.pm.active) return this.pm.accept({ kind: p.kind, label: `${cap(p.kind)}<${String(p.id).replace(/\D/g, "")}>`, value: p.id, point: p.point });
+        if (this.pm.active) return this.pm.accept({ kind: p.kind, label: p.kind === "sketch" ? (p.label || this.skLabel(p.id, p.sketch)) : `${cap(p.kind)}<${String(p.id).replace(/\D/g, "")}>`, value: p.id, point: p.point });
         this.setSelection(e.event.ctrlKey ? [...this.selection, p] : [p]);
       };
       m.append(r);
@@ -314,7 +315,7 @@ const MIXIN = {
     let item;
     if (p.kind === "sketch") {
       const acc = this.pm.focusedAccepts();
-      if (acc.includes("sketchline") && p.type === "line") item = { kind: "sketchline", label: `${p.sketch}/${p.id}`, value: `${p.sketch}/${p.id}` };
+      if (acc.includes("sketchline") && p.type === "line") item = { kind: "sketchline", label: `${p.sketch}/${p.label || this.skLabel(p.id, p.sketch)}`, value: `${p.sketch}/${p.id}` };
       else item = { kind: "sketch", label: p.sketch, value: p.sketch };
     } else if (p.kind === "plane") item = { kind: "plane", label: `${p.id} Plane`, value: p.id };
     else if (p.kind === "csys") item = { kind: this.pm.focusedAccepts().includes("plane") ? "plane" : "point", label: p.id, value: p.id };

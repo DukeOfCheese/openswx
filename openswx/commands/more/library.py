@@ -123,9 +123,12 @@ def insert_library_feature(name: str, plane: str | dict = "Top", offset: Vec2 | 
         p = remap(copy.deepcopy(f["params"]))
         if f["type"] == "sketch":
             p["plane"] = target
-            for pt in p.get("sketch", {}).get("points", {}).values():
-                pt[0] += dx
-                pt[1] += dy
+            sk = p.get("sketch", {})
+            sk.pop("~solved", None)  # (solved again where it lands)
+            for pt in sk.get("points", {}).values():
+                xy = pt["xy"] if isinstance(pt, dict) else pt  # (a library feature saved before part format 2: [x, y])
+                xy[0] += dx
+                xy[1] += dy
         doc.add_feature(f["type"], p, name=rename[f["name"]])
         added.append(rename[f["name"]])
     return {"inserted": added, "model": doc.summary()}

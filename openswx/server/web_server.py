@@ -151,8 +151,9 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
     def collab():
         """Live collaboration state for the UI, without waiting for a running command: {"revision", "documents":
         [per cloud document: state, seq, role, peers (presence, draft), locks, broken, conflicts, recent, ...]}.
-        `revision` goes up whenever any of it changes (the event stream carries it as "collab")."""
-        mod = sys.modules.get("openswx.collab.client")  # (loaded only once a collab_* command ran)
+        `revision` goes up whenever any of it changes (the event stream carries it as "collab", and the fields
+        that changed since it last said as "collab_status": see collab_changes)."""
+        mod = sys.modules.get("openswx.collab.doc")  # (loaded only once a collab_* command ran)
         return mod.status() if mod is not None else {"revision": 0, "documents": []}
 
     @app.post("/api/collab/presence")
@@ -188,12 +189,16 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return Response(encode_mesh(S.get_mesh()), media_type="application/octet-stream")
 
     def collab_revision() -> int:
-        mod = sys.modules.get("openswx.collab.client")
+        mod = sys.modules.get("openswx.collab.doc")
         return mod.REVISION[0] if mod is not None else 0
+
+    def collab_state() -> dict:
+        mod = sys.modules.get("openswx.collab.doc")
+        return mod.status() if mod is not None else {"revision": 0, "documents": []}
 
     def collab_live() -> bool:
         """Is a cloud document open (others' pointers may move)?"""
-        mod = sys.modules.get("openswx.collab.client")
+        mod = sys.modules.get("openswx.collab.doc")
         return mod is not None and any(not c.closed for c in list(mod.CLIENTS.values()))
 
     pages: dict[str, int] = {}  # a page's id -> its open event streams
@@ -209,7 +214,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         await asyncio.sleep(max(0.0, grace))
         if pages.get(page, 0) == 0:
             pages.pop(page, None)
-            mod = sys.modules.get("openswx.collab.client")
+            mod = sys.modules.get("openswx.collab.doc")
             if mod is not None:
                 await asyncio.to_thread(mod.release_owner, page)
 
@@ -219,6 +224,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
 
         async def stream():
             last, last_collab = -1, 0
+            sent: dict[str, dict[str, str]] = {}  # (per cloud document: each field as last sent on this stream)
+            first = True
             if page:
                 pages[page] = pages.get(page, 0) + 1
             try:
@@ -227,10 +234,15 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                         break
                     rev = collab_revision()
                     if S.APP.version != last or rev != last_collab:
-                        last, last_collab = S.APP.version, rev
                         entry = S.APP.log[-1] if S.APP.log else None
-                        event = {"version": last, "last": entry, **({"collab": rev} if rev else {})}
-                        yield f"data: {json.dumps(event)}\n\n"
+                        event = {"version": S.APP.version, "last": entry}
+                        if rev != last_collab:  # (collaboration: only what changed since this stream last said)
+                            st = await asyncio.to_thread(collab_state)
+                            event["collab"] = st.get("revision", rev)
+                            event["collab_status"] = collab_changes(sent, st, first)
+                            first = False
+                        last, last_collab = S.APP.version, rev
+                        yield f"data: {json.dumps(event, default=str)}\n\n"
                     await asyncio.sleep(0.05 if collab_live() else 0.15)  # (others' pointers: ~20 a second)
             finally:
                 if page:
@@ -301,6 +313,35 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return Response(base64.b64decode(res["png_base64"]), media_type="image/png")
 
     return app
+
+
+def collab_changes(sent: dict[str, dict[str, str]], st: dict, reset: bool = False) -> dict:
+    """What of the collaboration status `st` (GET /api/collab) differs from what this event stream sent before
+    (`sent`, updated): {"documents": {document id: {changed fields only}}, "gone": [ids no longer open]}, with
+    "reset": true and every field when `reset` (the stream's first event: the page replaces what it had)."""
+    docs: dict[str, dict] = {}
+    seen = set()
+    for d in st.get("documents") or []:
+        did = d.get("document_id")
+        if not isinstance(did, str):
+            continue
+        seen.add(did)
+        had = sent.setdefault(did, {})
+        changed = {}
+        for k, v in d.items():
+            j = json.dumps(v, sort_keys=True, default=str)
+            if reset or had.get(k) != j:
+                changed[k] = v
+                had[k] = j
+        for k in [k for k in had if k not in d]:  # (a field that went: sent as null)
+            changed[k] = None
+            del had[k]
+        if changed:
+            docs[did] = changed
+    gone = [did for did in list(sent) if did not in seen]
+    for did in gone:
+        del sent[did]
+    return {"documents": docs, "gone": gone, **({"reset": True} if reset else {})}
 
 
 def _presence_problem(args: dict, allowed: dict[str, type]) -> str | None:

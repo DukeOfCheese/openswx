@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -12,12 +13,13 @@ from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, featu
 from openswx.core import naming
 from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, mass_properties
 from openswx.core.geom import edge_info, face_info, tessellate
-from openswx.core.sketch import Sketch, SketchError
+from openswx.collab.ids import new_id
+from openswx.core.sketch import Sketch, SketchError, dim_name
 
 from openswx.system import snapshots  # noqa: E402
 
 FORMAT = "openswx-part"
-VERSION = 1  # (migrate.CURRENT[FORMAT]; see migrate.py before changing it)
+VERSION = 2  # (migrate.CURRENT[FORMAT]; see migrate.py before changing it)
 _KNOWN_KEYS = {"format", "version", "name", "units", "material", "appearance", "properties", "drawing", "study", "features",
                "rollback", "counters", "next_id", "variables", "configurations", "active_config", "folders",
                "design_table", "named_views", "pmi", "render", "tolerances", "journal", "requirements", "blocks", "display_states", "display_state"}
@@ -35,6 +37,29 @@ CONSUMES_SKETCH = {"extrude", "cut_extrude", "revolve", "cut_revolve", "sweep", 
                    "lofted_surface", "planar_surface", "filled_surface", "wrap", "jog", "miter_flange"}
 
 
+# what a part without the key has (load_dict of a file that leaves it out; collab/patch.py on an unset)
+_DEFAULTS = {"units": "mm", "material": {"name": None, "density": 1000.0},
+             "appearance": {"part": None, "features": {}, "faces": []}, "properties": {}, "drawing": {},
+             "study": {"fixtures": [], "loads": [], "element_size": None}, "features": [], "rollback": None,
+             "counters": {}, "variables": {}, "configurations": {"Default": {"suppressed": {}, "values": {}}},
+             "active_config": "Default", "folders": [], "design_table": None, "named_views": {}, "pmi": [],
+             "render": {}, "tolerances": {}, "requirements": [], "blocks": {}, "display_states": {},
+             "display_state": None, "journal": None}
+
+
+def default_value(key: str):
+    """A fresh copy of the value a part without top-level `key` has (None for keys without one)."""
+    return copy.deepcopy(_DEFAULTS.get(key))
+
+
+def _coerce(features: list, configurations: dict) -> None:
+    """The forms load_dict stores, in place: suppressed as true or false (files may hold 0 / 1)."""
+    for f in features:
+        f["suppressed"] = bool(f.get("suppressed", False))
+    for cfg in configurations.values():
+        cfg["suppressed"] = {k: bool(v) for k, v in (cfg.get("suppressed") or {}).items()}
+
+
 def consumed_sketches(f: dict) -> list[str]:
     """Sketches absorbed by a feature (shown nested under it in the FeatureManager tree). Besides the sketches
     its geometry is built from, a feature can name sketches it absorbs in `absorbs` (a feature imported from a
@@ -46,6 +71,83 @@ def consumed_sketches(f: dict) -> list[str]:
     profile = p.get("profile_sketch") if f["type"] == "structural_member" else p.get("profile")  # (there: the kind)
     own = [s for s in [p.get("sketch"), p.get("path"), profile, p.get("boundary"), *p.get("profiles", [])] if s]
     return own + [s for s in extra if s not in own]
+
+
+# params that name another feature (a sketch, a plane, an axis...): what renaming a feature rewrites, and what a
+# change to a feature relies on (collab/doc.py's reads). `profile` names a sketch except where it is a kind
+# (structural_member: profile_sketch is the sketch; profile_fillet and others: a shape name), see _profile_sketch.
+REF_KEYS = ("sketch", "path", "plane", "reference", "neutral", "axis", "direction", "csys", "origin", "profile_sketch",
+            "boundary")
+REF_LISTS = ("profiles", "absorbs", "features")
+
+
+def _profile_is_ref(f: dict) -> bool:
+    return f.get("type") in CONSUMES_SKETCH and f.get("type") != "structural_member"
+
+
+def feature_refs(f: dict) -> list[str]:
+    """The names of the features a feature's params refer to (an axis `Sketch1/Line3` names Sketch1)."""
+    p = f.get("params")
+    if not isinstance(p, dict):
+        return []
+    out = [p.get(k) for k in REF_KEYS]
+    if _profile_is_ref(f):
+        out.append(p.get("profile"))
+    for k in REF_LISTS:
+        if isinstance(p.get(k), list):
+            out += p[k]
+    if isinstance(p.get("axis"), str) and "/" in p["axis"]:
+        out.append(p["axis"].split("/", 1)[0])
+    return [n for n in dict.fromkeys(x for x in out if isinstance(x, str) and x)]
+
+
+def rename_refs(features: list, folders: list, old: str, new: str) -> None:
+    """References to feature `old` renamed to `new`, in place: in `features`' params and in `folders`' member
+    lists (the feature itself is renamed by the caller). Plain data: also used on documents as they travel."""
+    for fd in folders or []:
+        if isinstance(fd, dict) and isinstance(fd.get("features"), list):
+            fd["features"] = [new if n == old else n for n in fd["features"]]
+    for f in features:
+        p = f.get("params") if isinstance(f, dict) else None
+        if not isinstance(p, dict):
+            continue
+        for key in REF_KEYS:
+            if p.get(key) == old:
+                p[key] = new
+        if _profile_is_ref(f) and p.get("profile") == old:
+            p["profile"] = new
+        for key in REF_LISTS:
+            if isinstance(p.get(key), list):
+                p[key] = [new if x == old else x for x in p[key]]
+        if isinstance(p.get("axis"), str) and p["axis"].startswith(old + "/"):
+            p["axis"] = new + p["axis"][len(old):]
+
+
+def rename_dimension_refs(values, sketch: str, old: str, new: str):
+    """`<old>@<sketch>` (a dimension's name in expressions) renamed to `<new>@<sketch>` in every string and map
+    key of `values`, in place (keys starting "~" are derived data and left alone); returns the value (a string
+    comes back renamed)."""
+    pat = re.compile(rf"(?<![\w.]){re.escape(f'{old}@{sketch}')}(?!\w)")
+    return _sub_all(values, pat, f"{new}@{sketch}")
+
+
+def _sub_all(obj, pat, new: str):
+    if isinstance(obj, str):
+        return pat.sub(new, obj)
+    if isinstance(obj, dict):
+        for k in list(obj):
+            if isinstance(k, str) and k.startswith("~"):
+                continue
+            v = _sub_all(obj[k], pat, new)
+            nk = pat.sub(new, k) if isinstance(k, str) else k
+            if nk != k:
+                del obj[k]
+            obj[nk] = v
+        return obj
+    if isinstance(obj, list):
+        for i, v in enumerate(obj):
+            obj[i] = _sub_all(v, pat, new)
+    return obj
 
 
 class DocumentError(ValueError):
@@ -67,17 +169,39 @@ def _ctx_copy(ctx: Ctx) -> Ctx:
     return out
 
 def _keep_solved(f: dict, solved: dict, ev) -> None:
-    """A sketch feature keeps its solved geometry (points, status, radii, driven dimensions); its expressions
-    stay as written."""
+    """A sketch feature keeps the solver's answer under params.sketch["~solved"] (points, radii, dimension
+    values, status), never over its input; each dimension's value is published as `<label>@<feature>`."""
     orig = f["params"].setdefault("sketch", {})
-    orig["points"], orig["status"] = solved.get("points", {}), solved.get("status", {})
-    for eid, e in solved.get("entities", {}).items():
-        if "r" in e and eid in orig.get("entities", {}):
-            orig["entities"][eid]["r"] = e["r"]
-    for d_new, d_old in zip(solved.get("dimensions", []), orig.get("dimensions", [])):
-        if d_old.get("driven") or not d_old.get("expr"):
-            d_old["value"] = d_new["value"] if d_old.get("driven") else d_old["value"]
-        ev.values[f"{d_new['id']}@{f['name']}"] = d_new["value"]
+    out = solved.get("~solved")
+    if out is not None:
+        orig["~solved"] = out
+    values = (out or {}).get("values", {})
+    for d in solved.get("dimensions", []):
+        ev.values[f"{dim_name(d)}@{f['name']}"] = values.get(d["id"], d["value"])
+
+
+def _input_only(ftype: str, params: dict) -> dict:
+    """A feature's parameters without a sketch's last answer ("~solved"): what a rebuild depends on. (The
+    builder still gets the answer: when its key matches the input it is taken instead of solving again.)"""
+    if ftype != "sketch" or not isinstance(params.get("sketch"), dict) or "~solved" not in params["sketch"]:
+        return params
+    return {**params, "sketch": {k: v for k, v in params["sketch"].items() if k != "~solved"}}
+
+
+# parameters naming a sketch line ("Sketch1/<label or id>") as an axis or direction
+_LINE_KEYS = ("axis", "direction", "angle_axis", "reference", "x_axis", "y_axis")
+
+
+def _sketch_input(data):
+    """A sketch given whole (a new sketch feature, an edit replacing it, an importer's dictionary) in the stored
+    form: point maps with labels, labels on everything. A dictionary that is not a sketch is left for the
+    rebuild to refuse."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        return Sketch(data).to_dict()
+    except (SketchError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return data
 
 
 class PartDocument:
@@ -179,32 +303,13 @@ class PartDocument:
         self._validate(d)
         self._extra = migrate.extras(d, _KNOWN_KEYS)
         self.name = d.get("name", self.name)
-        self.units = d.get("units", "mm")
         self.material = d.get("material", self.material)
-        self.appearance = d.get("appearance", {"part": None, "features": {}, "faces": []})
-        self.properties = d.get("properties", {})
-        self.drawing = d.get("drawing", {})
-        self.study = d.get("study", {"fixtures": [], "loads": [], "element_size": None})
-        self.features = d.get("features", [])
-        for f in self.features:
-            f["suppressed"] = bool(f.get("suppressed", False))
-        self.rollback = d.get("rollback")
-        self.counters = d.get("counters", {})
+        for key in ("units", "appearance", "properties", "drawing", "study", "features", "rollback", "counters",
+                    "variables", "configurations", "active_config", "folders", "design_table", "named_views", "pmi",
+                    "render", "tolerances", "requirements", "blocks", "display_states"):
+            setattr(self, key, d[key] if key in d else default_value(key))
+        _coerce(self.features, self.configurations)
         self.next_id = d.get("next_id", len(self.features) + 1)
-        self.variables = d.get("variables", {})
-        self.configurations = d.get("configurations", {"Default": {"suppressed": {}, "values": {}}})
-        for cfg in self.configurations.values():
-            cfg["suppressed"] = {k: bool(v) for k, v in (cfg.get("suppressed") or {}).items()}
-        self.active_config = d.get("active_config", "Default")
-        self.folders = d.get("folders", [])
-        self.design_table = d.get("design_table")
-        self.named_views = d.get("named_views", {})
-        self.pmi = d.get("pmi", [])
-        self.render = d.get("render", {})
-        self.tolerances = d.get("tolerances", {})
-        self.requirements = d.get("requirements", [])
-        self.blocks = d.get("blocks", {})
-        self.display_states = d.get("display_states", {})
         self.display_state = d.get("display_state") if d.get("display_state") in self.display_states else None
         self.journal = d.get("journal")  # (None: the file does not say how it was built)
         self.rebuild()
@@ -271,9 +376,7 @@ class PartDocument:
     def _new_id(self) -> str:
         if self.allocator is not None:
             return self.allocator.take_id(self)
-        fid = f"f{self.next_id}"
-        self.next_id += 1
-        return fid
+        return new_id()  # <user id>.<client id>.<n> (next_id is no longer used: kept in old files)
 
     def _new_name(self, ftype: str) -> str:
         prefix = NAME_PREFIX[ftype]
@@ -286,12 +389,57 @@ class PartDocument:
         self.counters[prefix] = n
         return f"{prefix}{n}"
 
+    def _sketch_ref(self, sketch: str, name):
+        """The id of the sketch item `name` (a label or an id) in the sketch feature `sketch`, read from its
+        parameters (it need not be built: rolled back, suppressed); `name` itself when it names nothing there."""
+        f = next((x for x in self.features if x["name"] == sketch and x["type"] == "sketch"), None)
+        data = f["params"].get("sketch") if f else None
+        if not isinstance(name, str) or not isinstance(data, dict):
+            return name
+        if name in (data.get("points") or {}) or name in (data.get("entities") or {}):
+            return name
+        for pid, v in (data.get("points") or {}).items():
+            if isinstance(v, dict) and v.get("label") == name:
+                return pid
+        for eid, e in (data.get("entities") or {}).items():
+            if isinstance(e, dict) and e.get("label") == name:
+                return eid
+        return name
+
+    def _stored_refs(self, ftype: str, params: dict) -> dict:
+        """Sketch lines named as axes, directions or segments are stored by id: a label given
+        ("Sketch1/Line3") becomes the line's id, so relabelling a line (after an offline clash) never moves an
+        axis. Every path that stores parameters (add_feature, edit_feature) goes through here."""
+        def line(spec, own_sketch=None):
+            if not isinstance(spec, str):
+                return spec
+            head, sep, item = spec.partition("/")
+            if sep:
+                return f"{head}/{self._sketch_ref(head, item)}" if any(
+                    f["name"] == head and f["type"] == "sketch" for f in self.features) else spec
+            if own_sketch:  # (revolve: a bare name is a line of the profile sketch)
+                return self._sketch_ref(own_sketch, spec)
+            return spec
+        for key in _LINE_KEYS:
+            if key in params:
+                own = params.get("sketch") if key == "axis" and ftype in ("revolve", "cut_revolve") else None
+                params[key] = line(params[key], own if isinstance(own, str) else None)
+        d2 = params.get("direction2")
+        if isinstance(d2, dict) and "direction" in d2:
+            params["direction2"] = {**d2, "direction": line(d2["direction"])}
+        if ftype == "structural_member" and isinstance(params.get("segments"), list) and isinstance(params.get("sketch"), str):
+            params["segments"] = [self._sketch_ref(params["sketch"], x) for x in params["segments"]]
+        return params
+
     def add_feature(self, ftype: str, params: dict, name: str | None = None, rebuild: bool = True) -> dict:
         if ftype not in BUILDERS:
             raise DocumentError(f"unknown feature type {ftype!r}")
         self._checkpoint()
+        params = self._stored_refs(ftype, copy.deepcopy(params))
+        if ftype == "sketch" and "sketch" in params:
+            params["sketch"] = _sketch_input(params["sketch"])
         feat = {"id": self._new_id(), "name": name or self._new_name(ftype), "type": ftype,
-                "params": copy.deepcopy(params), "suppressed": False}
+                "params": params, "suppressed": False}
         at = len(self.features) if self.rollback is None else self.rollback
         self.features.insert(at, feat)
         if self.rollback is not None:
@@ -313,7 +461,10 @@ class PartDocument:
         feat = self.find(name)
         self._checkpoint()
         old = copy.deepcopy(feat["params"])
-        feat["params"] = copy.deepcopy(params) if replace else {**feat["params"], **copy.deepcopy(params)}
+        params = copy.deepcopy(params)
+        if feat["type"] == "sketch" and "sketch" in params:
+            params["sketch"] = _sketch_input(params["sketch"])
+        feat["params"] = self._stored_refs(feat["type"], params if replace else {**feat["params"], **params})
         self.rebuild()
         err = self.state.get(feat["name"], {}).get("error")
         if err:
@@ -413,20 +564,7 @@ class PartDocument:
         self._checkpoint()
         old = feat["name"]
         feat["name"] = new_name
-        for fd in getattr(self, "folders", []):
-            fd["features"] = [new_name if n == old else n for n in fd["features"]]
-        for f in self.features:  # keep references working
-            p = f["params"]
-            for key in ("sketch", "path", "plane", "reference", "neutral", "axis", "direction", "csys", "origin"):
-                if p.get(key) == old:
-                    p[key] = new_name
-            for key in ("profiles", "absorbs"):
-                if key in p:
-                    p[key] = [new_name if x == old else x for x in p[key]]
-            if "features" in p:
-                p["features"] = [new_name if x == old else x for x in p["features"]]
-            if isinstance(p.get("axis"), str) and p["axis"].startswith(old + "/"):
-                p["axis"] = new_name + p["axis"][len(old):]
+        rename_refs(self.features, getattr(self, "folders", []), old, new_name)  # (keep references working)
         self.rebuild()
 
     def set_suppressed(self, name: str, suppressed: bool, config: str | None = None) -> None:
@@ -466,7 +604,7 @@ class PartDocument:
         feat = self.find(owner)
         if feat["type"] == "sketch":
             for d in feat["params"].get("sketch", {}).get("dimensions", []):
-                if d["id"] == key:
+                if dim_name(d) == key or d["id"] == key:
                     return feat, ("dim", d)
             raise DocumentError(f"{owner} has no dimension {key}")
         return feat, ("param", feature_param_path(feat["type"], key))
@@ -510,8 +648,8 @@ class PartDocument:
             if f["type"] == "sketch":
                 for d in f["params"].get("sketch", {}).get("dimensions", []):
                     if d.get("expr"):
-                        eqs.append({"target": f"{d['id']}@{f['name']}", "expression": d["expr"],
-                                    "value": self.dim_values.get(f"{d['id']}@{f['name']}")})
+                        eqs.append({"target": f"{dim_name(d)}@{f['name']}", "expression": d["expr"],
+                                    "value": self.dim_values.get(f"{dim_name(d)}@{f['name']}")})
             else:
                 for i, path in enumerate(FEATURE_DIMS.get(f["type"], []), 1):
                     v = get_path(f["params"], path)
@@ -696,7 +834,7 @@ class PartDocument:
         name, overrides = f["name"], cfg.get("values", {})
         if f["type"] == "sketch":
             for d in p.get("sketch", {}).get("dimensions", []):
-                key = f"{d['id']}@{name}"
+                key = f"{dim_name(d)}@{name}"
                 val = overrides.get(key, d.get("expr"))
                 if val is not None and not d.get("driven"):
                     d["value"] = ev.eval(val)
@@ -828,7 +966,7 @@ class PartDocument:
             key = None
             try:
                 params = self._effective_params(f, ev, cfg)
-                chain.update(json.dumps([f["name"], f["type"], params], sort_keys=True, default=str).encode())
+                chain.update(json.dumps([f["name"], f["type"], _input_only(f["type"], params)], sort_keys=True, default=str).encode())
                 key = chain.hexdigest()
                 hit = cache.get(key) if reuse else None
                 if hit is not None:
@@ -930,8 +1068,7 @@ class PartDocument:
         out = copy.deepcopy(f)
         out["state"] = self.state.get(f["name"], {})
         if f["type"] == "sketch":
-            out["sketch"] = Sketch(f["params"].get("sketch")).summary()
-            out["sketch"]["status"] = f["params"].get("sketch", {}).get("status", {})
+            out["sketch"] = Sketch(f["params"].get("sketch")).summary()  # (as solved: ~solved, with labels)
         return out
 
     def face_features(self) -> dict[str, str]:
@@ -1012,13 +1149,13 @@ class PartDocument:
             for eid, e in sk.entities.items():
                 if e["type"] == "point":
                     p = plane.from_local_coords(_v(sk.coords(e["p"])))
-                    ents.append({"id": eid, "type": "point", "p": [p.X, p.Y, p.Z], "state": st.get(eid)})
+                    ents.append({"id": eid, "label": sk.label(eid), "type": "point", "p": [p.X, p.Y, p.Z], "state": st.get(eid)})
                     continue
                 from openswx.core.sketch import _entity_edges
                 for edge in _entity_edges(sk, e, plane):
                     n = 2 if edge.geom_type.name.lower() == "line" else (12 if e["type"] == "text" else 48)
                     pts = [edge.position_at(t / (n - 1)) for t in range(n)]
-                    ents.append({"id": eid, "type": e["type"], "construction": e.get("construction", False),
+                    ents.append({"id": eid, "label": sk.label(eid), "type": e["type"], "construction": e.get("construction", False),
                                  "state": st.get(eid), "p": [c for q in pts for c in (q.X, q.Y, q.Z)]})
             out.append({"name": name, "entities": ents, "state": sk.status.get("state"),
                         "origin": list(plane.origin), "x": list(plane.x_dir), "z": list(plane.z_dir),
