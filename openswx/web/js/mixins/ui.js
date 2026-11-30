@@ -6,6 +6,41 @@ import { menuTree, renderMenu } from "../more.js";
 import { $ } from "../lib/dom.js";
 import { cap } from "../lib/helpers.js";
 
+// Where each dialog was dragged to, by title, for this page session: a dialog reopens where it was left.
+const dialogOffsets = new Map();
+
+// Let a dialog box be dragged by its title bar, staying inside the window. The box is moved with a
+// transform, so its default (centred) position is unchanged until the user drags it.
+function dragDialog(box, handle, key) {
+  const place = (dx, dy) => {
+    box.style.transform = "";
+    const r = box.getBoundingClientRect(), m = 4;
+    // keep the whole box in the window; when it is larger than the window, keep its top-left corner in view
+    dx = Math.max(m - r.left, Math.min(dx, window.innerWidth - m - r.right));
+    dy = Math.max(m - r.top, Math.min(dy, window.innerHeight - m - r.bottom));
+    dx = Math.round(dx); dy = Math.round(dy);
+    box.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : "";
+    return [dx, dy];
+  };
+  const saved = dialogOffsets.get(key);
+  box.style.transform = "";
+  if (saved) place(...saved);
+  handle.onpointerdown = (e) => {
+    if (e.button !== 0 || e.target.closest("button, input, select, textarea, a")) return;
+    e.preventDefault();
+    const [ox, oy] = dialogOffsets.get(key) || [0, 0], sx = e.clientX, sy = e.clientY;
+    handle.setPointerCapture?.(e.pointerId);
+    handle.classList.add("dragging");
+    handle.onpointermove = (ev) => dialogOffsets.set(key, place(ox + ev.clientX - sx, oy + ev.clientY - sy));
+    handle.onpointerup = handle.onpointercancel = () => {
+      handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
+      handle.classList.remove("dragging");
+    };
+  };
+  // a double-click on the title puts the dialog back in the middle
+  handle.ondblclick = (e) => { if (!e.target.closest("button, input, select, textarea, a")) { dialogOffsets.delete(key); box.style.transform = ""; } };
+}
+
 const MIXIN = {
   renderTitle() {
     const m = this.model; const name = m.name + (m.dirty ? " *" : "");
@@ -476,6 +511,7 @@ const MIXIN = {
     if (onOK) { const ok = el("button", "btn primary", "OK"); ok.onclick = async () => { try { await onOK(); close(); } catch { /* toast shown */ } }; foot.append(ok); }
     const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = close; foot.append(c);
     $("#modal").classList.remove("hidden");
+    dragDialog(box, box.querySelector(".mb-title"), title);
     box.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter" && onOK) foot.querySelector(".primary").click(); if (e.key === "Escape") close(); };
     setTimeout(() => box.querySelector("input")?.focus());
   },

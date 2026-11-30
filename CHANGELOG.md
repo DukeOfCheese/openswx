@@ -8,6 +8,9 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Dialogs can be dragged by their title bar, so the Section View dialog (and any other) can be moved off the part.
+  A dialog stays inside the window, reopens where you left it for the rest of the session, and goes back to the
+  middle when you double-click its title (#50).
 - Saving an assembly saves each of its parts to its own `.oswprt` file beside the `.oswasm` (or to the file the part
   already has), and the assembly refers to those files. Opening the assembly reads each part from its file, so
   changes saved to a part show in every assembly that uses it. The assembly still keeps a copy of each part, used when
