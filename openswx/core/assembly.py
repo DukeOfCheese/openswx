@@ -23,6 +23,21 @@ from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_fa
 from openswx.system import snapshots  # noqa: E402
 
 FORMAT = "openswx-assembly"
+
+
+def _file_name(name: str) -> str:
+    """A document name as a file name (characters Windows does not allow in one become '_')."""
+    import re
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or "Part"
+
+
+def _relative(path: str, folder: Path) -> str:
+    """`path` relative to `folder` with forward slashes, or absolute when it cannot be (another drive)."""
+    import os
+    try:
+        return os.path.relpath(path, folder).replace("\\", "/")
+    except ValueError:
+        return str(path)
 MATES = {"coincident", "parallel", "perpendicular", "distance", "angle", "concentric", "tangent", "lock", "width", "gear",
          "symmetric", "slot", "limit_distance", "limit_angle", "cam", "path", "rack_pinion", "screw", "hinge", "universal_joint", "linear_coupler",
          "connection"}
@@ -36,6 +51,8 @@ class Component:
         self.speedpak = False  # SpeedPak: shown simplified (small holes and fillets removed)
         self.x = np.array(x, float)  # rotation vector (rad) + translation (mm)
         self.derived = derived  # {"feature", "seed", ...}: placed by a pattern / mirror, not by mates
+        self.file: str | None = None  # the part's own file (.oswprt / .oswasm), when it has one; `part` is its copy
+        self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self._doc = None
 
     @property
@@ -126,6 +143,7 @@ class AssemblyDocument:
         return {"format": FORMAT, "version": 1, "name": self.name, "mate_counter": self.mate_counter,
                 "components": [{"name": c.name, "part": c.part, "link": c.link, "x": c.x.tolist(), "fixed": c.fixed,
                                 **({"derived": c.derived} if c.derived else {}), **({"envelope": True} if c.envelope else {}),
+                                **({"file": c.file} if c.file else {}),
                                 **({"speedpak": True} if c.speedpak else {})} for c in self._all_components()],
                 "mates": self._all_mates(base=True), "features": self.features,
                 "configurations": self.configurations, "active_config": self.active_config,
@@ -160,7 +178,7 @@ class AssemblyDocument:
         self.components = [Component(c["name"], c["part"], c.get("link"), c["x"], c.get("fixed", False), c.get("derived"))
                            for c in d.get("components", [])]
         for c, cd in zip(self.components, d.get("components", [])):
-            c.envelope, c.speedpak = bool(cd.get("envelope")), bool(cd.get("speedpak"))
+            c.envelope, c.speedpak, c.file = bool(cd.get("envelope")), bool(cd.get("speedpak")), cd.get("file")
         self.alternate_positions = d.get("alternate_positions", {})
         self.large_assembly_mode = bool(d.get("large_assembly_mode", False))
         self.mates = d.get("mates", [])
@@ -176,18 +194,98 @@ class AssemblyDocument:
         self.solve()
 
     def save(self, path: str | None = None) -> str:
+        """Write the assembly to `path` (.oswasm). Each part (or subassembly) open in the session is saved to its own
+        file first: the file it already has, or `<name>.oswprt` / `<name>.oswasm` beside the assembly, which then
+        becomes that document's file. The assembly refers to those files (relative to itself) and keeps a copy of
+        each part too, used when a file is missing. Parts that came from other formats (STEP, ...) are kept as
+        copies only."""
         path = path or self.path
         if not path:
             raise DocumentError("no file path given")
         p = Path(path)
         if p.suffix.lower() != ".oswasm":
             p = p.with_suffix(".oswasm")
-        for c in self.components:  # embed the current state of linked parts
-            if not (c.derived and "mirror" in c.derived):
-                c.part = c.doc(self.live_docs).to_dict()
-        p.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        files = self._save_parts(p.parent)
+        for c in self._all_components():  # the current state of each part, kept as its copy
+            if c.derived and "mirror" in c.derived:
+                continue
+            if c.link in files:
+                c.file = files[c.link]
+            c.part = c.doc(self.live_docs).to_dict()
+        data = self.to_dict()
+        for cd in data["components"]:
+            if cd.get("file"):
+                cd["file"] = _relative(cd["file"], p.parent)
+        p.write_text(json.dumps(data, indent=1), encoding="utf-8")
         self.path, self.name, self.dirty = str(p), p.stem, False
         return str(p)
+
+    def _save_parts(self, folder: Path) -> dict:
+        """Save each open document a component links to into its own file; {document name: file path}. A document
+        never saved goes beside the assembly under its own name, unless a file of that name is already there."""
+        files: dict[str, str] = {}
+        for c in self._all_components():
+            name = c.link
+            if name in files or (c.derived and "mirror" in c.derived) or name not in self.live_docs:
+                continue
+            doc = self.live_docs[name]
+            if getattr(doc, "kind", "part") != ("assembly" if c.is_subassembly else "part") or doc is self:
+                continue
+            if getattr(doc, "path", None):
+                if getattr(doc, "dirty", False):
+                    doc.save()
+            else:
+                ext = ".oswasm" if getattr(doc, "kind", "part") == "assembly" else ".oswprt"
+                target = folder / f"{_file_name(name)}{ext}"
+                if target.exists():
+                    raise DocumentError(
+                        f"{target.name} is already in {folder}, and {name!r} (used by this assembly) has never been saved: "
+                        f"save {name!r} to a file of its own first (activate_document, then save_part with a path), or "
+                        f"save the assembly in another folder")
+                doc.save(str(target))
+                if doc.name != name:  # (Save As names a document after its file)
+                    self.live_docs[doc.name] = self.live_docs.pop(name)
+                    for x in self._all_components():
+                        if x.link == name:
+                            x.link = doc.name
+            files[name] = files[doc.name] = str(Path(doc.path).resolve())
+        return files
+
+    def refresh_from_files(self) -> list[str]:
+        """After opening the assembly from its file: read each component's part from its own file (so changes
+        saved to the part since show), or follow it when that file is open as a document. Components whose file
+        is gone keep the copy stored in the assembly; their names are returned."""
+        base = Path(self.path).parent if self.path else Path.cwd()
+        open_files = {str(Path(d.path).resolve()).lower(): n for n, d in self.live_docs.items()
+                      if getattr(d, "path", None) and d is not self}
+        missing, cache = [], {}
+        for c in self._all_components():
+            if not c.file:
+                continue
+            f = Path(c.file)
+            f = (f if f.is_absolute() else base / f).resolve()
+            c.file, c.missing, c._doc = str(f), False, None
+            if str(f).lower() in open_files:
+                c.link = open_files[str(f).lower()]
+            elif f.exists():
+                if f not in cache:
+                    try:
+                        cache[f] = json.loads(f.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        cache[f] = None
+                if cache[f] is not None:
+                    c.part = cache[f]
+                else:
+                    c.missing = True
+            else:
+                c.missing = True
+            if c.missing:
+                missing.append(c.name)
+        self.__dict__.pop("_ent_cache", None)
+        self.__dict__.pop("_cut_cache", None)
+        self.solve()
+        return missing
 
     def _all_components(self) -> list:
         out = list(self.components)
@@ -376,6 +474,8 @@ class AssemblyDocument:
         data = part.to_dict() if hasattr(part, "to_dict") else part
         for x in targets:
             x.part, x.link, x._doc = data, link, None
+            f = getattr(part, "path", None) if link is None else None  # (a native file it came from: referred to)
+            x.file = str(Path(f).resolve()) if f and Path(f).suffix.lower() in (".oswprt", ".oswasm") else None
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
         self.solve()
@@ -409,6 +509,7 @@ class AssemblyDocument:
         n = self._instance_number(base)
         comp = Component(f"{base}-{n}", seed.part, seed.link, seed.x.tolist(), False,
                          {"feature": feature, "seed": seed.name, **extra})
+        comp.file = seed.file
         self.components.append(comp)
         return comp
 

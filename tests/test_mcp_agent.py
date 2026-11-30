@@ -18,10 +18,10 @@ def test_default_connection_lists_core_and_can_grow():
 
     async def go():
         tools = {t.name: t for t in await server.list_tools()}
-        assert len(tools) < 50  # few enough for any client; the full set is over 350
+        assert len(tools) < 55  # few enough for any client (core + the assembly basics); the full set is over 350
         assert {"create_sketch", "extrude", "fillet", "get_topology", "batch", "list_toolsets", "enable_toolset",
                 "get_view_image"} <= set(tools)
-        assert "base_flange" not in tools and "add_mate" not in tools
+        assert "base_flange" not in tools and "add_mate" in tools and "component_pattern" not in tools
         # annotations come from the registry
         assert tools["get_topology"].annotations.read_only_hint is True
         assert tools["extrude"].annotations.read_only_hint is False

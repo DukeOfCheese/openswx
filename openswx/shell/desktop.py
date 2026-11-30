@@ -89,12 +89,16 @@ def _free_port(preferred: int = 8765) -> int:
     raise RuntimeError("no free local port")
 
 
+CLOSE_AFTER = 0.25  # seconds between the page's close button and the window closing (see window_control)
+
+
 class DesktopApi:
     """Native dialogs exposed to the UI as window.pywebview.api.* (replaces browser downloads/uploads)."""
 
     _window = None  # (private: pywebview walks every public attribute of the js_api object)
     _chrome = ""  # "windows" / "mac" once integrate_title_bar took the window's title bar over, else ""
     _hwnd = 0
+    _taskbar = None  # the per-document taskbar previews (shell/taskbar.py), on Windows
 
     def window_chrome(self):
         """Which platform's title bar the page stands in for: "windows" (the page draws minimise, maximise and
@@ -114,11 +118,26 @@ class DesktopApi:
         elif action == "maximize":
             user32.ShowWindow(self._hwnd, 9 if user32.IsZoomed(self._hwnd) else 3)  # SW_RESTORE / SW_MAXIMIZE
         elif action == "close":
-            user32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE (asks about unsaved changes as usual)
+            # WM_CLOSE (asks about unsaved changes as usual), sent only after this call has returned: pywebview
+            # hands the result back to the page with evaluate_js, and on a window already gone that call fails,
+            # or, while Python is shutting down, takes the whole process down with an unhandled .NET exception
+            hwnd = self._hwnd
+            timer = threading.Timer(CLOSE_AFTER, lambda: user32.PostMessageW(hwnd, 0x0010, 0, 0))
+            timer.daemon = True
+            timer.start()
         elif action == "drag":
             user32.PostMessageW(self._hwnd, _WM_START_DRAG, 0, 0)
         else:
             return False
+        return True
+
+    def taskbar_order(self, names):
+        """Windows: the documents in the window's tab order, so their taskbar previews follow it. True if there
+        are taskbar previews to order."""
+        previews = self._taskbar
+        if previews is None:
+            return False
+        previews.page_order = [str(n) for n in (names or [])]
         return True
 
     def set_native_menu(self, menus):
@@ -347,6 +366,15 @@ def integrate_title_bar(window, api) -> str:
     return api._chrome
 
 
+def unsaved_documents() -> list:
+    """Names of the open documents with unsaved changes. Empty while the splash shows: the session is then not
+    loaded, or still being imported (closing the window during start-up must not fail on a half-made module)."""
+    app = getattr(sys.modules.get("openswx.session"), "APP", None)
+    if app is None:
+        return []
+    return [n for n, d in app.documents.items() if getattr(d, "dirty", False)]
+
+
 def confirm_close(window, message: str) -> bool:
     """Ask before closing with unsaved changes; True closes. On macOS pywebview runs the closing handlers on the
     main thread (inside Cmd+Q / the close button), and its create_confirmation_dialog queues the dialog onto that
@@ -382,10 +410,7 @@ def run(port: int = 8765, file: str | None = None) -> int:
     window.events.shown += shown
 
     def closing():  # unsaved changes: ask before the window goes (False keeps it open)
-        session = sys.modules.get("openswx.session")  # (not loaded yet while the splash shows: nothing to lose)
-        if session is None:
-            return True
-        dirty = [n for n, d in session.APP.documents.items() if getattr(d, "dirty", False)]
+        dirty = unsaved_documents()
         if not dirty:
             return True
         from openswx.system import settings
@@ -396,6 +421,41 @@ def run(port: int = 8765, file: str | None = None) -> int:
 
     window.events.closing += closing
     servers = []
+    gone = threading.Event()  # the window has closed: nothing may call into it any more (see window_control)
+
+    def page(js: str) -> None:  # run a line of the page's script, from any thread, without waiting for it
+        def go():
+            if gone.is_set():
+                return
+            try:
+                window.evaluate_js(js)
+            except Exception:  # noqa: BLE001 - the page is reloading, or the window just went
+                pass
+        threading.Thread(target=go, daemon=True).start()
+
+    def closed():
+        gone.set()
+        if api._taskbar is not None:
+            api._taskbar.stop()
+            api._taskbar = None
+
+    window.events.closed += closed
+
+    def taskbar_previews():  # Windows: a taskbar preview per open document (shell/taskbar.py)
+        import json
+        from openswx.shell import taskbar
+        hwnd = api._hwnd
+        if not hwnd and sys.platform == "win32":
+            try:
+                hwnd = int(window.native.Handle.ToInt64())
+            except Exception:  # noqa: BLE001
+                return
+        api._taskbar = taskbar.start(
+            hwnd, lambda name: page(f"window.app && window.app.activateDocTab({json.dumps(name)})"),
+            lambda name: page(f"window.app && window.app.closeDocTab({json.dumps(name)})"))
+        if gone.is_set() and api._taskbar is not None:  # (closed while it started)
+            api._taskbar.stop()
+            api._taskbar = None
 
     def show(pct, msg, detail="", error=False):
         import json
@@ -450,6 +510,8 @@ def run(port: int = 8765, file: str | None = None) -> int:
         windows.register(p, "desktop")  # (`openswx mcp` finds this window by it, whatever port it got)
         show(100, "Starting the user interface")
         window.load_url(f"http://127.0.0.1:{p}/?token={token}")  # (kept as a cookie; the page reloads without it)
+        if sys.platform == "win32" and not gone.is_set():
+            taskbar_previews()
         print(f"openswx: agents can connect over MCP at http://127.0.0.1:{p}/mcp "
               "(header Authorization: Bearer <token>; the token: `openswx-cli token`)", file=sys.stderr)
 

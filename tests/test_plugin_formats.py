@@ -189,8 +189,7 @@ def test_cli_convert_reads_and_writes_the_format(toy, tmp_path):
 def test_windows_open_with_offers_the_format(toy):
     keys = fileassoc.planned_keys(r"C:\openswx\openswx.exe")
     assert (rf"{fileassoc.APP_KEY}\SupportedTypes", ".toyx", "") in keys
-    assert (r"Software\Classes\.toyx\OpenWithProgids", "openswx.File", "") in keys
-    assert not any(k == r"Software\Classes\.toyx" and n is None for k, n, _ in keys)  # (not taken over)
+    assert not any(k.startswith(r"Software\Classes\.toyx") for k, _, _ in keys)  # (nothing under the type's key)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")

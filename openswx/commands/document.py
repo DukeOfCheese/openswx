@@ -48,7 +48,9 @@ __all__ = ["new_part", "open_part", "save_part", "recent_files", "clear_recent_f
 
 @command(category="document")
 def new_part(name: str | None = None) -> dict:
-    """Create a new, empty part document (like File > New > Part) and make it active."""
+    """Create a new, empty part document (like File > New > Part) and make it active; it opens as a document tab.
+    A design of several separate pieces is one part per piece, put together with new_assembly and
+    insert_component (not several bodies in one part)."""
     doc = APP.new_document(name)
     from openswx.system import settings
     doc.units = settings.get("units")  # (Tools > Options: units of new documents)
@@ -65,15 +67,17 @@ def open_part(path: str, history: bool = True) -> dict:
     saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS,
     installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's
     progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the
-    stored body as an imported part instead."""
+    stored body as an imported part instead; reading the stored body or an assembly's components (component N
+    of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open
+    falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an
+    .oswasm whose part files are missing) the result has a "warning" saying what is missing."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(path)
     APP.drop_throwaway()  # (an untouched Part1 made on demand gives way to the opened document)
-    res = _open(p, history)
-    if not set(res) <= {"solidworks_file", "geometry"}:  # (a document was opened, not only the container read)
-        from openswx.system import recent
-        recent.add(p)
+    res = _open(p, history)  # (a file from which nothing opens raises: an open that succeeds made a document)
+    from openswx.system import recent
+    recent.add(p)
     return res
 
 
@@ -124,9 +128,14 @@ def _open(p: Path, history: bool) -> dict:
         asm = AssemblyDocument(p.stem)
         asm.live_docs = APP.documents
         asm.load_dict(_json.loads(p.read_text(encoding="utf-8")))
-        asm.path, asm.dirty = str(p), False
+        asm.path = str(p)
+        missing = asm.refresh_from_files()  # (each part from its own file, as saved since)
+        asm.dirty = False
         APP.documents[asm.name] = asm
         APP.active = asm.name
+        if missing:
+            return {**asm.summary(), "missing_files": missing,
+                    "warning": "these components' part files were not found; the copies stored in the assembly are used"}
         return asm.summary()
     if ext == ".slddrw":  # a SOLIDWORKS drawing: open its model natively and recreate the sheets and views
         from openswx.exchange.sw_drawing import find_model, read_drawing
@@ -140,21 +149,29 @@ def _open(p: Path, history: bool) -> dict:
         return {**_recreate_drawing(drw), "model_file": str(model), "open_drawing": True, "model": APP.active_doc.summary(),
                 "note": "sheets and views recreated from the SOLIDWORKS drawing (sheet size, view orientations, positions and scales), "
                         "dimensions placed by value on what measures them; notes and other annotations are not imported yet", "model_open": {k: v for k, v in res.items() if k != "model"}}
-    if ext in (".sldprt", ".sldasm", ".slddrw"):
+    if ext in (".sldprt", ".sldasm"):
         from openswx.exchange.sldprt import read_info
+        from openswx.system import jobs
         info = read_info(str(p))
         native_error = None
         if ext == ".sldasm":
             try:
-                asm, notes = _open_sldasm_native(p)
-            except Exception as exc:  # report what the container holds
+                asm, notes, failed = _open_sldasm_native(p)
+            except jobs.Cancelled:
+                raise
+            except Exception as exc:  # (said in the error below)
                 native_error = str(exc)
             else:
-                return {"model": asm.summary(), "geometry": "read natively (component tree + embedded Parasolid data)",
-                        "notes": notes, "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
+                res = {"model": asm.summary(), "geometry": "read natively (component tree + embedded Parasolid data)",
+                       "notes": failed + notes, "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
+                if failed:
+                    n = len(failed) + len(asm.summary().get("components") or [])
+                    res["warning"] = (f"{len(failed)} of {n} components could not be opened and are left out: "
+                                      + "; ".join(failed[:5]) + (f"; and {len(failed) - 5} more" if len(failed) > 5 else ""))
+                return res
         history_error = None
         if ext == ".sldprt" and history:
-            from openswx.system import cache, jobs
+            from openswx.system import cache
             from openswx.exchange.sw_rebuild import RebuildError, rebuild_isolated
             doc = None
             ck = cache.key(str(p), "sldprt-history")
@@ -163,6 +180,7 @@ def _open(p: Path, history: bool) -> dict:
                 if hit is not None and not hit.get("ok"):
                     raise RebuildError(hit["error"])
                 if hit is not None:
+                    jobs.progress(None, "loading the history rebuilt before")
                     data, report = hit["data"], hit["report"]
                 else:
                     def _progress(fraction, message):
@@ -203,20 +221,29 @@ def _open(p: Path, history: bool) -> dict:
                                             "imported_geometry": report.get("imported", [])},
                         "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
         if ext == ".sldprt":
+            jobs.progress(None, "reading the stored body")
+            before = APP.active
             doc = APP.new_document(p.stem)
             try:
                 feat = _import_file(doc, str(p))
-            except Exception as exc:  # unsupported geometry: report it
+            except Exception as exc:  # unsupported geometry: said in the error below
                 APP.documents.pop(doc.name, None)
-                APP.active = next(iter(APP.documents), None)
+                APP.active = before if before in APP.documents else next(iter(APP.documents), None)
+                if isinstance(exc, jobs.Cancelled):
+                    raise
                 native_error = str(exc)
             else:
                 _sw_properties(doc, info)
-                return {"model": doc.summary(), "geometry": "read natively from the embedded Parasolid data",
-                        "notes": feat["params"].get("notes", []) + ([f"feature history not rebuilt: {history_error}"]
-                                                                    if history_error else []),
-                        "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
-        return {"solidworks_file": info, **({"geometry": f"not imported: {native_error}"} if native_error else {})}
+                res = {"model": doc.summary(), "geometry": "read natively from the embedded Parasolid data",
+                       "notes": feat["params"].get("notes", []) + ([f"feature history not rebuilt: {history_error}"]
+                                                                   if history_error else []),
+                       "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
+                if history_error:  # (asked for the history and did not get it: the user must hear so)
+                    res["warning"] = (f"Opened the body stored in {p.name}; its feature history was not rebuilt "
+                                      f"({history_error}), so the part has one imported feature instead of editable ones.")
+                return res
+        # nothing could be opened: an error, never an "ok" with no document (issue #54)
+        raise DocumentError(f"{p.name} could not be opened: {native_error or 'no geometry was found in it'}")
     raise DocumentError(f"unsupported file type {ext}")
 
 
@@ -303,7 +330,8 @@ def list_documents() -> dict:
 
 @command(category="document")
 def activate_document(name: str) -> dict:
-    """Switch the active document."""
+    """Make an open document the active one (its tab in the window): the one later commands act on. `name` is a
+    document name from list_documents, e.g. a part to edit, then the assembly it is in. Returns its summary."""
     if name not in APP.documents:
         raise DocumentError(f"no open document {name!r}")
     APP.active = name
