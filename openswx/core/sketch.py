@@ -1240,7 +1240,7 @@ class Sketch:
                            [{k: v for k, v in d.items() if k not in ("label", "pos") and not (k == "value" and d.get("driven"))}
                             for d in self.dimensions],
                            _LEGACY, _sparse_from()], default=str, sort_keys=True)
-        return hashlib.sha1(blob.encode()).hexdigest()
+        return hashlib.sha256(blob.encode()).hexdigest()
 
     def _solve(self) -> bool:
         """The search itself (from the current geometry). True when the time limit stopped it."""

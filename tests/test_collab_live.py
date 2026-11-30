@@ -162,11 +162,13 @@ def test_features_created_at_once_get_distinct_ids_and_names(world):
 def test_reconnect_after_a_server_restart_resends_pending_changes(world):
     a, b, st, server = world["a"], world["b"], world["state"], world["server"]
     server.stop()
-    assert a.ask(offline=15)["state"] != "online"
-    a.call("edit_feature", name=st["ext"], params={"depth": 36})  # (no server: it waits on disk)
-    s = status(a)
-    assert s["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", s["summary"])
-    server.start()
+    try:
+        assert a.ask(offline=15)["state"] != "online"
+        a.call("edit_feature", name=st["ext"], params={"depth": 36})  # (no server: it waits on disk)
+        s = status(a)
+        assert s["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", s["summary"])
+    finally:
+        server.start()  # (even after a failure here: the later tests share this server)
     da, _ = agree(world)
     assert da["volume"] < 100 * 60 * 36 and status(a)["pending"] == 0
     wait_for(lambda: status(b)["state"] == "online", what="Bob back online")

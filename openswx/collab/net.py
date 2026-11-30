@@ -217,9 +217,14 @@ class Network:
             c.stopped = True
 
         async def end():
-            tasks = [c.task for c in conns if c.task is not None and not c.task.done()]
-            for t in tasks:
-                t.cancel()
+            for c in conns:
+                if c.task is not None and not c.task.done():
+                    c.task.cancel()
+            # Wait for every task, not only the attached documents': a document detached just before (each part is
+            # closed, then the network stopped, at app exit) is still closing its socket, and a loop stopped
+            # mid-handshake leaves that socket open, with the server keeping the connection.
+            me = asyncio.current_task()
+            tasks = [t for t in self._tasks if t is not me and not t.done()]
             if tasks:
                 await asyncio.wait(tasks, timeout=timeout)
             loop.stop()
@@ -229,7 +234,7 @@ class Network:
             return
         asyncio.run_coroutine_threadsafe(end(), loop)
         if thread is not None:
-            thread.join(timeout)
+            thread.join(timeout + 1.0)  # (end() gives up waiting after `timeout`)
         if not loop.is_running():
             loop.close()
 

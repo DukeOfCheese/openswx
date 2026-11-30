@@ -993,6 +993,8 @@ def test_an_accepted_change_does_not_rewrite_the_snapshot_a_quiet_part_does(net,
     monkeypatch.setattr(D, "SNAPSHOT_IDLE", 2.0)
     c._unsaved_at -= D.SNAPSHOT_IDLE + 1  # (as if two seconds went by)
     c.idle_snapshot()  # (or the applier thread did it first)
+    with S.APP.lock:  # (and if the applier is doing it now, it has finished once the lock is ours)
+        pass
     assert snaps == [1] and c._unsaved_at is None and c.store.load()[1] == []
     assert not c.idle_snapshot()  # (nothing new since)
     snap, _ = c.store.load()
@@ -1009,6 +1011,7 @@ def test_the_snapshot_is_rewritten_every_so_many_records(net, monkeypatch):
     snaps = _count_snapshots(c, monkeypatch)
     for depth in (11, 12, 13, 14):
         S.edit_feature("Boss-Extrude1", {"depth": depth})
+        settle(c)  # (a command never writes the snapshot itself: the applier does, after it; here at once)
     assert snaps == [1] and len(c.store.load()[1]) == 1
 
 

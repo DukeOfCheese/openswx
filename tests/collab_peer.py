@@ -74,7 +74,7 @@ def digest() -> dict:
                 confirmed = c.engine.confirmed()
         return {"seq": c.seq if c else None, "doc": fingerprint(live),
                 "confirmed": fingerprint(confirmed) if c else None,
-                "names": hashlib.sha1("\n".join(names).encode()).hexdigest(), "faces": len(topo["faces"]),
+                "names": hashlib.sha256("\n".join(names).encode()).hexdigest(), "faces": len(topo["faces"]),
                 "volume": round(S.call("get_mass_properties")["volume"], 6) if doc.body is not None else 0.0,
                 "features": [[f["id"], f["name"]] for f in doc.features],
                 "errors": {f["name"]: (doc.state.get(f["name"]) or {}).get("error") for f in doc.features
@@ -124,8 +124,10 @@ def main() -> None:
             elif "settle" in req:
                 out = {"digest": settle(req["settle"], req.get("timeout", 60))}
             elif "offline" in req:
+                # (the socket is marked closed first, the client's state follows a moment later, on the
+                # network's worker thread: wait for both)
                 end = time.time() + req["offline"]
-                while time.time() < end and _client() is not None and _client().online:
+                while time.time() < end and (c := _client()) is not None and (c.online or c.state == "online"):
                     time.sleep(0.05)
                 out = {"state": _client().state if _client() else None}
             elif "dump" in req:

@@ -654,6 +654,21 @@ def test_stop_closes_every_socket_and_ends_the_thread(server, make_net):
     assert not thread.is_alive()
 
 
+def test_stop_right_after_a_detach_still_closes_its_socket(server, make_net):
+    # (as at app exit: every part is detached, then the network stops; the detached socket's closing handshake
+    # must finish before the loop ends, or the socket is left open and the server keeps the connection)
+    net = make_net()
+    c = FakeClient(server.url)
+    net.attach(c)
+    connected(server, 0, c)
+    wait_for(lambda: net.online("doc1"))
+    thread = net._thread
+    net.detach("doc1")
+    net.stop()
+    assert not thread.is_alive()
+    wait_for(lambda: server.conns[0]["closed"] is not None, what="the close")
+
+
 def _open_part(server, net):
     S.new_part()
     sk = S.create_sketch("Top")["sketch"]

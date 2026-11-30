@@ -52,7 +52,7 @@ PROTECTED = ("rollback", "active_config", "display_state", "journal", "name", "n
 def fingerprint(d: dict) -> str:
     """A document as the server keeps it, hashed: per-user keys left out, keys in order."""
     shared = {k: v for k, v in d.items() if k not in PROTECTED}
-    return hashlib.sha1(json.dumps(shared, sort_keys=True, default=str).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(shared, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def free_port() -> int:
