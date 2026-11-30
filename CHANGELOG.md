@@ -6,6 +6,14 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Added
+
+- View > Document Tabs shows or hides the tab strip over the 3D view; hidden, the view takes the space back. The
+  choice is kept in User Settings (`show_document_tabs`), and the Window menu and Ctrl+Tab still switch documents.
+- Windows desktop app: hovering the app's taskbar button shows one preview per open document, as SOLIDWORKS and
+  Office do, and clicking one switches to that document (the thumbnail's close button closes it). User Settings
+  `taskbar_previews` turns this off.
+
 ### Changed
 
 - Dialogs can be dragged by their title bar, so the Section View dialog (and any other) can be moved off the part.
