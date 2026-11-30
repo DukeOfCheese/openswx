@@ -337,7 +337,9 @@ export class Viewport {
     this.dirty = true;
   }
 
-  // planes show translucent unless hidden (the item's own Hide, or View > Planes off); shownPlanes: shown anyway for now.
+  // planes show translucent unless hidden (the item's own Hide, or View > Planes off); shownPlanes: shown anyway while a
+  // command asks for a plane (Sketch's plane pick). A hidden plane that is selected or hovered shows too
+  // (_applyHighlights), for as long as it is; none of this changes its stored hidden flag.
   // While a sketch is open SOLIDWORKS draws no planes (not even the sketch's own) unless one is shown on purpose.
   planeVisible(n, g) { return this.shownPlanes.has(n) || (!this.activeSketch && !this.planesOff && !g.userData.hidden); }
   showPlanes(names) { this.shownPlanes = new Set(names); for (const [n, g] of this.planeObjs) g.visible = this.planeVisible(n, g); this.dirty = true; }

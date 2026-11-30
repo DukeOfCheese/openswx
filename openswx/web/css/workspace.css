@@ -126,6 +126,24 @@
 .t-row.suppressed svg {
   opacity: 0.45;
 }
+/* hidden items (planes, sketches, reference geometry): the same marker for every kind - the pictogram dimmed and
+   struck through; the label stays readable (a hidden item is still part of the model, unlike a suppressed one) */
+.t-row.t-hidden .tw + span {
+  position: relative;
+}
+.t-row.t-hidden .tw + span svg {
+  opacity: 0.4;
+}
+.t-row.t-hidden .tw + span::after {
+  content: "";
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: 50%;
+  border-top: 1.5px solid var(--muted, currentColor);
+  transform: rotate(45deg); /* (a "\": across the plane pictogram's own "/" slant) */
+  pointer-events: none;
+}
 .t-row.rolled .lbl {
   color: var(--faint);
   font-style: italic;
