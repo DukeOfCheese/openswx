@@ -6,16 +6,19 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
-### Fixed
+### Added
 
-- Hide / Show of planes is a real toggle again: hiding the Front, Top and Right planes (or a plane feature) hides
-  all of them, and they stay hidden through clicks on other planes, rebuilds, switching documents, and save and reopen.
-  Before, a plane clicked in the FeatureManager tree stayed on screen however often it was hidden. Clicking a hidden
-  plane still shows it while it is selected, as in SOLIDWORKS, without changing its stored state. Hidden planes,
-  sketches and reference geometry are marked in the tree with a dimmed, struck-through icon. (issue 53)
+- View > Document Tabs shows or hides the tab strip over the 3D view; hidden, the view takes the space back. The
+  choice is kept in User Settings (`show_document_tabs`), and the Window menu and Ctrl+Tab still switch documents.
+- Windows desktop app: hovering the app's taskbar button shows one preview per open document, as SOLIDWORKS and
+  Office do, and clicking one switches to that document (the thumbnail's close button closes it). User Settings
+  `taskbar_previews` turns this off.
 
 ### Changed
 
+- Dialogs can be dragged by their title bar, so the Section View dialog (and any other) can be moved off the part.
+  A dialog stays inside the window, reopens where you left it for the rest of the session, and goes back to the
+  middle when you double-click its title (#50).
 - Saving an assembly saves each of its parts to its own `.oswprt` file beside the `.oswasm` (or to the file the part
   already has), and the assembly refers to those files. Opening the assembly reads each part from its file, so
   changes saved to a part show in every assembly that uses it. The assembly still keeps a copy of each part, used when
@@ -33,9 +36,29 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Windows installer: openswx no longer touches SOLIDWORKS files unless you ask it to. 0.5.0 added openswx to the
+  *Open with* entries of `.sldprt` and `.sldasm` without asking, after which assemblies could end up opening in
+  openswx instead of SOLIDWORKS, and uninstalling did not undo it. SOLIDWORKS files are now a separate setup option,
+  unticked by default, and even then openswx is only offered in *Open with*, never made the default. Installing this
+  version over 0.5.0, or uninstalling, removes what 0.5.0 wrote and gives a SOLIDWORKS type whose default had become
+  openswx back to SOLIDWORKS. `openswx-cli register-file-types` leaves SOLIDWORKS files alone unless given
+  `--solidworks`, and `unregister-file-types` removes everything it can have added
+  ([#49](https://github.com/DukeOfCheese/openswx/issues/49)).
 - Windows: closing the app with its own close button could end in a crash ("Unhandled Exception:
   Python.Runtime.InternalPythonnetException ... InvalidAsynchronousStateException") instead of a clean exit.
 - Closing the window while the splash screen was still showing printed an error.
+- Opening files no longer fails silently (#54). A SOLIDWORKS file from which nothing could be opened used to
+  report success while no document appeared; it is now an error that says why. A file that opens only in part
+  shows a warning: a part whose feature history was not rebuilt (only its stored body opened), or an assembly
+  with components left out (which ones, and how many). The warning is also in the command log.
+- The progress toast now shows for every slow open, not only while a part's history is being rebuilt. Reading a
+  part's stored body or an assembly's components (now named, "component N of M") kept the toast from asking
+  how far the open had got, so it never appeared.
+- Hide / Show of planes is a real toggle again: hiding the Front, Top and Right planes (or a plane feature) hides
+  all of them, and they stay hidden through clicks on other planes, rebuilds, switching documents, and save and reopen.
+  Before, a plane clicked in the FeatureManager tree stayed on screen however often it was hidden. Clicking a hidden
+  plane still shows it while it is selected, as in SOLIDWORKS, without changing its stored state. Hidden planes,
+  sketches and reference geometry are marked in the tree with a dimmed, struck-through icon. (issue 53)
 
 ## 0.5.0 (2026-11-29)
 

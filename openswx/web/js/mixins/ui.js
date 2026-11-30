@@ -6,6 +6,41 @@ import { menuTree, renderMenu } from "../more.js";
 import { $ } from "../lib/dom.js";
 import { cap } from "../lib/helpers.js";
 
+// Where each dialog was dragged to, by title, for this page session: a dialog reopens where it was left.
+const dialogOffsets = new Map();
+
+// Let a dialog box be dragged by its title bar, staying inside the window. The box is moved with a
+// transform, so its default (centred) position is unchanged until the user drags it.
+function dragDialog(box, handle, key) {
+  const place = (dx, dy) => {
+    box.style.transform = "";
+    const r = box.getBoundingClientRect(), m = 4;
+    // keep the whole box in the window; when it is larger than the window, keep its top-left corner in view
+    dx = Math.max(m - r.left, Math.min(dx, window.innerWidth - m - r.right));
+    dy = Math.max(m - r.top, Math.min(dy, window.innerHeight - m - r.bottom));
+    dx = Math.round(dx); dy = Math.round(dy);
+    box.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : "";
+    return [dx, dy];
+  };
+  const saved = dialogOffsets.get(key);
+  box.style.transform = "";
+  if (saved) place(...saved);
+  handle.onpointerdown = (e) => {
+    if (e.button !== 0 || e.target.closest("button, input, select, textarea, a")) return;
+    e.preventDefault();
+    const [ox, oy] = dialogOffsets.get(key) || [0, 0], sx = e.clientX, sy = e.clientY;
+    handle.setPointerCapture?.(e.pointerId);
+    handle.classList.add("dragging");
+    handle.onpointermove = (ev) => dialogOffsets.set(key, place(ox + ev.clientX - sx, oy + ev.clientY - sy));
+    handle.onpointerup = handle.onpointercancel = () => {
+      handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
+      handle.classList.remove("dragging");
+    };
+  };
+  // a double-click on the title puts the dialog back in the middle
+  handle.ondblclick = (e) => { if (!e.target.closest("button, input, select, textarea, a")) { dialogOffsets.delete(key); box.style.transform = ""; } };
+}
+
 const MIXIN = {
   renderTitle() {
     const m = this.model; const name = m.name + (m.dirty ? " *" : "");
@@ -108,7 +143,7 @@ const MIXIN = {
         ["Close", "Ctrl+W", () => this.closeDocTab()], ...(window.pywebview ? [["Exit", "Alt+F4", () => window.close()]] : [])],
       Edit: [["Undo", "Ctrl+Z", () => this.undoRedo("undo")], ["Redo", "Ctrl+Y", () => this.undoRedo("redo")], "-", ["Rebuild", "Ctrl+B", () => this.run("rebuild")],
         ["Delete", "Del", () => this.deleteSelection()], ["Suppress", "", () => this.suppressSelected(true)], ["Unsuppress", "", () => this.suppressSelected(false)]],
-      View: [["Zoom to Fit", "F", () => this.vp.zoomFit()], ["Zoom to Area", "", () => this.startZoomArea()], ["Zoom to Selection", "", () => this.zoomToSelection()],
+      View: () => [["Zoom to Fit", "F", () => this.vp.zoomFit()], ["Zoom to Area", "", () => this.startZoomArea()], ["Zoom to Selection", "", () => this.zoomToSelection()],
         ["Previous View", "Ctrl+Shift+Z", () => this.vp.previousView()], "-",
         ...["front", "back", "left", "right", "top", "bottom", "isometric", "trimetric"].map((v, i) => [`Orientation > ${cap(v)}`, i < 7 ? `Ctrl+${i + 1}` : "", () => this.vp.setView(v)]),
         ["New View...", "", () => this.newNamedView()],
@@ -117,7 +152,8 @@ const MIXIN = {
         ["Display > Perspective", "", () => this.togglePerspective()], "-",
         ["Hide/Show > Sketch Relations", "", () => { this.showRelations = !this.showRelations; this.vp.dirty = true; }],
         ["Hide/Show > Planes", "", () => this.vp.togglePlanes()], ["Hide/Show > 3D Annotations (PMI)", "", () => this.togglePMI()],
-        ["Hide/Show > View Cube", "", () => document.querySelector(".vcube")?.classList.toggle("hidden")]],
+        ["Hide/Show > View Cube", "", () => document.querySelector(".vcube")?.classList.toggle("hidden")], "-",
+        [`${this.docTabsOff ? "" : "✓ "}Document Tabs`, "", () => this.showDocTabs(!!this.docTabsOff)]],
       Insert: () => (asm() ? asmInsert : partInsert),
       Tools: () => [["Sketch Entities > Line", "", () => this.setSketchTool("line")], ["Sketch Entities > Rectangle", "", () => this.setSketchTool("rectangle")], ["Sketch Entities > Equation Driven Curve...", "", () => this.equationCurve()],
         ["Sketch Entities > Circle", "", () => this.setSketchTool("circle")], ["Dimensions > Smart", "", () => this.setSketchTool("smart_dim")], "-",
@@ -476,6 +512,7 @@ const MIXIN = {
     if (onOK) { const ok = el("button", "btn primary", "OK"); ok.onclick = async () => { try { await onOK(); close(); } catch { /* toast shown */ } }; foot.append(ok); }
     const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = close; foot.append(c);
     $("#modal").classList.remove("hidden");
+    dragDialog(box, box.querySelector(".mb-title"), title);
     box.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter" && onOK) foot.querySelector(".primary").click(); if (e.key === "Escape") close(); };
     setTimeout(() => box.querySelector("input")?.focus());
   },
@@ -483,8 +520,11 @@ const MIXIN = {
   // msg is HTML, except error messages, which are escaped (they may carry text from files or the server) unless
   // the caller built and escaped the HTML itself ({ html: true })
   toast(msg, kind = "", { html = false } = {}) {
-    const t = el("div", `toast ${kind}`, kind === "err" && !html ? escapeHtml(msg) : msg); $("#toasts").append(t);
-    setTimeout(() => t.remove(), kind === "err" ? 6000 : 3500);
+    // err and warn: text from the server (escaped), shown long enough to read; warn is something that went only
+    // partly right (a file opened without part of it)
+    const loud = kind === "err" || kind === "warn";
+    const t = el("div", `toast ${kind}`, loud && !html ? escapeHtml(msg) : msg); $("#toasts").append(t);
+    setTimeout(() => t.remove(), kind === "warn" ? 12000 : kind === "err" ? 6000 : 3500);
   },
 };
 

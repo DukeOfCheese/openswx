@@ -86,6 +86,7 @@ const MIXIN = {
     this.vp.setColors({ body: s.view_body_color, edge: s.view_edge_color, hover: s.view_highlight_color, sel: s.view_selection_color });
     this.vp.mouse = { preset: s.mouse_preset || "solidworks", zoomReverse: !!s.mouse_zoom_reverse };
     this.keys = effectiveKeys(s.shortcuts); this.keyMap = keyTable(this.keys);
+    if (s.show_document_tabs !== undefined) this.showDocTabs(s.show_document_tabs !== false, false);
     this.renderHelpPane();
   },
 

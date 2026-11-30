@@ -1,7 +1,7 @@
 // Document tabs: the strip over the graphics area, one tab per open document (part, assembly; a part with a
 // drawing open shows the drawing icon). Click a tab to switch to it, middle-click or × to close it (asking to
 // save when it has unsaved changes), drag to reorder, + for Home (New Part, New Assembly, Open, recent files).
-// The Window menu still lists the same documents. The order is this page's own (the server keeps the order the
+// The Window menu still lists the same documents; View > Document Tabs hides the strip. The order is this page's own (the server keeps the order the
 // documents were opened in): new documents go at the end, and a document renamed by Save As keeps its place.
 
 import { icon } from "../icons.js";
@@ -48,6 +48,7 @@ const MIXIN = {
     const key = JSON.stringify([active, docs.map((d) => [d.name, !!d.dirty, d.kind, !!d.drawing, d.path])]);
     if (key === this.tabsKey) return;
     this.tabsKey = key;
+    this.taskbarOrderSync(docs.map((d) => d.name));
     const focused = document.activeElement?.closest?.(".dt-tab")?.dataset.name;
     this.tabList.replaceChildren(...docs.map((d) => {
       const on = d.name === active, label = d.name.replace(/ > /g, " › ");
@@ -71,6 +72,23 @@ const MIXIN = {
     const act = this.tabList.querySelector(".dt-tab.active");
     act?.scrollIntoView({ block: "nearest", inline: "nearest" });
     if (focused) this.tabList.querySelector(`.dt-tab[data-name="${CSS.escape(focused)}"]`)?.focus();
+  },
+
+  // View > Document Tabs (User Settings > show_document_tabs). Hidden, the graphics area takes the strip's height
+  // back; the Window menu and Next Document (Ctrl+Tab) still switch documents, and on Windows so does the taskbar.
+  showDocTabs(on, save = true) {
+    this.docTabsOff = !on;
+    $("#doctabs").classList.toggle("hidden", !on);
+    if (on) { this.tabsKey = null; this.renderDocTabs(); }
+    if (save) this.api("/api/command", { name: "set_settings", args: { values: { show_document_tabs: !!on } } }).catch(() => {});
+  },
+
+  // Windows desktop app: the taskbar shows a preview per document (shell/taskbar.py), in the tabs' order
+  taskbarOrderSync(names) {
+    const order = JSON.stringify(names);
+    if (order === this.taskbarOrder || !this.desk?.taskbar_order) return;
+    this.taskbarOrder = order;
+    this.desk.taskbar_order(names).then((ok) => { if (!ok) this.taskbarOrder = null; }, () => { this.taskbarOrder = null; });
   },
 
   docTabFit() {
@@ -100,7 +118,7 @@ const MIXIN = {
       if (!dragging) { if (ev.type === "pointerup") this.activateDocTab(tab.dataset.name); return; }
       tab.classList.remove("dragging"); this.tabList.classList.remove("dragging");
       this.tabOrder = [...this.tabList.querySelectorAll(".dt-tab")].map((t) => t.dataset.name);
-      this.tabDrag = null; this.tabsKey = null;
+      this.tabDrag = null; this.tabsKey = null; this.taskbarOrderSync(this.tabOrder);
       if (this.tabsStale) { this.tabsStale = false; this.renderDocTabs(); }
     };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); window.addEventListener("pointercancel", up);

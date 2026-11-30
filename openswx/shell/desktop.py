@@ -98,6 +98,7 @@ class DesktopApi:
     _window = None  # (private: pywebview walks every public attribute of the js_api object)
     _chrome = ""  # "windows" / "mac" once integrate_title_bar took the window's title bar over, else ""
     _hwnd = 0
+    _taskbar = None  # the per-document taskbar previews (shell/taskbar.py), on Windows
 
     def window_chrome(self):
         """Which platform's title bar the page stands in for: "windows" (the page draws minimise, maximise and
@@ -128,6 +129,15 @@ class DesktopApi:
             user32.PostMessageW(self._hwnd, _WM_START_DRAG, 0, 0)
         else:
             return False
+        return True
+
+    def taskbar_order(self, names):
+        """Windows: the documents in the window's tab order, so their taskbar previews follow it. True if there
+        are taskbar previews to order."""
+        previews = self._taskbar
+        if previews is None:
+            return False
+        previews.page_order = [str(n) for n in (names or [])]
         return True
 
     def set_native_menu(self, menus):
@@ -411,6 +421,41 @@ def run(port: int = 8765, file: str | None = None) -> int:
 
     window.events.closing += closing
     servers = []
+    gone = threading.Event()  # the window has closed: nothing may call into it any more (see window_control)
+
+    def page(js: str) -> None:  # run a line of the page's script, from any thread, without waiting for it
+        def go():
+            if gone.is_set():
+                return
+            try:
+                window.evaluate_js(js)
+            except Exception:  # noqa: BLE001 - the page is reloading, or the window just went
+                pass
+        threading.Thread(target=go, daemon=True).start()
+
+    def closed():
+        gone.set()
+        if api._taskbar is not None:
+            api._taskbar.stop()
+            api._taskbar = None
+
+    window.events.closed += closed
+
+    def taskbar_previews():  # Windows: a taskbar preview per open document (shell/taskbar.py)
+        import json
+        from openswx.shell import taskbar
+        hwnd = api._hwnd
+        if not hwnd and sys.platform == "win32":
+            try:
+                hwnd = int(window.native.Handle.ToInt64())
+            except Exception:  # noqa: BLE001
+                return
+        api._taskbar = taskbar.start(
+            hwnd, lambda name: page(f"window.app && window.app.activateDocTab({json.dumps(name)})"),
+            lambda name: page(f"window.app && window.app.closeDocTab({json.dumps(name)})"))
+        if gone.is_set() and api._taskbar is not None:  # (closed while it started)
+            api._taskbar.stop()
+            api._taskbar = None
 
     def show(pct, msg, detail="", error=False):
         import json
@@ -465,6 +510,8 @@ def run(port: int = 8765, file: str | None = None) -> int:
         windows.register(p, "desktop")  # (`openswx mcp` finds this window by it, whatever port it got)
         show(100, "Starting the user interface")
         window.load_url(f"http://127.0.0.1:{p}/?token={token}")  # (kept as a cookie; the page reloads without it)
+        if sys.platform == "win32" and not gone.is_set():
+            taskbar_previews()
         print(f"openswx: agents can connect over MCP at http://127.0.0.1:{p}/mcp "
               "(header Authorization: Bearer <token>; the token: `openswx-cli token`)", file=sys.stderr)
 

@@ -1,0 +1,132 @@
+"""Opening files in a real browser never fails silently (issue #54): a file that opens shows its document and
+tab, a file from which nothing opens shows an error and leaves the open documents as they were, and a file that
+opens only in part (an assembly with components left out) shows a warning. Needs Playwright, like
+test_ui_smoke.py. The SOLIDWORKS containers are synthesised around a Parasolid partition (tests/data/xt)."""
+
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+import zlib
+from pathlib import Path
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+XT = ROOT / "tests" / "data" / "xt" / "drafted_cylinder_partition.xtp"
+TOKEN = "ui-open-token-0123456789abcdefghijklmnopqrstuvwx"
+NS = "http://www.solidworks.com/sw2003/schema"
+IDENTITY = "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"
+
+
+def _package(streams: dict) -> bytes:
+    """A minimal SOLIDWORKS 2015+ style package: deflated records with nibble-swapped names."""
+    out = b""
+    for name, data in streams.items():
+        nm = bytes(((c & 0x0F) << 4) | (c >> 4) for c in name.encode())
+        z = zlib.compressobj(9, zlib.DEFLATED, -15)
+        payload = z.compress(data) + z.flush()
+        out += b"\0\0\0\0\x14\x00\x06\x00\x08\x00" + struct.pack("<5I", 0, zlib.crc32(data), len(payload), len(data), len(nm)) + nm + payload
+    return out
+
+
+@pytest.fixture(scope="module")
+def files(tmp_path_factory):
+    d = tmp_path_factory.mktemp("files")
+    body = struct.pack("<I", 0) + bytes(16) + zlib.compress(XT.read_bytes())
+    (d / "Cyl.SLDPRT").write_bytes(_package({"Contents/Config-0-Partition": body}))
+    (d / "Hollow.SLDPRT").write_bytes(_package({"Contents/Something-Else": b"not geometry"}))
+    parts = ["Cyl", "Gone"]  # (Gone: no file beside the assembly)
+    xml = (f'<?xml version="1.0" encoding="UTF-8"?><swSolidWorks xmlns="{NS}"><swHeader>'
+           r'<swFile id="3" swDocType="ASSEMBLY" swPath="D:\elsewhere\Rig.SLDASM"/>'
+           + "".join(f'<swFile id="{10 + i}" swDocType="PART" swPath="D:\\elsewhere\\{p}.SLDPRT"/>' for i, p in enumerate(parts))
+           + '</swHeader><swModelList>'
+           + "".join(f'<swModel id="{20 + i}" swName="{p}" swConfigurationId="0" swFileRef="{10 + i}"/>' for i, p in enumerate(parts))
+           + '<swModel id="2" swName="Rig" swFileRef="3">'
+           + "".join(f'<swReference id="{30 + i}" swName="{p}" swReferenceNumber="1" swComponentName="{p}" swSuppressed="NO" '
+                     f'swHidden="NO" swModelRef="{20 + i}" swConfigurationId="0" swTransform="{IDENTITY}"/>' for i, p in enumerate(parts))
+           + '</swModel></swModelList></swSolidWorks>')
+    (d / "Rig.SLDASM").write_bytes(_package({"swXmlContents/COMPINSTANCETREE": xml.encode()}))
+    return d
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ, OPENSWX_HOME=str(tmp_path_factory.mktemp("home")), OPENSWX_TOKEN=TOKEN,
+               OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_SHOW_HOME="0", OPENSWX_UI_EVAL="1")
+    proc = subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(port)], cwd=ROOT, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(240):
+            try:
+                urllib.request.urlopen(base + "/api/health", timeout=1).read()
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            raise RuntimeError("the server did not start")
+        yield base
+    finally:
+        proc.kill()
+        proc.wait(10)
+
+
+@pytest.fixture(scope="module")
+def page(server):
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as exc:  # noqa: BLE001 - no browser binary on this machine
+            pytest.skip(f"no browser to drive: {exc}")
+        page = browser.new_page(viewport={"width": 1400, "height": 800})
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{server}/?token={TOKEN}")
+        page.wait_for_function("window.app && window.app.version >= 0")
+        page.evaluate(HELPERS)
+        page.evaluate("async () => { await T.run('new_part', {name: 'Kept'}); await window.app.refresh(); }")
+        yield page
+        assert not errors, errors
+        browser.close()
+
+
+HELPERS = """
+window.T = {
+  run: (n, a) => window.app.api('/api/command', {name: n, args: a || {}}),
+  tabs: () => [...document.querySelectorAll('#doctabs .dt-tab')].map(t => t.dataset.name),
+  toasts: (kind) => [...document.querySelectorAll(`#toasts .toast.${kind}`)].map(t => t.textContent),
+  clear: () => document.querySelectorAll('#toasts .toast').forEach(t => t.remove()),
+  open: async (path) => { T.clear(); const ok = await window.app.openPath(path); return {ok, model: window.app.model.name, tabs: T.tabs(), err: T.toasts('err'), warn: T.toasts('warn')}; },
+};
+"""
+
+
+def test_a_file_that_opens_shows_its_document(page, files):
+    r = page.evaluate("p => T.open(p)", str(files / "Cyl.SLDPRT"))
+    assert r["ok"] and r["model"] == "Cyl" and "Cyl" in r["tabs"]
+    assert not r["err"]
+    # (no feature tree in this file: the stored body opens, and the user hears the history was not rebuilt)
+    assert len(r["warn"]) == 1 and "feature history was not rebuilt" in r["warn"][0]
+
+
+def test_a_file_from_which_nothing_opens_shows_an_error(page, files):
+    """The reporter's case: the command used to answer ok and nothing appeared, without a word."""
+    before = page.evaluate("T.tabs()")
+    r = page.evaluate("p => T.open(p)", str(files / "Hollow.SLDPRT"))
+    assert r["ok"] is False and r["tabs"] == before and r["model"] == "Cyl"
+    assert len(r["err"]) == 1 and "Hollow.SLDPRT could not be opened" in r["err"][0]
+
+
+def test_an_assembly_with_a_missing_component_shows_a_warning(page, files):
+    r = page.evaluate("p => T.open(p)", str(files / "Rig.SLDASM"))
+    assert r["ok"] and r["model"] == "Rig" and "Rig" in r["tabs"] and not r["err"]
+    assert len(r["warn"]) == 1 and r["warn"][0].startswith("1 of 2 components could not be opened") and "Gone-1" in r["warn"][0]
