@@ -21,13 +21,25 @@ const MIXIN = {
       const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
       // Open: the file is staged on the server, then opened as a job (a SOLIDWORKS history rebuild shows its progress)
       const open = this.fileMode !== "import";
-      let res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode });
+      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode });
       fi.value = "";
-      if (res.ok && open) res = await this.commandOrJob("open_part", { path: res.result.path });
       if (!res.ok) return this.toast(res.error, "err");
-      if (res.result?.solidworks_file && !res.result.model) return this.modal("SOLIDWORKS file", `<p>Read the SOLIDWORKS container (${Object.keys(res.result.solidworks_file.streams).length} streams).</p><pre class="code">${escapeHtml(JSON.stringify(res.result.solidworks_file, null, 1)).slice(0, 4000)}</pre>`, null, "open");
+      if (open) return this.openPath(res.result.path);
       await this.refresh(); this.vp.zoomFit();
     };
+  },
+
+  // Every Open (dialog, upload, Home's recent files) goes through here: the open runs as a job (its toast shows
+  // progress), and its outcome is always said: an error when nothing opened, a warning when it opened only in
+  // part (a SOLIDWORKS part's stored body instead of its history, an assembly with components left out).
+  // Resolves to true when a document opened.
+  async openPath(path) {
+    const res = await this.commandOrJob("open_part", { path });
+    await this.refresh();
+    if (!res.ok) { this.toast(res.error, "err"); return false; }
+    if (res.result?.warning) this.toast(res.result.warning, "warn");
+    this.vp.zoomFit();
+    return true;
   },
 
   // The formats the server opens and exports (list_file_formats: the built-in ones and those plugins added). The
@@ -57,10 +69,7 @@ const MIXIN = {
     let pick;
     try { pick = await this.desk.pick_file("open", "", [OPEN_TYPES, "All files (*.*)"]); } catch (err) { return this.toast(String(err?.message || err), "err"); }
     if (!pick?.path) return;
-    const res = await this.commandOrJob("open_part", { path: pick.path });
-    await this.refresh();
-    if (!res.ok) return this.toast(res.error, "err");
-    this.vp.zoomFit();
+    await this.openPath(pick.path);
   },
 
   // Save: to the document's file; a document never saved to a file (no path yet) gets Save As instead, as in

@@ -170,8 +170,23 @@ def _hooks_after(tokens: list, ok: bool) -> None:
                 _LOG.exception("command hook failed after a failed command")
 
 
-def command(mutates: bool = True, category: str = "general", mcp: bool = True):
+def command(mutates: bool = True, category: str = "general", mcp: bool = True, lock: bool = True):
+    """Register a command. lock=False: it runs without the command lock, for queries that read nothing of the
+    documents (job_status, cancel_job), so they answer while another command holds the lock."""
     def deco(fn):
+        if not lock:
+            assert not mutates, "a command that changes documents must take the lock"
+
+            @functools.wraps(fn)
+            def free(*args, **kwargs):
+                try:
+                    return fn(*args, **kwargs)
+                except ERRORS as exc:
+                    raise CommandError(str(exc)) from exc
+            COMMANDS[fn.__name__] = {"fn": free, "mutates": False, "category": category, "mcp": mcp,
+                                     "doc": inspect.getdoc(fn) or ""}
+            return free
+
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             bound = inspect.signature(fn).bind(*args, **kwargs)
@@ -231,8 +246,10 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True):
                     APP.running.pop(threading.get_ident(), None)
                 APP.lock.release()
             if mutates and not getattr(_TL, "preview", False):
+                warning = result.get("warning") if isinstance(result, dict) else None  # (in the log: a fallback)
                 with APP.lock:
-                    APP.bump(fn.__name__, dict(bound.arguments), True, "", origin)
+                    APP.bump(fn.__name__, dict(bound.arguments), True, warning if isinstance(warning, str) else "",
+                             origin)
                     if APP.macro is not None and outer is None and not fn.__name__.startswith("macro_"):
                         APP.macro.append({"command": fn.__name__,
                                           "args": json.loads(json.dumps(dict(bound.arguments), default=str))})

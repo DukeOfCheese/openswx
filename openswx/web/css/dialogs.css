@@ -175,6 +175,9 @@
 .toast.err {
   border-left-color: var(--cancel);
 }
+.toast.warn {
+  border-left-color: var(--warn);
+}
 .toast.agent {
   border-left-color: var(--brand);
 }

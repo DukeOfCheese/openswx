@@ -47,6 +47,13 @@ formats or commands; files are migrated automatically and the change is listed h
 - Windows: closing the app with its own close button could end in a crash ("Unhandled Exception:
   Python.Runtime.InternalPythonnetException ... InvalidAsynchronousStateException") instead of a clean exit.
 - Closing the window while the splash screen was still showing printed an error.
+- Opening files no longer fails silently (#54). A SOLIDWORKS file from which nothing could be opened used to
+  report success while no document appeared; it is now an error that says why. A file that opens only in part
+  shows a warning: a part whose feature history was not rebuilt (only its stored body opened), or an assembly
+  with components left out (which ones, and how many). The warning is also in the command log.
+- The progress toast now shows for every slow open, not only while a part's history is being rebuilt. Reading a
+  part's stored body or an assembly's components (now named, "component N of M") kept the toast from asking
+  how far the open had got, so it never appeared.
 
 ## 0.5.0 (2026-11-29)
 

@@ -520,8 +520,11 @@ const MIXIN = {
   // msg is HTML, except error messages, which are escaped (they may carry text from files or the server) unless
   // the caller built and escaped the HTML itself ({ html: true })
   toast(msg, kind = "", { html = false } = {}) {
-    const t = el("div", `toast ${kind}`, kind === "err" && !html ? escapeHtml(msg) : msg); $("#toasts").append(t);
-    setTimeout(() => t.remove(), kind === "err" ? 6000 : 3500);
+    // err and warn: text from the server (escaped), shown long enough to read; warn is something that went only
+    // partly right (a file opened without part of it)
+    const loud = kind === "err" || kind === "warn";
+    const t = el("div", `toast ${kind}`, loud && !html ? escapeHtml(msg) : msg); $("#toasts").append(t);
+    setTimeout(() => t.remove(), kind === "warn" ? 12000 : kind === "err" ? 6000 : 3500);
   },
 };
 
