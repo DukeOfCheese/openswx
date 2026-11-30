@@ -840,7 +840,7 @@ Drag a sketch point to a new position and re-solve (used by the UI).
 set_sketch_visibility(sketch: str, hidden: bool)
 ```
 
-Show or hide a sketch in the graphics area.
+Show or hide a sketch in the graphics area (Hide / Show on a sketch in the FeatureManager). hidden=True hides it, False shows it. By default a sketch that a feature absorbs (an extrude's or revolve's profile, which sits under that feature in the tree) is hidden and a sketch nothing uses is shown; this overrides that. A sketch's current state is the `hidden` field of its entry in the model's features. Returns the model summary.
 
 ### `create_3d_sketch`
 

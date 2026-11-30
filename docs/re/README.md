@@ -399,3 +399,9 @@ An openswx importer can therefore read real SOLIDWORKS geometry: container -> zl
 
 - Feature tree: extrude direction flags, fillet / shell selections, sheet metal, sweeps / lofts, holes.
 
+- A sketch's shown / hidden state is not located yet. The 40 bytes after a sketch's name in
+  `ResolvedFeatures` (flags, feature id, an empty CString, a u16) show no field that follows it across the
+  sample parts, and `DisplayLists` holds body tessellation only. Until it is found, imported sketches take the
+  SOLIDWORKS default: hidden when a feature absorbs them, shown otherwise. Settling it needs parts whose
+  sketch states are known (saved with some sketches hidden and others shown).
+

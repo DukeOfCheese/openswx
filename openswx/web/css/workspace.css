@@ -154,6 +154,36 @@
 .t-row.error .lbl {
   color: var(--cancel);
 }
+/* a sketch's Hide / Show toggle: the eye at the end of its row (the row's hidden look is t-hidden above) */
+.t-row .vis {
+  margin-left: auto;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.t-row .vis svg {
+  width: 14px;
+  height: 14px;
+}
+.t-row .vis:hover {
+  background: var(--hover);
+  color: inherit;
+}
+.t-row:not(.t-hidden) .vis {
+  opacity: 0.55;
+}
+.t-row:not(.t-hidden):hover .vis,
+.t-row:not(.t-hidden).selected .vis {
+  opacity: 1;
+}
 .t-row .badge {
   margin-left: 2px;
   width: 12px;

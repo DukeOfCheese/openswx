@@ -61,12 +61,16 @@ def _coerce(features: list, configurations: dict) -> None:
 
 
 def consumed_sketches(f: dict) -> list[str]:
-    """Sketches absorbed by a feature (shown nested under it in the FeatureManager tree)."""
-    if f["type"] not in CONSUMES_SKETCH:
-        return []
+    """Sketches absorbed by a feature (shown nested under it in the FeatureManager tree). Besides the sketches
+    its geometry is built from, a feature can name sketches it absorbs in `absorbs` (a feature imported from a
+    SOLIDWORKS part's stored body keeps the sketch SOLIDWORKS made it from that way)."""
     p = f["params"]
+    extra = [s for s in p.get("absorbs") or [] if s]
+    if f["type"] not in CONSUMES_SKETCH:
+        return extra
     profile = p.get("profile_sketch") if f["type"] == "structural_member" else p.get("profile")  # (there: the kind)
-    return [s for s in [p.get("sketch"), p.get("path"), profile, p.get("boundary"), *p.get("profiles", [])] if s]
+    own = [s for s in [p.get("sketch"), p.get("path"), profile, p.get("boundary"), *p.get("profiles", [])] if s]
+    return own + [s for s in extra if s not in own]
 
 
 # params that name another feature (a sketch, a plane, an axis...): what renaming a feature rewrites, and what a
@@ -74,7 +78,7 @@ def consumed_sketches(f: dict) -> list[str]:
 # (structural_member: profile_sketch is the sketch; profile_fillet and others: a shape name), see _profile_sketch.
 REF_KEYS = ("sketch", "path", "plane", "reference", "neutral", "axis", "direction", "csys", "origin", "profile_sketch",
             "boundary")
-REF_LISTS = ("profiles", "features")
+REF_LISTS = ("profiles", "absorbs", "features")
 
 
 def _profile_is_ref(f: dict) -> bool:
@@ -1002,14 +1006,39 @@ class PartDocument:
     def body(self):
         return self.ctx.body
 
+    def _absorbers(self) -> dict[str, list[str]]:
+        """Sketch name -> the features that absorb it, in tree order."""
+        out: dict[str, list[str]] = {}
+        for g in self.features:
+            for s in consumed_sketches(g):
+                out.setdefault(s, []).append(g["name"])
+        return out
+
+    def sketch_hidden(self, name: str, absorbers: dict[str, list[str]] | None = None) -> bool:
+        """Whether a sketch is hidden in the graphics area: as last set with set_sketch_visibility, otherwise the
+        SOLIDWORKS default - hidden while a feature that builds without error absorbs it (an extrude's profile),
+        shown when nothing uses it. Native and imported parts follow the same rule."""
+        explicit = self.find(name)["params"].get("hidden")
+        if explicit is not None:
+            return bool(explicit)
+        return self.sketch_default_hidden(name, absorbers)
+
+    def sketch_default_hidden(self, name: str, absorbers: dict[str, list[str]] | None = None) -> bool:
+        """A sketch's state when nobody chose one: hidden while a feature that builds absorbs it."""
+        users = (absorbers if absorbers is not None else self._absorbers()).get(name, [])
+        return any(self.state.get(g, {}).get("status") == "ok" for g in users)
+
     def tree(self) -> list[dict]:
         items = []
+        absorbers = self._absorbers()
         for i, f in enumerate(self.features):
             st = self.state.get(f["name"], {})
             items.append({
                 "id": f["id"], "name": f["name"], "type": f["type"], "suppressed": f["suppressed"],
                 "status": st.get("status"), "error": st.get("error"), "sketch_state": st.get("sketch_state"),
-                "absorbed_by": next((g["name"] for g in self.features if f["name"] in consumed_sketches(g)), None),
+                "absorbed_by": (absorbers.get(f["name"]) or [None])[0],
+                # (sketches: shown or hidden in the graphics area; None for features that are not sketches)
+                "hidden": self.sketch_hidden(f["name"], absorbers) if f["name"] in self.ctx.sketches else None,
                 "rolled_back": self.rollback is not None and i >= self.rollback,
             })
         return items
@@ -1113,6 +1142,7 @@ class PartDocument:
 
     def sketch_overlays(self) -> list[dict]:
         out = []
+        absorbers = self._absorbers()
         for name, (sk, plane) in self.ctx.sketches.items():
             st = sk.status.get("entities", {})
             ents = []
@@ -1127,12 +1157,10 @@ class PartDocument:
                     pts = [edge.position_at(t / (n - 1)) for t in range(n)]
                     ents.append({"id": eid, "label": sk.label(eid), "type": e["type"], "construction": e.get("construction", False),
                                  "state": st.get(eid), "p": [c for q in pts for c in (q.X, q.Y, q.Z)]})
-            feat = self.find(name)
             out.append({"name": name, "entities": ents, "state": sk.status.get("state"),
                         "origin": list(plane.origin), "x": list(plane.x_dir), "z": list(plane.z_dir),
-                        "absorbed": any(name in consumed_sketches(g) and self.state.get(g["name"], {}).get("status") == "ok"
-                                        for g in self.features),
-                        "hidden": feat["params"].get("hidden", False)})
+                        "absorbed": any(self.state.get(g, {}).get("status") == "ok" for g in absorbers.get(name, [])),
+                        "hidden": self.sketch_hidden(name, absorbers)})
         return out
 
     def ref_overlays(self) -> list[dict]:

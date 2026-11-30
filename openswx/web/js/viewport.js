@@ -141,7 +141,8 @@ export class Viewport {
       this.groups.edges.add(line); this.edges.set(e.id, line);
     }
     for (const s of mesh.sketches || []) {
-      const visible = s.name === this.activeSketch || (!s.absorbed && !s.hidden && !this.hiddenSketches.has(s.name));
+      // (s.hidden already covers an absorbed sketch: hidden unless it was shown on purpose)
+      const visible = s.name === this.activeSketch || (!s.hidden && !this.hiddenSketches.has(s.name));
       if (!visible) continue;
       for (const e of s.entities) {
         const col = e.state === "dangling" ? COL.sketchDangling : e.construction ? COL.construction : e.state === "fully_defined" ? COL.sketchFull : e.state === "over_defined" ? COL.sketchOver : COL.sketchUnder;

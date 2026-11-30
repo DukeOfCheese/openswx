@@ -7,7 +7,7 @@ import re
 
 import numpy as np
 
-from openswx.core.document import DocumentError, PartDocument
+from openswx.core.document import DocumentError, PartDocument, consumed_sketches
 
 from ._base import (FIXED_BASE, MATCH, NEUTRAL, SKIP, STD_PLANES, TOL, RebuildError, _AVOID, _BASE_TRIALS,
                     _DEADLINE, _LATER_SCALE, _LUMP, _MOVED_LATER, _PROGRESS, _REVOLVE_AXES, _TAGGED, _TRUST,
@@ -19,6 +19,34 @@ from .features_weld import _weld_member
 from .patterns import _try_pattern
 from .sketches import _consume, _loose_axes, _orient_arcs, _reach, _revolve_angles, _settle_arcs, _sketch_dict
 from openswx.core.sketch import shown_points
+
+# feature classes made from the sketch right before them (their profile): only these take that sketch along
+# when they are imported instead of rebuilt (a fillet after an unused sketch does not own it)
+PROFILE_CLASSES = {"moExtrusion_c", "moICE_c", "moCut_c", "moBoss_c", "moExtruThin_c", "moBossThin_c", "moCutThin_c",
+                   "moRevolution_c", "moRevCut_c", "moSMBaseFlange_c", "moExtruRefSurface_c", "moRevolvRefSurf_c",
+                   "moPlanarSurface_c"}
+
+
+def _absorb(doc: PartDocument, name: str, sketches: list) -> None:
+    """A feature read off the stored body keeps the sketches SOLIDWORKS made it from (`absorbs`), so they sit
+    under it in the FeatureManager and are hidden by default, as they are under a rebuilt feature. Display only:
+    nothing is rebuilt."""
+    names = {f["name"] for f in doc.features}
+    keep = [s for s in dict.fromkeys(sketches) if s and s in names]
+    if not keep:
+        return
+    for nm in (name, f"{name} (cut)"):
+        f = next((x for x in doc.features if x["name"] == nm), None)
+        if f is not None and f["type"] == "import":
+            f["params"]["absorbs"] = keep
+            return
+
+
+def _sketches_of(doc: PartDocument, name: str) -> list:
+    """Sketches a (built) feature named `name` uses, before it is replaced by its imported delta."""
+    f = next((x for x in doc.features if x["name"] == name), None)
+    return consumed_sketches(f) if f is not None else []
+
 
 def _combine(doc: PartDocument, oracle: _Oracle, name: str) -> dict:
     """Combine bodies: the bodies and the mode are not decoded, so each main body with all the others (or with
@@ -300,6 +328,7 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
         if (name in _AVOID[0] or late) and cls != "moProfileFeature_c" and f.get("id") is not None:
             # trying this feature crashed the geometry kernel before, or the time for trials is up: its
             # contribution read off the stored body
+            used = [last_sketch] if cls in PROFILE_CLASSES else []
             if last_sketch is not None:
                 consumed.add(last_sketch)
                 last_sketch = None
@@ -316,6 +345,8 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                 raise RebuildError(f"{name}: " + ("out of time and it cannot be imported" if late else
                                                   "its trials crash the geometry kernel and it cannot be imported"))
             (imported if got == "imported" else skipped).append(name)
+            if got == "imported":
+                _absorb(doc, name, used)
             built.append(name)
             if first_solid is None and doc.body is not None:
                 first_solid = name
@@ -704,6 +735,7 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                 if f.get("id") is None:  # the stored body, as an imported feature (also when the time for trials ran out)
                     raise
                 _log(f"{name}: {exc}")
+                used = _sketches_of(doc, name) + ([last_sketch] if cls in PROFILE_CLASSES else [])
                 if any(x["name"] == name for x in doc.features):
                     doc.delete_feature(name, with_children=False)
                 if last_sketch is not None:
@@ -720,6 +752,7 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                 if got != "imported":
                     skipped.append(name)
                     continue
+                _absorb(doc, name, used)
                 imported.append(name)
             if (f.get("id") is not None and doc.body is not None and name not in imported and doc.body.solids()
                     and not moved_later and not (trust_built and first_solid is None)):  # (a later scale / move puts the
@@ -727,6 +760,7 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                 tagged = _tagged_faces(path, config, f["id"], oracle, face_cache)
                 if tagged and not _faces_on_body(doc.body, tagged):  # built, but not what SOLIDWORKS made
                     _log(f"{name}: built, but its tagged faces are not on the body")
+                    used = _sketches_of(doc, name)
                     for nm in (name, f"{name} (cut)"):
                         if any(x["name"] == nm for x in doc.features):
                             doc.delete_feature(nm, with_children=False)
@@ -736,6 +770,7 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                     if got != "imported":
                         skipped.append(name)
                         continue
+                    _absorb(doc, name, used)
                     imported.append(name)
         built.append(name)
         if first_solid is None and doc.body is not None:

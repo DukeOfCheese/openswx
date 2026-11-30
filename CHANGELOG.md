@@ -64,6 +64,14 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Opened SOLIDWORKS parts: a sketch now sits under the feature made from it in the FeatureManager and is hidden,
+  as in SOLIDWORKS, also when that feature had to be read off the stored body instead of rebuilt (before, those
+  sketches were separate items and all of them showed). Sketches nothing uses stay shown; the file's own
+  hidden/shown state for each sketch is not decoded yet (#51).
+- Each sketch row in the FeatureManager shows whether the sketch is shown or hidden (the hidden marker planes use)
+  and has an eye at its end that toggles it. The context menu and toolbar say Show or Hide to match. A sketch under
+  a feature can now be shown (before, Hide / Show had no effect on it); hiding it again returns it to the default
+  (#51).
 - Windows installer: openswx no longer touches SOLIDWORKS files unless you ask it to. 0.5.0 added openswx to the
   *Open with* entries of `.sldprt` and `.sldasm` without asking, after which assemblies could end up opening in
   openswx instead of SOLIDWORKS, and uninstalling did not undo it. SOLIDWORKS files are now a separate setup option,

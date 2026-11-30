@@ -94,7 +94,7 @@ def render_rgb(doc, view: str = "isometric", width: int = 800, height: int = 600
             V = np.array(e["p"], float).reshape(-1, 3)
             _polyline(img, zbuf, *project(V), (20, 20, 20), bias)
     for s in mesh["sketches"]:
-        if s["hidden"] or s["absorbed"]:
+        if s["hidden"]:  # (an absorbed sketch is hidden unless it was shown on purpose)
             continue
         for e in s["entities"]:
             V = np.array(e["p"], float).reshape(-1, 3)
