@@ -113,6 +113,13 @@ The builds are not code-signed yet. Windows SmartScreen asks for confirmation on
 Run anyway*). On macOS, right-click `openswx.app` → *Open*, or run
 `xattr -dr com.apple.quarantine /Applications/openswx.app`.
 
+File types on Windows: the installer makes openswx's own files (`.oswprt`, `.oswasm`, `.oswdrw`) open in openswx
+and offers openswx in *Open with* for STEP, IGES and Parasolid files. SOLIDWORKS files (`.sldprt`, `.sldasm`,
+`.slddrw`) are added to *Open with* only if you tick that box in setup (it is unticked); openswx never becomes their
+default program. Uninstalling removes every association openswx added. With the portable zip,
+`openswx-cli register-file-types` does the same (add `--solidworks` for SOLIDWORKS files) and
+`openswx-cli unregister-file-types` undoes it.
+
 ### From source (any platform, browser UI)
 
 Python 3.11 or newer:

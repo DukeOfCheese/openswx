@@ -5,7 +5,7 @@
   python -m openswx mcp [--port 8765] [--no-ui] MCP over stdio for agents, plus the live web UI
   python -m openswx sldinfo FILE.SLDPRT [--extract DIR]
   python -m openswx token                      the token agents send to MCP over HTTP (Authorization: Bearer)
-  openswx-cli register-file-types [--exe EXE]  .oswprt/.oswasm open in openswx; Open with for CAD files
+  openswx-cli register-file-types [--exe EXE] [--solidworks]  .oswprt/.oswasm open in openswx; Open with for STEP/Parasolid (and SOLIDWORKS files with --solidworks)
   openswx-cli unregister-file-types           remove those file associations again
 """
 
@@ -52,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--extract", help="directory to extract streams and Parasolid data into")
     r = sub.add_parser("register-file-types", help="open .oswprt/.oswasm in openswx and add it to Open with (this user)")
     r.add_argument("--exe", help="program to register (default: openswx.exe next to this program)")
+    r.add_argument("--solidworks", action="store_true",
+                   help="also offer openswx in Open with for SOLIDWORKS files (.sldprt/.sldasm/.slddrw); their default program is never changed")
     sub.add_parser("unregister-file-types", help="remove the file associations register-file-types added")
     from openswx.shell import cli  # (headless one-shot tools: convert, render, massprops, check, drawing, script, diff)
     cli.add_parsers(sub)
@@ -160,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         if not exe:
             print("pass --exe (the program files should open with) when running from source", file=sys.stderr)
             return 2
-        print(json.dumps({"registered": fileassoc.register(exe)}, indent=1))
+        print(json.dumps({"registered": fileassoc.register(exe, solidworks=a.solidworks)}, indent=1))
         return 0
     return 1
 

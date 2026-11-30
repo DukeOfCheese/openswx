@@ -7,7 +7,7 @@ Outputs in dist\\:
   Windows: openswx\\ (the app folder), openswx-setup-<version>.exe (Inno Setup, when installed; installs two small
     launchers, the app folder itself goes to %LOCALAPPDATA%\\openswx\\runtime) and/or openswx-<version>-win64.zip
     (unzip anywhere and run openswx.exe; `openswx-cli register-file-types` adds the file associations the
-    installer would).
+    installer would by default; `--solidworks` adds SOLIDWORKS files to "Open with" too).
   macOS: openswx.app (runnable as is), openswx-<version>-macos-<arch>.pkg (installs the app in /Applications and
     links /usr/local/bin/openswx-cli to it) and, with --zip, openswx-<version>-macos-<arch>.zip (the app alone).
     Unsigned (ad-hoc) unless OPENSWX_CODESIGN_IDENTITY (a "Developer ID Application" identity, for the app) and
