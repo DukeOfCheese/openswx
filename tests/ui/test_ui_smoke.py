@@ -514,18 +514,18 @@ def test_sketch_rows_show_and_toggle_visibility(page):
         await T.run('create_sketch', {plane: 'Front'}); await T.run('sketch_circle', {sketch: 'Sketch2', center: [30, 30], radius: 3});
         await window.app.refresh(); window.app.expanded.add('Boss-Extrude1'); window.app.renderTree(); }""")
     js_row = "[...document.querySelectorAll('#tree .t-row')].find(r => r.querySelector('.lbl')?.textContent.endsWith(%r))"
-    state = lambda n: page.evaluate(f"(() => {{ const r = {js_row % n}; return r && [r.classList.contains('is-hidden'), r.querySelector('.vis')?.title]; }})()")  # noqa: E731
+    state = lambda n: page.evaluate(f"(() => {{ const r = {js_row % n}; return r && [r.classList.contains('t-hidden'), r.querySelector('.vis')?.title]; }})()")  # noqa: E731
     assert state("Sketch1") == [True, "Hidden: click to show"]  # absorbed by Boss-Extrude1, nested under it
     assert state("Sketch2") == [False, "Shown: click to hide"]
     assert page.evaluate(f"parseFloat({js_row % 'Sketch1'}.style.paddingLeft) > parseFloat({js_row % 'Boss-Extrude1'}.style.paddingLeft)")
     page.evaluate(f"{js_row % 'Sketch1'}.querySelector('.vis').click()")
-    page.wait_for_function(f"(() => {{ const r = {js_row % 'Sketch1'}; return r && r.classList.contains('is-shown'); }})()")
+    page.wait_for_function(f"(() => {{ const r = {js_row % 'Sketch1'}; return r && !r.classList.contains('t-hidden'); }})()")
     assert page.evaluate("window.app.mesh.sketches.find(s => s.name === 'Sketch1').hidden") is False
     page.evaluate(f"(() => {{ const r = {js_row % 'Sketch1'}; r.dispatchEvent(new MouseEvent('contextmenu', {{bubbles: true, clientX: 50, clientY: 50}})); }})()")
     items = page.evaluate("[...document.querySelectorAll('#ctxmenu .cx-item')].map(i => i.innerText.trim())")
     assert "Hide" in items and "Show" not in items
     page.evaluate("[...document.querySelectorAll('#ctxmenu .cx-item')].find(i => i.innerText.trim() === 'Hide').click()")
-    page.wait_for_function(f"(() => {{ const r = {js_row % 'Sketch1'}; return r && r.classList.contains('is-hidden'); }})()")
+    page.wait_for_function(f"(() => {{ const r = {js_row % 'Sketch1'}; return r && r.classList.contains('t-hidden'); }})()")
 
 
 def test_no_script_errors(page):

@@ -208,3 +208,49 @@ def test_many_tabs_shrink_then_scroll(page):
     plus = page.locator("#doctabs .dt-new").bounding_box()
     gfx = page.locator("#graphics").bounding_box()
     assert plus["x"] + plus["width"] <= gfx["x"] + gfx["width"] + 1
+
+
+def view_menu_item(page, label):
+    page.click("#menubar .menu-root:has-text('View')")
+    item = page.locator("#menubar .menu-root.open .menu-item", has_text=label)
+    text = item.first.text_content()
+    return item.first, text
+
+
+def test_view_menu_hides_and_shows_the_tabs(page):
+    gfx_before = page.evaluate("document.querySelector('#graphics').getBoundingClientRect().height")
+    strip_h = page.evaluate("document.querySelector('#doctabs').getBoundingClientRect().height")
+    assert strip_h > 20
+    item, text = view_menu_item(page, "Document Tabs")
+    assert text.startswith("✓")  # (on by default, so checked)
+    item.click()
+    page.wait_for_function("document.querySelector('#doctabs').classList.contains('hidden')")
+    assert page.evaluate("document.querySelector('#doctabs').getBoundingClientRect().height") == 0
+    # the graphics area takes the strip's height back, and the 3D view's canvas follows it
+    page.wait_for_function(f"document.querySelector('#graphics').getBoundingClientRect().height >= {gfx_before + strip_h - 1}")
+    page.wait_for_function("(c => Math.abs(c.getBoundingClientRect().height - document.querySelector('#graphics').clientHeight) < 2)"
+                           "(document.querySelector('#graphics canvas'))")
+    # kept in User Settings, so it survives a restart: a fresh page opens with the tabs hidden
+    page.wait_for_function("window.app.api('/api/command', {name: 'get_settings', args: {}})"
+                           ".then(r => r.result.settings.show_document_tabs === false)")
+    page.reload()
+    page.wait_for_function("window.app && window.app.version >= 0")
+    page.evaluate(HELPERS)
+    page.wait_for_function("document.querySelector('#doctabs').classList.contains('hidden')")
+    _, text = view_menu_item(page, "Document Tabs")
+    assert not text.startswith("✓")
+    page.click("#menubar .menu-root:has-text('View')")  # (closes it)
+    # documents stay switchable without the tabs: the Window menu
+    docs = page.evaluate("T.docs()")
+    other = next(n for n in docs if n != page.evaluate("window.app.model.name"))
+    page.click("#menubar .menu-root:has-text('Window')")
+    page.locator("#menubar .menu-root.open .menu-item", has_text=other).first.click()
+    page.wait_for_function(f"window.app.model.name === {other!r}")
+    # and back on
+    item, _ = view_menu_item(page, "Document Tabs")
+    item.click()
+    page.wait_for_function("!document.querySelector('#doctabs').classList.contains('hidden')")
+    assert page.evaluate("T.tabs()") == docs or sorted(page.evaluate("T.tabs()")) == sorted(docs)
+    assert page.evaluate("document.querySelector('#doctabs .dt-tab.active').dataset.name") == other
+    page.wait_for_function("window.app.api('/api/command', {name: 'get_settings', args: {}})"
+                           ".then(r => r.result.settings.show_document_tabs === true)")

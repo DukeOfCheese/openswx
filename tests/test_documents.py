@@ -76,10 +76,99 @@ def test_file_associations():
     assert K[r"Software\Classes\.oswprt"][""] == "openswx.Part" and K[r"Software\Classes\.oswasm"][""] == "openswx.Assembly"
     assert K[r"Software\Classes\openswx.Part\shell\open\command"][""] == f'"{exe}" "%1"'
     assert K[r"Software\Classes\.sldprt"][""] == "SldWorks.Document.1"  # not taken over
-    assert "openswx.File" in K[r"Software\Classes\.sldprt\OpenWithProgids"]
+    assert ".step" in K[rf"{fileassoc.APP_KEY}\SupportedTypes"] and r"Software\Classes\.step" not in K
+    # SOLIDWORKS files are left completely alone unless asked for (issue #49)
+    assert r"Software\Classes\.sldasm" not in K and r"Software\Classes\.slddrw" not in K
+    assert r"Software\Classes\.sldprt\OpenWithProgids" not in K
+    assert not any(n.startswith(".sld") for n in K[rf"{fileassoc.APP_KEY}\SupportedTypes"])
     fileassoc.unregister(reg=reg)
-    assert not any("openswx" in p for p in K) and K[r"Software\Classes\.sldprt"][""] == "SldWorks.Document.1"
-    assert "" not in K.get(r"Software\Classes\.oswprt", {}) and "openswx.File" not in K[r"Software\Classes\.sldprt\OpenWithProgids"]
+    assert not any("openswx" in p for p in K) and K[r"Software\Classes\.sldprt"] == {"": "SldWorks.Document.1"}
+    assert r"Software\Classes\.oswprt" not in K and r"Software\Classes\.step" not in K  # (keys it created, now empty)
+
+
+def test_file_associations_solidworks_opt_in():
+    """register-file-types --solidworks: openswx is offered in Open with for .sldprt / .sldasm / .slddrw, but
+    the default program stays SOLIDWORKS; unregister removes it again and resets an Explorer default that the
+    user had set to openswx, leaving another program's choice alone (issue #49)."""
+    from openswx.system import fileassoc
+    reg = _FakeReg()
+    with reg.CreateKey(reg.HKEY_CURRENT_USER, r"Software\Classes\.sldasm") as k:
+        reg.SetValueEx(k, "", 0, reg.REG_SZ, "SldWorks.Document.2")
+    with reg.CreateKey(reg.HKEY_CURRENT_USER, r"Software\Classes\.sldasm\OpenWithProgids") as k:
+        reg.SetValueEx(k, "eDrawings.Document", 0, reg.REG_SZ, "")
+    fileassoc.register(r"C:\openswx\openswx.exe", reg=reg, solidworks=True)
+    K = reg.keys
+    for ext in (".sldprt", ".sldasm", ".slddrw"):
+        assert ext in K[rf"{fileassoc.APP_KEY}\SupportedTypes"]
+    assert K[r"Software\Classes\.sldasm"] == {"": "SldWorks.Document.2"}  # nothing written under the type
+    assert K[r"Software\Classes\.sldasm\OpenWithProgids"] == {"eDrawings.Document": ""}
+    assert r"Software\Classes\.sldprt" not in K
+    # what openswx 0.5.0 wrote (cleaned up by the next unregister / uninstall)
+    for ext in (".sldprt", ".sldasm"):
+        with reg.CreateKey(reg.HKEY_CURRENT_USER, rf"Software\Classes\{ext}\OpenWithProgids") as k:
+            reg.SetValueEx(k, "openswx.File", 0, reg.REG_SZ, "")
+    # the user then picked openswx as the default in Windows' own dialog for .sldasm, SOLIDWORKS for .sldprt
+    ue = fileassoc.FILE_EXTS
+    for ext, progid in ((".sldasm", "Applications\\openswx.exe"), (".sldprt", "SldWorks.Document.1")):
+        with reg.CreateKey(reg.HKEY_CURRENT_USER, rf"{ue}\{ext}\UserChoice") as k:
+            reg.SetValueEx(k, "ProgId", 0, reg.REG_SZ, progid)
+    with reg.CreateKey(reg.HKEY_CURRENT_USER, rf"{ue}\.sldasm\OpenWithProgids") as k:
+        reg.SetValueEx(k, "openswx.File", 0, reg.REG_SZ, "")
+    fileassoc.unregister(reg=reg)
+    assert not any("openswx" in p for p in K)
+    assert rf"{ue}\.sldasm\UserChoice" not in K  # back to SOLIDWORKS
+    assert K[rf"{ue}\.sldprt\UserChoice"] == {"ProgId": "SldWorks.Document.1"}  # someone else's choice: kept
+    assert K[r"Software\Classes\.sldasm\OpenWithProgids"] == {"eDrawings.Document": ""}  # other handlers kept
+    assert r"Software\Classes\.sldprt" not in K and r"Software\Classes\.slddrw" not in K  # only openswx's: gone
+    assert not any("openswx" in str(v) for v in K.values())
+
+
+def test_register_cleans_up_after_0_5_0():
+    """Registering again (without --solidworks) removes openswx 0.5.0's Open with entries under .sldasm /
+    .sldprt and gives .sldasm back to SOLIDWORKS when the user's default had become openswx (#49)."""
+    from openswx.system import fileassoc
+    reg = _FakeReg()
+    with reg.CreateKey(reg.HKEY_CURRENT_USER, r"Software\Classes\openswx.File\shell\open\command") as k:
+        reg.SetValueEx(k, "", 0, reg.REG_SZ, '"openswx.exe" "%1"')
+    for ext in (".sldprt", ".sldasm", ".step"):
+        with reg.CreateKey(reg.HKEY_CURRENT_USER, rf"Software\Classes\{ext}\OpenWithProgids") as k:
+            reg.SetValueEx(k, "openswx.File", 0, reg.REG_SZ, "")
+    choice = rf"{fileassoc.FILE_EXTS}\.sldasm\UserChoice"
+    with reg.CreateKey(reg.HKEY_CURRENT_USER, choice) as k:
+        reg.SetValueEx(k, "ProgId", 0, reg.REG_SZ, "openswx.File")
+    fileassoc.register(r"C:\openswx\openswx.exe", reg=reg)
+    K = reg.keys
+    assert choice not in K and r"Software\Classes\openswx.File" not in K
+    assert not any(p.startswith((r"Software\Classes\.sld", r"Software\Classes\.step")) for p in K)
+
+
+def test_register_file_types_cli_solidworks_flag(monkeypatch, capsys):
+    """`openswx-cli register-file-types` leaves SOLIDWORKS files alone unless --solidworks is given (#49)."""
+    from openswx import __main__ as cli_main
+    from openswx.system import fileassoc
+    calls = []
+    monkeypatch.setattr(fileassoc, "register", lambda exe, solidworks=False: calls.append(solidworks) or [])
+    assert cli_main.main(["register-file-types", "--exe", "openswx.exe"]) == 0
+    assert cli_main.main(["register-file-types", "--exe", "openswx.exe", "--solidworks"]) == 0
+    assert calls == [False, True]
+
+
+def test_installer_solidworks_types_opt_in():
+    """The Windows installer offers SOLIDWORKS files only behind an unticked task, never takes their default,
+    removes them on an upgrade without the task, and cleans up on uninstall (issue #49)."""
+    import re
+    from pathlib import Path
+    iss = (Path(__file__).resolve().parents[1] / "packaging" / "openswx.iss").read_text(encoding="utf-8")
+    task = re.search(r'^Name: "assocsw";.*$', iss, re.M)
+    assert task and "Flags: unchecked" in task.group(0)
+    for line in iss.splitlines():
+        low = line.lower()
+        if low.startswith("root:") and ".sld" in low:
+            # every SOLIDWORKS entry is behind the opt-in task and only names the type in openswx's own key
+            assert "tasks: assocsw" in low and r"applications\openswx.exe\supportedtypes" in low, line
+        if low.startswith("root:") and any(f"classes\\{e}" in low for e in (".sld", ".step", ".stp", ".ig", ".x_")):
+            raise AssertionError(f"writes under another program's type: {line}")
+    assert "WizardIsTaskSelected('assocsw')" in iss and "UserChoice" in iss and "usPostUninstall" in iss
 
 
 def test_design_table():

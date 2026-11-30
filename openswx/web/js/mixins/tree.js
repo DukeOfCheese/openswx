@@ -8,6 +8,9 @@ import { TYPE_ICON, CURVE_TYPES } from "../lib/constants.js";
 const MIXIN = {
   renderTree() {
     const tree = $("#tree"), m = this.model; if (!m) return;
+    // a row removed while the pointer is on it gets no mouseleave: end a plane row's hover, or the hidden plane it
+    // showed would stay on screen
+    if (this.treePlaneHover) { this.treePlaneHover = false; this.vp.setHover(null); }
     tree.innerHTML = "";
     this.renderConfigPane();
     if (m.kind === "assembly") return this.renderAssemblyTree(tree, m);
@@ -21,12 +24,13 @@ const MIXIN = {
       if (opts.error) { const b = el("span", "badge", "!"); b.title = opts.error; r.append(b); }
       if (opts.title) r.title = opts.title;
       if (opts.selected) r.classList.add("selected");
-      if (opts.eye) { // shown / hidden in the graphics area: an eye at the end of the row, a click toggles it
+      if (opts.hidden) { r.classList.add("t-hidden"); r.title = `${r.title ? r.title + " " : ""}(hidden)`; }
+      if (opts.eye) { // a toggle for the same state at the end of the row (the row's look comes from t-hidden above)
         const tip = opts.eye.hidden ? "Hidden: click to show" : "Shown: click to hide";
         const b = el("button", "vis", icon(opts.eye.hidden ? "eye_off" : "eye")); b.title = tip; b.setAttribute("aria-label", tip);
         b.setAttribute("aria-pressed", opts.eye.hidden ? "false" : "true");
         b.onclick = (e) => { e.stopPropagation(); opts.eye.toggle(); }; b.onpointerdown = (e) => e.stopPropagation(); b.ondblclick = (e) => e.stopPropagation();
-        r.classList.add(opts.eye.hidden ? "is-hidden" : "is-shown"); r.append(b);
+        r.append(b);
       }
       r.onclick = (e) => opts.click?.(e); r.ondblclick = (e) => opts.dbl?.(e); r.oncontextmenu = (e) => { e.preventDefault(); opts.ctx?.(e); };
       if (opts.hover) { r.onmouseenter = () => opts.hover(true); r.onmouseleave = () => opts.hover(false); }
@@ -55,11 +59,13 @@ const MIXIN = {
       const label = prefix + f.name;
       if (filter && !label.toLowerCase().includes(filter)) return;
       const cls = [f.suppressed ? "suppressed" : "", f.rolled_back ? "rolled" : "", f.status === "error" ? "error" : ""].join(" ");
-      const eye = f.type === "sketch" && f.hidden != null ? { hidden: f.hidden, toggle: () => this.toggleSketchVisibility(f.name) } : null;
+      const hidden = this.treeItemHidden(f.name);
+      const eye = f.type === "sketch" && f.hidden != null ? { hidden, toggle: () => this.toggleSketchVisibility(f.name) } : null;
       const r = row({ icon: f.suppressed ? "suppress" : TYPE_ICON[f.type] || "part", label, depth, error: f.error, eye,
-        title: f.error || (eye ? `${f.type} (${f.hidden ? "hidden" : "shown"})` : f.type),
+        title: f.error || f.type,
         children: kids.length > 0, open, toggle: () => { open ? this.expanded.delete(f.name) : this.expanded.add(f.name); this.renderTree(); },
         selected: this.selection.some((s) => s.kind === "feature" && s.id === f.name), feature: depth < 1 ? f.name : null,
+        hidden,
         cls: [cls, this.relatedFeatures?.has(f.name) ? "related" : ""].join(" "),
         hover: (on) => this.hoverFeature(on ? f.name : null),
         click: (e) => this.treeClick(f, e), dbl: () => this.showFeatureDims(f.name), ctx: (e) => this.featureMenu(e, f) });
@@ -492,16 +498,26 @@ const MIXIN = {
   },
 
   planeRow(row, label, name, depth) {
-    row({ icon: "plane_item", label, depth, selected: this.selection.some((s) => s.kind === "plane" && s.id === name),
+    row({ icon: "plane_item", label, depth, selected: this.selection.some((s) => s.kind === "plane" && s.id === name), hidden: this.treeItemHidden(name),
       click: (e) => this.treePick({ kind: "plane", id: name, label, value: name }, e),
-      hover: (on) => { this.vp.setHover(on ? { kind: "plane", id: name } : null); },
+      hover: (on) => { this.treePlaneHover = on; this.vp.setHover(on ? { kind: "plane", id: name } : null); },
       ctx: (e) => this.ctxMenu(e, [["sketch", "Sketch", () => this.createSketch(name)], ["normal_to", "Normal To", () => this.normalToPlane(name)], ["plane", "Offset Plane...", () => this.feature("plane", { reference: [{ label, value: name }] })],
         "-", ["eye", "Hide / Show", () => this.togglePlane(name)]]) });
   },
 
-  togglePlane(name) {
-    const p = (this.mesh?.planes || []).find((x) => x.name === name);
-    return this.run("set_feature_visibility", { name, hidden: !(p && p.hidden) });
+  // Hide / Show of a plane: the stored flag only. Selecting a hidden plane shows it while it stays selected (as in
+  // SOLIDWORKS), so hiding one also deselects it, or it would stay on screen until the next click.
+  async togglePlane(name) {
+    const hide = !this.treeItemHidden(name);
+    await this.run("set_feature_visibility", { name, hidden: hide });
+    if (hide) this.setSelection(this.selection.filter((s) => !((s.kind === "plane" || s.kind === "feature") && s.id === name)));
+  },
+
+  // whether a plane, sketch or reference item (axis, point, coordinate system, curve) is hidden, as the document
+  // stores it: the one source the tree's hidden marker (row option `hidden`, CSS class t-hidden) reads
+  treeItemHidden(name) {
+    const m = this.mesh || {};
+    return [m.planes, m.sketches, m.refs].some((xs) => (xs || []).some((x) => x.name === name && x.hidden));
   },
 
   rollbar(tree, feats, rollIndex) {
@@ -615,14 +631,12 @@ const MIXIN = {
       if (kind !== "feature" && this.pm.accept({ kind: "feature", id: f.name, label: f.name, value: f.name })) return;
       return;
     }
-    if (f.type === "plane") this.vp.showPlanes([f.name]);
     this.setSelection(e.ctrlKey ? [...this.selection, { kind: "feature", id: f.name, type: f.type }] : [{ kind: "feature", id: f.name, type: f.type }]);
     if (!e.ctrlKey) this.treeToolbar(f, e);
   },
 
   treePick(pick, e) {
     if (this.pm.active && this.pm.accept(pick)) return;
-    this.vp.showPlanes([pick.id]);
     this.setSelection(e.ctrlKey ? [...this.selection, pick] : [pick]);
   },
 
@@ -646,7 +660,7 @@ const MIXIN = {
     if (f.type === "sketch") items.push([f.hidden ? "eye" : "eye_off", f.hidden ? "Show" : "Hide", () => this.toggleSketchVisibility(f.name)]);
     if (f.type === "sketch3d") items.splice(0, 1, ["sketch3d", "Edit 3D Sketch", () => this.sketch3dDialog(f.name)]);
     if (f.type === "plane") items.push(["eye", "Hide / Show", () => this.togglePlane(f.name)]);
-    if (["ref_axis", "ref_point", "csys", ...CURVE_TYPES].includes(f.type)) items.push(["eye", "Hide / Show", () => this.run("set_feature_visibility", { name: f.name, hidden: !(this.mesh.refs || []).find((r) => r.name === f.name)?.hidden })]);
+    if (["ref_axis", "ref_point", "csys", ...CURVE_TYPES].includes(f.type)) items.push(["eye", "Hide / Show", () => this.run("set_feature_visibility", { name: f.name, hidden: !this.treeItemHidden(f.name) })]);
     items.push(["rename", "Rename (F2)", () => this.renameFeature(f.name)], "-", ["trash", "Delete...", () => this.deleteFeature(f.name)]);
     this.ctxMenu(e, items);
   },

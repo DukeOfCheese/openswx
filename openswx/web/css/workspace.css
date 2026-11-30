@@ -126,6 +126,24 @@
 .t-row.suppressed svg {
   opacity: 0.45;
 }
+/* hidden items (planes, sketches, reference geometry): the same marker for every kind - the pictogram dimmed and
+   struck through; the label stays readable (a hidden item is still part of the model, unlike a suppressed one) */
+.t-row.t-hidden .tw + span {
+  position: relative;
+}
+.t-row.t-hidden .tw + span svg {
+  opacity: 0.4;
+}
+.t-row.t-hidden .tw + span::after {
+  content: "";
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: 50%;
+  border-top: 1.5px solid var(--muted, currentColor);
+  transform: rotate(45deg); /* (a "\": across the plane pictogram's own "/" slant) */
+  pointer-events: none;
+}
 .t-row.rolled .lbl {
   color: var(--faint);
   font-style: italic;
@@ -136,7 +154,7 @@
 .t-row.error .lbl {
   color: var(--cancel);
 }
-/* a sketch's shown / hidden state: the eye at the end of its row (dimmed icon and label while hidden) */
+/* a sketch's Hide / Show toggle: the eye at the end of its row (the row's hidden look is t-hidden above) */
 .t-row .vis {
   margin-left: auto;
   flex: none;
@@ -159,18 +177,12 @@
   background: var(--hover);
   color: inherit;
 }
-.t-row.is-shown .vis {
+.t-row:not(.t-hidden) .vis {
   opacity: 0.55;
 }
-.t-row.is-shown:hover .vis,
-.t-row.is-shown.selected .vis {
+.t-row:not(.t-hidden):hover .vis,
+.t-row:not(.t-hidden).selected .vis {
   opacity: 1;
-}
-.t-row.is-hidden > span:nth-child(2) svg {
-  opacity: 0.45;
-}
-.t-row.is-hidden .lbl {
-  color: var(--muted);
 }
 .t-row .badge {
   margin-left: 2px;

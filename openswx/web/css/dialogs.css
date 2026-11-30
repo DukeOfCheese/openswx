@@ -58,6 +58,13 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  /* the title bar drags the dialog (ui.js dragDialog) */
+  cursor: move;
+  user-select: none;
+  touch-action: none;
+}
+.mb-title.dragging {
+  cursor: grabbing;
 }
 .mb-title svg {
   width: 18px;
@@ -167,6 +174,9 @@
 }
 .toast.err {
   border-left-color: var(--cancel);
+}
+.toast.warn {
+  border-left-color: var(--warn);
 }
 .toast.agent {
   border-left-color: var(--brand);

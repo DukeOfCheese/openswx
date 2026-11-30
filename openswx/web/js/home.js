@@ -140,14 +140,7 @@ const MIXIN = {
   },
 
   async homeOpenRecent(path) {
-    const r = await this.run("open_part", { path }).catch(() => null);
-    if (!r) return; // (the error is shown; Home stays)
-    this.homeHide();
-    if (r.result?.solidworks_file && !r.result.model) {
-      this.modal("SOLIDWORKS file", `<p>Read the SOLIDWORKS container, but no geometry could be opened from it.</p>`, null, "open");
-      return;
-    }
-    this.vp.zoomFit();
+    if (await this.openPath(path)) this.homeHide(); // (failed: the error is shown, Home stays)
   },
 };
 

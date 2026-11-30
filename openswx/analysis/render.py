@@ -33,6 +33,12 @@ def _basis(view: str):
 def render_png(doc, view: str = "isometric", width: int = 800, height: int = 600, edges: bool = True,
                fit_points=None) -> bytes:
     """fit_points: optional (N, 3) array framing the view (keeps the camera still across animation frames)."""
+    return _png(render_rgb(doc, view, width, height, edges, fit_points))
+
+
+def render_rgb(doc, view: str = "isometric", width: int = 800, height: int = 600, edges: bool = True,
+               fit_points=None) -> np.ndarray:
+    """The picture render_png encodes, as a (height, width, 3) uint8 RGB array (width and height kept to 64-2048)."""
     width, height = max(64, min(int(width), 2048)), max(64, min(int(height), 2048))
     mesh = doc.mesh()
     r, u, d = _basis(view)
@@ -49,7 +55,7 @@ def render_png(doc, view: str = "isometric", width: int = 800, height: int = 600
     img = (top * (1 - t) + bot * t).repeat(width, axis=1)
     zbuf = np.full((height, width), -np.inf)
     if not pts_all:
-        return _png(img.astype(np.uint8))
+        return img.astype(np.uint8)
     P = np.vstack(pts_all) if fit_points is None else np.asarray(fit_points, float)
     sx, sy = P @ r, P @ u
     span = max(sx.max() - sx.min(), sy.max() - sy.min(), 1e-6)
@@ -94,7 +100,7 @@ def render_png(doc, view: str = "isometric", width: int = 800, height: int = 600
             V = np.array(e["p"], float).reshape(-1, 3)
             col = (120, 120, 120) if e.get("construction") else SKETCH.get(e.get("state"), (0, 0, 220))
             _polyline(img, zbuf, *project(V), col, span, always=True)
-    return _png(np.clip(img, 0, 255).astype(np.uint8))
+    return np.clip(img, 0, 255).astype(np.uint8)
 
 
 def _tris(img, zbuf, S, cols, budget: int = 4_000_000):
