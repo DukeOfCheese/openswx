@@ -410,7 +410,8 @@ def activate_document(name: str) -> dict:
 
 @command(category="document")
 def close_document(name: str | None = None) -> dict:
-    """Close a document (default: the active one). Unsaved changes are discarded."""
+    """Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local
+    parts automatically" on, a local part with a file is written before it closes."""
     name = name or APP.active
     from openswx.system import autosave
     autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)

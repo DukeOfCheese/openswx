@@ -95,7 +95,7 @@ def test_the_write_is_off_the_command_path_and_outside_the_lock(tmp_path, monkey
         if got:
             APP.lock.release()
         seen["lock_free"] = got
-        real(path, data)
+        return real(path, data)
 
     monkeypatch.setattr(autosave, "_write", write)
     t0 = time.perf_counter()
@@ -166,7 +166,7 @@ def test_dirty_is_not_cleared_for_an_edit_the_file_does_not_hold(tmp_path, monke
         state["n"] += 1
         if state["n"] == 1:
             S.set_material("Brass")  # (an edit between the snapshot and the write)
-        real(path, data)
+        return real(path, data)
 
     monkeypatch.setattr(autosave, "DEBOUNCE", 0.05)
     monkeypatch.setattr(autosave, "_write", write)
@@ -187,10 +187,10 @@ def test_dirty_stays_when_the_edit_during_the_write_is_not_yet_saved(tmp_path, m
             seen["first"] = True
             monkeypatch.setattr(autosave, "DEBOUNCE", 30)  # (no second write while this is looked at)
             S.set_material("Brass")
-            real(path, data)
+            tmp = real(path, data)
             seen["file_has_brass"] = "Brass" in p.read_text()
-            return
-        real(path, data)
+            return tmp
+        return real(path, data)
 
     monkeypatch.setattr(autosave, "_write", write)
     S.set_material("Bronze")
@@ -292,3 +292,44 @@ def test_a_failed_write_keeps_the_old_file_and_the_part_dirty(tmp_path, monkeypa
     assert p.read_bytes() == before and S.get_model()["dirty"]
     S.save_part()  # (the user's own Save still works)
     assert not S.get_model()["dirty"]
+
+
+def test_a_file_trashed_or_deleted_is_not_recreated(tmp_path):
+    _on()
+    p = _saved_block(tmp_path)
+    p.unlink()  # (the user trashed it in Explorer, or files_delete removed it)
+    S.set_material("Brass")
+    assert autosave.wait_idle(5)
+    assert not p.exists() and not list(tmp_path.glob("*.tmp")) and S.get_model()["dirty"]
+
+
+def test_a_rename_between_snapshot_and_write_leaves_no_stale_copy(tmp_path, monkeypatch):
+    _on()
+    p = _saved_block(tmp_path)
+    monkeypatch.setenv("OPENSWX_DOCUMENTS", str(tmp_path))  # (the "local" root of files_rename)
+    new = tmp_path / "renamed.oswprt"
+    real = autosave._write
+    done = []
+
+    def write(path, data):
+        tmp = real(path, data)
+        if not done:  # (files_rename runs after the snapshot, before the replace)
+            done.append(1)
+            S.call("files_rename", {"root": "local", "key": p.name, "name": new.name})
+        return tmp
+
+    monkeypatch.setattr(autosave, "_write", write)
+    S.set_material("Brass")
+    assert autosave.wait_idle(5)
+    assert not p.exists() and not list(tmp_path.glob("*.tmp"))
+    # (the rename was itself a command that scheduled the part: the new path is written by that, not the old one)
+    assert json.loads(new.read_text()) == json.loads(json.dumps(APP.active_doc.to_dict()))
+    assert "Brass" in new.read_text() and not S.get_model()["dirty"]
+
+
+def test_two_writes_of_one_file_do_not_share_a_temp_name(tmp_path):
+    p = _saved_block(tmp_path)
+    a, b = autosave._write(str(p), b"{}"), autosave._write(str(p), b"{}")
+    assert a != b and a.exists() and b.exists()
+    a.unlink()
+    b.unlink()

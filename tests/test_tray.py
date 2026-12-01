@@ -124,6 +124,15 @@ def _recovered_here():
     return [json.loads(m.read_text(encoding="utf-8")) for m in d.glob("*.json")]
 
 
+def test_quit_writes_a_pending_local_autosave_first(monkeypatch):
+    from openswx.system import autosave
+    seen = []
+    monkeypatch.setattr(autosave, "flush_all", lambda app=None: seen.append(app))
+    codes = []
+    tray.shutdown(exit=codes.append)
+    assert seen == [S.APP] and codes == [0]
+
+
 def test_quit_when_relaying_needs_no_documents(monkeypatch):
     monkeypatch.delitem(sys.modules, "openswx.session")  # (the relay never imports the session)
     codes = []

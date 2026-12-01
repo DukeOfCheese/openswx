@@ -9,6 +9,8 @@ it, and when it is closed or openswx exits. It is a second route to the same fil
   written only while no command is running, and a due write waits for the next quiet moment); the file is written
   after the lock is released.
 - The file is written to a temp file and replaced (with 2a's Windows retry): a failure leaves the old file whole.
+  The replace happens under the lock after checking the part is still open at that path and the file still exists:
+  autosave never creates a file (one the user trashed or moved stays gone).
 - `dirty` is cleared only when nothing changed between the snapshot and the write: an edit the file does not hold
   keeps the part unsaved (and has scheduled a write of its own).
 - A view-only part (a newer format, a read-only file), a cloud part (its server keeps it), an assembly (saving one
@@ -99,16 +101,27 @@ def _loop(app) -> None:
                 _cv.notify_all()
 
 
-def _write(path: str, data: bytes) -> None:
-    """Atomically: a temp file beside it, then replace (the retry over a sharing violation is the store's)."""
-    from openswx.collab import store
+def _write(path: str, data: bytes) -> Path:
+    """Stage the new content: a temp file beside the file (a name of its own per write), flushed to disk. It becomes
+    the file only in `_commit`, under the lock."""
     p = Path(path)
-    tmp = p.with_name(p.name + ".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp")
     try:
         with open(tmp, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _commit(tmp: Path, path: str) -> None:
+    """Replace the file with the staged copy (the retry over a sharing violation is the store's)."""
+    from openswx.collab import store
+    p = Path(path)
+    try:
         store._replace(tmp, p)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -116,10 +129,16 @@ def _write(path: str, data: bytes) -> None:
     store._fsync_dir(p.parent)
 
 
+def _lock(app, timeout):
+    return app.lock.acquire() if timeout is None else app.lock.acquire(timeout=timeout)
+
+
 def _save(app, doc, force: bool = False, lock_timeout: float | None = None) -> str:
     """Write `doc` if it still qualifies. Returns "saved", "skipped" or "later" (a command is running; force: the
-    caller holds the lock and is that command, or the program is ending)."""
-    if not (app.lock.acquire() if lock_timeout is None else app.lock.acquire(timeout=lock_timeout)):
+    caller holds the lock and is that command, or the program is ending). The temp file is written outside the
+    lock; under it the part is checked again (still open, still at that path) and the file must still exist: autosave
+    only replaces a file, it never makes one (a file the user trashed or moved away stays gone)."""
+    if not _lock(app, lock_timeout):
         return "skipped"
     try:
         if not any(d is doc for d in app.documents.values()):  # (closed since, or only a preview's clone)
@@ -132,10 +151,20 @@ def _save(app, doc, force: bool = False, lock_timeout: float | None = None) -> s
         data = json.dumps(doc.to_dict(), indent=1).encode("utf-8")  # (the real document, whole: nothing is running)
     finally:
         app.lock.release()
-    _write(path, data)
-    with app.lock:
-        if app.version == version and doc.path == path:  # (nothing changed since the snapshot: the file has it all)
+    tmp = _write(path, data)
+    if not _lock(app, lock_timeout):
+        tmp.unlink(missing_ok=True)
+        return "skipped"
+    try:
+        if (not any(d is doc for d in app.documents.values()) or doc.path != path or not Path(path).is_file()
+                or not eligible(doc)):
+            tmp.unlink(missing_ok=True)  # (closed, renamed, moved or deleted meanwhile: nothing is written)
+            return "skipped"
+        _commit(tmp, path)
+        if app.version == version:  # (nothing changed since the snapshot: the file has it all)
             doc.dirty, doc._clean = False, None
+    finally:
+        app.lock.release()
     return "saved"
 
 
