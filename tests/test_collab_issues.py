@@ -18,7 +18,7 @@ from openswx import session as S  # noqa: E402
 from openswx.collab import auth, copies, ids, issues, store  # noqa: E402
 from openswx.collab import doc as D  # noqa: E402
 from openswx.collab.store import DocStore  # noqa: E402
-from test_collab_doc import (HOST, OTHER, SERVER, FakeNet, _offline_edit_then_close, accepted,  # noqa: E402
+from test_collab_doc import (HOST, META, OTHER, SERVER, FakeNet, _offline_edit_then_close, accepted,  # noqa: E402
                              block_part, feature, rejected, remote, settle, share, three_features, welcome)
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home for every test here too)
 
@@ -410,3 +410,86 @@ def test_a_store_in_use_does_not_hide_its_issues(net):
         assert len(listed()) == 1
     finally:
         other.close()
+
+
+# ------------------------------------------------------------------------------------ review fix round 1
+
+
+def sign_in_as(uid):
+    auth._save_config({"server": SERVER, "user": {"id": uid, "name": uid}})
+    ids.set_user(uid, SERVER)
+
+
+def _open_from_store(net, monkeypatch):
+    """collab_open of a closed part, from its store with the fake network (offline: no welcome)."""
+    from openswx.collab import commands_collab as cc
+    real = cc.open_cloud_document
+
+    def opener(doc_id):
+        if doc_id not in D.CLIENTS:
+            doc = D.DocClient.open(SERVER, doc_id, META, network=net, timeout=0.2)
+            S.APP.documents["Block"] = doc
+        return real(doc_id)
+    monkeypatch.setattr(cc, "open_cloud_document", opener)
+
+
+def test_dismissing_a_closed_part_s_held_queue_opens_it_and_gives_the_changes_up(net, monkeypatch):
+    _offline_edit_then_close(net)
+    sign_in_as("u9")  # (the queue is u1's: held for u9)
+    [it] = listed("held")
+    _open_from_store(net, monkeypatch)
+    out = S.collab_issue_dismiss(id=it["id"])
+    c = D.CLIENTS["doc1"]
+    assert out["discarded"] == 1 and c.status()["pending"] == 0 and len(sync_copies()) == 1
+    assert [i["kind"] for i in listed()] == ["kept_copy"]
+
+
+def test_dismissing_a_held_queue_that_is_no_longer_held_once_opened_gives_nothing_up(net, monkeypatch):
+    _offline_edit_then_close(net)
+    q = ids.folder() / "docs" / HOST / "doc1" / "queue.bin"
+    q.write_bytes(q.read_bytes() + bytes(8) + b"garbage!")  # (an invalid record with more after it: damaged)
+    [it] = listed("held")
+    assert "damaged" in it["why"]
+    _open_from_store(net, monkeypatch)
+    out = S.collab_issue_dismiss(id=it["id"])  # (opened, the good records are read: nothing is held)
+    c = D.CLIENTS["doc1"]
+    assert out["discarded"] == 0 and "holds nothing any more" in out["message"]
+    assert c.status()["pending"] == 1 and listed("held") == []
+    assert not [p for p in sync_copies() if "your edits" in p.name]
+
+
+def test_another_account_s_issues_are_neither_seen_nor_acted_on(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    [it] = listed()
+    sign_in_as("u9")
+    assert listed() == [] and c.status()["sync_issues"] == 0
+    for name in ("collab_issue_open", "collab_issue_apply", "collab_issue_dismiss"):
+        with pytest.raises(S.CommandError, match="no Sync issue"):
+            S.call(name, {"id": it["id"]})
+    assert issues.forget(HOST, "doc1") == 0  # (u9 losing it takes nothing of u1's)
+    sign_in_as("u1")
+    assert [i["id"] for i in listed()] == [it["id"]] and c.status()["sync_issues"] == 1
+
+
+def test_a_record_of_no_account_is_nobody_s(net):
+    d = issues.folder(HOST)
+    rec = issues.add(HOST, "kept_copy", "doc1", "Block", "x")
+    data = json.loads((d / f"{rec['id']}.json").read_text(encoding="utf-8"))
+    del data["user"]
+    (d / f"{rec['id']}.json").write_text(json.dumps(data), encoding="utf-8")
+    issues._GEN[0] += 1
+    assert listed() == []
+
+
+def test_apply_again_makes_the_part_active_first(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    S.new_part()  # (another part is active now)
+    assert S.APP.doc is not doc
+    S.collab_issue_apply(id=listed()[0]["id"])
+    assert S.APP.doc is doc and feature(doc, "Boss-Extrude1")["params"]["depth"] == 25
+    S.undo()  # (on the part on screen)
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 12

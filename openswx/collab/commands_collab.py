@@ -914,18 +914,17 @@ def _issue(issue_id) -> tuple[str, dict]:
 
 
 def _issue_client(it: dict):
-    """The open client of the issue's part, opening the part first when it is not open (from its store, or
-    from the server: the command lock is let go while it is waited for)."""
+    """The open client of the issue's part, made the active part (opened first when it is not open: from its
+    store, or from the server, the command lock let go while it is waited for), so what is done to it and its
+    undo are on the part on screen."""
     _, client = _need()
     doc_id = it.get("doc_id")
     if not doc_id:
         raise DocumentError("this issue is not about a cloud part")
+    open_cloud_document(doc_id)
     c = client.CLIENTS.get(doc_id)
     if c is None or c.closed:
-        open_cloud_document(doc_id)
-        c = client.CLIENTS.get(doc_id)
-        if c is None or c.closed:
-            raise DocumentError(f"the cloud part {it.get('part') or doc_id} could not be opened")
+        raise DocumentError(f"the cloud part {it.get('part') or doc_id} could not be opened")
     return c
 
 
@@ -1042,7 +1041,8 @@ def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
     collab_discard_held does (the part is opened first if it is not open; a copy is kept); a move that failed
     is forgotten (the local file stays, and moving it again starts afresh). The kept copy in Sync copies stays
     unless delete_copy is true (then it goes to the system trash). Returns {dismissed: id, copy_deleted, and for
-    a held queue discarded: how many changes were given up}."""
+    a held queue discarded: how many changes were given up (0, with a message, when once opened the part
+    turned out to hold nothing any more)}."""
     from openswx.collab import ids, issues
     from openswx.files import transfer
     if not isinstance(delete_copy, bool):
@@ -1052,7 +1052,14 @@ def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
     out: dict[str, Any] = {"dismissed": it["id"], "copy_deleted": False}
     copy = it.get("copy")
     if it["kind"] == "held":
-        got = _issue_client(it).discard_pending()
+        c = _issue_client(it)
+        with c.mu:  # (opening it may have ended the hold: a welcome that is not read only, a store read whole)
+            still = issues._held_client(c)
+        if not still:
+            out.update(discarded=0, message=f"{c.part_name()} holds nothing any more (its changes go to the server "
+                                            f"as usual): nothing was given up")
+            return out
+        got = c.discard_pending()
         out["discarded"] = got["discarded"]
         copy = got.get("copy")
         if delete_copy and got.get("issue"):

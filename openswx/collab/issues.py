@@ -16,7 +16,8 @@ Kinds of issue:
 Where they live:
 
 * `refused` and `kept_copy` are kept on disk, one record per issue, beside the server's stores:
-  `~/.openswx/collab/docs/<host>/issues/<id>.json` ({id, kind, doc_id, part, when, why, who, copy}). A
+  `~/.openswx/collab/docs/<host>/issues/<id>.json` ({id, kind, doc_id, part, when, why, who, copy, user}). Each
+  belongs to the account signed in when it was made (`user`): only that account sees, counts and acts on it. A
   `refused` record also has `<id>.docs.json`: the document as it was right after the refusal (the base: the
   engine's `live()`) and as you had it (yours: the event's `before`), both in the engine's form (blob references,
   their bytes in the part's store), written before the record so that a record never lacks them.
@@ -96,7 +97,7 @@ def add(host: str, kind: str, doc_id: str, part: str, why: str, *, who=(), copy=
     d = folder(host)
     rec = {"id": uuid.uuid4().hex, "kind": kind, "doc_id": doc_id, "part": str(part or "Part")[:200],
            "when": time.time(), "why": str(why or "")[:WHY_MAX], "who": [str(w)[:200] for w in who][:20],
-           "copy": str(copy) if copy else None}
+           "copy": str(copy) if copy else None, "user": _me()}
     with _MU:
         d.mkdir(parents=True, exist_ok=True)
         if kind == REFUSED:
@@ -158,10 +159,24 @@ def stored(host: str) -> list[dict]:
         return got
 
 
+def _me() -> str | None:
+    """The signed-in account's user id (None signed out)."""
+    who = ids._signed_in()
+    return who[0] if who else None
+
+
+def mine(host: str) -> list[dict]:
+    """The stored issues of the signed-in account (another account's on this computer are not yours to see or act
+    on; a record without an account is nobody's)."""
+    me = _me()
+    return [r for r in stored(host) if me is not None and r.get("user") == me]
+
+
 def get(host: str, issue_id: str) -> dict | None:
+    """The signed-in account's stored issue with this id."""
     if not isinstance(issue_id, str) or not _STORED_ID.fullmatch(issue_id):
         return None
-    return next((r for r in stored(host) if r["id"] == issue_id), None)
+    return next((r for r in mine(host) if r["id"] == issue_id), None)
 
 
 def versions(host: str, issue_id: str) -> tuple[dict, dict]:
@@ -191,15 +206,17 @@ def remove(host: str, issue_id: str) -> bool:
 
 
 def forget(host: str, doc_id: str) -> int:
-    """The document is deleted, or no longer yours: its stored issues go (copy files stay). How many went."""
+    """The document is deleted, or no longer yours: the signed-in account's stored issues of it go (copy files
+    stay; another account's are its own business). How many went."""
     try:
         d = folder(host)
     except ValueError:
         return 0
     n = 0
     with _MU:
+        me = _me()
         for r in _read_all(d):
-            if r["doc_id"] == doc_id:
+            if r["doc_id"] == doc_id and me is not None and r.get("user") == me:
                 _unlink(d, r["id"])
                 n += 1
     if n:
@@ -349,7 +366,7 @@ def listing(server: str) -> list[dict]:
     computer), failed moves. Each: {id, kind, doc_id, part, when, why, who, copy, actions: of "open", "apply",
     "dismiss"}."""
     host = _host(server)
-    out = list(stored(host))
+    out = list(mine(host))
     seen = set()
     mod = sys.modules.get("openswx.collab.doc")
     for c in list(getattr(mod, "CLIENTS", {}).values()) if mod is not None else []:
@@ -405,7 +422,7 @@ def count(server: str, doc_id: str, client=None, peeked=_UNSET) -> int:
         host = _host(server)
     except ValueError:
         return 0
-    n = sum(1 for r in stored(host) if r["doc_id"] == doc_id)
+    n = sum(1 for r in mine(host) if r["doc_id"] == doc_id)
     if _held_why(server, doc_id, client=client, peeked=peeked):
         n += 1
     try:

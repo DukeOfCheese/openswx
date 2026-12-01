@@ -3944,4 +3944,4 @@ Apply again a refused change of yours (a Sync issue of kind "refused"; id: from 
 collab_issue_dismiss(id: str, delete_copy: bool = False)
 ```
 
-Take an issue off the Sync issues list (id: from collab_issues). A held queue is given up, as collab_discard_held does (the part is opened first if it is not open; a copy is kept); a move that failed is forgotten (the local file stays, and moving it again starts afresh). The kept copy in Sync copies stays unless delete_copy is true (then it goes to the system trash). Returns {dismissed: id, copy_deleted, and for a held queue discarded: how many changes were given up}.
+Take an issue off the Sync issues list (id: from collab_issues). A held queue is given up, as collab_discard_held does (the part is opened first if it is not open; a copy is kept); a move that failed is forgotten (the local file stays, and moving it again starts afresh). The kept copy in Sync copies stays unless delete_copy is true (then it goes to the system trash). Returns {dismissed: id, copy_deleted, and for a held queue discarded: how many changes were given up (0, with a message, when once opened the part turned out to hold nothing any more)}.
