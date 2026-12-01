@@ -150,7 +150,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
     @app.get("/api/collab")
     def collab():
         """Live collaboration state for the UI, without waiting for a running command: {"revision", "documents":
-        [per cloud document: state, seq, role, peers (presence, draft), locks, broken, conflicts, recent, ...]}.
+        [per cloud document, keyed by document_id: state, sync_state, seq, role, peers (presence, draft), locks,
+        broken, conflicts, recent, ...]}.
         `revision` goes up whenever any of it changes (the event stream carries it as "collab", and the fields
         that changed since it last said as "collab_status": see collab_changes)."""
         mod = sys.modules.get("openswx.collab.doc")  # (loaded only once a collab_* command ran)

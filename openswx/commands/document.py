@@ -426,8 +426,12 @@ def list_file_formats() -> dict:
 @command(mutates=False, category="query")
 def get_model() -> dict:
     """Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies,
-    volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates."""
+    volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part
+    (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status."""
     out = APP.active_doc.summary()
+    c = getattr(APP.active_doc, "_collab", None)
+    if c is not None and not c.closed:
+        out["cloud_document_id"] = c.doc_id
     if APP.is_throwaway(APP.active_doc):  # (the untouched part made on demand: the window may show Home over it)
         out["throwaway"] = True
     if getattr(APP.active_doc, "drawing_path", None):

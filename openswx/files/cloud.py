@@ -34,6 +34,12 @@ along its Recent entry and, when it is open here, its tab title, its status and 
 and syncing. The server does not announce renames, so a rename made elsewhere shows up here at the next
 listing or lookup.
 
+Every document entry's `sync` is its sync state, by document id (collab/syncstate.py: {"state" in the exact words
+"Up to date", "N waiting", "Offline, N waiting", "Not on this computer", "View only", "Sync issue" or "Out of
+date", "pending", "issues", "here", "open"}), read from the open part's client or else from its store on this
+computer without opening it; a listing served offline adds the "offline" and "saved_at" marks to it. A row the
+server says is gone keeps {"gone": True} only.
+
 Network calls run without the command lock (`collab/commands_collab._server` lets go of it inside a
 command); only the part that renames an open document's tab takes `APP.lock`.
 """
@@ -387,7 +393,15 @@ class Cloud:
         can = frozenset({"open"}) if extra else _can_doc(p.get("role"))
         return Entry(ROOT, key_of("doc", d["id"]), name, "assembly" if d.get("kind") == "assembly" else "part",
                      base + _folder_path(d.get("folder_id"), folders) + (name,), None, _time(d.get("updated_at")),
-                     doc_id=d["id"], role=p.get("role"), online=online, sync=self._offline(extra), can=can)
+                     doc_id=d["id"], role=p.get("role"), online=online, sync=self._doc_sync(d["id"], p.get("role"), extra),
+                     can=can)
+
+    def _doc_sync(self, doc_id: str, role, extra: dict) -> dict:
+        """A document's sync state (collab/syncstate.py: the open part's, else its store's, by id), with the
+        offline marks when the listing is the one saved here."""
+        from openswx.collab import syncstate
+        return {**(self._offline(extra) or {}),
+                **syncstate.file_state(self.host, doc_id, role=role, online=not extra.get("offline"))}
 
     def _contents(self, kind: str, ident: str) -> tuple[Listing, Entry]:
         pid = ident if kind == "project" else self._project_of_folder(ident)

@@ -545,3 +545,39 @@ def test_a_part_open_here_keeps_its_store_row_and_recent_entry(server, cloud):
         cloud.stat("doc:doc1")
     assert "doc1" in json.dumps(store.cached_listing(HOST)["contents"])
     assert [e.get("doc_id") for e in recent.entries()] == ["doc1"]
+
+
+# ------------------------------------------------------------------------------------------- sync state
+
+
+def test_each_document_carries_its_sync_state_by_id(server, cloud):
+    closed_with_edits(server)  # (doc1 "Block": closed, one change waiting in its store)
+    fresh = server.doc("p1", "Wheel")  # (never opened here)
+    twin = server.doc("p1", "Block")  # (the same name as doc1, never opened here: its own state)
+    viewed = server.doc("p3", "Notes")
+    kept_store(viewed)
+    listed = {e.doc_id: e.sync for e in cloud.list("project:p1")}
+    assert listed["doc1"] == {"state": "1 waiting", "pending": 1, "issues": 0, "here": True, "open": False}
+    assert listed[fresh]["state"] == listed[twin]["state"] == "Not on this computer"
+    assert cloud.stat("doc:doc1").sync["state"] == "1 waiting"
+    assert [e.sync["state"] for e in cloud.list("project:p3")] == ["View only"]
+    server.down = True
+    listed = {e.doc_id: e.sync for e in cloud.list("project:p1")}
+    assert listed["doc1"]["state"] == "Offline, 1 waiting" and listed["doc1"]["offline"] is True
+    assert listed["doc1"]["saved_at"] > 0 and listed[fresh]["state"] == "Not on this computer"
+
+
+def test_an_open_document_s_sync_state_is_its_client_s(server, cloud):
+    net = FakeNet()
+    share(net, block_part())
+    server.doc("p1", "Block", doc_id="doc1")
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    (row,) = cloud.list("project:p1")
+    assert row.sync == {"state": "Offline, 1 waiting", "pending": 1, "issues": 0, "here": True, "open": True}
+
+
+def test_folders_and_the_root_carry_no_sync_state(server, cloud):
+    server.folder("p1", "Chassis")
+    (row,) = cloud.list("project:p1")
+    assert row.kind == "folder" and row.sync is None

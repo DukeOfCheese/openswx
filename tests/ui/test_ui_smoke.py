@@ -439,7 +439,7 @@ def test_people_pane_lists_who_is_in_a_cloud_part(page):
     current = {"v": status}
     page.route("**/api/collab", lambda route: route.fulfill(json=current["v"]))
     try:
-        page.evaluate("T.close(); window.app.refreshCollab()")
+        page.evaluate("T.close(); window.app.model.cloud_document_id = 'd1'; window.app.refreshCollab()")  # (by id)
         tab = '.tp-tab[data-pane="people"]'
         page.wait_for_selector(f"{tab}:not(.hidden)")
         assert page.inner_text(f"{tab} .tp-count") == "3"
@@ -471,7 +471,7 @@ def test_people_pane_lists_who_is_in_a_cloud_part(page):
     finally:
         page.unroute("**/api/collab")
         current["v"] = empty
-        page.evaluate("window.app.cl.follow = null; window.app.refreshCollab()")
+        page.evaluate("window.app.cl.follow = null; delete window.app.model.cloud_document_id; window.app.refreshCollab()")
 
 
 def test_save_on_a_never_saved_part_is_save_as(page, tmp_path):

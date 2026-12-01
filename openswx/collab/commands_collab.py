@@ -189,7 +189,10 @@ def collab_status() -> dict:
     connection state, sequence number (seq), role, the other people in it (peers, with their presence and
     drafts), locks (who is editing which feature), features broken by someone's change (broken: feature id ->
     {error, by_name, command}), refused changes (conflicts: who changed what first), recent changes from others,
-    and how many of your changes are still waiting for the server (pending)."""
+    how many of your changes are still waiting for the server (pending), and its sync state (sync_state, in
+    exactly these words: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue" or "Out of
+    date"; sync_issues counts what needs you). Documents are keyed by document_id (two may share a name); "active"
+    is the active document's id."""
     if not available():
         return {"available": False, "message": MISSING, "server": None, "user": None, "documents": []}
     auth, client = _need()

@@ -61,6 +61,7 @@ const MIXIN = {
       st.textContent = (s === "fully_defined" ? "Fully Defined" : s === "over_defined" ? "Over Defined" : "Under Defined") + (this.sk.detail?.sketch?.status?.dangling?.length ? " (Dangling)" : "");
       st.className = s === "fully_defined" ? "full" : s === "over_defined" ? "over" : "under";
     } else st.textContent = Object.keys(this.model.errors || {}).length ? `Rebuild errors: ${Object.keys(this.model.errors).length}` : "";
+    this.collabRenderSync?.(this.collabDoc?.() || null);
   },
 
   buildTaskPane() {

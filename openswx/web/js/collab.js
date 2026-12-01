@@ -105,10 +105,11 @@ const MIXIN = {
     this.refreshCollab();
   },
 
-  // the collaboration state of the active document (null: it is not a cloud document)
+  // the collaboration state of the active document, by its cloud document id (null: it is not a cloud document);
+  // never by name: two open parts may have the same one
   collabDoc() {
-    const name = this.model?.name;
-    return (name && this.cl?.all.find((d) => d.document === name)) || null;
+    const id = this.model?.cloud_document_id;
+    return (id && this.cl?.byId.get(id)) || null;
   },
 
   async refreshCollab() {
@@ -147,6 +148,7 @@ const MIXIN = {
     if (!this.cl) return;
     const d = this.collabDoc();
     this.collabRenderPeople(d);
+    this.collabRenderSync(d);
     if (this.model) this.renderQuickAccessState();
     const sig = d ? JSON.stringify([d.locks, d.broken, (d.peers || []).map((p) => [p.client_id, p.colour])]) : "";
     if (sig !== this.cl.treeSig) { this.cl.treeSig = sig; if (this.model) this.renderTree(); }
@@ -174,6 +176,33 @@ const MIXIN = {
     });
     cl.namesP = { version: v, p };
     return p;
+  },
+
+  // ---------------------------------------------------------------- the status bar: the open part's sync state
+  // (sync_state: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue", "Out of date")
+  collabRenderSync(d) {
+    const b = $("#sb-sync");
+    if (!b) return;
+    const words = d?.sync_state || "";
+    b.classList.toggle("hidden", !words);
+    if (!words) { b.textContent = ""; b.onclick = null; return; }
+    const issue = words === "Sync issue";
+    b.className = issue ? "issue" : words === "Out of date" ? "stale" : d.pending > 0 ? "waiting" : "";
+    b.textContent = words;
+    const tip = issue ? "Open Sync issues" : "Open the People pane";
+    b.title = tip; b.setAttribute("aria-label", `Sync: ${words}. ${tip}`);
+    b.onclick = () => (issue ? this.collabOpenSyncIssues() : this.collabOpenPeople());
+  },
+
+  // the People pane, opened (never folded away by a second click)
+  collabOpenPeople() {
+    if (!$('.tp-tab[data-pane="people"]')?.classList.contains("active") || $("#taskpane").classList.contains("collapsed")) this.showTask("people");
+  },
+
+  // Sync issues. The list itself comes later (plan B tasks 6 and 7) and is to open here; until then the People pane,
+  // which shows held changes and the action that gives them up (kept copies are in their toasts)
+  collabOpenSyncIssues() {
+    this.collabOpenPeople();
   },
 
   // ---------------------------------------------------------------- the People pane: state, everyone in the part, follow

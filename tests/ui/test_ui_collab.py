@@ -185,6 +185,23 @@ def test_each_sees_the_other_in_the_people_pane(world):
     world["state"]["ada_colour"] = int(colour[1:], 16)
 
 
+def test_the_status_bar_shows_the_open_part_s_sync_state_and_opens_the_people_pane(world):
+    a = world["a"]
+    assert a.evaluate("window.app.collabDoc().document_id === window.app.model.cloud_document_id")  # (by id, not name)
+    a.wait_for_function("document.querySelector('#sb-sync:not(.hidden)')?.innerText === 'Up to date'")
+    assert a.evaluate("document.querySelector('#taskpane').classList.contains('collapsed')")
+    a.click("#sb-sync")
+    a.wait_for_function("!document.querySelector('#taskpane').classList.contains('collapsed')"
+                        " && !document.querySelector('#tp-people').classList.contains('hidden')")
+    a.click("#sb-sync")  # (a second click keeps it open)
+    assert not a.evaluate("document.querySelector('#taskpane').classList.contains('collapsed')")
+    people_pane(a, False)
+    a.evaluate("async () => { await T.run('new_part', {name: 'Loose'}); await window.app.refresh(); }")
+    a.wait_for_function("document.querySelector('#sb-sync').classList.contains('hidden')")  # (a local part: none)
+    a.evaluate("async () => { await T.run('close_document'); await window.app.switchDocument('Bracket'); }")
+    a.wait_for_function("document.querySelector('#sb-sync:not(.hidden)')?.innerText === 'Up to date'")
+
+
 def test_ada_s_pointer_and_selection_show_on_bob_s_model(world):
     a, b = world["a"], world["b"]
     x, y = canvas_centre(a)
@@ -609,8 +626,10 @@ def test_changes_made_while_read_only_are_held_and_can_be_given_up_with_a_kept_c
     b.wait_for_function("window.app.collabDoc()?.read_only === true && window.app.collabDoc().state === 'online'", timeout=20000)
     b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 18}}); }")
     b.wait_for_function("window.app.collabDoc().held === 1")
-    people_pane(b, True)
-    b.wait_for_selector("#tp-people .cl-held .cl-discard")
+    b.wait_for_function("document.querySelector('#sb-sync')?.innerText === 'Sync issue'")
+    people_pane(b, False)
+    b.click("#sb-sync")  # (Sync issues; until that list exists, the People pane with the held changes)
+    b.wait_for_selector("#tp-people:not(.hidden) .cl-held .cl-discard")
     assert "Read only: 1 change held" in b.inner_text("#tp-people .pp-status")
     assert "kept on this computer and not sent" in b.inner_text("#tp-people .cl-held")
     b.click("#tp-people .cl-discard")

@@ -62,7 +62,7 @@ from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode
 
 from openswx import session as S
 from openswx.collab import blobs as B
-from openswx.collab import copies, ids, patch
+from openswx.collab import copies, ids, patch, syncstate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (VERSION, DocumentError, PartDocument, consumed_sketches, feature_refs,
                                    rename_dimension_refs, rename_refs)
@@ -259,7 +259,6 @@ class DocClient:
         self._reload_due = False
         self.diverged = False  # (the open part could not be shown as the engine has it: reloaded before any diff)
         self.backed_up_seq: int | None = None  # (backup.py)
-        self.undo_n = self.redo_n = 0  # (this session's changes of ours that undo / redo can take back: the page's buttons)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -471,7 +470,6 @@ class DocClient:
         """The queue made with a kept client id is empty: go on with this installation's id (call with mu held;
         the undo history goes, the document and seq stay)."""
         self.engine = Engine(self.want, self.engine.confirmed(), self.engine.seq)
-        self.undo_n = self.redo_n = 0
         self.mint = None
         self._snapshot()
         self._write_meta()
@@ -653,9 +651,6 @@ class DocClient:
             if not self._snapshot():  # (the engine contract: on disk before the user is told, or a copy kept)
                 self._notice("disk", "This part's changes could not be saved on this computer after a change was "
                                      "undone: if openswx closes now, the undone change may be sent again", None)
-            for ev in events:
-                if ev["kind"] in ROLLBACK_EVENTS:
-                    self.undo_n = max(0, self.undo_n - len(ev.get("rolled_back") or []))
         for ev in events:
             kind = ev["kind"]
             if kind == "welcome":
@@ -1097,8 +1092,6 @@ class DocClient:
     def _record(self, made) -> None:
         """A record on disk (fsync), then its frame on the network (call with mu held)."""
         frame, record = made[-2], made[-1]
-        if len(made) == 2:  # (a new change of ours: undo can take it back, redo has nothing left)
-            self.undo_n, self.redo_n = self.undo_n + 1, 0
         try:
             self._append(record)
         except OSError as exc:  # (never send what is not on disk: a snapshot covers it, else online only)
@@ -1208,19 +1201,11 @@ class DocClient:
                 raise DocumentError(f"cannot {which} in this cloud part: the sync engine stopped and was loaded "
                                     f"again") from exc
             if res is None:
-                if which == "undo":
-                    self.undo_n = 0
-                else:
-                    self.redo_n = 0
                 changed()
                 raise DocumentError("nothing of yours to undo in this cloud part" if which == "undo" else
                                     "nothing to redo in this cloud part")
             ops = res[0]
             self._record(res)
-            if which == "undo":
-                self.undo_n, self.redo_n = max(0, self.undo_n - 1), self.redo_n + 1
-            else:
-                self.undo_n, self.redo_n = self.undo_n + 1, max(0, self.redo_n - 1)
         if self._patch(ops):
             try:
                 self.doc.rebuild()
@@ -1242,7 +1227,6 @@ class DocClient:
                 self.held_reason = None
                 return {"discarded": 0, "copy": None}
             before, rolled = res
-            self.undo_n = max(0, self.undo_n - len(rolled))
             self._snapshot()
             self.held_reason = None
             foreign, self.foreign = self.foreign, False
@@ -1513,13 +1497,28 @@ class DocClient:
             seq, confirmed = self.engine.seq, self.engine.confirmed()
         return seq, {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
 
+    def sync_status(self) -> dict:
+        """The part's sync state (syncstate.py): {"sync_state" (the words), "sync_issues", "pending", "online"}."""
+        with self.mu:
+            pending = self.engine.pending_count if self.engine is not None else 0
+            online = self.online
+            issues = syncstate.issue_count(self.server, self.doc_id, client=self)
+            words = syncstate.word(out_of_date=self.diverged, issues=issues, view_only=self.read_only, online=online,
+                                   pending=pending)
+            return {"sync_state": words, "sync_issues": issues, "pending": pending, "online": online}
+
     def status(self) -> dict:
         with self.mu:
             eng = self.engine
-            pending = eng.pending_count if eng is not None else 0
+            sync = self.sync_status()
+            pending, online = sync["pending"], sync["online"]
             seq = eng.seq if eng is not None else None
-            online = self.online
             held = pending if self.read_only or self.held_reason else 0
+            try:  # (the engine's: an entry whose inverse still applies, whatever came in since)
+                can_undo = bool(eng is not None and eng.can_undo) and not self.read_only
+                can_redo = bool(eng is not None and eng.can_redo) and not self.read_only
+            except EngineStopped:
+                can_undo = can_redo = False
             if self.closed:
                 summary = "Closed"
             elif self.held_reason is not None:
@@ -1547,11 +1546,12 @@ class DocClient:
                 "online": online, "connected": online, "seq": seq, "role": self.role, "read_only": self.read_only,
                 "read_only_reason": self.read_only_reason, "you": dict(self.you), "pending": pending, "held": held,
                 "summary": summary, "up_to_date": online and not pending and not self.inbox,
+                "sync_state": sync["sync_state"], "sync_issues": sync["sync_issues"], "out_of_date": self.diverged,
                 "offline_store": self.store is not None, "store_note": self.store_note,
                 "held_reason": self.held_reason,
                 "transfer": self.transfer[0] if self.transfer else None,
                 "transfer_error": self.transfer[1] if self.transfer else None,
-                "can_undo": self.undo_n > 0 and not self.read_only, "can_redo": self.redo_n > 0 and not self.read_only,
+                "can_undo": can_undo, "can_redo": can_redo,
                 "peers": [{**p, "you": p.get("client_id") == me} for p in self.peers.values()],
                 "locks": {k: {**v, "mine": v.get("client_id") == me, "target": self.lock_target(k)}
                           for k, v in self.locks.items()},

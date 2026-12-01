@@ -23,6 +23,9 @@ failed append (disk full, I/O error) cuts its own partial record off before rais
 follow garbage. An invalid record with more bytes after it is not a tear but damage: the queue is copied to
 `queue.bin.corrupt-<time>`, cut at the damage, and `load` raises StoreCorrupt carrying what was kept.
 
+`peek` reads a closed part's store for its sync state (how many changes wait, under which client id) without
+the lock and without changing a file.
+
 One process at a time: a part's store holds an OS lock (`<host>/.<doc id>.lock`, released by the OS when the
 process dies); a second DocStore for it raises StoreInUse.
 
@@ -134,6 +137,28 @@ def _write(fh, data: bytes) -> None:
     fh.write(data)
 
 
+def _parse(data: bytes) -> tuple[list[bytes], int, bool]:
+    """The whole records at the start of a queue file: (records, where they end, damaged: an invalid record with
+    more bytes after it, as opposed to a torn last one)."""
+    records: list[bytes] = []
+    at = 0
+    while at < len(data):
+        if at + _HEAD.size > len(data):
+            break  # a torn header
+        n, crc = _HEAD.unpack_from(data, at)
+        end = at + _HEAD.size + n
+        if n == 0 or n > MAX_RECORD:
+            return records, at, len(data) - at > _HEAD.size
+        if end > len(data):
+            break  # a torn payload
+        payload = data[at + _HEAD.size: end]
+        if zlib.crc32(payload) != crc:
+            return records, at, end < len(data)
+        records.append(payload)
+        at = end
+    return records, at, False
+
+
 class DocStore:
     def __init__(self, host: str, doc_id: str):
         self.host, self.doc_id = _safe_host(host), _safe_doc_id(doc_id)
@@ -235,25 +260,7 @@ class DocStore:
                 data = self._queue.read_bytes()
             except FileNotFoundError:
                 data = b""
-            records: list[bytes] = []
-            at = 0
-            damaged = False  # (an invalid record with more after it)
-            while at < len(data):
-                if at + _HEAD.size > len(data):
-                    break  # a torn header
-                n, crc = _HEAD.unpack_from(data, at)
-                end = at + _HEAD.size + n
-                if n == 0 or n > MAX_RECORD:
-                    damaged = len(data) - at > _HEAD.size
-                    break
-                if end > len(data):
-                    break  # a torn payload
-                payload = data[at + _HEAD.size: end]
-                if zlib.crc32(payload) != crc:
-                    damaged = end < len(data)
-                    break
-                records.append(payload)
-                at = end
+            records, at, damaged = _parse(data)
             if at < len(data):
                 copy = None
                 if damaged:
@@ -314,6 +321,75 @@ def kept_documents(host: str) -> set[str]:
         return {q.name for q in folder.iterdir() if q.is_dir() and (q / "snapshot.bin").exists()}
     except (OSError, ValueError):
         return set()
+
+
+class Peek(NamedTuple):
+    """What a closed part's store holds (`peek`): how many changes wait for the server, the client id they were
+    made under, and `error` when the store cannot be read as it is (damaged, unreadable, or saved by a newer
+    openswx): opening the part says more."""
+
+    pending: int
+    client_id: str | None
+    error: str | None = None
+
+
+_PEEKS: dict[str, tuple[tuple, Peek]] = {}  # (a store's folder -> (its files' size and time, what they held))
+_PEEK_MU = threading.Lock()
+
+
+def _sig(p: Path) -> tuple | None:
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def peek(host: str, doc_id: str) -> Peek | None:
+    """What the store of a part that is not open holds, without opening the part; None when nothing was saved
+    for it here (never opened on this computer). ValueError for an id or server that cannot be a store's.
+
+    It never takes the store's lock and never changes its files (a torn last record is left for the next open
+    to cut), so it neither waits for nor gets in the way of a window that has the part open, here or in another
+    openswx: the format is safe to read at any moment (the snapshot is replaced whole; the queue only grows, or
+    is emptied once a newer snapshot is on disk), so at worst this reads a moment late. The engine state is
+    loaded (not the part: nothing is rebuilt) only when the files changed since the last peek."""
+    d = _server_folder(host) / _safe_doc_id(doc_id)
+    snap_p, queue_p = d / "snapshot.bin", d / "queue.bin"
+    try:
+        sig = (_sig(snap_p), _sig(queue_p))
+    except OSError:
+        return Peek(0, None, "the saved state of this part could not be read")
+    if sig[0] is None:
+        return None
+    key = str(d)
+    with _PEEK_MU:
+        hit = _PEEKS.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    try:
+        snap = snap_p.read_bytes()
+        try:
+            data = queue_p.read_bytes()
+        except FileNotFoundError:
+            data = b""
+    except FileNotFoundError:  # (removed meanwhile)
+        return None
+    except OSError:
+        return Peek(0, None, "the saved state of this part could not be read")
+    records, _at, damaged = _parse(data)
+    from openswx_collab_core import Engine, StateVersionError
+    try:
+        eng = Engine.load(snap, records)
+        got = Peek(eng.pending_count, eng.client_id,
+                   "the saved changes of this part were damaged" if damaged else None)
+    except StateVersionError:
+        got = Peek(0, None, "this part was saved on this computer by a newer openswx")
+    except (RuntimeError, ValueError, RecursionError):
+        got = Peek(0, None, "the saved state of this part could not be read")
+    with _PEEK_MU:
+        _PEEKS[key] = (sig, got)
+    return got
 
 
 _LISTING_MU = threading.Lock()

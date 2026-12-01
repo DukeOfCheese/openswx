@@ -279,7 +279,7 @@ Open a document of the file tree: a Local file as open_part does, a Cloud part a
 get_model()
 ```
 
-Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates.
+Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status.
 
 ### `get_feature` *(read-only)*
 
@@ -3712,7 +3712,7 @@ Sign out of the collaboration server: every cloud document stops syncing (each s
 collab_status()
 ```
 
-Live collaboration status: the server and who is signed in, and for every open cloud document its connection state, sequence number (seq), role, the other people in it (peers, with their presence and drafts), locks (who is editing which feature), features broken by someone's change (broken: feature id -> {error, by_name, command}), refused changes (conflicts: who changed what first), recent changes from others, and how many of your changes are still waiting for the server (pending).
+Live collaboration status: the server and who is signed in, and for every open cloud document its connection state, sequence number (seq), role, the other people in it (peers, with their presence and drafts), locks (who is editing which feature), features broken by someone's change (broken: feature id -> {error, by_name, command}), refused changes (conflicts: who changed what first), recent changes from others, how many of your changes are still waiting for the server (pending), and its sync state (sync_state, in exactly these words: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue" or "Out of date"; sync_issues counts what needs you). Documents are keyed by document_id (two may share a name); "active" is the active document's id.
 
 ### `collab_projects` *(read-only)*
 
