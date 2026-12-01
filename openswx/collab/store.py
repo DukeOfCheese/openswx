@@ -44,6 +44,7 @@ import time
 import uuid
 import zlib
 from pathlib import Path
+from typing import NamedTuple
 
 from openswx.collab import ids
 
@@ -355,12 +356,38 @@ def _without(data, doc_id: str):
     return data
 
 
-def forget_document(host: str, doc_id: str) -> tuple[bool, Path | None]:
-    """The server says the document is gone (deleted, or no longer this account's to see): take it out of every
-    saved listing and remove its store. Changes in the store never sent are kept first as a copy in Sync copies
-    (copies.keep_unsent). Returns (removed, copy). The store stays (removed False) when the part is open here
-    (the open part deals with its own store when the server closes it) or when what waits in it cannot be read
-    or kept: unsent work is never deleted without a copy."""
+class Forgotten(NamedTuple):
+    """What `forget_document` did. outcome: REMOVED (store and saved rows gone; `copy` is the kept copy of the
+    changes never sent, if there were any), OPEN (the part is open here: its store stays with it, and so do its
+    rows) or UNKEPT (its changes never sent could not be read or copied: the store and its rows stay)."""
+
+    outcome: str
+    copy: Path | None = None
+
+
+REMOVED, OPEN, UNKEPT = "removed", "open", "unkept"
+
+
+def forget_document(host: str, doc_id: str) -> Forgotten:
+    """The server says the document is gone (deleted, or no longer this account's to see): remove its store and
+    take it out of every saved listing. Changes in the store never sent are kept first as a copy in Sync copies
+    (copies.keep_unsent). When the part is open here, or what waits in its store cannot be read or kept, nothing
+    is removed (unsent work is never deleted without a copy, and the part stays listed so it can be opened)."""
+    try:
+        st = DocStore(host, doc_id)
+    except StoreInUse:
+        return Forgotten(OPEN)
+    try:
+        from openswx.collab import copies
+        try:
+            copy = copies.keep_unsent(st)
+        except Exception:  # noqa: BLE001 - unreadable, newer, damaged, or the copy not written: keep the store
+            log.warning("the store of %s holds work that could not be kept as a copy: left as it is", doc_id,
+                        exc_info=True)
+            return Forgotten(UNKEPT)
+        st.remove()
+    finally:
+        st.close()
     with _LISTING_MU:
         d = cached_listing(host)
         changed = False
@@ -372,19 +399,4 @@ def forget_document(host: str, doc_id: str) -> tuple[bool, Path | None]:
                         kept["data"], changed = new, True
         if changed:
             _write_listings(host, d)
-    try:
-        st = DocStore(host, doc_id)
-    except StoreInUse:
-        return False, None
-    try:
-        from openswx.collab import copies
-        try:
-            copy = copies.keep_unsent(st)
-        except Exception:  # noqa: BLE001 - unreadable, newer, damaged, or the copy not written: keep the store
-            log.warning("the store of %s holds work that could not be kept as a copy: left as it is", doc_id,
-                        exc_info=True)
-            return False, None
-        st.remove()
-    finally:
-        st.close()
-    return True, copy
+    return Forgotten(REMOVED, copy)

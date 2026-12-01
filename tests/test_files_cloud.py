@@ -512,10 +512,36 @@ def test_deleting_a_folder_keeps_unsent_edits_of_its_saved_documents(server, clo
     assert "doc1" not in server.docs and not folder.exists() and copied_depth(sync_copies) == 25
 
 
-def test_a_store_that_cannot_be_read_is_left_as_it_is(server, cloud):
+def test_a_store_that_cannot_be_read_is_left_as_it_is_and_stays_listed(server, cloud):
+    """Unsent work that cannot be copied is never deleted, and the part does not vanish from the app: its saved
+    row and Recent entry stay, it is listed as gone (open only), and listing again neither raises nor loops."""
     folder, sync_copies = closed_with_edits(server)
+    recent.add(doc_id="doc1", kind="part", name="Block", server=SERVER)
+    cloud.list("project:p1")
     (folder / "snapshot.bin").write_bytes(b"not an engine state")
     del server.docs["doc1"]
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match="gone from the server.*could not be copied yet"):
         cloud.stat("doc:doc1")
-    assert (folder / "queue.bin").exists()  # (unsent work is never deleted without a copy)
+    assert (folder / "queue.bin").exists() and (folder / "snapshot.bin").exists()
+    assert "doc1" in json.dumps(store.cached_listing(HOST)["contents"])
+    assert [e.get("doc_id") for e in recent.entries()] == ["doc1"]
+    assert cloud.kept == [] and not (sync_copies.exists() and list(sync_copies.glob("*.oswprt")))
+    for n in (1, 2):  # (each listing asks about it once, keeps showing it, and never raises)
+        listed = cloud.list("project:p1")
+        assert [(e.doc_id, e.sync, e.can) for e in listed] == [("doc1", {"gone": True}, frozenset({"open"}))]
+        assert server.count("GET", "/api/documents/doc1") == 1 + n
+    assert "doc1" in json.dumps(store.cached_listing(HOST)["contents"]) and folder.exists()
+    assert [e.get("doc_id") for e in recent.entries()] == ["doc1"]
+
+
+def test_a_part_open_here_keeps_its_store_row_and_recent_entry(server, cloud):
+    net = FakeNet()
+    share(net, block_part())
+    server.doc("p1", "Block", doc_id="doc1")
+    recent.add(doc_id="doc1", kind="part", name="Block", server=SERVER)
+    cloud.list("project:p1")
+    del server.docs["doc1"]
+    with pytest.raises(FileNotFoundError, match="open here"):
+        cloud.stat("doc:doc1")
+    assert "doc1" in json.dumps(store.cached_listing(HOST)["contents"])
+    assert [e.get("doc_id") for e in recent.entries()] == ["doc1"]

@@ -26,7 +26,9 @@ dropped out of a folder's listing since it was saved and is kept on this compute
 its local store and Recent; nothing is asked twice, since the saved listing no longer has it. A 404 also means
 "no longer yours to see", so changes in the store never sent are first kept as a copy in Sync copies (the
 user's version, as an open part's "gone" does): logged, named in the error of the call that met the 404, and
-listed in `KEPT`; a store whose waiting changes cannot be read or kept is left as it is. A document seen
+listed in `KEPT`. A store that has to stay (the part is open here, or its waiting changes cannot be read or
+kept) is left as it is, and so are its saved row and Recent entry: it stays listed (sync {"gone": True},
+"open" only) and opens from the store; the error of the call that met the 404 says which. A document seen
 renamed or moved (by this provider, or by someone else and noticed at the next listing or lookup here) brings
 along its Recent entry and, when it is open here, its tab title, its status and its store's name: it stays open
 and syncing. The server does not announce renames, so a rename made elsewhere shows up here at the next
@@ -67,6 +69,17 @@ class OfflineError(DocumentError):
 
 class SignedOut(DocumentError):
     """No one is signed in to a collaboration server here (the Cloud root is a sign-in prompt)."""
+
+
+def _gone_words(got) -> str:
+    """What a call that met a document's 404 adds to its error about the part kept on this computer."""
+    from openswx.collab import store
+    if got.outcome == store.UNKEPT:
+        return ("; it is gone from the server, and its changes that were never sent could not be copied yet: they "
+                "stay on this computer, and the part still opens from there")
+    if got.outcome == store.OPEN:
+        return "; it is open here, and its changes that were never sent stay with it"
+    return f"; your edits that were never sent were kept: {got.copy}" if got.copy else ""
 
 
 def key_of(kind: str, ident: str) -> str:
@@ -242,9 +255,8 @@ class Cloud:
         it here), 400/422 ValueError, 403 a DocumentError naming the role."""
         from openswx.collab import auth
         if r.status_code == 404:
-            copy = self._gone(doc_id) if doc_id is not None else None
             raise FileNotFoundError(f"{what}: not found on the server (deleted, or not yours to see)"
-                                    + (f"; your edits that were never sent were kept: {copy}" if copy else ""))
+                                    + (_gone_words(self._gone(doc_id)) if doc_id is not None else ""))
         if r.status_code in (400, 422):
             raise ValueError(f"{what}: {auth.error_text(r)}")
         if r.status_code == 403:
@@ -403,12 +415,18 @@ class Cloud:
         folders = {f["id"]: f for f in data.get("folders") or [] if isinstance(f, dict) and "id" in f}
         self._folder_project.update({x: pid for x in folders})
         docs = [d for d in data.get("documents") or [] if isinstance(d, dict) and "id" in d]
+        gone_here: set = set()
         if not extra:
-            self._check_dropped(before_ids - {d["id"] for d in docs})
+            gone_here = self._check_dropped(before_ids - {d["id"] for d in docs})
+            if gone_here:  # (still shown and saved: its store holds what could not be kept; it opens from there)
+                docs += [d for d in ((before or {}).get("data") or {}).get("documents") or []
+                         if isinstance(d, dict) and d.get("id") in gone_here]
+                _cc()._save_listing("contents", key, {**data, "documents": docs})
         children = sorted((f for f in folders.values() if f.get("parent_id") == fid),
                           key=lambda f: str(f.get("name") or "").lower())
         out = Listing([self._folder_entry(f, pid, folders, extra) for f in children]
-                      + [self._doc_entry(d, folders, extra)
+                      + [self._gone_entry(self._doc_entry(d, folders, extra)) if d["id"] in gone_here
+                         else self._doc_entry(d, folders, extra)
                          for d in sorted(docs, key=lambda d: str(d.get("name") or "").lower())])
         if not extra:
             self._follow_all(docs, folders)
@@ -419,31 +437,48 @@ class Cloud:
             parent = self._folder_entry(folders[fid], pid, folders, extra)
         return out, parent
 
-    def _check_dropped(self, ids: set) -> None:
+    def _check_dropped(self, ids: set) -> set:
         """Documents that left a folder's listing since it was saved and are kept on this computer: asked about
-        once; a 404 forgets them here (moved elsewhere, they stay)."""
+        once per listing; a 404 forgets them here (moved elsewhere, they stay). Never raises. Returns those the
+        server says are gone but whose store had to stay (open here, or unsent changes not copied): the listing
+        keeps showing them."""
         from openswx.collab import store
         kept = store.kept_documents(self._host_dir())
+        stays: set = set()
         for doc_id in sorted(i for i in ids if isinstance(i, str) and i in kept):
             try:
-                self._answer(self._request("GET", f"/api/documents/{doc_id}", "looking up a document"),
-                             "looking up a document", doc_id)
-            except (FileNotFoundError, DocumentError, ValueError):
-                pass  # (gone: forgotten; any other answer: left as it is)
+                r = self._request("GET", f"/api/documents/{doc_id}", "looking up a document")
+            except (DocumentError, ValueError):
+                continue  # (no answer now: looked at again at the next listing)
+            if r.status_code == 404 and self._gone(doc_id).outcome != store.REMOVED:
+                stays.add(doc_id)
+        return stays
 
     # ---------------------------------------------------------------------------------- following documents
+    @staticmethod
+    def _gone_entry(e: Entry) -> Entry:
+        """A document the server says is gone whose store stays here: shown, to be opened, and nothing else."""
+        return dataclasses.replace(e, sync={"gone": True}, can=frozenset({"open"}))
+
     def _gone(self, doc_id: str):
         """The server says the document is gone (deleted, or no longer yours): out of the saved listings, its
         store, and Recent. Changes in its store never sent are kept first as a copy in Sync copies (logged, and
-        listed in KEPT and `self.kept`); returns that copy's path, or None."""
+        listed in KEPT and `self.kept`). When the store has to stay (the part is open here, or its unsent changes
+        could not be copied), its saved rows and Recent entry stay too, so it can still be opened. Returns
+        store.forget_document's Forgotten."""
         from openswx.collab import store
         from openswx.system import recent
-        copy = None
         try:
-            _, copy = store.forget_document(self._host_dir(), doc_id)
+            got = store.forget_document(self._host_dir(), doc_id)
         except (OSError, ValueError):
-            pass  # (a store that cannot be removed now is left; it is never shown without the listing)
+            got = store.Forgotten(store.UNKEPT)  # (a store that cannot be removed now is left, and shown)
+        if got.outcome != store.REMOVED:
+            if got.outcome == store.UNKEPT:
+                log.warning("cloud document %s is gone from the server; its unsent changes could not be copied yet "
+                            "and stay on this computer", doc_id)
+            return got
         recent.remove(doc_id=doc_id)
+        copy = got.copy
         if copy is not None:
             note = {"doc_id": doc_id, "copy": str(copy), "time": time.time(),
                     "text": "This cloud part was deleted or you no longer have access to it; your edits that were "
@@ -453,7 +488,7 @@ class Cloud:
             with _KEPT_MU:
                 KEPT.append(note)
                 del KEPT[:-50]
-        return copy
+        return got
 
     def _follow_all(self, docs: list[dict], folders: dict) -> None:
         from openswx.system import recent
@@ -655,7 +690,9 @@ class Cloud:
         gone = _inside(ident, folders)
         for fid in gone:  # (what was saved of the folders deleted: their documents are gone too)
             kept = self._saved_only("contents", key_of("folder", fid))
+            stays = False
             for d in ((kept or {}).get("data") or {}).get("documents") or []:
                 if isinstance(d, dict) and isinstance(d.get("id"), str):
-                    self._gone(d["id"])
-            store.drop_listing(self._host_dir(), "contents", key_of("folder", fid))
+                    stays = self._gone(d["id"]).outcome != store.REMOVED or stays
+            if not stays:  # (one whose store had to stay keeps its saved row, and Recent, to be opened from)
+                store.drop_listing(self._host_dir(), "contents", key_of("folder", fid))
