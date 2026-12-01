@@ -41,7 +41,7 @@ OPENSWX_PLUGINS=off` when you run the program from a script.
 - MCP toolsets are defined by command `category` in `openswx/server/mcp_server.py` (`TOOLSETS`). A new category must
   be added to a toolset, or its commands are not reachable by agents outside `all`.
 - The UI is plain ES modules in `openswx/web/js/` (no build step). `app.js` is the `App` core; the files in
-  `js/mixins/` add methods to it, and `more.js`, `mfg.js`, `home.js` and `collab.js` do the same from `js/`.
+  `js/mixins/` add methods to it, and `more.js`, `mfg.js`, `home.js`, `files.js` and `collab.js` do the same from `js/`.
   A mixin method must not reuse an `App` method name (`tests/test_web_mixins.py`). Styles live in
   `web/css/` (one file per widget group, imported in order by `style.css`). Icons are one plain SVG per
   pictogram in `web/svgs/`; `openswx/server/web_server.py` inlines them as the `#icons` sprite on the page, so

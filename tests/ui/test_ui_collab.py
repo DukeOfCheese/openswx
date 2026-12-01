@@ -2,7 +2,8 @@
 on each. Ada signs in and shares a part through the Collaborate dialogs, Bob opens it; then what each sees of the
 other: the People pane (everyone, their tools), the pointer and selection on the model, sketch lines being drawn, a feature panel's
 ghost, follow-their-view, lock badges in the FeatureManager, a refused change's toast, undo that follows the
-collaboration state, the history dialog, held changes and kept copies, and the Cloud tab offline.
+collaboration state, the history dialog, held changes and kept copies, and the Cloud on Home (the file browser)
+offline.
 
 Needs Playwright with Chromium, the collab extra (openswx-collab-core, websockets) and the Rust openswx-collab
 server program (tests/collab_server.py says where it is looked for); skipped without any of them. The tests run
@@ -110,6 +111,18 @@ def people_pane(page, open_: bool) -> None:
     page.evaluate("(o) => { if (document.querySelector('.tp-tab[data-pane=\"people\"]').classList.contains('active') !== o)"
                   " window.app.showTask('people'); }", open_)
     page.wait_for_function("(o) => document.querySelector('#taskpane').classList.contains('collapsed') !== o", arg=open_)
+
+
+def home_rover(page) -> None:
+    """Home's file browser at Robotics › Rover in the Cloud (homeShow('cloud') comes back where it was last)."""
+    page.evaluate("window.app.homeShow('cloud')")
+    page.wait_for_selector("#home .fb-crumb")
+    crumbs = "[...document.querySelectorAll('#home .fb-crumb')].map((e) => e.textContent).join('/')"
+    if page.evaluate(crumbs) != "Cloud/Robotics/Rover":
+        page.click("#home .fb-node[data-id='cloud|'] > .fb-label")
+        page.dblclick("#home .fb-row:has(.fb-name:text-is('Robotics'))")
+        page.dblclick("#home .fb-row:has(.fb-name:text-is('Rover'))")
+    page.wait_for_function(f"{crumbs} === 'Cloud/Robotics/Rover'")
 
 
 def canvas_centre(page) -> tuple[float, float]:
@@ -282,8 +295,11 @@ def test_a_change_refused_by_a_lock_says_who_in_a_toast(world):
     assert b.evaluate(depth) != 33
     shot(b, "conflict-toast")
     issue = b.evaluate("async () => (await T.run('collab_issues')).result.issues.find((i) => i.kind === 'refused').id")
-    b.click("#toasts .cl-conflict .cl-open-issue")  # (the toast links to its Sync issue)
+    b.click("#toasts .cl-conflict .cl-open-issue")  # (the toast links to its Sync issue, on Home)
     assert b.evaluate("window.app.cl.issue") == issue
+    b.wait_for_selector(f"#home .fb-issue.selected[data-id='{issue}'] .fb-iapply")
+    b.keyboard.press("Escape")
+    b.wait_for_function("!window.app.homeOpen")
     b.evaluate(f"async () => T.run('collab_issue_dismiss', {{id: '{issue}'}})")
 
 
@@ -480,14 +496,15 @@ def test_the_collaborate_menu_has_only_what_belongs_to_the_open_document(world):
     assert not any(i.startswith(("Sign", "Open Cloud", "Share")) for i in items)  # (those are on Home's Cloud tab)
 
 
-def test_home_s_cloud_tab_shows_the_project_its_parts_and_who_is_in_them(world):
+def test_home_s_cloud_shows_the_project_its_parts_and_who_is_in_them(world):
     b = world["b"]
     b.evaluate("window.app.homeShow('cloud')")
-    b.wait_for_selector("#home .hm-tab.active[data-tab='cloud']")
-    b.wait_for_selector("#home .cl-proj-b.active:has-text('Rover')")
-    b.wait_for_selector("#home .cl-doc:has-text('Bracket') .cl-dot[title='Ada']")
-    b.wait_for_selector("#home .cl-members td:has-text('Ada')")
+    b.wait_for_selector("#home .fb-node.active[data-id='cloud|']")
+    b.wait_for_selector("#home .cl-acct")
     assert b.locator("#home .cl-acct").inner_text().startswith("Signed in as Bob")
+    home_rover(b)
+    b.wait_for_selector("#home .fb-row:has-text('Bracket') .cl-dot[title='Ada']")
+    b.wait_for_selector("#home .cl-members td:has-text('Ada')")
     assert b.locator("#home #cl-ibtn").count() == 0  # (a member sees the team; owners and admins invite)
     shot(b, "home-cloud-bob")
     if SHOTS:  # (and in the dark theme)
@@ -500,7 +517,7 @@ def test_home_s_cloud_tab_shows_the_project_its_parts_and_who_is_in_them(world):
 
 def test_ada_invites_from_the_team_list_and_withdraws_it(world):
     a = world["a"]
-    a.evaluate("window.app.homeShow('cloud')")
+    home_rover(a)
     a.wait_for_selector("#home #cl-ibtn")
     a.fill("#cl-iemail", "carol@example.com")
     a.click("#cl-ibtn")
@@ -515,34 +532,34 @@ def test_ada_invites_from_the_team_list_and_withdraws_it(world):
 
 def test_a_new_cloud_part_from_home_opens_at_once_and_bob_sees_ada_in_it(world):
     a, b = world["a"], world["b"]
-    a.click("#home #cl-newcloud")
+    a.click("#home .fb-bar [data-act='part']")  # (in a project: a cloud part, made there)
     a.wait_for_function("T.open() && document.querySelector('#cl-cname')")
     a.fill("#cl-cname", "Plate")
     a.evaluate("T.ok()")
     a.wait_for_function("!window.app.homeOpen && window.app.collabDoc()?.document === 'Plate'", timeout=30000)
-    b.evaluate("window.app.homeShow('cloud')")
-    b.wait_for_selector("#home .cl-doc:has-text('Plate') .cl-dot[title='Ada']", timeout=15000)
+    home_rover(b)
+    b.wait_for_selector("#home .fb-row:has-text('Plate') .cl-dot[title='Ada']", timeout=15000)
     b.keyboard.press("Escape")
 
 
-def test_the_cloud_tab_shows_what_it_last_loaded_at_once_and_refreshes_behind_it(world):
+def test_the_cloud_on_home_shows_what_it_last_loaded_at_once_and_refreshes_behind_it(world):
     b = world["b"]
     # the server answers slowly from now on: what was loaded before still shows straight away
     b.evaluate("""() => { const app = window.app; app._api = app.api;
-        app.api = async (url, body) => { if (/collab_(projects|documents|members|project_members)/.test(body?.name || ''))
+        app.api = async (url, body) => { if (/files_list|collab_(members|project_members)/.test(body?.name || ''))
             await new Promise((r) => setTimeout(r, 3000)); return app._api(url, body); }; }""")
     b.evaluate("window.app.homeShow('cloud')")
-    b.wait_for_selector("#home .cl-doc:has-text('Plate')", timeout=1000)
+    b.wait_for_selector("#home .fb-row:has-text('Plate')", timeout=1000)
     b.wait_for_selector("#home .cl-members td:has-text('Ada')", timeout=1000)
     # the server cannot be reached: the last lists stay, with a note
     b.evaluate("""() => { const app = window.app;
-        app.api = async (url, body) => /collab_(projects|documents|members|project_members)/.test(body?.name || '')
+        app.api = async (url, body) => /files_list|collab_(members|project_members)/.test(body?.name || '')
             ? {ok: false, error: 'cannot reach the collaboration server'} : app._api(url, body); }""")
     b.evaluate("window.app.homeRender()")
-    b.wait_for_selector("#home .cl-stale:not(.hidden)")
-    assert b.locator("#home .cl-doc:has-text('Plate')").count() == 1
-    b.evaluate("window.app.api = window.app._api; window.app.homeRender()")
-    b.wait_for_selector("#home .cl-stale.hidden", state="attached")
+    b.wait_for_selector("#home .fb-banner.offline")
+    assert b.locator("#home .fb-row:has-text('Plate')").count() == 1
+    b.evaluate("() => { window.app.api = window.app._api; window.app.homeRender(); }")
+    b.wait_for_selector("#home .fb-banner.hidden", state="attached")
     # another account or server: nothing of the last one is kept
     kept = b.evaluate("() => { const hc = window.app.cl.hc; return hc.m.size; }")
     assert kept > 0
@@ -553,9 +570,9 @@ def test_the_cloud_tab_shows_what_it_last_loaded_at_once_and_refreshes_behind_it
 def test_who_is_in_each_part_follows_while_the_tab_is_up(world):
     a, b = world["a"], world["b"]
     b.evaluate("window.app.cl.homeRefreshMs = 300; window.app.homeShow('cloud')")
-    b.wait_for_selector("#home .cl-doc:has-text('Plate') .cl-dot[title='Ada']")
+    b.wait_for_selector("#home .fb-row:has-text('Plate') .cl-dot[title='Ada']")
     a.evaluate("async () => { await window.app.switchDocument('Plate'); await window.app.run('collab_disable'); }")  # (Ada leaves Plate)
-    b.wait_for_function("""() => { const row = [...document.querySelectorAll('#home .cl-doc')].find((r) => r.innerText.includes('Plate'));
+    b.wait_for_function("""() => { const row = [...document.querySelectorAll('#home .fb-row')].find((r) => r.innerText.includes('Plate'));
         return row && !row.querySelector(".cl-dot[title='Ada']"); }""", timeout=15000)
     b.evaluate("window.app.cl.homeRefreshMs = 0")
     b.keyboard.press("Escape")
@@ -632,7 +649,11 @@ def test_changes_made_while_read_only_are_held_and_can_be_given_up_with_a_kept_c
     b.wait_for_function("window.app.collabDoc().held === 1")
     b.wait_for_function("document.querySelector('#sb-sync')?.innerText === 'Sync issue'")
     people_pane(b, False)
-    b.click("#sb-sync")  # (Sync issues; until that list exists, the People pane with the held changes)
+    b.click("#sb-sync")  # (Sync issues, on Home: the held changes are one)
+    b.wait_for_selector("#home .fb-issue:has-text('Bracket')")
+    assert "Changes held" in b.inner_text("#home .fb-issue:has-text('Bracket')")
+    b.keyboard.press("Escape")
+    people_pane(b, True)  # (the People pane says it too, with the action that gives them up)
     b.wait_for_selector("#tp-people:not(.hidden) .cl-held .cl-discard")
     assert "Read only: 1 change held" in b.inner_text("#tp-people .pp-status")
     assert "kept on this computer and not sent" in b.inner_text("#tp-people .cl-held")
@@ -672,15 +693,19 @@ def test_a_reopened_part_s_notices_still_show(world):
 
 def test_offline_the_part_says_how_many_changes_wait_and_the_cloud_tab_shows_what_was_saved(world):
     b, server = world["b"], world["server"]
+    b.evaluate("""async () => { for (const i of (await T.run('collab_issues')).result.issues)
+        await T.run('collab_issue_dismiss', {id: i.id}); }""")  # (the kept copies of earlier steps: a Sync issue)
     server.stop()
     try:
         b.wait_for_function("window.app.collabDoc()?.state === 'offline'", timeout=20000)
         b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 22}}); }")
         b.wait_for_function("document.querySelector('#tp-people .pp-status')?.innerText.includes('Offline: 1 change')")
-        b.evaluate("window.app.homeShow('cloud')")
-        b.wait_for_selector("#home .cl-stale:not(.hidden)", timeout=20000)
-        assert "saved on this computer" in b.inner_text("#home .cl-stale")
-        b.wait_for_selector("#home .cl-doc.cl-kept:has-text('Bracket')")
+        home_rover(b)
+        b.wait_for_selector("#home .fb-banner.offline", timeout=20000)
+        assert "saved on this computer" in b.inner_text("#home .fb-banner")
+        b.wait_for_function("""() => [...document.querySelectorAll('#home .fb-row')].some((r) => r.innerText.includes('Bracket')
+            && r.querySelector('.fb-sync').innerText.trim() === 'Offline, 1 waiting')""")
+        assert b.is_disabled("#home .fb-bar [data-act='folder']")
         b.keyboard.press("Escape")
     finally:
         server.start()

@@ -157,6 +157,14 @@ class DesktopApi:
         path = self._dialog(kind, name, tuple(types))
         return {"path": path} if path else {"cancelled": True}
 
+    def pick_folder(self):
+        """Native folder dialog (Preferences' Add folder…): returns {"path": ...} or {"cancelled": True}."""
+        import webview
+        res = self._window.create_file_dialog(webview.FileDialog.FOLDER)
+        if not res:
+            return {"cancelled": True}
+        return {"path": res if isinstance(res, str) else res[0]}
+
     def open_file(self):
         from openswx.exchange import formats
         every = ";".join("*" + e for e in formats.extensions(open=True))

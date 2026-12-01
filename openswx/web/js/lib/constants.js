@@ -29,11 +29,11 @@ export const CURVE_TYPES = ["sketch3d", "helix", "projected_curve", "composite_c
 export const LONG_JOBS = new Map([["cam_finish_3d", "3D finishing"], ["simulation_run", "Static study"], ["frequency_run", "Frequency study"], ["buckling_run", "Buckling study"],
   ["thermal_run", "Thermal study"], ["nonlinear_run", "Nonlinear study"], ["harmonic_run", "Harmonic study"], ["step_response_run", "Transient study"],
   ["drop_test_run", "Drop test"], ["cfd_external", "Flow simulation"], ["cfd_internal", "Flow simulation"], ["flow_simulation", "Flow simulation"],
-  ["plastics_fill", "Fill analysis"], ["cam_generate", "CAM toolpaths"], ["open_part", "Opening"]]);
+  ["plastics_fill", "Fill analysis"], ["cam_generate", "CAM toolpaths"], ["open_part", "Opening"], ["files_open", "Opening"]]);
 // what Cancel does when the job has a fallback instead of stopping (a SOLIDWORKS history rebuild: the stored body)
 export const JOB_CANCEL_NOTE = new Map([["open_part", "opening the stored body..."]]);
 // jobs that are usually quick show their toast only after this long (ms), so a fast one does not flash it
-export const JOB_TOAST_DELAY = new Map([["open_part", 1000]]);
+export const JOB_TOAST_DELAY = new Map([["open_part", 1000], ["files_open", 1000]]);
 
 Object.assign(SPECS, MORE_SPECS);
 Object.assign(TYPE_ICON, MORE_TYPE_ICON);

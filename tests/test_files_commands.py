@@ -4,7 +4,9 @@ root and a fake Cloud. No command holds the command lock while the server answer
 from __future__ import annotations
 
 import contextlib
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -250,3 +252,31 @@ def test_deleting_an_open_file_or_its_folder_is_refused(docs):
     call("close_document", name="Part9")
     call("files_delete", root="local", key="A")
     assert not (docs / "A").exists()
+
+
+def test_files_reveal_shows_a_local_entry_in_the_file_manager(docs, fake_server, monkeypatch):
+    from openswx.commands import files as fc
+    touch(docs / "Sub" / "Gear.oswprt")
+    started = []
+    monkeypatch.setattr(fc, "_launch", started.append)
+    got = call("files_reveal", root="local", key="Sub/Gear.oswprt")
+    assert Path(got["revealed"]) == (docs / "Sub" / "Gear.oswprt").resolve()
+    (cmd,) = started
+    target = str((docs / "Sub" / "Gear.oswprt").resolve())
+    if sys.platform == "win32":
+        assert cmd == f'explorer /select,"{target}"'
+    elif sys.platform == "darwin":
+        assert cmd == ["open", "-R", target]
+    else:
+        assert cmd == ["xdg-open", str((docs / "Sub").resolve())]
+    call("files_reveal", root="local")  # (the root folder itself)
+    assert len(started) == 2
+    # never a place outside a Local root, a missing file, or the Cloud
+    assert "outside the root" in fails("files_reveal", root="local", key="../elsewhere")
+    fails("files_reveal", root="local", key="Sub/Missing.oswprt")
+    assert "Local" in fails("files_reveal", root="cloud", key="doc:d1")
+    assert len(started) == 2
+    monkeypatch.setattr(fc.sys, "platform", "darwin")
+    assert fc._reveal_command(docs / "Sub") == ["open", "-R", str(docs / "Sub")]
+    monkeypatch.setattr(fc.sys, "platform", "linux")
+    assert fc._reveal_command(docs / "Sub" / "Gear.oswprt") == ["xdg-open", str(docs / "Sub")]

@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->478 commands, 458 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->479 commands, 459 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
@@ -68,7 +68,7 @@ history keeps every change with its author. See [Work together live](#work-toget
   part with their colour, role (editor or viewer), current tool, the features they have open and whether
   they are idle; click someone to follow their view. An open sketch or feature is locked for the others, and
   undo takes back only your own changes. Edit history, named versions and restore; organisations, projects,
-  invitations and roles on Home's Cloud tab. See [Work together live](#work-together-live).
+  invitations and roles in the Cloud on Home's file browser. See [Work together live](#work-together-live).
 - **Parts**: constrained 2D and 3D sketches; extrude / revolve / sweep / loft (boss and cut, with the
   familiar end conditions), fillets and chamfers of every kind, shell, draft, rib, dome, wrap, Hole Wizard,
   threads, patterns (linear, circular, curve, sketch, table, fill), mirror, multibody tools, reference
@@ -236,10 +236,13 @@ Several people can edit the same part at the same time. It is built into the des
    protocol 2 and names an older (0.1.x) server as too old. The server is small (it never runs a geometry
    kernel: each person's openswx applies the edits locally) and stores everything in SQLite or PostgreSQL, with
    files in a folder or an S3 bucket. The first account on a server is its admin; others join by invitation.
-2. In openswx, open **Home → Cloud** and sign in with the server's address (email and password, Google or
-   GitHub). Your organisations, projects and parts are listed there, with who is in each part right now.
-3. **New Cloud Part**, or **Collaborate → Move to Cloud** on a part you have open. Everyone in the project can
-   open it, at any time.
+2. In openswx, click **Cloud** in Home's file browser and sign in with the server's address (email and password,
+   Google or GitHub). Your organisations, projects, folders and parts are listed there beside your Local folders,
+   with each part's sync state and who is in it right now.
+3. **New Part** in a project or folder, drag a local part onto a cloud folder (it moves into the Cloud), or
+   **Collaborate → Move to Cloud** on a part you have open. Everyone in the project can open it, at any time.
+   Dragging a cloud part onto a Local folder copies it to this computer; **Sync issues** lists anything of yours
+   that did not reach the server as it was.
 
 While you work, each change reaches the others as it is made and their pointers glide over the model with a
 name bubble. The **People** pane in the Task Pane on the right (its tab shows how many are in the part) lists

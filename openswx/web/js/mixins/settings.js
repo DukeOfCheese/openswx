@@ -37,6 +37,11 @@ const MIXIN = {
       if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
       if (!$("#modal").classList.contains("hidden")) return;
       if (this.homeOpen && e.key === "Escape") return this.homeHide();
+      if (this.homeOpen) { // (Home is over the editor: only the shortcuts, never Delete, Enter or the arrows on the model)
+        const action = this.keyMap.get(comboOf(e));
+        if (action && this.keyActions[action]) { e.preventDefault(); this.keyActions[action](); }
+        return;
+      }
       const k = e.key.toLowerCase(), C = e.ctrlKey || e.metaKey;
       // keys with a fixed meaning that depends on what is going on: these come before the customisable ones
       if (e.key === "Escape") {

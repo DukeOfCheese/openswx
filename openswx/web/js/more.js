@@ -947,8 +947,15 @@ const MIXIN = {
       else input = `<input id="op_${k}" value="${escapeHtml(String(v))}" style="width:180px">`;
       return `<div class="field"><label>${escapeHtml(a.doc)}</label>${input}</div>`;
     }).join("");
-    this.modal("User Settings", `${rows}<p class="muted">Saved in ${escapeHtml(file)}. Autosave and MCP toolsets apply from the next start. Keyboard shortcuts: Tools &gt; Customize Keyboard.</p>`, async () => {
-      const values = {};
+    // the file browser's extra Local folders (local_roots): added with Add folder… (a folder dialog in the desktop app,
+    // a typed path in a browser), removed with Remove; saved with OK
+    const roots = [...(settings.local_roots || [])];
+    const folders = `<div class="field us-roots-box"><label>${escapeHtml(about.local_roots?.doc || "Folders in the file browser")}</label>
+      <div class="us-roots"></div>
+      <div class="us-root-new"><button class="btn" id="us-root-add">Add folder…</button>
+        <span id="us-root-type" class="hidden"><input id="us-root-path" placeholder="Folder path on this computer" style="width:260px"> <button class="btn" id="us-root-ok">Add</button></span></div></div>`;
+    this.modal("User Settings", `${rows}${folders}<p class="muted">Saved in ${escapeHtml(file)}. Autosave and MCP toolsets apply from the next start. Keyboard shortcuts: Tools &gt; Customize Keyboard.</p>`, async () => {
+      const values = { local_roots: roots };
       for (const [k, a] of shown) {
         const e = document.getElementById(`op_${k}`);
         values[k] = typeof a.default === "boolean" ? e.checked : typeof a.default === "number" ? parseFloat(e.value) : e.value;
@@ -958,6 +965,22 @@ const MIXIN = {
       this.applyUserSettings(s.result.settings);
       this.toast("Settings saved.");
     }, "properties");
+    const drawRoots = () => {
+      const box = document.querySelector("#modal-box .us-roots");
+      box.innerHTML = roots.length ? roots.map((p, i) => `<div class="us-root"><span title="${escapeHtml(p)}">${escapeHtml(p)}</span><button class="btn us-root-rm" data-i="${i}">Remove</button></div>`).join("")
+        : `<p class="muted">Only the documents folder.</p>`;
+      for (const b of box.querySelectorAll(".us-root-rm")) b.onclick = () => { roots.splice(+b.dataset.i, 1); drawRoots(); };
+    };
+    const addRoot = (p) => { p = String(p || "").trim(); if (p && !roots.includes(p)) roots.push(p); drawRoots(); };
+    drawRoots();
+    $("#us-root-add").onclick = async () => {
+      if (this.desk?.pick_folder) {
+        try { const r = await this.desk.pick_folder(); if (r?.path) addRoot(r.path); } catch (err) { this.toast(String(err?.message || err), "err"); }
+        return;
+      }
+      $("#us-root-type").classList.remove("hidden"); $("#us-root-path").focus();
+    };
+    $("#us-root-ok").onclick = () => { addRoot($("#us-root-path").value); $("#us-root-path").value = ""; $("#us-root-type").classList.add("hidden"); };
   },
 
   // Tools > Assembly > Display States: named sets of hidden components

@@ -1,11 +1,11 @@
-// The Home page: a full-window page over the editor where you start (New Part, New Assembly, Open, recent
-// files, tutorials). It shows at start-up (User Settings > show_home) when openswx opened without a file, and
-// from File > Home. It never blocks anything: it hides when you pick something on it, press Escape, when the
-// active document changes (features, a file, another document) or when an agent acts.
+// The Home page: a full-window page over the editor where you start. It is the file browser (files.js): Recent
+// (New Part, New Assembly, Open, recent files, tutorials), the Local folders, the Cloud and Sync issues. It shows
+// at start-up (User Settings > show_home) when openswx opened without a file, and from File > Home. It never
+// blocks anything: it hides when you pick something on it, press Escape, when the active document changes
+// (features, a file, another document) or when an agent acts.
 // Start-up order: the server serves index.html with #home already up (class "starting") when Home will show, so
 // it is the first thing painted, never the empty graphics area. New Part / New Assembly / Open / a recent file
 // leave Home up while the document loads: it goes once refresh() has the new document in the view.
-// Other code adds tabs with this.homeTabs.push({ id, label, icon, render(panel) }); render fills the panel.
 // Mixed into the App class by installHome().
 
 import { icon } from "./icons.js";
@@ -24,14 +24,12 @@ function when(t) {
   return d.toLocaleDateString([], { year: d.getFullYear() === now.getFullYear() ? undefined : "numeric", month: "short", day: "numeric" });
 }
 
-const LOCAL_TAB = {
-  id: "local", label: "Local", icon: "open",
-  render(panel) { return this.homeLocal(panel); },
-};
-
 const MIXIN = {
+  // tab: where the browser opens: "recent", "local" (the documents folder), "cloud" (where it was last), "issues";
+  // none: where it was
   homeShow(tab = null) {
-    if (tab) this.homeTab = tab;
+    this.fbState();
+    if (tab) { this.homeTab = tab; this.fbOpenAt(tab); }
     this.homeAt = this.model ? this.homeSnapshot() : null; // (what was active when it opened; at start-up: the first one shown)
     this.homeOpen = true;
     $("#home").classList.remove("hidden");
@@ -71,38 +69,25 @@ const MIXIN = {
   async homeStart() {
     const box = $("#home");
     $("#brand").onclick = () => this.homeShow(); // the logo in the title bar opens Home, as File > Home does
-    if (box.classList.contains("starting")) { box.classList.remove("starting"); this.homeShow("local"); }
+    if (box.classList.contains("starting")) { box.classList.remove("starting"); this.homeShow("recent"); }
     const [s, st] = await Promise.all([
       this.api("/api/command", { name: "get_settings", args: {} }).catch(() => null),
       this.api("/api/state").catch(() => null),
     ]);
     if (this.homeDismissed) return; // (e.g. an agent acted while this was loading)
     const want = !!(s?.ok && s.result.settings.show_home && st?.model?.throwaway && (st.documents?.documents || []).length <= 1);
-    if (want && !this.homeOpen) this.homeShow("local");
+    if (want && !this.homeOpen) this.homeShow("recent");
     else if (!want && this.homeOpen) this.homeHide();
   },
 
   homeRender() {
     const box = $("#home");
-    const tabs = this.homeTabs;
-    if (!tabs.some((t) => t.id === this.homeTab)) this.homeTab = tabs[0].id;
-    box.innerHTML = `<div class="hm-side">
-        <div class="hm-brand"><span class="brand-cube"></span><span class="brand-name">open<b>swx</b></span></div>
-        <nav class="hm-tabs">${tabs.map((t) => `<button class="hm-tab${t.id === this.homeTab ? " active" : ""}" data-tab="${escapeHtml(t.id)}">${icon(t.icon || "folder")}<span>${escapeHtml(t.label)}</span></button>`).join("")}</nav>
-        <div class="hm-fill"></div>
-        <button class="hm-tab hm-close" title="Close Home (Esc)">${icon("cancel")}<span>Close</span></button>
-      </div>
-      <section class="hm-panel"></section>`;
-    for (const b of box.querySelectorAll(".hm-tab[data-tab]")) b.onclick = () => { this.homeTab = b.dataset.tab; this.homeRender(); };
-    box.querySelector(".hm-close").onclick = () => this.homeHide();
-    const tab = tabs.find((t) => t.id === this.homeTab);
-    const panel = box.querySelector(".hm-panel");
-    Promise.resolve(tab.render.call(this, panel)).catch((e) => { panel.innerHTML = `<p class="hm-empty">${escapeHtml(String(e?.message || e))}</p>`; });
+    this.fbRender(box).catch((e) => { const b = box.querySelector(".fb-body"); if (b) b.innerHTML = `<p class="hm-empty">${escapeHtml(String(e?.message || e))}</p>`; });
   },
 
-  async homeLocal(panel) {
-    panel.innerHTML = `<h1>Local files</h1>
-      <div class="hm-actions">
+  // Recent, where Home starts: New Part, New Assembly and Open, the recent files, the tutorials
+  async homeRecentView(panel) {
+    panel.innerHTML = `<div class="hm-actions">
         <button class="hm-action" data-act="part">${icon("part")}<b>New Part</b><span>An empty part</span></button>
         <button class="hm-action" data-act="assembly">${icon("assembly")}<b>New Assembly</b><span>Put parts together</span></button>
         <button class="hm-action" data-act="open">${icon("open")}<b>Open…</b><span>A part, assembly, drawing or CAD file</span></button>
@@ -154,6 +139,4 @@ const MIXIN = {
 
 export function installHome(App) {
   for (const [k, fn] of Object.entries(MIXIN)) App.prototype[k] = fn;
-  // tabs of the Home page: others add theirs with this.homeTabs.push({ id, label, icon, render })
-  App.prototype.homeTabs = [LOCAL_TAB];
 }

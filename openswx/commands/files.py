@@ -8,6 +8,9 @@ server (the Cloud provider does it around each request). Opening one runs with t
 from __future__ import annotations
 
 import dataclasses
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -15,7 +18,7 @@ from openswx.core.document import DocumentError
 from openswx.session import APP, command
 
 __all__ = ["files_roots", "files_list", "files_mkdir", "files_rename", "files_move", "files_copy", "files_delete",
-           "files_open"]
+           "files_open", "files_reveal"]
 
 
 def _plain(e) -> dict:
@@ -261,3 +264,39 @@ def files_open(root: str, key: str) -> dict:
     got = _open(path, True)
     recent.add(path)
     return {"opened": e.key, "path": str(path), **got}
+
+
+def _reveal_command(path: Path) -> str | list[str]:
+    """How this system's file manager shows `path`: Explorer and Finder select it in its folder; on Linux the
+    folder (the file's, for a file) opens, since there is no common way to select a file there."""
+    if sys.platform == "win32":  # (one string: Explorer reads /select, then the quoted path; quotes cannot be in a name)
+        return f'explorer /select,"{path}"'
+    if sys.platform == "darwin":
+        return ["open", "-R", str(path)]
+    return ["xdg-open", str(path if path.is_dir() else path.parent)]
+
+
+def _launch(cmd) -> None:
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     close_fds=True)
+
+
+@command(mutates=False, category="document")
+def files_reveal(root: str, key: str | None = None) -> dict:
+    """Show a Local file or folder in the system's file manager (Show in Explorer on Windows, Show in Finder on
+    macOS with the file selected; on Linux its folder opens). root: a Local root id from files_roots; key: the
+    entry's key (none: the root folder itself). Only places inside a Local root can be shown; Cloud entries have
+    no file on this computer. Returns {revealed: the path shown}."""
+    from openswx.files.local import Local
+    prov = _root(root)
+    if not isinstance(prov, Local):
+        raise DocumentError("only Local files and folders are on this computer; copy a cloud part to a Local "
+                            "folder (files_copy) to have a file")
+    path = prov._locate(key)  # (inside the root, or ValueError)
+    if not os.path.lexists(path):
+        raise FileNotFoundError(key or str(path))
+    try:
+        _launch(_reveal_command(path))
+    except OSError as exc:
+        raise DocumentError(f"the file manager could not be started: {exc}") from exc
+    return {"revealed": str(path)}
