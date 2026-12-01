@@ -105,6 +105,29 @@ class _AssemblyFrame(Component):
         super().__init__(ASSEMBLY, {}, None, [0.0] * 6, True)
 
 
+def referenced_files(path: str | Path) -> list[Path]:
+    """The files an .oswasm refers to (each component's `file`, a part or a subassembly), resolved, in the order
+    first met; read-only: the assembly is not loaded or solved. Raises OSError or ValueError for a file that
+    cannot be read as an assembly."""
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("components", []), list):
+        raise ValueError(f"{p.name} is not an openswx assembly")
+    out: list[Path] = []
+    for c in data.get("components") or []:
+        f = c.get("file") if isinstance(c, dict) else None
+        if not isinstance(f, str) or not f or "\0" in f:
+            continue
+        q = Path(f)
+        try:
+            q = (q if q.is_absolute() else p.parent / q).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if q not in out:
+            out.append(q)
+    return out
+
+
 def plane_ref(name: str) -> dict | None:
     """A component's standard reference plane by name ('Front', 'Top Plane', ...) as a local point + normal."""
     n = {"front": (0, 0, 1), "top": (0, 1, 0), "right": (1, 0, 0)}.get(name.lower().replace(" plane", "").strip())

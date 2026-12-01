@@ -363,3 +363,70 @@ def test_signing_out_while_a_part_waits_for_its_welcome(monkeypatch, tmp_path):
     assert not t.is_alive() and isinstance(opened[0], Exception) and "stopped" in str(opened[0])
     assert not D.CLIENTS and auth.token() is None
     ids._forget()
+
+
+# ------------------------------------------------------------------------------------ sharing a part
+
+
+def test_collab_enable_lets_go_of_the_lock_while_it_uploads_and_sends_edits_made_meanwhile(net, monkeypatch):
+    """The part's content is taken under the command lock, uploaded without it, and the open part is switched
+    over with the lock taken again: an edit made while the server was slow is the first change sent."""
+    import contextlib
+    import threading
+
+    from openswx.collab import doc as D
+    from test_collab_doc import SERVER, welcome
+    inside, release = threading.Event(), threading.Event()
+    created = {}
+
+    def server(request):
+        path = request.url.path
+        if path == "/api/orgs":
+            return httpx.Response(200, json=[{"id": "o1", "name": "Org"}])
+        if path == "/api/orgs/o1/projects":
+            return httpx.Response(200, json=[{"id": "p1", "name": "Rover"}])
+        if path == "/api/projects/p1/documents" and request.method == "POST":
+            inside.set()
+            assert release.wait(10)
+            created.update(json.loads(request.content))
+            return httpx.Response(201, json={"id": "doc7", "name": created["name"], "project_id": "p1", "seq": 0})
+        return httpx.Response(404)
+    http = httpx.Client(base_url=SERVER, transport=httpx.MockTransport(server))
+    monkeypatch.setattr(auth, "server", lambda: SERVER)
+    monkeypatch.setattr(auth, "token", lambda: "tok")
+    monkeypatch.setattr(auth, "shared", lambda *a, **k: contextlib.nullcontext(http))
+    D.set_network(net)
+    try:
+        doc = block_part()
+        out, err = [], []
+
+        def run():
+            try:
+                out.append(S.call("collab_enable", {"project": "Rover"}))
+            except Exception as exc:  # noqa: BLE001
+                err.append(exc)
+        t = threading.Thread(target=run)
+        t.start()
+        assert inside.wait(10), "collab_enable never created the document"
+        free = S.APP.lock.acquire(timeout=2)
+        if free:
+            try:
+                S.edit_feature("Boss-Extrude1", {"depth": 42})  # (while the server is still answering)
+            finally:
+                S.APP.lock.release()
+        release.set()
+        t.join(20)
+        assert free, "collab_enable held the command lock during the upload"
+        assert not err, err
+        assert out[0]["document_id"] == "doc7"
+        sent_depth = next(f for f in created["content"]["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"]
+        assert sent_depth == 10  # (the content as it was when the share began)
+        c = D.client_for(doc)
+        assert c is not None and c.status()["pending"] == 1 and feature(doc, "Boss-Extrude1")["params"]["depth"] == 42
+        net.connect("doc7", welcome(0, changes=[]))
+        settle(c)
+        [first] = net.changes("doc7")
+        fid = feature(doc, "Boss-Extrude1")["id"]
+        assert {"op": "set", "path": ["features", fid, "params", "depth"], "value": 42} in first["ops"]
+    finally:
+        D.set_network(None)

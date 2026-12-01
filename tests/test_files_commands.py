@@ -78,7 +78,8 @@ def test_errors_are_readable(docs, fake_server):
     assert fails("files_rename", root="local", key="missing.oswprt", name="x.oswprt")
     assert fails("files_delete", root="local", key="missing.oswprt")
     assert "not a usable name" in fails("files_mkdir", root="local", name="a/b")
-    assert "between roots" in fails("files_move", root="local", key="x", to_root="cloud", to_key="project:p1")
+    assert fails("files_move", root="local", key="x", to_root="cloud", to_key="project:p1")  # (no such file)
+    assert "inside one root" in fails("files_copy", root="local", key="x", to_root="local")
     assert fails("files_list", root="cloud", key="folder:" + "f" * 32)
     assert fails("files_open", root="local", key="missing.oswprt")
 

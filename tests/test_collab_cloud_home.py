@@ -203,3 +203,38 @@ def test_a_part_renamed_and_moved_while_open_stays_open_and_follows(world):
     b.call("edit_feature", name="Boss-Extrude1", params={"depth": 25})
     d = b.ask(settle=before + 1, timeout=60)["digest"]
     assert d["pending"] == 0 and d["seq"] == before + 1
+
+
+def test_a_part_put_in_the_cloud_with_its_answer_lost_is_not_made_twice_and_copies_out(world):
+    """Review Focus 1 against the real server: a part copied into the Cloud whose record says the server's answer
+    never came (state "started", no document id) is found there on the retry, by its first state's features (the
+    content at seq 0), and not made a second time. Then it copies out again as an .oswprt. (Copies, not moves:
+    a move would send the test's file to this computer's real recycle bin.)"""
+    import json
+
+    from openswx.collab import ids
+    b, s = world["b"], world["state"]
+    b.call("new_part", name="Bracket")
+    sk = b.call("create_sketch", plane="Top")["sketch"]
+    b.call("sketch_rectangle", sketch=sk, corner1=[0, 0], corner2=[30, 12.5])
+    b.call("extrude", sketch=sk, depth=4.25)
+    b.call("save_part", path=str(b.documents / "Bracket.oswprt"))
+    b.call("close_document", name="Bracket")
+    to = f"project:{s['project']}"
+    first = b.call("files_copy", root="local", key="Bracket.oswprt", to_root="cloud", to_key=to)
+    assert first["ok"] == 1 and (b.documents / "Bracket.oswprt").exists()
+    made = first["items"][0]["doc_id"]
+    records = b.home / "collab" / "docs" / ids.host_of(world["server"].url) / "transfers.json"
+    data = json.loads(records.read_text(encoding="utf-8"))
+    rec = next(r for r in data["transfers"] if str(r.get("source", "")).endswith("Bracket.oswprt"))
+    assert rec["doc_id"] == made and rec["state"] == "done"
+    rec.update(state="started", doc_id=None)  # (as if the answer to the create had never come)
+    records.write_text(json.dumps(data), encoding="utf-8")
+    again = b.call("files_copy", root="local", key="Bracket.oswprt", to_root="cloud", to_key=to)
+    assert again["ok"] == 1 and again["items"][0]["doc_id"] == made
+    listed = b.call("files_list", root="cloud", key=to)["entries"]
+    assert [e["doc_id"] for e in listed if e["name"] == "Bracket"] == [made]
+    out = b.call("files_copy", root="cloud", key=f"doc:{made}", to_root="local")
+    assert out["ok"] == 1 and out["items"][0]["path"].endswith("Bracket (2).oswprt")
+    b.call("open_part", path=out["items"][0]["path"])
+    assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]

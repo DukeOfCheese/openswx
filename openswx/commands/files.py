@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Literal
 
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
 
-__all__ = ["files_roots", "files_list", "files_mkdir", "files_rename", "files_move", "files_delete", "files_open"]
+__all__ = ["files_roots", "files_list", "files_mkdir", "files_rename", "files_move", "files_copy", "files_delete",
+           "files_open"]
 
 
 def _plain(e) -> dict:
@@ -146,14 +148,24 @@ def files_rename(root: str, key: str, name: str) -> dict:
 
 
 @command(category="document")
-def files_move(root: str, key: str, to_root: str, to_key: str | None = None) -> dict:
-    """Move a folder or file into the folder to_key (none is the root itself) of to_root. Moving between roots
-    (Local to Cloud and back) is not available yet; within a root, a Cloud part moves only inside its project.
-    A Local file that is open in openswx stays open and is saved to its new place. Returns the entry in its new
-    place."""
+def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
+               confirm_assemblies: Literal["copy", "move"] | None = None) -> dict:
+    """Move a folder or file into the folder to_key (none is the root itself) of to_root. Within a root it is a
+    plain move (a Cloud part moves only inside its project; a Local file open in openswx stays open and is saved
+    to its new place) and returns the entry in its new place.
+
+    Local to Cloud (to_key: a project or folder key): each openswx part (.oswprt) becomes a cloud document there,
+    and its local file goes to the recycle bin once the server has it; a part open in openswx stays open as the
+    cloud part. A folder goes with its structure; assemblies and other files are skipped and stay. If assemblies
+    in the Local folders use any of the parts, nothing is moved and the answer is {needs: "confirm_assemblies",
+    assemblies: [their files], parts: [...]}: call again with confirm_assemblies "copy" (the parts are copied to the
+    Cloud and the local files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show
+    them as missing). Cloud to Local copies (the cloud part stays). A move that failed partway can be run again:
+    what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok,
+    skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files
+    take a while, so run it with start_job to follow its progress."""
     if to_root != root:
-        raise DocumentError("moving between roots (for example Local to Cloud) is not available yet; "
-                            "files_move works inside one root")
+        return _across(root, key, to_root, to_key, move=True, confirm=confirm_assemblies)
     prov = _root(root)
     old = _target(prov, key)
     found = _open_under(old)
@@ -161,6 +173,51 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None) -> 
     if found:
         _follow_local(found, old, prov.root.joinpath(*e.path).resolve())
     return _plain(e)
+
+
+@command(category="document")
+def files_copy(root: str, key: str, to_root: str, to_key: str | None = None) -> dict:
+    """Copy a folder or part between the Local roots and the Cloud, keeping the original. Cloud to Local (to_key:
+    a Local folder key, none for the root): each cloud part is saved as an .oswprt file with its imported bodies
+    (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)".
+    Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
+    local file stays. Returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok,
+    skipped, failed}; run it with start_job to follow the progress of many files."""
+    if to_root == root:
+        raise DocumentError("files_copy copies between the Local roots and the Cloud; inside one root, use "
+                            "files_move")
+    return _across(root, key, to_root, to_key, move=False, confirm=None)
+
+
+def _progress(fraction: float, message: str) -> None:
+    from openswx.system import jobs
+    jobs.progress(fraction, message)  # (in a job: shown, and a cancel stops it between files)
+
+
+def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool, confirm: str | None) -> dict:
+    from openswx.files import transfer
+    from openswx.files.cloud import ROOT, Cloud
+    from openswx.files.local import Local
+    if confirm not in (None, "copy", "move"):
+        raise DocumentError(f"confirm_assemblies is 'copy' or 'move', not {confirm!r}"[:200])
+    src, dst = _root(root), _root(to_root)
+    if isinstance(src, Local) and isinstance(dst, Cloud):
+        entry = _run(src.stat, key)
+        keep = not move
+        if move:
+            parts = transfer.parts_in([entry])
+            users = transfer.assemblies_using(parts)
+            if users and confirm is None:
+                return {"needs": "confirm_assemblies", "assemblies": [str(p) for p in users],
+                        "parts": [str(p) for p in parts], "moved": False}
+            keep = confirm == "copy"
+        return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep)).to_dict()
+    if isinstance(src, Cloud) and isinstance(dst, Local):
+        entry = _run(src.stat, key)
+        out = _run(lambda: transfer.copy_out([entry], to_key, on_progress=_progress, to_root=to_root)).to_dict()
+        return {**out, "copied": True} if move else out
+    raise DocumentError(f"{'moving' if move else 'copying'} goes between a Local root and the Cloud ({ROOT}); "
+                        f"between two Local roots it is not available yet")
 
 
 @command(category="document")

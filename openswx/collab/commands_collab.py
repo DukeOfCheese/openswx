@@ -36,7 +36,7 @@ def _need():
 def _server(url: str | None = None, unlock: bool = True):
     """An HTTP client signed in to the saved server (kept open between commands); network trouble becomes a plain
     error. unlock: other commands run while this waits for the server (the block must only talk to the server,
-    not read or change open documents; collab_enable, which sends a document, keeps the lock)."""
+    not read or change open documents: read a document under the lock first, as share_part does)."""
     import httpx
     auth, _ = _need()
     url = url or auth.server()
@@ -378,24 +378,90 @@ def collab_enable(project: str, name: str | None = None) -> dict:
         raise DocumentError("only parts can be shared for now (assemblies come later)")
     if client.client_for(doc) is not None:
         raise DocumentError(f"{doc.name} is already a cloud document")
-    url = auth.server()
-    from openswx.collab import blobs
-    with _server(unlock=False) as s:  # (the document is read and sent: nobody may change it meanwhile)
+    with _server() as s:
         p = _project(s, project)
-        sink: dict[str, bytes] = {}  # (long strings, imported bodies, travel as blobs: uploaded first)
-        content = client.plain(blobs.externalize(doc.to_dict(), sink))
+    info, c = share_part(doc, p, name=name)
+    out = {"document_id": info["id"], "name": info["name"], "project": p["name"]}
+    if c is None:
+        return {**out, "closed_meanwhile": True}
+    return {**out, **_brief(c)}
+
+
+def part_content(doc) -> tuple[dict, dict[str, bytes]]:
+    """A part as a cloud document's first state (call with the command lock held): its content with long strings
+    (imported bodies) as blob references, and those blobs (sha -> bytes)."""
+    _, client = _need()
+    from openswx.collab import blobs
+    sink: dict[str, bytes] = {}
+    return client.plain(blobs.externalize(doc.to_dict(), sink)), sink
+
+
+def create_document(project_id: str, name: str, content: dict, sink: dict[str, bytes],
+                    folder_id: str | None = None, url: str | None = None) -> dict:
+    """Upload a part's blobs, then create it as a cloud document in a project (folder_id: in that folder). Talks
+    to the server only, without the command lock; never reads or changes an open document. Returns the server's
+    document row. DocumentError when the server refuses or cannot be reached (_unreachable says which)."""
+    from openswx.collab import blobs
+    body: dict[str, Any] = {"name": name, "content": content}
+    if folder_id is not None:
+        body["folder_id"] = folder_id
+    with _server(url) as s:
         try:
-            blobs.upload(s, p["id"], sink)
+            blobs.upload(s, project_id, sink)
         except blobs.TransferError as exc:
-            raise DocumentError(f"could not share {doc.name}: {exc}") from exc
-        info = _ok(s.post(f"/api/projects/{p['id']}/documents", json={"name": name or doc.name, "content": content}),
-                   "creating the cloud document")
-    meta = {**info, "project_name": p["name"]}
-    client.DocClient.open(url, info["id"], meta, network=client.network(), doc=doc, content=content,
-                          seq=int(info.get("seq") or 0), blobs=sink)
-    c = client.client_for(doc)
-    _remember(info["id"], {**info, "project_id": info.get("project_id") or p["id"]}, url)
-    return {"document_id": info["id"], "name": info["name"], "project": p["name"], **_brief(c)}
+            raise DocumentError(f"could not upload the imported bodies of {name}: {exc}") from exc
+        info = _ok(s.post(f"/api/projects/{project_id}/documents", json=body), "creating the cloud document")
+    if not isinstance(info, dict) or not isinstance(info.get("id"), str):
+        raise DocumentError("creating the cloud document: the server's answer is not a document")
+    return info
+
+
+_SHARING: set[int] = set()  # (ids of the open parts being shared right now: one share at a time each)
+
+
+def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | None = None,
+               before_create=None, on_created=None) -> tuple[dict, Any]:
+    """Make an open part a cloud document in `project` ({id, name}; folder_id: in that folder of it), as
+    collab_enable does, keeping the command lock only while the part is read and switched over: its content is
+    taken under the lock, uploaded without it (other commands, edits of this part included, run meanwhile), and
+    the open part becomes the cloud part with the lock taken again; edits made meanwhile are diffed into its first
+    change. before_create(content): called with the content to be sent, before the upload; on_created(info):
+    called as soon as the server has made the document, before anything else that can fail. Returns (the server's document row, the part's client; None when the part was closed meanwhile: the
+    cloud document then holds the part as it was when the share began)."""
+    auth, client = _need()
+    with APP.lock:
+        if getattr(doc, "kind", "part") != "part":
+            raise DocumentError("only parts can be shared for now (assemblies come later)")
+        if client.client_for(doc) is not None:
+            raise DocumentError(f"{doc.name} is already a cloud document")
+        if id(doc) in _SHARING:
+            raise DocumentError(f"{doc.name} is being shared already")
+        _SHARING.add(id(doc))
+    url = auth.server()
+    try:
+        with APP.lock:
+            content, sink = part_content(doc)
+        if before_create is not None:
+            before_create(content)
+        info = create_document(project["id"], name or doc.name, content, sink, folder_id, url)
+        if on_created is not None:
+            on_created(info)
+        info = {**info, "project_id": info.get("project_id") or project["id"]}
+        with APP.lock:  # (the open part switches over: between commands)
+            if not any(d is doc for d in APP.documents.values()) or client.client_for(doc) is not None:
+                _remember(info["id"], info, url)
+                return info, None
+            meta = {**info, "project_name": project.get("name")}
+            client.DocClient.open(url, info["id"], meta, network=client.network(), doc=doc, content=content,
+                                  seq=int(info.get("seq") or 0), blobs=sink)
+            c = client.client_for(doc)
+            c._feature_json = client._feature_strings(content.get("features") or [])
+            c._local("edits made while sharing")  # (made nothing meanwhile: no change)
+            APP.version += 1
+            _remember(info["id"], info, url)
+            return info, c
+    finally:
+        _SHARING.discard(id(doc))
 
 
 def _brief(c) -> dict:
