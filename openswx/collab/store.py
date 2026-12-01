@@ -8,7 +8,11 @@ Kept in `<home>/collab/docs/<server host>/<document id>/` (home: OPENSWX_HOME, e
     blobs/<sha>    the bytes of each large string (blobs.py) the part's records, snapshot and document refer
                    to; each written and fsynced before the record that refers to it is appended
 
-and, per server, `<host>/listings.json`: the last organisations, projects and documents the Cloud tab saw.
+and, per server, `<host>/listings.json`: the last organisations, projects, folders and documents the Cloud tab
+and the file browser saw (`{kind: {key: {"user", "time", "data"}}}`; the browser adds "folders", keyed by
+project id, and "contents", keyed `project:<id>` / `folder:<id>`, its data `{"project_id", "folders": every
+folder of the project, "documents": those directly inside}`). A document the server says is gone leaves every listing and its store
+(`forget_document`).
 
 Order that makes a crash at any point safe (the engine README's "Contract for the app"):
   * `append` writes a record and fsyncs before the command returns to the user;
@@ -311,9 +315,15 @@ def kept_documents(host: str) -> set[str]:
 _LISTING_MU = threading.Lock()
 
 
+def _write_listings(host: str, d: dict) -> None:
+    folder = _server_folder(host)
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_atomic(folder / "listings.json", json.dumps(d).encode("utf-8"))
+
+
 def save_listing(host: str, kind: str, key: str, data) -> None:
-    """Remember `data` as the `kind` listing (organisations, projects, documents) under `key` (an
-    organisation or project id, or "" for the top)."""
+    """Remember `data` as the `kind` listing (organisations, projects, documents, a folder's contents) under
+    `key` (an organisation or project id, a browser key, or "" for the top)."""
     if not isinstance(kind, str) or not isinstance(key, str):
         raise ValueError("kind and key are text")
     with _LISTING_MU:
@@ -321,6 +331,47 @@ def save_listing(host: str, kind: str, key: str, data) -> None:
         if not isinstance(d.get(kind), dict):
             d[kind] = {}
         d[kind][key] = data
-        folder = _server_folder(host)
-        folder.mkdir(parents=True, exist_ok=True)
-        _write_atomic(folder / "listings.json", json.dumps(d).encode("utf-8"))
+        _write_listings(host, d)
+
+
+def drop_listing(host: str, kind: str, key: str) -> None:
+    """Forget one saved listing (a folder that was deleted)."""
+    with _LISTING_MU:
+        d = cached_listing(host)
+        if isinstance(d.get(kind), dict) and key in d[kind]:
+            del d[kind][key]
+            _write_listings(host, d)
+
+
+def _without(data, doc_id: str):
+    """A saved listing's data without the document doc_id (a list of documents, or contents with them)."""
+    if isinstance(data, list):
+        return [x for x in data if not (isinstance(x, dict) and x.get("id") == doc_id)]
+    if isinstance(data, dict) and isinstance(data.get("documents"), list):
+        return {**data, "documents": _without(data["documents"], doc_id)}
+    return data
+
+
+def forget_document(host: str, doc_id: str) -> bool:
+    """The server says the document is gone: take it out of every saved listing and remove its store (unless
+    it is open here, which deals with its own store when the server closes it: then False)."""
+    with _LISTING_MU:
+        d = cached_listing(host)
+        changed = False
+        for kind in ("documents", "contents"):
+            for key, kept in (d.get(kind) or {}).items():
+                if isinstance(kept, dict) and "data" in kept:
+                    new = _without(kept["data"], doc_id)
+                    if new != kept["data"]:
+                        kept["data"], changed = new, True
+        if changed:
+            _write_listings(host, d)
+    try:
+        st = DocStore(host, doc_id)
+    except StoreInUse:
+        return False
+    try:
+        st.remove()
+    finally:
+        st.close()
+    return True

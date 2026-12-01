@@ -1,23 +1,37 @@
 """Recent files (the Home page's list), kept in `<home>/recent.json`.
 
-Newest first, at most `LIMIT` entries of {path, kind, opened_at}. Written after a document is opened or
-saved; a file that cannot be read or written never stops the open or save that wanted to record it.
+Newest first, at most `LIMIT` entries. A local file is {path, kind, opened_at}, keyed by its path. A cloud part
+is {doc_id, server, name, folder, kind, opened_at}, keyed by its document id: renamed or moved (here or by
+someone else) it is the same entry, and `follow` brings its name and folder up to date. Written after a document
+is opened or saved; a file that cannot be read or written never stops the open or save that wanted to record it.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 LIMIT = 15
 _KINDS = {".oswasm": "assembly", ".sldasm": "assembly", ".oswdrw": "drawing", ".slddrw": "drawing"}
+_DOC_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_MU = threading.Lock()  # (read, change, write: one at a time)
 
 
 def path() -> Path:
     return Path(os.environ.get("OPENSWX_HOME") or Path.home() / ".openswx") / "recent.json"
+
+
+def _ok(e) -> bool:
+    if not isinstance(e, dict) or not isinstance(e.get("opened_at", 0), (int, float)):
+        return False
+    if "doc_id" in e:
+        return isinstance(e["doc_id"], str) and bool(_DOC_ID.fullmatch(e["doc_id"]))
+    return isinstance(e.get("path"), str) and bool(e["path"])
 
 
 def _read() -> list[dict]:
@@ -27,8 +41,7 @@ def _read() -> list[dict]:
         return []
     if not isinstance(d, list):
         return []
-    return [e for e in d if isinstance(e, dict) and isinstance(e.get("path"), str) and e["path"]
-            and isinstance(e.get("opened_at", 0), (int, float))][:LIMIT]
+    return [e for e in d if _ok(e)][:LIMIT]
 
 
 def _write(entries: list[dict]) -> None:
@@ -46,6 +59,12 @@ def _key(p: str) -> str:
     return os.path.normcase(os.path.abspath(p))
 
 
+def _same(e: dict, file_key: str | None, doc_id: str | None) -> bool:
+    if doc_id is not None:
+        return e.get("doc_id") == doc_id
+    return "doc_id" not in e and _key(e["path"]) == file_key
+
+
 def _uploaded(p: Path) -> bool:
     """A copy the web UI's upload wrote to a temporary folder: not a file the user can open again."""
     try:
@@ -54,22 +73,64 @@ def _uploaded(p: Path) -> bool:
         return False
 
 
-def add(file: str | os.PathLike) -> None:
-    """Put `file` at the top of the list (once: an earlier entry for the same file is removed)."""
-    p = Path(file).resolve()
+def _text(v, limit: int = 400) -> str | None:
+    return v[:limit] if isinstance(v, str) and v else None
+
+
+def add(path: str | os.PathLike | None = None, doc_id: str | None = None, kind: str | None = None, *,
+        name: str | None = None, server: str | None = None, folder: str | None = None) -> None:
+    """Put a document at the top of the list (once: an earlier entry for it is removed): a local file by its
+    `path`, or a cloud part by its `doc_id` (with its `name`, `server` and `folder`, the place it is shown in).
+    kind: "part", "assembly" or "drawing" (a file's comes from its extension when not given)."""
+    if (path is None) == (doc_id is None):
+        raise ValueError("give a path or a document id")
+    if doc_id is not None:
+        if not isinstance(doc_id, str) or not _DOC_ID.fullmatch(doc_id):
+            raise ValueError(f"not a document id: {doc_id!r}")
+        with _MU:
+            entries = _read()
+            old = next((e for e in entries if e.get("doc_id") == doc_id), {})
+            entries = [e for e in entries if not _same(e, None, doc_id)]
+            entries.insert(0, {"doc_id": doc_id, "server": _text(server) or old.get("server"),
+                               "name": _text(name) or old.get("name") or "Part",
+                               "folder": _text(folder) or old.get("folder") or "", "kind": kind or "part",
+                               "opened_at": time.time()})
+            _write(entries)
+        return
+    p = Path(path).resolve()
     if _uploaded(p):
         return
     k = _key(str(p))
-    entries = [e for e in _read() if _key(e["path"]) != k]
-    entries.insert(0, {"path": str(p), "kind": _KINDS.get(p.suffix.lower(), "part"), "opened_at": time.time()})
-    _write(entries)
+    with _MU:
+        entries = [e for e in _read() if not _same(e, k, None)]
+        entries.insert(0, {"path": str(p), "kind": kind or _KINDS.get(p.suffix.lower(), "part"),
+                           "opened_at": time.time()})
+        _write(entries)
 
 
-def remove(file: str) -> list[dict]:
-    k = _key(file)
-    entries = [e for e in _read() if _key(e["path"]) != k]
-    _write(entries)
-    return entries
+def follow(doc_id: str, *, name: str | None = None, folder: str | None = None) -> None:
+    """A cloud part was renamed or moved: its entry (if any) shows the new name and folder, where it was."""
+    with _MU:
+        entries = _read()
+        hit = False
+        for e in entries:
+            if e.get("doc_id") == doc_id:
+                if _text(name) and e.get("name") != _text(name):
+                    e["name"], hit = _text(name), True
+                if folder is not None and e.get("folder") != (_text(folder) or ""):
+                    e["folder"], hit = _text(folder) or "", True
+        if hit:
+            _write(entries)
+
+
+def remove(path: str | None = None, doc_id: str | None = None) -> list[dict]:
+    """Forget a local file (path) or a cloud part (doc_id); returns the list left (as `entries` gives it)."""
+    with _MU:
+        k = _key(path) if path is not None else None
+        kept = [e for e in _read() if not ((doc_id is not None and _same(e, None, doc_id))
+                                           or (k is not None and _same(e, k, None)))]
+        _write(kept)
+    return entries()
 
 
 def clear() -> None:
@@ -80,9 +141,16 @@ def clear() -> None:
 
 
 def entries() -> list[dict]:
-    """The list, newest first, each with `name`, `folder` and whether the file still `exists`."""
+    """The list, newest first. A local file has `path`, `name`, `folder` and whether it still `exists`; a cloud
+    part has `doc_id`, `name`, `folder` (where it is in the Cloud root), `server`, `cloud: True`, `path: None`
+    and `exists: True` (whether it opens is for the server, or the part kept on this computer, to say)."""
     out = []
     for e in _read():
+        if "doc_id" in e:
+            out.append({"doc_id": e["doc_id"], "path": None, "name": e.get("name") or "Part",
+                        "folder": e.get("folder") or "", "server": e.get("server"), "kind": e.get("kind") or "part",
+                        "opened_at": e.get("opened_at", 0), "exists": True, "cloud": True})
+            continue
         p = Path(e["path"])
         out.append({"path": e["path"], "name": p.name, "folder": str(p.parent), "kind": e.get("kind") or "part",
                     "opened_at": e.get("opened_at", 0), "exists": p.is_file()})

@@ -1,8 +1,9 @@
-"""The file tree: one browser over several roots (Local folders now, Cloud next).
+"""The file tree: one browser over several roots (Local folders, then the Cloud).
 
 A provider lists and changes one root. Everything is addressed by a key: a string the provider understands
-(for Local, the path below the root with "/" separators; None or "" is the root itself). `Entry` is one row
-of the browser, the same shape whatever the provider.
+(for Local, the path below the root with "/" separators; for Cloud, `org:<id>`, `project:<id>`, `folder:<id>`
+or `doc:<id>`; None or "" is the root itself). `Entry` is one row of the browser, the same shape whatever the
+provider.
 """
 
 from __future__ import annotations
@@ -33,9 +34,12 @@ class Entry:
 
 
 class Listing(list):
-    """What `Provider.list` returns: the entries, and `unreadable` when the folder could not be read."""
+    """What `Provider.list` returns: the entries, `unreadable` when the folder could not be read, and (Cloud) the
+    `parent` entry listed, whose `sync` says when the listing is the one saved for offline
+    ({"offline": True, "saved_at": time}) or that the root needs a sign-in ({"signed_in": False})."""
 
     unreadable: bool = False
+    parent: Entry | None = None
 
 
 @runtime_checkable
@@ -57,7 +61,15 @@ class Provider(Protocol):
 
 def roots() -> list[Provider]:
     """The roots, in the order the browser shows them: the Local ones (the documents folder, then the
-    folders of the `local_roots` setting). The Cloud root joins here (Task 2) when there is a server."""
+    folders of the `local_roots` setting), then the Cloud root when the collab extra is installed (signed out,
+    it is a sign-in prompt: see files/cloud.py)."""
     from openswx.files import local
 
-    return list(local.local_roots())
+    out: list[Provider] = list(local.local_roots())
+    from openswx.collab import available
+
+    if available():
+        from openswx.files import cloud
+
+        out.append(cloud.root())
+    return out

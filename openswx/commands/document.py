@@ -279,20 +279,23 @@ def save_part(path: str | None = None) -> dict:
 
 @command(mutates=False, category="document")
 def recent_files() -> dict:
-    """Recently opened or saved documents, newest first (at most 15): path, name, folder, kind, when, and
-    whether the file still exists. Open one with open_part."""
+    """Recently opened or saved documents, newest first (at most 15). A local file: path, name, folder, kind,
+    when (opened_at), and whether the file still exists; open it with open_part(path). A cloud part (cloud:
+    true, path: null): doc_id, name, folder (where it is in the Cloud: organisation, project, folders), server,
+    kind, when; it keeps its entry when it is renamed or moved, and opens with collab_open(doc_id)."""
     from openswx.system import recent
     return {"recent": recent.entries()}
 
 
 @command(mutates=False, category="document", mcp=False)
-def clear_recent_files(path: str | None = None) -> dict:
-    """Forget one recent file (path) or the whole list (no path). The files themselves are not touched."""
+def clear_recent_files(path: str | None = None, doc_id: str | None = None) -> dict:
+    """Forget one recent file (path), one recent cloud part (doc_id), or the whole list (neither). The files and
+    cloud parts themselves are not touched."""
     from openswx.system import recent
-    if path is None:
+    if path is None and doc_id is None:
         recent.clear()
     else:
-        recent.remove(path)
+        recent.remove(path=path, doc_id=doc_id)
     return {"recent": recent.entries()}
 
 

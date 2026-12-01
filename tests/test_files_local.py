@@ -198,10 +198,10 @@ def test_roots_documents_folder_is_created_and_extra_roots_follow(tmp_path, monk
     monkeypatch.setenv("OPENSWX_DOCUMENTS", str(docs))
     monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "home"))
     assert not docs.exists()
-    rs = files.roots()
+    rs = [r for r in files.roots() if r.id != "cloud"]  # (the Cloud root, last: test_files_cloud.py)
     assert docs.is_dir() and [r.id for r in rs] == ["local"] and rs[0].root == docs
     settings.update({"local_roots": [str(extra), str(tmp_path / "missing"), str(docs)]})
-    rs = files.roots()
+    rs = [r for r in files.roots() if r.id != "cloud"]
     assert [r.id for r in rs] == ["local", "local:1"] and rs[1].root == extra  # a missing one and a repeat are skipped
     assert all(isinstance(r, Provider) for r in rs)
 

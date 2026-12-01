@@ -1,0 +1,636 @@
+"""The Cloud provider: the openswx-collab server the user is signed in to, as one root of the file tree.
+
+Keys: "" or None is the root; `org:<id>` an organisation, `project:<id>` a project, `folder:<id>` a folder,
+`doc:<id>` a cloud document (ids as the server gives them). The tree is organisations › projects › folders ›
+documents; inside a project or a folder, folders come first, then documents, each by name.
+
+What each entry allows (`Entry.can`) follows the user's role in the project, as the server enforces it:
+organisations and projects are listed and opened but never renamed, moved or deleted from here; in a project,
+"mkdir"/"create" and renaming or moving folders and documents need an editor; deleting a document, or a folder
+(always with everything in it: `DELETE /api/folders/{id}?contents=delete`, for everyone), needs a project
+owner. A viewer's entries allow "open" only. Moves stay inside a project.
+
+Signed out (no server or no token, `collab/auth.py`): the provider is still there, as a sign-in prompt. Its
+root entry has `sync={"signed_in": False}` and no abilities, `list(None)` is empty with that root entry as
+the listing's `parent`, and every other call raises `SignedOut` without asking any server. Signed in, the
+root entry's sync is `{"signed_in": True, "server", "user"}`. The root is offered only when the collab extra
+is installed (`files.roots()`).
+
+Every listing is saved on this computer as it loads (store.py's `listings.json`, per account). When the
+server cannot be reached, `list` serves the saved one: the listing's `parent` carries
+`sync={"offline": True, "saved_at": time}` and the entries keep only "open"; a place never listed here raises
+`OfflineError`, as does every change (mkdir, rename, move, delete).
+
+Kept up to date, by document id: a document the server answers 404 for (a lookup, a change, or one that
+dropped out of a folder's listing since it was saved and is kept on this computer) leaves every saved listing,
+its local store and Recent; nothing is asked twice, since the saved listing no longer has it. A document seen
+renamed or moved (by this provider, or by someone else and noticed at the next listing or lookup here) brings
+along its Recent entry and, when it is open here, its tab title, its status and its store's name: it stays open
+and syncing. The server does not announce renames, so a rename made elsewhere shows up here at the next
+listing or lookup.
+
+Network calls run without the command lock (`collab/commands_collab._server` lets go of it inside a
+command); only the part that renames an open document's tab takes `APP.lock`.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import re
+import sys
+
+from openswx.core.document import DocumentError
+from openswx.files import Entry, Listing
+
+ROOT = "cloud"
+_KEY = re.compile(r"(org|project|folder|doc):([A-Za-z0-9_-]{1,100})")
+_EDIT = ("owner", "editor")
+_SEP = " › "
+_MAX_NAME = 200
+
+
+class OfflineError(DocumentError):
+    """The collaboration server cannot be reached: the saved listing is shown, and changes wait for a connection."""
+
+
+class SignedOut(DocumentError):
+    """No one is signed in to a collaboration server here (the Cloud root is a sign-in prompt)."""
+
+
+def key_of(kind: str, ident: str) -> str:
+    return f"{kind}:{ident}"
+
+
+def _parse(key: str | None) -> tuple[str | None, str | None]:
+    if key is None or key == "":
+        return None, None
+    m = _KEY.fullmatch(key) if isinstance(key, str) else None
+    if m is None:
+        raise ValueError(f"not a Cloud key: {key!r}"[:200])
+    return m.group(1), m.group(2)
+
+
+def _name(name: str) -> str:
+    name = (name or "").strip() if isinstance(name, str) else ""
+    if not name or len(name) > _MAX_NAME or "\0" in name:
+        raise ValueError(f"not a usable name (1 to {_MAX_NAME} characters): {name!r}"[:250])
+    return name
+
+
+def _time(v) -> float | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return datetime.datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _can_project(role) -> frozenset:
+    return frozenset({"open"} | ({"mkdir", "create"} if role in _EDIT else set()))
+
+
+def _can_folder(role) -> frozenset:
+    can = {"open"}
+    if role in _EDIT:
+        can |= {"mkdir", "create", "rename", "move"}
+    if role == "owner":
+        can.add("delete")
+    return frozenset(can)
+
+
+def _can_doc(role) -> frozenset:
+    can = {"open"}
+    if role in _EDIT:
+        can |= {"rename", "move"}
+    if role == "owner":
+        can.add("delete")
+    return frozenset(can)
+
+
+def _cc():
+    from openswx.collab import commands_collab
+    return commands_collab
+
+
+def _clients() -> dict:
+    """The open cloud parts by id (none when no cloud part was ever opened: doc.py is not even loaded)."""
+    mod = sys.modules.get("openswx.collab.doc")
+    return getattr(mod, "CLIENTS", {}) if mod is not None else {}
+
+
+def root() -> Cloud:
+    """The Cloud root for whoever is signed in now; a sign-in prompt when no one is."""
+    from openswx.collab import auth
+    url, tok = auth.server(), auth.token()
+    if url and tok:
+        return Cloud(url, auth.user() or {})
+    return Cloud(None, None)
+
+
+def _folder_path(fid: str | None, folders: dict[str, dict]) -> tuple[str, ...]:
+    """The names from the top of the project down to folder fid (itself included)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    while fid is not None and fid in folders and fid not in seen and len(out) < 40:
+        seen.add(fid)
+        out.append(str(folders[fid].get("name") or ""))
+        fid = folders[fid].get("parent_id")
+    return tuple(reversed(out))
+
+
+def _inside(fid: str, folders: dict[str, dict]) -> set[str]:
+    """fid and every folder inside it."""
+    out = {fid}
+    grew = True
+    while grew:
+        grew = False
+        for f in folders.values():
+            if f.get("parent_id") in out and f.get("id") not in out:
+                out.add(f["id"])
+                grew = True
+    return out
+
+
+def cached_place(server: str | None, project_id: str | None, folder_id: str | None = None) -> str:
+    """Where a cloud document is, from what this computer saved ("Organisation › Project › Folder"), for Recent;
+    "" when nothing is known. Never asks the server."""
+    from openswx.collab import auth, ids, store
+    try:
+        saved = store.cached_listing(ids.host_of(server or ""))
+    except ValueError:
+        return ""
+    me = str((auth.user() or {}).get("id") or "")
+    names: tuple[str, ...] = ()
+    orgs = (saved.get("orgs") or {}).get("")
+    if isinstance(orgs, dict) and orgs.get("user") == me:
+        for o in orgs.get("data") or []:
+            for p in (o.get("projects") or []) if isinstance(o, dict) else []:
+                if isinstance(p, dict) and p.get("id") == project_id:
+                    names = (str(o.get("name") or ""), str(p.get("name") or ""))
+    if folder_id:
+        for kept in (saved.get("contents") or {}).values():
+            data = kept.get("data") if isinstance(kept, dict) and kept.get("user") == me else None
+            if isinstance(data, dict) and data.get("project_id") == project_id:
+                folders = {f["id"]: f for f in data.get("folders") or [] if isinstance(f, dict) and "id" in f}
+                if folder_id in folders:
+                    names += _folder_path(folder_id, folders)
+                    break
+    return _SEP.join(n for n in names if n)
+
+
+class Cloud:
+    """The Cloud root. host: the server's address (None: signed out); account: the signed-in user ({id, name})."""
+
+    id = ROOT
+
+    def __init__(self, host: str | None, account: dict | None):
+        self.host = host.rstrip("/") if host else None
+        self.account = dict(account) if host and isinstance(account, dict) else None
+        self._tree: list | None = None  # (organisations with their projects, as last fetched or saved)
+        self._tree_extra: dict = {}
+        self._folder_project: dict[str, str] = {}
+
+    # --------------------------------------------------------------------------------- sign-in and server
+    def _signed_in(self) -> bool:
+        from openswx.collab import auth
+        if not self.host or not auth.token() or (auth.server() or "").rstrip("/") != self.host:
+            return False
+        mine = (self.account or {}).get("id")
+        return not mine or (auth.user() or {}).get("id") == mine
+
+    def _need(self) -> None:
+        if not self._signed_in():
+            raise SignedOut("not signed in to a collaboration server: sign in to use the Cloud")
+
+    def _host_dir(self) -> str:
+        from openswx.collab import ids
+        return ids.host_of(self.host or "")
+
+    def _request(self, method: str, path: str, what: str, **kw):
+        """One request to the server (without the command lock); OfflineError when it cannot be reached."""
+        cc = _cc()
+        self._need()
+        try:
+            with cc._server(self.host) as s:
+                return s.request(method, path, **kw)
+        except DocumentError as exc:
+            if cc._unreachable(exc):
+                raise OfflineError(f"{what}: cannot reach {self.host}; this needs a connection to the "
+                                   f"collaboration server") from exc
+            raise
+
+    def _answer(self, r, what: str, doc_id: str | None = None):
+        """The server's answer, or the error it means: 404 is FileNotFoundError (a document's 404 also forgets
+        it here), 400/422 ValueError, 403 a DocumentError naming the role."""
+        from openswx.collab import auth
+        if r.status_code == 404:
+            if doc_id is not None:
+                self._gone(doc_id)
+            raise FileNotFoundError(f"{what}: not found on the server (deleted, or not yours to see)")
+        if r.status_code in (400, 422):
+            raise ValueError(f"{what}: {auth.error_text(r)}")
+        if r.status_code == 403:
+            raise DocumentError(f"{what}: your role in this project does not allow it")
+        return _cc()._ok(r, what)
+
+    def _saved(self, kind: str, key: str, fetch):
+        """`fetch()` online, saved as it loads; the saved one when the server cannot be reached ((data, extra))."""
+        cc = _cc()
+        self._need()
+        try:
+            return cc._listing(kind, key, fetch)
+        except DocumentError as exc:
+            if cc._unreachable(exc):
+                raise OfflineError(f"cannot reach {self.host}, and this was never listed on this computer") from exc
+            raise
+
+    def _saved_only(self, kind: str, key: str):
+        """What this account saved for (kind, key), or None."""
+        from openswx.collab import store
+        kept = (store.cached_listing(self._host_dir()).get(kind) or {}).get(key)
+        if not isinstance(kept, dict) or kept.get("user") != _cc()._me() or "data" not in kept:
+            return None
+        return kept
+
+    # ------------------------------------------------------------------------- organisations and projects
+    def _orgs(self, fresh: bool) -> tuple[list, dict]:
+        if not fresh and self._tree is not None:
+            return self._tree, self._tree_extra
+        if not fresh:
+            kept = self._saved_only("orgs", "")
+            if kept is not None and isinstance(kept["data"], list):
+                self._tree, self._tree_extra = kept["data"], {}
+                return self._tree, {}
+
+        def fetch():
+            with _cc()._server(self.host) as s:
+                return _cc()._fetch_orgs(s)
+        data, extra = self._saved("orgs", "", fetch)
+        self._tree = [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
+        self._tree_extra = extra
+        return self._tree, extra
+
+    def _project(self, pid: str) -> tuple[dict, dict]:
+        """(organisation, project) of a project id: from what is known, asked again when it is not there."""
+        for fresh in (False, True):
+            for o in self._orgs(fresh)[0]:
+                for p in o.get("projects") or []:
+                    if isinstance(p, dict) and p.get("id") == pid:
+                        return o, p
+        raise FileNotFoundError(f"no project {pid} that you can use")
+
+    def _org_entry(self, o: dict, extra: dict) -> Entry:
+        name = str(o.get("name") or o.get("id"))
+        return Entry(ROOT, key_of("org", o["id"]), name, "folder", (name,), None, None, role=o.get("role"),
+                     sync=self._offline(extra), can=frozenset({"open"}))
+
+    def _project_entry(self, o: dict, p: dict, extra: dict) -> Entry:
+        name = str(p.get("name") or p.get("id"))
+        can = frozenset({"open"}) if extra else _can_project(p.get("role"))
+        return Entry(ROOT, key_of("project", p["id"]), name, "folder", (str(o.get("name") or o.get("id")), name),
+                     None, None, role=p.get("role"), sync=self._offline(extra), can=can)
+
+    @staticmethod
+    def _offline(extra: dict) -> dict | None:
+        return {"offline": True, "saved_at": extra.get("saved_at")} if extra.get("offline") else None
+
+    # ------------------------------------------------------------------------------- folders and documents
+    def _fetch_folders(self, s, pid: str) -> list:
+        r = s.get(f"/api/projects/{pid}/folders")
+        got = self._answer(r, "listing folders")
+        return [f for f in got or [] if isinstance(f, dict) and isinstance(f.get("id"), str)]
+
+    def _folders(self, pid: str) -> tuple[dict[str, dict], dict]:
+        """Every folder of a project by id: from the server, or as saved (offline)."""
+        def fetch():
+            with _cc()._server(self.host) as s:
+                return self._fetch_folders(s, pid)
+        try:
+            data, extra = self._saved("folders", pid, fetch)
+        except OfflineError:
+            for kept in self._all_contents():
+                if kept.get("project_id") == pid:
+                    data, extra = kept.get("folders") or [], {"offline": True, "saved_at": None}
+                    break
+            else:
+                raise
+        folders = {f["id"]: f for f in data if isinstance(f, dict) and isinstance(f.get("id"), str)}
+        self._folder_project.update({fid: pid for fid in folders})
+        return folders, extra
+
+    def _all_contents(self) -> list[dict]:
+        from openswx.collab import store
+        me = _cc()._me()
+        out = []
+        for kept in (store.cached_listing(self._host_dir()).get("contents") or {}).values():
+            if isinstance(kept, dict) and kept.get("user") == me and isinstance(kept.get("data"), dict):
+                out.append(kept["data"])
+        return out
+
+    def _project_of_folder(self, fid: str) -> str:
+        if fid in self._folder_project:
+            return self._folder_project[fid]
+        for data in self._all_contents():
+            for f in data.get("folders") or []:
+                if isinstance(f, dict) and f.get("id") == fid and isinstance(data.get("project_id"), str):
+                    self._folder_project[fid] = data["project_id"]
+                    return data["project_id"]
+        for o in self._orgs(False)[0]:  # (not seen here before: look through the projects)
+            for p in o.get("projects") or []:
+                if isinstance(p, dict) and fid in self._folders(p["id"])[0]:
+                    return p["id"]
+        raise FileNotFoundError(f"no folder {fid} that you can see")
+
+    def _folder_entry(self, f: dict, pid: str, folders: dict, extra: dict) -> Entry:
+        o, p = self._project(pid)
+        base = (str(o.get("name") or o.get("id")), str(p.get("name") or p.get("id")))
+        can = frozenset({"open"}) if extra else _can_folder(p.get("role"))
+        return Entry(ROOT, key_of("folder", f["id"]), str(f.get("name") or ""), "folder",
+                     base + _folder_path(f["id"], folders), None, _time(f.get("created_at")), role=p.get("role"),
+                     sync=self._offline(extra), can=can)
+
+    def _doc_entry(self, d: dict, folders: dict, extra: dict) -> Entry:
+        o, p = self._project(d.get("project_id"))
+        base = (str(o.get("name") or o.get("id")), str(p.get("name") or p.get("id")))
+        name = str(d.get("name") or "")
+        online = tuple(str(x.get("name") or "") for x in d.get("online") or [] if isinstance(x, dict))
+        can = frozenset({"open"}) if extra else _can_doc(p.get("role"))
+        return Entry(ROOT, key_of("doc", d["id"]), name, "assembly" if d.get("kind") == "assembly" else "part",
+                     base + _folder_path(d.get("folder_id"), folders) + (name,), None, _time(d.get("updated_at")),
+                     doc_id=d["id"], role=p.get("role"), online=online, sync=self._offline(extra), can=can)
+
+    def _contents(self, kind: str, ident: str) -> tuple[Listing, Entry]:
+        pid = ident if kind == "project" else self._project_of_folder(ident)
+        fid = None if kind == "project" else ident
+        key = key_of(kind, ident)
+        before = self._saved_only("contents", key)
+        before_ids = {d.get("id") for d in ((before or {}).get("data") or {}).get("documents") or []
+                      if isinstance(d, dict)}
+
+        def fetch():
+            with _cc()._server(self.host) as s:
+                folders = self._fetch_folders(s, pid)
+                if fid is not None and fid not in {f["id"] for f in folders}:
+                    raise FileNotFoundError(f"no folder {fid} that you can see")
+                docs = self._answer(s.get(f"/api/projects/{pid}/documents", params={"folder": fid or "root"}),
+                                    "listing documents")
+            return {"project_id": pid, "folders": folders,
+                    "documents": [d for d in docs or [] if isinstance(d, dict) and isinstance(d.get("id"), str)]}
+        try:
+            data, extra = self._saved("contents", key, fetch)
+        except FileNotFoundError:
+            from openswx.collab import store
+            store.drop_listing(self._host_dir(), "contents", key)
+            raise
+        folders = {f["id"]: f for f in data.get("folders") or [] if isinstance(f, dict) and "id" in f}
+        self._folder_project.update({x: pid for x in folders})
+        docs = [d for d in data.get("documents") or [] if isinstance(d, dict) and "id" in d]
+        if not extra:
+            self._check_dropped(before_ids - {d["id"] for d in docs})
+        children = sorted((f for f in folders.values() if f.get("parent_id") == fid),
+                          key=lambda f: str(f.get("name") or "").lower())
+        out = Listing([self._folder_entry(f, pid, folders, extra) for f in children]
+                      + [self._doc_entry(d, folders, extra)
+                         for d in sorted(docs, key=lambda d: str(d.get("name") or "").lower())])
+        if not extra:
+            self._follow_all(docs, folders)
+        if kind == "project":
+            o, p = self._project(pid)
+            parent = self._project_entry(o, p, extra)
+        else:
+            parent = self._folder_entry(folders[fid], pid, folders, extra)
+        return out, parent
+
+    def _check_dropped(self, ids: set) -> None:
+        """Documents that left a folder's listing since it was saved and are kept on this computer: asked about
+        once; a 404 forgets them here (moved elsewhere, they stay)."""
+        from openswx.collab import store
+        kept = store.kept_documents(self._host_dir())
+        for doc_id in sorted(i for i in ids if isinstance(i, str) and i in kept):
+            try:
+                self._answer(self._request("GET", f"/api/documents/{doc_id}", "looking up a document"),
+                             "looking up a document", doc_id)
+            except (FileNotFoundError, DocumentError, ValueError):
+                pass  # (gone: forgotten; any other answer: left as it is)
+
+    # ---------------------------------------------------------------------------------- following documents
+    def _gone(self, doc_id: str) -> None:
+        """The server says the document is gone: out of the saved listings, its store, and Recent."""
+        from openswx.collab import store
+        from openswx.system import recent
+        try:
+            store.forget_document(self._host_dir(), doc_id)
+        except (OSError, ValueError):
+            pass  # (a store that cannot be removed now is left; it is never shown without the listing)
+        recent.remove(doc_id=doc_id)
+
+    def _follow_all(self, docs: list[dict], folders: dict) -> None:
+        from openswx.system import recent
+        in_recent = {e.get("doc_id") for e in recent.entries()}
+        clients = _clients()
+        for d in docs:
+            if d["id"] in in_recent or d["id"] in clients:
+                self._follow(d, folders)
+
+    def _follow(self, d: dict, folders: dict) -> None:
+        """A document as the server has it now: its Recent entry, and (open here) its tab, status and store,
+        take its name and place."""
+        from openswx.system import recent
+        doc_id, name = d.get("id"), d.get("name")
+        if not isinstance(doc_id, str) or not isinstance(name, str) or not name:
+            return
+        try:
+            o, p = self._project(d.get("project_id"))
+            place = _SEP.join([str(o.get("name") or ""), str(p.get("name") or ""),
+                               *_folder_path(d.get("folder_id"), folders)])
+        except (FileNotFoundError, DocumentError):
+            place = None
+        recent.follow(doc_id, name=name, folder=place)
+        c = _clients().get(doc_id)
+        if c is None or c.closed or c.server.rstrip("/") != self.host or c.meta.get("name") == name:
+            return
+        from openswx.session import APP
+        with APP.lock:  # (renames the open document's tab: between commands)
+            c.meta["name"] = name
+            c._write_meta()
+            doc = c.doc
+            old = next((k for k, v in APP.documents.items() if v is doc), None) if doc is not None else None
+            if old is None or old == name:
+                return
+            new, n = name, 2
+            while new in APP.documents and new != old:
+                new, n = f"{name} ({n})", n + 1
+            items = [(new if k == old else k, v) for k, v in APP.documents.items()]
+            APP.documents.clear()
+            APP.documents.update(items)  # (in place, in the same order: others hold this dict)
+            doc.name = new
+            if APP.active == old:
+                APP.active = new
+            if isinstance(APP.context, dict) and APP.context.get("part") == old:
+                APP.context["part"] = new
+            APP.version += 1
+
+    def _doc(self, doc_id: str, what: str) -> dict:
+        d = self._answer(self._request("GET", f"/api/documents/{doc_id}", what), what, doc_id)
+        if not isinstance(d, dict) or d.get("id") != doc_id:
+            raise DocumentError(f"{what}: the server's answer is not a document")
+        return d
+
+    # ------------------------------------------------------------------------------------------- provider
+    def _root_entry(self) -> Entry:
+        if not self._signed_in():
+            return Entry(ROOT, "", "Cloud", "folder", (), None, None, sync={"signed_in": False})
+        who = (self.account or {}).get("name") or (self.account or {}).get("email")
+        return Entry(ROOT, "", "Cloud", "folder", (), None, None,
+                     sync={"signed_in": True, "server": self.host, "user": who}, can=frozenset({"open"}))
+
+    def list(self, key: str | None) -> Listing:
+        kind, ident = _parse(key)
+        if kind is None and not self._signed_in():
+            out = Listing()
+            out.parent = self._root_entry()
+            return out
+        self._need()
+        if kind is None:
+            tree, extra = self._orgs(True)
+            out = Listing(sorted((self._org_entry(o, extra) for o in tree if "id" in o), key=lambda e: e.name.lower()))
+            root = self._root_entry()
+            parent = dataclasses.replace(root, sync={**root.sync, **self._offline(extra)}) if extra else root
+        elif kind == "org":
+            tree, extra = self._orgs(True)
+            o = next((o for o in tree if o.get("id") == ident), None)
+            if o is None:
+                raise FileNotFoundError(f"no organisation {ident} that you are in")
+            out = Listing(sorted((self._project_entry(o, p, extra) for p in o.get("projects") or []
+                                  if isinstance(p, dict) and "id" in p), key=lambda e: e.name.lower()))
+            parent = self._org_entry(o, extra)
+        elif kind in ("project", "folder"):
+            out, parent = self._contents(kind, ident)
+        else:
+            raise ValueError("a document is not a folder: open it instead")
+        out.parent = parent
+        return out
+
+    def stat(self, key: str | None) -> Entry:
+        kind, ident = _parse(key)
+        if kind is None:
+            return self._root_entry()
+        self._need()
+        if kind == "org":
+            for fresh in (False, True):
+                o = next((o for o in self._orgs(fresh)[0] if o.get("id") == ident), None)
+                if o is not None:
+                    return self._org_entry(o, self._tree_extra)
+            raise FileNotFoundError(f"no organisation {ident} that you are in")
+        if kind == "project":
+            o, p = self._project(ident)
+            return self._project_entry(o, p, self._tree_extra)
+        if kind == "folder":
+            pid = self._project_of_folder(ident)
+            folders, extra = self._folders(pid)
+            if ident not in folders:
+                raise FileNotFoundError(f"no folder {ident} that you can see")
+            return self._folder_entry(folders[ident], pid, folders, extra)
+        try:
+            d = self._doc(ident, "looking up the document")
+        except OfflineError:
+            for data in self._all_contents():
+                for d in data.get("documents") or []:
+                    if isinstance(d, dict) and d.get("id") == ident:
+                        folders = {f["id"]: f for f in data.get("folders") or [] if isinstance(f, dict) and "id" in f}
+                        return self._doc_entry(d, folders, {"offline": True, "saved_at": None})
+            raise
+        folders = self._folders(d.get("project_id"))[0]
+        self._follow(d, folders)
+        return self._doc_entry(d, folders, {})
+
+    def mkdir(self, parent_key: str | None, name: str) -> Entry:
+        kind, ident = _parse(parent_key)
+        if kind not in ("project", "folder"):
+            raise ValueError("folders are made inside a project or a folder")
+        name = _name(name)
+        self._need()
+        pid = ident if kind == "project" else self._project_of_folder(ident)
+        body = {"name": name, **({"parent_id": ident} if kind == "folder" else {})}
+        f = self._answer(self._request("POST", f"/api/projects/{pid}/folders", "making the folder", json=body),
+                         "making the folder")
+        folders = self._folders(pid)[0]
+        folders.setdefault(f["id"], f)
+        return self._folder_entry(folders[f["id"]], pid, folders, {})
+
+    def rename(self, key: str, name: str) -> Entry:
+        kind, ident = _parse(key)
+        if kind not in ("folder", "doc"):
+            raise ValueError("organisations and projects are not renamed from here; folders and documents are")
+        name = _name(name)
+        self._need()
+        if kind == "folder":
+            f = self._answer(self._request("PATCH", f"/api/folders/{ident}", "renaming the folder",
+                                           json={"name": name}), "renaming the folder")
+            pid = f.get("project_id") or self._project_of_folder(ident)
+            folders = self._folders(pid)[0]
+            return self._folder_entry(folders.get(ident, f), pid, folders, {})
+        d = self._answer(self._request("PATCH", f"/api/documents/{ident}", "renaming the document",
+                                       json={"name": name}), "renaming the document", ident)
+        folders = self._folders(d.get("project_id"))[0]
+        self._follow(d, folders)
+        return self._doc_entry(d, folders, {})
+
+    def move(self, key: str, new_parent_key: str | None) -> Entry:
+        kind, ident = _parse(key)
+        to_kind, to_id = _parse(new_parent_key)
+        if kind not in ("folder", "doc"):
+            raise ValueError("only folders and documents move")
+        if to_kind not in ("project", "folder"):
+            raise ValueError("folders and documents move into a project or a folder")
+        self._need()
+        to_pid = to_id if to_kind == "project" else self._project_of_folder(to_id)
+        to_folder = to_id if to_kind == "folder" else None
+        if kind == "doc":
+            d = self._doc(ident, "moving the document")
+            if d.get("project_id") != to_pid:
+                raise ValueError("documents move only inside their project")
+            d = self._answer(self._request("PATCH", f"/api/documents/{ident}", "moving the document",
+                                           json={"folder_id": to_folder}), "moving the document", ident)
+            folders = self._folders(to_pid)[0]
+            self._follow(d, folders)
+            return self._doc_entry(d, folders, {})
+        pid = self._project_of_folder(ident)
+        if pid != to_pid:
+            raise ValueError("folders move only inside their project")
+        folders = self._folders(pid)[0]
+        if to_folder is not None and to_folder in _inside(ident, folders):
+            raise ValueError("a folder cannot be moved into itself or a folder inside it")
+        f = self._answer(self._request("PATCH", f"/api/folders/{ident}", "moving the folder",
+                                       json={"parent_id": to_folder}), "moving the folder")
+        folders = self._folders(pid)[0]
+        return self._folder_entry(folders.get(ident, f), pid, folders, {})
+
+    def delete(self, key: str) -> None:
+        kind, ident = _parse(key)
+        if kind not in ("folder", "doc"):
+            raise ValueError("organisations and projects are not deleted from here; folders and documents are")
+        self._need()
+        if kind == "doc":
+            self._answer(self._request("DELETE", f"/api/documents/{ident}", "deleting the document"),
+                         "deleting the document", ident)
+            self._gone(ident)
+            return
+        pid = self._project_of_folder(ident)
+        folders = self._folders(pid)[0]
+        self._answer(self._request("DELETE", f"/api/folders/{ident}", "deleting the folder",
+                                   params={"contents": "delete"}), "deleting the folder")
+        from openswx.collab import store
+        gone = _inside(ident, folders)
+        for fid in gone:  # (what was saved of the folders deleted: their documents are gone too)
+            kept = self._saved_only("contents", key_of("folder", fid))
+            for d in ((kept or {}).get("data") or {}).get("documents") or []:
+                if isinstance(d, dict) and isinstance(d.get("id"), str):
+                    self._gone(d["id"])
+            store.drop_listing(self._host_dir(), "contents", key_of("folder", fid))

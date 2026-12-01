@@ -126,16 +126,24 @@ const MIXIN = {
     panel.querySelector(".hm-clear").classList.toggle("hidden", !list.length);
     if (!list.length) { box.innerHTML = `<p class="hm-empty">No recent files yet. Files you open or save appear here.</p>`; return; }
     box.innerHTML = `<table class="hm-files"><thead><tr><th>Name</th><th>Folder</th><th>Opened</th><th></th></tr></thead><tbody>${list.map((f, i) => `
-      <tr class="hm-file${f.exists ? "" : " missing"}" data-i="${i}" title="${escapeHtml(f.exists ? f.path : `Not found: ${f.path}`)}">
+      <tr class="hm-file${f.exists ? "" : " missing"}" data-i="${i}" title="${escapeHtml(f.cloud ? `Cloud: ${f.folder}` : f.exists ? f.path : `Not found: ${f.path}`)}">
         <td><span class="hm-name">${icon(KIND_ICON[f.kind] || "part")}${escapeHtml(f.name)}</span></td>
         <td class="hm-folder">${escapeHtml(f.folder)}</td><td class="hm-when">${escapeHtml(f.exists ? when(f.opened_at) : "Not found")}</td>
         <td><button class="btn hm-remove" data-i="${i}" title="Remove from the list (the file is not deleted)">Remove</button></td></tr>`).join("")}</tbody></table>`;
     for (const row of box.querySelectorAll(".hm-file")) {
       const f = list[+row.dataset.i];
-      row.onclick = (e) => { if (!e.target.closest(".hm-remove") && f.exists) this.homeOpenRecent(f.path); };
+      row.onclick = (e) => {
+        if (e.target.closest(".hm-remove") || !f.exists) return;
+        if (f.cloud) this.collabHomeOpen?.(f.doc_id); // (a cloud part, by its id: renamed or moved, it still opens)
+        else this.homeOpenRecent(f.path);
+      };
     }
     for (const b of box.querySelectorAll(".hm-remove")) {
-      b.onclick = async () => { await this.api("/api/command", { name: "clear_recent_files", args: { path: list[+b.dataset.i].path } }); this.homeRecent(panel); };
+      b.onclick = async () => {
+        const f = list[+b.dataset.i];
+        await this.api("/api/command", { name: "clear_recent_files", args: f.cloud ? { doc_id: f.doc_id } : { path: f.path } });
+        this.homeRecent(panel);
+      };
     }
   },
 

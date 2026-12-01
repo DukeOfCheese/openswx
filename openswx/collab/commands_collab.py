@@ -205,12 +205,29 @@ def collab_projects() -> dict:
     reached, the list last seen here is given, with offline: true and saved_at (the time it was seen)."""
     def fetch():
         with _server() as s:
-            orgs = _ok(s.get("/api/orgs"), "listing organisations")
-            for o in orgs:
-                o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
-        return orgs
+            return _fetch_orgs(s)
     orgs, offline = _listing("orgs", "", fetch)
     return {"orgs": orgs, **offline}
+
+
+def _fetch_orgs(s) -> list:
+    """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role}]}]), as the
+    Cloud tab and the file browser's Cloud root (files/cloud.py) list and save them."""
+    orgs = _ok(s.get("/api/orgs"), "listing organisations")
+    for o in orgs:
+        o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
+    return orgs
+
+
+def _remember(document_id: str, info: dict, url: str | None) -> None:
+    """Put a cloud part in Recent, by its id (it keeps its entry when it is renamed or moved)."""
+    from openswx.files import cloud
+    from openswx.system import recent
+    try:
+        recent.add(doc_id=document_id, kind=info.get("kind") or "part", name=info.get("name"), server=url,
+                   folder=cloud.cached_place(url, info.get("project_id"), info.get("folder_id")) or None)
+    except ValueError:
+        pass  # (an id Recent cannot keep: the open still stands)
 
 
 def _host() -> str | None:
@@ -377,6 +394,7 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     client.DocClient.open(url, info["id"], meta, network=client.network(), doc=doc, content=content,
                           seq=int(info.get("seq") or 0), blobs=sink)
     c = client.client_for(doc)
+    _remember(info["id"], {**info, "project_id": info.get("project_id") or p["id"]}, url)
     return {"document_id": info["id"], "name": info["name"], "project": p["name"], **_brief(c)}
 
 
@@ -448,6 +466,7 @@ def _open(document_id: str, info: dict | None = None) -> dict:
     APP.documents[key] = doc
     APP.active = key
     doc.dirty = False
+    _remember(document_id, info, url)
     return {"document_id": document_id, "name": info.get("name") or key, **_brief(client.client_for(doc))}
 
 

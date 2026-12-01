@@ -157,3 +157,43 @@ def test_with_the_server_gone_kept_parts_open_and_nothing_new_is_made(world):
     world["server"].start()
     d = b.ask(settle=None, timeout=90)["digest"]
     assert d["pending"] == 0 and d["seq"] == st["seq"] + 1
+
+
+def _files(peer, op, *args):
+    out = peer.ask(files=op, args=list(args))
+    assert "error" not in out, f"{peer.label} files {op}: {out['error']}"
+    return out["result"]
+
+
+def test_a_part_renamed_and_moved_while_open_stays_open_and_follows(world):
+    """Review Focus 2: renamed and moved from the file browser here, then renamed by someone else, the open cloud
+    part stays open and in sync; its tab, its status and its Recent entry follow it."""
+    b, s, http = world["b"], world["state"], world["http"]
+    wheel = s["wheel"]
+    assert [r["name"] for r in b.call("recent_files")["recent"] if r.get("doc_id") == wheel] == ["Wheel"]
+    b.call("collab_open", document_id=wheel)
+    renamed = _files(b, "rename", f"doc:{wheel}", "Front wheel")
+    assert renamed["name"] == "Front wheel" and renamed["doc_id"] == wheel
+    assert b.call("list_documents")["active"] == "Front wheel"
+    st = b.call("collab_status")["documents"][0]
+    assert st["document"] == "Front wheel" and st["cloud_name"] == "Front wheel" and st["state"] != "closed"
+    chassis = _files(b, "mkdir", f"project:{s['project']}", "Chassis")
+    moved = _files(b, "move", f"doc:{wheel}", chassis["key"])
+    assert moved["path"] == ["Robotics", "Rover", "Chassis", "Front wheel"]
+    assert [e["doc_id"] for e in _files(b, "list", chassis["key"])] == [wheel]
+    assert b.call("list_documents")["active"] == "Front wheel"
+    mine = [r for r in b.call("recent_files")["recent"] if r.get("doc_id") == wheel]
+    assert len(mine) == 1 and mine[0]["name"] == "Front wheel" and mine[0]["folder"].endswith("Chassis")
+    # someone else renames it: the next listing here brings the new name to the open part
+    tok = http.post("/api/auth/login", json={"email": "ada@example.com", "password": PW}).json()["token"]
+    http.patch(f"/api/documents/{wheel}", json={"name": "Rear wheel"},
+               headers={"Authorization": f"Bearer {tok}"}).raise_for_status()
+    assert [e["name"] for e in _files(b, "list", chassis["key"])] == ["Rear wheel"]
+    assert b.call("list_documents")["active"] == "Rear wheel"
+    assert b.call("collab_status")["documents"][0]["cloud_name"] == "Rear wheel"
+    assert [r["name"] for r in b.call("recent_files")["recent"] if r.get("doc_id") == wheel] == ["Rear wheel"]
+    # still the live cloud part: an edit goes to the server
+    before = b.ask(settle=None, timeout=60)["digest"]["seq"]
+    b.call("edit_feature", name="Boss-Extrude1", params={"depth": 25})
+    d = b.ask(settle=before + 1, timeout=60)["digest"]
+    assert d["pending"] == 0 and d["seq"] == before + 1

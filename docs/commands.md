@@ -68,15 +68,15 @@ Save the active document (part .oswprt or assembly .oswasm). path: the file to w
 recent_files()
 ```
 
-Recently opened or saved documents, newest first (at most 15): path, name, folder, kind, when, and whether the file still exists. Open one with open_part.
+Recently opened or saved documents, newest first (at most 15). A local file: path, name, folder, kind, when (opened_at), and whether the file still exists; open it with open_part(path). A cloud part (cloud: true, path: null): doc_id, name, folder (where it is in the Cloud: organisation, project, folders), server, kind, when; it keeps its entry when it is renamed or moved, and opens with collab_open(doc_id).
 
 ### `clear_recent_files` *(UI only, read-only)*
 
 ```
-clear_recent_files(path: str | None = None)
+clear_recent_files(path: str | None = None, doc_id: str | None = None)
 ```
 
-Forget one recent file (path) or the whole list (no path). The files themselves are not touched.
+Forget one recent file (path), one recent cloud part (doc_id), or the whole list (neither). The files and cloud parts themselves are not touched.
 
 ### `save_drawing_document`
 
