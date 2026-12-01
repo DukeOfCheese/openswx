@@ -66,3 +66,27 @@ def keep(before: dict, part_name: str, when: datetime.datetime | None = None) ->
         os.fsync(fh.fileno())
     os.replace(tmp, path)
     return path
+
+
+def keep_unsent(st, part_name: str | None = None) -> Path | None:
+    """Before a closed cloud part's store (store.DocStore) is removed: if it holds changes never sent, the part
+    as the user last had it (the snapshot with the queued changes on top, the engine's `live()`, imported bodies
+    put back from the store's blobs) is kept as a copy, as an open part's `_gone` does. Returns the copy, or None
+    when nothing waits. Raises when the store cannot be read (StoreCorrupt, an unreadable or newer state) or the
+    copy cannot be written: the store must then be left as it is."""
+    from openswx_collab_core import Engine
+
+    from openswx.collab import blobs as B
+    loaded = st.load()  # (StoreCorrupt raised: the caller keeps the store)
+    if loaded is None:
+        return None
+    eng = Engine.load(*loaded)
+    if not eng.has_pending:
+        return None
+    b = B.Blobs(st.blob_folder)
+    try:
+        live = b.internalize(eng.live(), strict=False)
+    finally:
+        b.close()
+    meta = st.read_meta() or {}
+    return keep(live, part_name or meta.get("name") or "Part")

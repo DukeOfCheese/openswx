@@ -34,6 +34,7 @@ it; there `os.replace` is the best available, and a leftover `.tmp` is never rea
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -45,6 +46,8 @@ import zlib
 from pathlib import Path
 
 from openswx.collab import ids
+
+log = logging.getLogger(__name__)
 
 FORMAT = 1
 _HEAD = struct.Struct(">II")  # (length, crc32 of the payload)
@@ -352,9 +355,12 @@ def _without(data, doc_id: str):
     return data
 
 
-def forget_document(host: str, doc_id: str) -> bool:
-    """The server says the document is gone: take it out of every saved listing and remove its store (unless
-    it is open here, which deals with its own store when the server closes it: then False)."""
+def forget_document(host: str, doc_id: str) -> tuple[bool, Path | None]:
+    """The server says the document is gone (deleted, or no longer this account's to see): take it out of every
+    saved listing and remove its store. Changes in the store never sent are kept first as a copy in Sync copies
+    (copies.keep_unsent). Returns (removed, copy). The store stays (removed False) when the part is open here
+    (the open part deals with its own store when the server closes it) or when what waits in it cannot be read
+    or kept: unsent work is never deleted without a copy."""
     with _LISTING_MU:
         d = cached_listing(host)
         changed = False
@@ -369,9 +375,16 @@ def forget_document(host: str, doc_id: str) -> bool:
     try:
         st = DocStore(host, doc_id)
     except StoreInUse:
-        return False
+        return False, None
     try:
+        from openswx.collab import copies
+        try:
+            copy = copies.keep_unsent(st)
+        except Exception:  # noqa: BLE001 - unreadable, newer, damaged, or the copy not written: keep the store
+            log.warning("the store of %s holds work that could not be kept as a copy: left as it is", doc_id,
+                        exc_info=True)
+            return False, None
         st.remove()
     finally:
         st.close()
-    return True
+    return True, copy

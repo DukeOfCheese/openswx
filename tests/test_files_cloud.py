@@ -168,9 +168,10 @@ def names(entries):
 
 
 def kept_store(doc_id):
-    """A store with a snapshot for doc_id, as opening the part here once leaves behind."""
+    """A store with a snapshot for doc_id (nothing unsent), as opening the part here once leaves behind."""
+    from openswx_collab_core import Engine
     st = store.DocStore(HOST, doc_id)
-    st.snapshot(b"state")
+    st.snapshot(Engine("u1.testclient", {"features": []}, 3).save())
     st.write_meta(name="Kept")
     st.close()
     return ids.folder() / "docs" / HOST / doc_id
@@ -442,3 +443,79 @@ def test_the_provider_shape(cloud, server):
     e = cloud.stat(f"doc:{w}")
     assert isinstance(e, Entry) and e.root == "cloud" and e.doc_id == w and e.path[-1] == "Wheel"
     assert cloud_mod.key_of("doc", w) == f"doc:{w}"
+
+
+# ------------------------------------------------------------- unsent edits are never lost to a 404
+
+
+def closed_with_edits(server, edits: bool = True):
+    """doc1, opened here as a cloud part, edited (the change waits for an answer that never comes) and closed:
+    its store keeps the snapshot and, with edits, the queued change."""
+    from openswx.collab import copies
+    doc = block_part()
+    c = share(FakeNet(), doc)
+    server.doc("p1", "Block", doc_id="doc1")
+    if edits:
+        S.edit_feature("Boss-Extrude1", {"depth": 25})
+        assert c.status()["pending"] == 1
+    c.close()
+    from openswx_collab_core import Engine
+    with store.DocStore(HOST, "doc1") as st:
+        assert Engine.load(*st.load()).has_pending is edits  # (the edit waits in the store)
+    S.APP.documents.clear()
+    S.APP.active = None
+    return ids.folder() / "docs" / HOST / "doc1", copies.folder()
+
+
+def copied_depth(sync_copies):
+    made = sorted(sync_copies.glob("*.oswprt")) if sync_copies.exists() else []
+    assert len(made) == 1, made
+    d = json.loads(made[0].read_text(encoding="utf-8"))
+    return next(f for f in d["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"]
+
+
+def test_a_404_on_a_stat_keeps_unsent_edits_as_a_copy_before_the_store_goes(server, cloud):
+    folder, sync_copies = closed_with_edits(server)
+    del server.docs["doc1"]  # (deleted, or Bob lost access: the same 404)
+    with pytest.raises(FileNotFoundError, match="never sent were kept"):
+        cloud.stat("doc:doc1")
+    assert not folder.exists()
+    assert copied_depth(sync_copies) == 25  # (the user's version: the edit on top of the snapshot)
+    assert cloud.kept and cloud.kept[-1]["doc_id"] == "doc1" and cloud_mod.KEPT[-1]["copy"] == cloud.kept[-1]["copy"]
+
+
+def test_a_document_dropped_from_a_listing_keeps_unsent_edits_as_a_copy(server, cloud):
+    folder, sync_copies = closed_with_edits(server)
+    cloud.list("project:p1")
+    del server.docs["doc1"]
+    assert names(cloud.list("project:p1")) == []
+    assert not folder.exists() and copied_depth(sync_copies) == 25
+
+
+def test_a_store_with_nothing_unsent_is_removed_without_a_copy(server, cloud):
+    folder, sync_copies = closed_with_edits(server, edits=False)
+    assert folder.exists()
+    del server.docs["doc1"]
+    with pytest.raises(FileNotFoundError) as err:
+        cloud.stat("doc:doc1")
+    assert "kept" not in str(err.value) and not folder.exists()
+    assert not sync_copies.exists() or not list(sync_copies.glob("*.oswprt"))
+    assert cloud.kept == []
+
+
+def test_deleting_a_folder_keeps_unsent_edits_of_its_saved_documents(server, cloud):
+    folder, sync_copies = closed_with_edits(server)
+    f = server.folder("p1", "Chassis")
+    server.docs["doc1"]["folder_id"] = f
+    cloud.list(f"folder:{f}")
+    cloud.delete(f"folder:{f}")
+    assert "doc1" not in server.docs and not folder.exists() and copied_depth(sync_copies) == 25
+
+
+def test_a_store_that_cannot_be_read_is_left_as_it_is(server, cloud):
+    folder, sync_copies = closed_with_edits(server)
+    (folder / "snapshot.bin").write_bytes(b"not an engine state")
+    del server.docs["doc1"]
+    with pytest.raises(FileNotFoundError):
+        cloud.stat("doc:doc1")
+    assert (folder / "queue.bin").exists()  # (unsent work is never deleted without a copy)

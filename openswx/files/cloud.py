@@ -23,7 +23,10 @@ server cannot be reached, `list` serves the saved one: the listing's `parent` ca
 
 Kept up to date, by document id: a document the server answers 404 for (a lookup, a change, or one that
 dropped out of a folder's listing since it was saved and is kept on this computer) leaves every saved listing,
-its local store and Recent; nothing is asked twice, since the saved listing no longer has it. A document seen
+its local store and Recent; nothing is asked twice, since the saved listing no longer has it. A 404 also means
+"no longer yours to see", so changes in the store never sent are first kept as a copy in Sync copies (the
+user's version, as an open part's "gone" does): logged, named in the error of the call that met the 404, and
+listed in `KEPT`; a store whose waiting changes cannot be read or kept is left as it is. A document seen
 renamed or moved (by this provider, or by someone else and noticed at the next listing or lookup here) brings
 along its Recent entry and, when it is open here, its tab title, its status and its store's name: it stays open
 and syncing. The server does not announce renames, so a rename made elsewhere shows up here at the next
@@ -37,8 +40,11 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import logging
 import re
 import sys
+import threading
+import time
 
 from openswx.core.document import DocumentError
 from openswx.files import Entry, Listing
@@ -48,6 +54,11 @@ _KEY = re.compile(r"(org|project|folder|doc):([A-Za-z0-9_-]{1,100})")
 _EDIT = ("owner", "editor")
 _SEP = " › "
 _MAX_NAME = 200
+log = logging.getLogger(__name__)
+# Copies of unsent edits kept when the server said a closed document was gone ({doc_id, copy, time, text}),
+# newest last, at most 50: for the page to say so (Sync issues, Task 6), as an open part's "gone" notice does.
+KEPT: list[dict] = []
+_KEPT_MU = threading.Lock()
 
 
 class OfflineError(DocumentError):
@@ -195,6 +206,7 @@ class Cloud:
         self._tree: list | None = None  # (organisations with their projects, as last fetched or saved)
         self._tree_extra: dict = {}
         self._folder_project: dict[str, str] = {}
+        self.kept: list[dict] = []  # (copies of unsent edits kept by this provider: see KEPT)
 
     # --------------------------------------------------------------------------------- sign-in and server
     def _signed_in(self) -> bool:
@@ -230,9 +242,9 @@ class Cloud:
         it here), 400/422 ValueError, 403 a DocumentError naming the role."""
         from openswx.collab import auth
         if r.status_code == 404:
-            if doc_id is not None:
-                self._gone(doc_id)
-            raise FileNotFoundError(f"{what}: not found on the server (deleted, or not yours to see)")
+            copy = self._gone(doc_id) if doc_id is not None else None
+            raise FileNotFoundError(f"{what}: not found on the server (deleted, or not yours to see)"
+                                    + (f"; your edits that were never sent were kept: {copy}" if copy else ""))
         if r.status_code in (400, 422):
             raise ValueError(f"{what}: {auth.error_text(r)}")
         if r.status_code == 403:
@@ -420,15 +432,28 @@ class Cloud:
                 pass  # (gone: forgotten; any other answer: left as it is)
 
     # ---------------------------------------------------------------------------------- following documents
-    def _gone(self, doc_id: str) -> None:
-        """The server says the document is gone: out of the saved listings, its store, and Recent."""
+    def _gone(self, doc_id: str):
+        """The server says the document is gone (deleted, or no longer yours): out of the saved listings, its
+        store, and Recent. Changes in its store never sent are kept first as a copy in Sync copies (logged, and
+        listed in KEPT and `self.kept`); returns that copy's path, or None."""
         from openswx.collab import store
         from openswx.system import recent
+        copy = None
         try:
-            store.forget_document(self._host_dir(), doc_id)
+            _, copy = store.forget_document(self._host_dir(), doc_id)
         except (OSError, ValueError):
             pass  # (a store that cannot be removed now is left; it is never shown without the listing)
         recent.remove(doc_id=doc_id)
+        if copy is not None:
+            note = {"doc_id": doc_id, "copy": str(copy), "time": time.time(),
+                    "text": "This cloud part was deleted or you no longer have access to it; your edits that were "
+                            f"never sent were kept: {copy}"}
+            log.warning("cloud document %s is gone; its unsent edits were kept as %s", doc_id, copy)
+            self.kept.append(note)
+            with _KEPT_MU:
+                KEPT.append(note)
+                del KEPT[:-50]
+        return copy
 
     def _follow_all(self, docs: list[dict], folders: dict) -> None:
         from openswx.system import recent
