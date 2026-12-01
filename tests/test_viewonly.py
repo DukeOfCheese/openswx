@@ -159,4 +159,30 @@ def test_a_newer_assembly_opens_view_only_and_copies(tmp_path):
         S.save_part()
     copy = tmp_path / "copy.oswasm"
     S.save_part(str(copy))
-    assert json.loads(copy.read_text())["version"] == migrate.CURRENT["openswx-assembly"] + 1
+    assert copy.read_bytes() == p.read_bytes()  # (the original, as it is)
+
+
+def test_save_a_copy_of_a_newer_file_is_the_original_not_this_version_s_reading(newer, tmp_path):
+    """What this version would change on reading (a 0/1 `suppressed` made a boolean, defaults filled in) never goes
+    out under the newer version's marker: the copy is the file, byte for byte."""
+    d = json.loads(newer.read_text())
+    d["features"][1]["suppressed"] = 0
+    d.pop("folders", None)
+    newer.write_text(json.dumps(d, indent=3))
+    S.open_part(str(newer))
+    copy = tmp_path / "copy.oswprt"
+    S.save_part(str(copy))
+    assert copy.read_bytes() == newer.read_bytes()
+
+
+def test_edit_in_context_is_refused_in_a_view_only_assembly(tmp_path):
+    d = json.loads((NATIVE / "v1_pair.oswasm").read_text())
+    for f in NATIVE.iterdir():
+        (tmp_path / f.name).write_bytes(f.read_bytes())
+    p = tmp_path / "pair.oswasm"
+    p.write_text(json.dumps({**d, "version": migrate.CURRENT["openswx-assembly"] + 1}))
+    S.open_part(str(p))
+    comp = S.get_model()["components"][0]["name"]
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.edit_in_context(comp)
+    assert S.get_model()["view_only"]["reason"] == "newer_format"

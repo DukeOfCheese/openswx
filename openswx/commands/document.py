@@ -265,6 +265,24 @@ def _local_view_only(p: Path, doc) -> dict | None:
     return None
 
 
+def _save_original(d, target: Path, content: dict | None) -> str:
+    """Save a copy of a document of a newer format: its original, never this version's reading of it (which fills in
+    defaults and coerces values by this version's rules, then would carry the newer version's marker). `content`:
+    a cloud part's content as the server had it; otherwise the file it was opened from, copied byte for byte."""
+    import shutil
+    ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
+    if target.suffix.lower() != ext:
+        target = target.with_suffix(ext)
+    if content is not None:
+        target.write_text(json.dumps(content, indent=1), encoding="utf-8")
+    elif getattr(d, "path", None) and Path(d.path).is_file():
+        shutil.copyfile(d.path, target)
+    else:
+        raise DocumentError(f"{d.name} was made with a newer openswx and its original content is not available here, "
+                            f"so no copy can be saved without changing it; update openswx")
+    return str(target)
+
+
 def _same_file(a: Path, b) -> bool:
     import os
     if b is None:
@@ -295,7 +313,10 @@ def save_part(path: str | None = None) -> dict:
         if target is None or _same_file(target, getattr(d, "path", None)):
             raise DocumentError(f"{d.name} is view only: {vo['message']} It is never saved over; give a path to "
                                 f"save a copy (Save As)")
-        saved = d.save_copy(str(target))
+        if getattr(d, "newer_format", None):
+            saved = _save_original(d, target, getattr(d, "newer_source", None))
+        else:
+            saved = d.save_copy(str(target))
         from openswx.system import recent
         recent.add(saved)
         return {"saved": saved, "copy": True}
@@ -303,7 +324,10 @@ def save_part(path: str | None = None) -> dict:
         if not path:
             raise DocumentError("cloud parts save automatically (every change goes to the server); give a path to "
                                 "save a local copy")
-        saved = d.save_copy(path)
+        if getattr(d, "newer_format", None):  # (the server's content as it is: see _save_original)
+            saved = _save_original(d, Path(path), c.original_content())
+        else:
+            saved = d.save_copy(path)
         from openswx.system import recent
         recent.add(saved)
         return {"saved": saved, "copy": True}

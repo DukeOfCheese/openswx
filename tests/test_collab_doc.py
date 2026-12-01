@@ -1302,8 +1302,52 @@ def test_a_cloud_part_whose_content_is_a_newer_format_opens_view_only(net):
     assert c.status()["view_only"] == {"reason": "newer_format", "message": NEWER}
     assert doc.to_dict()["version"] == 9 and doc.to_dict()["from_the_future"] == {"keep": 1}
     _refused(c, NEWER)
-    copy = S.save_part(str(ids.folder() / "copy.oswprt"))  # (Save a copy still works)
-    assert json.loads(open(copy["saved"], encoding="utf-8").read())["version"] == 9
+    copy = S.save_part(str(ids.folder() / "copy.oswprt"))  # (Save a copy still works: the server's content as it is)
+    out = json.loads(open(copy["saved"], encoding="utf-8").read())
+    assert out["version"] == 9 and out["from_the_future"] == {"keep": 1}
+
+
+def _newer_cloud_part(net):
+    """A cloud part of format 9 open here; its Boss-Extrude1 says suppressed: 0 (this version reads it as False)."""
+    src = block_part()
+    d = D.plain(src.to_dict())
+    d["features"][1]["suppressed"] = 0
+    content = wire({**d, "version": 9, "from_the_future": {"keep": 1}})
+    S.APP.documents.clear()
+    net.on_attach = lambda client: threading.Timer(0.05, lambda: net.connect(client.doc_id, welcome(
+        3, content=content, read_only=True, role="editor", format_version=9,
+        reason="this file uses openswx file format 9 and this app uses 2; update openswx to edit it"))).start()
+    doc = D.DocClient.open(SERVER, "doc2", META, network=net, timeout=5)
+    S.APP.documents["Block"] = doc
+    S.APP.active = "Block"
+    return doc, D.client_for(doc)
+
+
+def _still_view_only_when_local(doc):
+    assert D.client_for(doc) is None
+    assert S.get_model()["view_only"] == {"reason": "newer_format", "message": NEWER}
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.edit_feature("Boss-Extrude1", {"depth": 9})
+    copy = S.save_part(str(ids.folder() / "local-copy.oswprt"))
+    out = json.loads(open(copy["saved"], encoding="utf-8").read())
+    assert out["version"] == 9 and type(out["features"][1]["suppressed"]) is int and out["from_the_future"] == {"keep": 1}
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.save_part()
+
+
+def test_a_newer_cloud_part_stays_view_only_when_it_stops_syncing(net):
+    doc, _c = _newer_cloud_part(net)
+    S.collab_disable()
+    _still_view_only_when_local(doc)
+
+
+def test_a_newer_cloud_part_stays_view_only_after_signing_out(net, monkeypatch):
+    from openswx.collab import auth
+    doc, _c = _newer_cloud_part(net)
+    monkeypatch.setattr(auth, "forget", lambda: (None, SERVER))
+    monkeypatch.setattr(auth, "logout", lambda url, tok: None)
+    S.collab_sign_out()
+    _still_view_only_when_local(doc)
 
 
 def test_held_changes_from_another_account_make_the_part_view_only(net):

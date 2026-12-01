@@ -186,14 +186,15 @@ _VIEW_ONLY_HINTS = {
     "held": " (collab_issues lists them; collab_discard_held gives them up and keeps a copy)",
 }
 # Mutating commands a view-only document still allows: other documents and files, what you look at (the rollback
-# bar, the active configuration and display state are each person's own, never sent), Save a copy (save_part
+# bar, the active configuration and display state are each person's own, never sent; not edit_in_context, whose
+# edits would land in the view-only assembly), Save a copy (save_part
 # refuses a Save itself), copying out to the libraries, and the collaboration commands (that is how a hold ends).
 # batch checks each of its commands. Every other mutating command on a view-only active document is refused before
 # it runs, with the reason.
 VIEW_ONLY_ALLOWED = frozenset({
     "new_part", "new_assembly", "open_part", "save_part", "activate_document", "close_document", "recover_document",
     "discard_recovered", "save_custom_material", "delete_custom_material", "rollback", "activate_configuration",
-    "activate_display_state", "edit_in_context", "return_to_assembly", "save_library_feature",
+    "activate_display_state", "return_to_assembly", "save_library_feature",
     "add_part_to_design_library", "delete_library_item", "batch",
 })
 VIEW_ONLY_REFUSED = frozenset({"collab_restore"})  # (a collab_ command that changes the part: refused like an edit)
