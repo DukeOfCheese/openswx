@@ -116,7 +116,7 @@ TOOLSETS = {
 }
 # commands that remove or overwrite something the user may not get back
 DESTRUCTIVE = {"close_document", "delete_custom_material", "discard_recovered", "delete_library_item",
-               "save_part", "export_file", "pack_and_go", "pdm_undo_check_out"}
+               "save_part", "export_file", "pack_and_go", "pdm_undo_check_out", "files_delete"}
 ALWAYS = ("batch",)  # (listed whatever the toolsets)
 
 # Some MCP clients show the model the tool list but not the server's instructions; the tools an agent meets first

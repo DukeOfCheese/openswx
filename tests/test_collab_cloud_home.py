@@ -160,9 +160,15 @@ def test_with_the_server_gone_kept_parts_open_and_nothing_new_is_made(world):
 
 
 def _files(peer, op, *args):
-    out = peer.ask(files=op, args=list(args))
-    assert "error" not in out, f"{peer.label} files {op}: {out['error']}"
-    return out["result"]
+    """The file browser's operations, as the files_* commands the page and agents call (Cloud root)."""
+    if op == "list":
+        return peer.call("files_list", root="cloud", key=args[0])["entries"]
+    if op == "mkdir":
+        return peer.call("files_mkdir", root="cloud", parent=args[0], name=args[1])
+    if op == "rename":
+        return peer.call("files_rename", root="cloud", key=args[0], name=args[1])
+    assert op == "move"
+    return peer.call("files_move", root="cloud", key=args[0], to_root="cloud", to_key=args[1])
 
 
 def test_a_part_renamed_and_moved_while_open_stays_open_and_follows(world):

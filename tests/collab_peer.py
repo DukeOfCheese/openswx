@@ -12,9 +12,6 @@ Requests are JSON lines:
     {"dump": true}                      -> {"live": the shown part, "confirmed": the engine's} as the server keeps them
     {"builds": true}                    -> {"builds": {feature name: times built}} since the last such request
                                         (features rebuilt from cache are not counted)
-    {"files": op, "args": [...]}        call the Cloud root's provider (openswx/files/cloud.py) as the browser
-                                        does: list, stat, mkdir, rename, move or delete; -> {"result": entries}
-                                        or {"error": "..."}
 Every answer is one JSON line.
 
 The digest compares documents as the server keeps them: without the keys each user keeps for themself (rollback
@@ -109,26 +106,6 @@ def settle(seq: int | None, timeout: float) -> dict:
     raise TimeoutError(f"not settled after {timeout} s: {c.status() if c else 'no cloud document'}")
 
 
-def files_call(op: str, args: list) -> dict:
-    import dataclasses
-
-    from openswx import files
-
-    def plain(e):
-        return {k: sorted(v) if isinstance(v, frozenset) else v for k, v in dataclasses.asdict(e).items()}
-    cloud = next(r for r in files.roots() if r.id == "cloud")
-    if op not in ("list", "stat", "mkdir", "rename", "move", "delete"):
-        raise ValueError(f"not a provider operation: {op}")
-    try:
-        got = getattr(cloud, op)(*args)
-    except (ValueError, FileNotFoundError) as exc:  # (DocumentError and OfflineError are ValueErrors)
-        return {"error": str(exc)}
-    if isinstance(got, list):
-        return {"result": [plain(e) for e in got],
-                "parent": plain(got.parent) if getattr(got, "parent", None) is not None else None}
-    return {"result": plain(got) if got is not None else None}
-
-
 def main() -> None:
     _count_builds()
     OUT.write(json.dumps({"ready": True}) + "\n")
@@ -153,8 +130,6 @@ def main() -> None:
                 while time.time() < end and (c := _client()) is not None and (c.online or c.state == "online"):
                     time.sleep(0.05)
                 out = {"state": _client().state if _client() else None}
-            elif "files" in req:
-                out = files_call(req["files"], req.get("args") or [])
             elif "dump" in req:
                 out = dump()
             elif "builds" in req:
