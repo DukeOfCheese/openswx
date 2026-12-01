@@ -281,6 +281,10 @@ def test_a_change_refused_by_a_lock_says_who_in_a_toast(world):
         time.sleep(0.1)
     assert b.evaluate(depth) != 33
     shot(b, "conflict-toast")
+    issue = b.evaluate("async () => (await T.run('collab_issues')).result.issues.find((i) => i.kind === 'refused').id")
+    b.click("#toasts .cl-conflict .cl-open-issue")  # (the toast links to its Sync issue)
+    assert b.evaluate("window.app.cl.issue") == issue
+    b.evaluate(f"async () => T.run('collab_issue_dismiss', {{id: '{issue}'}})")
 
 
 def test_closing_the_panel_frees_the_lock(world):

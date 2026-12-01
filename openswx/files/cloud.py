@@ -26,7 +26,7 @@ dropped out of a folder's listing since it was saved and is kept on this compute
 its local store and Recent; nothing is asked twice, since the saved listing no longer has it. A 404 also means
 "no longer yours to see", so changes in the store never sent are first kept as a copy in Sync copies (the
 user's version, as an open part's "gone" does): logged, named in the error of the call that met the 404, and
-listed in `KEPT`. A store that has to stay (the part is open here, or its waiting changes cannot be read or
+a "kept_copy" entry of the Sync issues list (collab/issues.py, kept on disk). A store that has to stay (the part is open here, or its waiting changes cannot be read or
 kept) is left as it is, and so are its saved row and Recent entry: it stays listed (sync {"gone": True},
 "open" only) and opens from the store; the error of the call that met the 404 says which. A document seen
 renamed or moved (by this provider, or by someone else and noticed at the next listing or lookup here) brings
@@ -51,8 +51,6 @@ import datetime
 import logging
 import re
 import sys
-import threading
-import time
 
 from openswx.core.document import DocumentError
 from openswx.files import Entry, Listing
@@ -65,8 +63,6 @@ _MAX_NAME = 200
 log = logging.getLogger(__name__)
 # Copies of unsent edits kept when the server said a closed document was gone ({doc_id, copy, time, text}),
 # newest last, at most 50: for the page to say so (Sync issues, Task 6), as an open part's "gone" notice does.
-KEPT: list[dict] = []
-_KEPT_MU = threading.Lock()
 
 
 class OfflineError(DocumentError):
@@ -225,7 +221,6 @@ class Cloud:
         self._tree: list | None = None  # (organisations with their projects, as last fetched or saved)
         self._tree_extra: dict = {}
         self._folder_project: dict[str, str] = {}
-        self.kept: list[dict] = []  # (copies of unsent edits kept by this provider: see KEPT)
 
     # --------------------------------------------------------------------------------- sign-in and server
     def _signed_in(self) -> bool:
@@ -476,8 +471,8 @@ class Cloud:
 
     def _gone(self, doc_id: str):
         """The server says the document is gone (deleted, or no longer yours): out of the saved listings, its
-        store, and Recent. Changes in its store never sent are kept first as a copy in Sync copies (logged, and
-        listed in KEPT and `self.kept`). When the store has to stay (the part is open here, or its unsent changes
+        store, its Sync issues, and Recent. Changes in its store never sent are kept first as a copy in Sync copies
+        (logged, and a "kept_copy" Sync issue: collab/issues.py). When the store has to stay (the part is open here, or its unsent changes
         could not be copied), its saved rows and Recent entry stay too, so it can still be opened. Returns
         store.forget_document's Forgotten."""
         from openswx.collab import store
@@ -494,14 +489,14 @@ class Cloud:
         recent.remove(doc_id=doc_id)
         copy = got.copy
         if copy is not None:
-            note = {"doc_id": doc_id, "copy": str(copy), "time": time.time(),
-                    "text": "This cloud part was deleted or you no longer have access to it; your edits that were "
-                            f"never sent were kept: {copy}"}
+            from openswx.collab import issues
             log.warning("cloud document %s is gone; its unsent edits were kept as %s", doc_id, copy)
-            self.kept.append(note)
-            with _KEPT_MU:
-                KEPT.append(note)
-                del KEPT[:-50]
+            try:
+                issues.add(self._host_dir(), issues.KEPT_COPY, doc_id, copy.stem.split(" (your edits,")[0],
+                           "This cloud part was deleted or you no longer have access to it; your edits that were "
+                           f"never sent were kept: {copy}", copy=copy)
+            except (OSError, ValueError):
+                log.exception("could not record the kept copy of %s as a Sync issue", doc_id)
         return got
 
     def _follow_all(self, docs: list[dict], folders: dict) -> None:

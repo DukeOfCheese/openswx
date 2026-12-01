@@ -21,7 +21,8 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_history", "collab_name_version", "collab_restore", "collab_presence", "collab_new_part",
            "collab_create_org", "collab_members", "collab_invite", "collab_cancel_invite", "collab_set_role",
            "collab_remove_member", "collab_accept_invite", "collab_project_members", "collab_set_project_role",
-           "collab_remove_project_member", "collab_discard_held", "collab_revert"]
+           "collab_remove_project_member", "collab_discard_held", "collab_revert", "collab_issues", "collab_issue_open",
+           "collab_issue_apply", "collab_issue_dismiss"]
 
 
 def _need():
@@ -889,3 +890,182 @@ def collab_discard_held() -> dict:
     as it was with them is kept first as a local file in the "Sync copies" folder (copy), then the part shows
     the server's state. Returns {discarded: how many, copy: the file}."""
     return _client().discard_pending()
+
+
+# ----------------------------------------------------------------------------------------------- Sync issues
+
+
+def _issue(issue_id) -> tuple[str, dict]:
+    """(the signed-in server, the Sync issue with this id) or DocumentError."""
+    auth, _ = _need()
+    from openswx.collab import issues
+    url = auth.server()
+    if not url:
+        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+    if not isinstance(issue_id, str):
+        raise DocumentError("id: a Sync issue's id, from collab_issues")
+    try:
+        it = issues.find(url, issue_id)
+    except ValueError:
+        it = None
+    if it is None:
+        raise DocumentError(f"no Sync issue {issue_id!r}: collab_issues lists them"[:200])
+    return url, it
+
+
+def _issue_client(it: dict):
+    """The open client of the issue's part, opening the part first when it is not open (from its store, or
+    from the server: the command lock is let go while it is waited for)."""
+    _, client = _need()
+    doc_id = it.get("doc_id")
+    if not doc_id:
+        raise DocumentError("this issue is not about a cloud part")
+    c = client.CLIENTS.get(doc_id)
+    if c is None or c.closed:
+        open_cloud_document(doc_id)
+        c = client.CLIENTS.get(doc_id)
+        if c is None or c.closed:
+            raise DocumentError(f"the cloud part {it.get('part') or doc_id} could not be opened")
+    return c
+
+
+def _open_local(path) -> dict:
+    from pathlib import Path
+
+    from openswx.commands.document import _open
+    from openswx.system import recent
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    APP.drop_throwaway()
+    got = _open(p, True)
+    recent.add(p)
+    return {"opened": str(p), "path": str(p), **got}
+
+
+def _keep_yours(url: str, it: dict):
+    """A refused change that kept no copy: one is made now from your version saved with the issue (Open)."""
+    from openswx.collab import blobs as B
+    from openswx.collab import copies, ids, issues, store
+    _, client = _need()
+    host = ids.host_of(url)
+    try:
+        _base, yours = issues.versions(host, it["id"])
+    except issues.IssueError as exc:
+        raise DocumentError(str(exc)) from exc
+    c = client.CLIENTS.get(it["doc_id"])
+    if c is not None and not c.closed and c.blobs is not None:
+        doc = c.blobs.internalize(yours, strict=False)
+    else:
+        b = B.Blobs(store._server_folder(host) / store._safe_doc_id(it["doc_id"]) / "blobs")
+        try:
+            doc = b.internalize(yours, strict=False)
+        finally:
+            b.close()
+    path = copies.keep(doc, it.get("part") or "Part")
+    issues.set_copy(host, it["id"], path)
+    return path
+
+
+@command(mutates=False, category="collab")
+def collab_issues() -> dict:
+    """The Sync issues list: everything about your cloud parts that needs you, on the signed-in server, newest
+    first. Each issue: {id, kind, doc_id (the cloud part), part (its name), when (seconds since 1970; None for a
+    held queue, which is now), why (what happened, with who clashed), who (their names), copy (a kept copy in
+    the Sync copies folder, or None), copy_exists, actions (of "open", "apply", "dismiss")}. Kinds: "refused" (a
+    change of yours the server refused and openswx undid: collab_issue_apply makes it again on the part as it is
+    now), "held" (changes kept on this computer and not sent: dismissing gives them up, as collab_discard_held),
+    "kept_copy" (a copy of your edits in Sync copies, kept when the part was deleted or taken from you or held
+    changes were given up), "move_failed" (a move into the Cloud that did not finish: source, target). Returns
+    {issues, count}; signed out, none."""
+    if not available():
+        return {"issues": [], "count": 0}
+    auth, _ = _need()
+    from openswx.collab import issues
+    url = auth.server()
+    if not url:
+        return {"issues": [], "count": 0}
+    try:
+        got = issues.listing(url)
+    except ValueError:
+        got = []
+    return {"issues": got, "count": len(got)}
+
+
+@command(category="collab")
+def collab_issue_open(id: str) -> dict:
+    """Open what a Sync issue is about (id: from collab_issues): its kept copy in Sync copies when it has one (a
+    refused change without one gets one now, from your version saved with the issue), the local file of a move
+    that failed, or else the cloud part itself (as collab_open does). Returns {opened: the file or document id}
+    with what opening it returns."""
+    from pathlib import Path
+    url, it = _issue(id)
+    copy = it.get("copy")
+    if copy and Path(copy).is_file():
+        return {"issue": it["id"], **_open_local(copy)}
+    if it["kind"] == "refused" and it.get("versions"):
+        return {"issue": it["id"], **_open_local(_keep_yours(url, it))}
+    if it["kind"] == "move_failed" and it.get("source") and Path(it["source"]).is_file():
+        return {"issue": it["id"], **_open_local(it["source"])}
+    if it.get("doc_id"):
+        return {"issue": it["id"], "opened": it["doc_id"], **open_cloud_document(it["doc_id"])}
+    raise DocumentError("there is nothing left to open for this issue (its copy and file are gone): dismiss it")
+
+
+@command(category="collab")
+def collab_issue_apply(id: str) -> dict:
+    """Apply again a refused change of yours (a Sync issue of kind "refused"; id: from collab_issues): your edit
+    is made again on top of the cloud part as it is now (opened first if it is not open), as one new change
+    that the server judges like any other (it may be refused again) and that undo takes back in one step. When
+    what the edit changed is gone (deleted or replaced by someone since), it says so, nothing is applied and the
+    issue stays (collab_issue_open shows your version). Done, the issue goes. Returns {applied, changed (False:
+    the part had your edit already), pending, document_id}."""
+    from openswx.collab import ids, issues
+    url, it = _issue(id)
+    if it["kind"] != "refused" or not it.get("versions"):
+        raise DocumentError("only a refused change can be applied again (this issue is a "
+                            f"{it['kind'].replace('_', ' ')})")
+    host = ids.host_of(url)
+    try:
+        base, yours = issues.versions(host, it["id"])
+    except issues.IssueError as exc:
+        raise DocumentError(str(exc)) from exc
+    c = _issue_client(it)
+    out = c.apply_again(base, yours)
+    issues.remove(host, it["id"])
+    return {**out, "document_id": c.document_id, "issue": it["id"]}
+
+
+@command(category="collab")
+def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
+    """Take an issue off the Sync issues list (id: from collab_issues). A held queue is given up, as
+    collab_discard_held does (the part is opened first if it is not open; a copy is kept); a move that failed
+    is forgotten (the local file stays, and moving it again starts afresh). The kept copy in Sync copies stays
+    unless delete_copy is true (then it goes to the system trash). Returns {dismissed: id, copy_deleted, and for
+    a held queue discarded: how many changes were given up}."""
+    from openswx.collab import ids, issues
+    from openswx.files import transfer
+    if not isinstance(delete_copy, bool):
+        raise DocumentError("delete_copy: true or false")
+    url, it = _issue(id)
+    host = ids.host_of(url)
+    out: dict[str, Any] = {"dismissed": it["id"], "copy_deleted": False}
+    copy = it.get("copy")
+    if it["kind"] == "held":
+        got = _issue_client(it).discard_pending()
+        out["discarded"] = got["discarded"]
+        copy = got.get("copy")
+        if delete_copy and got.get("issue"):
+            issues.remove(host, got["issue"])  # (its copy goes too: nothing of it is left to list)
+    elif it["kind"] == "move_failed":
+        transfer.drop(url, it["id"].removeprefix("move-"))
+    else:
+        issues.remove(host, it["id"])
+    if delete_copy and copy and issues.in_copies(copy):
+        from send2trash import send2trash
+        try:
+            send2trash(str(copy))
+            out["copy_deleted"] = True
+        except OSError as exc:
+            raise DocumentError(f"the issue was dismissed, but its copy could not be put in the trash: {exc}") from exc
+    return out

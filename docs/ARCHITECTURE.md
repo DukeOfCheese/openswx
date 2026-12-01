@@ -213,6 +213,10 @@ and the server live in the separate `openswx-collab` repository (`docs/protocol.
   toast, and two people's items in one sketch with one label are relabelled by the side still pending.
 - `copies.py`: when changes made offline or more than 30 s earlier are rolled back, the part as it was is kept
   as `<documents>/Sync copies/<part> (your edits, <YYYY-MM-DD HH-MM>).oswprt`.
+- `issues.py`: the Sync issues list (`collab_issues`). Every rollback of a refused change is an issue kept on disk
+  (`<home>/collab/docs/<host>/issues/`) with the document right after it (the engine's `live()`) and as you had
+  it, so Apply again re-makes the edit on the part as it is now as one change the engine judges; held queues
+  (from the part's client or store), kept copies and failed moves (`files/transfer.py`) are issues too.
 - `blobs.py`: strings of 16 KB or more (imported bodies) travel as content-addressed blobs, uploaded before the
   change that names them and fetched before a frame that refers to them is applied.
 - The web server exposes `GET /api/collab` and `POST /api/collab/presence`; presence is handled without the

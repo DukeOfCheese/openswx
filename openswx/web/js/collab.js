@@ -199,9 +199,11 @@ const MIXIN = {
     if (!$('.tp-tab[data-pane="people"]')?.classList.contains("active") || $("#taskpane").classList.contains("collapsed")) this.showTask("people");
   },
 
-  // Sync issues. The list itself comes later (plan B tasks 6 and 7) and is to open here; until then the People pane,
-  // which shows held changes and the action that gives them up (kept copies are in their toasts)
-  collabOpenSyncIssues() {
+  // Sync issues (collab_issues), at the issue `id` when given (a refusal's toast). The list in the browser comes with
+  // plan B task 7 and is to open here; until then the People pane, which shows held changes and the action that gives
+  // them up (kept copies are in their toasts)
+  collabOpenSyncIssues(id = null) {
+    if (this.cl) this.cl.issue = id;
     this.collabOpenPeople();
   },
 
@@ -662,8 +664,16 @@ const MIXIN = {
     const head = c.code === "read_only" ? "This document is read-only for you" : `Not applied${what ? `: your ${what}` : ""}`;
     const t = el("div", "toast err cl-conflict", `<b>${esc(head)}</b><div>${esc(text)}</div>`);
     if (c.copy) this.collabOpenButton(t, c.copy);
+    if (c.issue) this.collabIssueButton(t, c.issue);
     $("#toasts").append(t);
-    setTimeout(() => t.remove(), c.copy ? 20000 : 9000);
+    setTimeout(() => t.remove(), c.copy || c.issue ? 20000 : 9000);
+  },
+
+  // a refusal's toast: its entry in Sync issues (where Apply again makes the edit again on the part as it is now)
+  collabIssueButton(t, id) {
+    const b = el("button", "btn cl-open-issue", "Sync Issues"); b.title = "Open this in Sync issues: Apply again, Open or Dismiss";
+    b.onclick = () => { t.remove(); this.collabOpenSyncIssues(id); };
+    t.append(b);
   },
 
   // a kept copy's toast: Open opens the file (the part as it was with your edits)
@@ -692,6 +702,7 @@ const MIXIN = {
         const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
         t.dataset.kind = n.kind || "";
         if (n.copy) this.collabOpenButton(t, n.copy);
+        if (n.issue) this.collabIssueButton(t, n.issue);
         $("#toasts").append(t);
         setTimeout(() => t.remove(), n.copy ? 20000 : 9000);
       }

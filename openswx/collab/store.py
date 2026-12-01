@@ -447,7 +447,7 @@ REMOVED, OPEN, UNKEPT = "removed", "open", "unkept"
 def forget_document(host: str, doc_id: str) -> Forgotten:
     """The server says the document is gone (deleted, or no longer this account's to see): remove its store and
     take it out of every saved listing. Changes in the store never sent are kept first as a copy in Sync copies
-    (copies.keep_unsent). When the part is open here, or what waits in its store cannot be read or kept, nothing
+    (copies.keep_unsent), and its Sync issues go (issues.forget; copy files stay). When the part is open here, or what waits in its store cannot be read or kept, nothing
     is removed (unsent work is never deleted without a copy, and the part stays listed so it can be opened)."""
     try:
         st = DocStore(host, doc_id)
@@ -464,6 +464,11 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
         st.remove()
     finally:
         st.close()
+    from openswx.collab import issues
+    try:
+        issues.forget(host, doc_id)  # (its Sync issues go with it; copy files stay)
+    except OSError:
+        log.warning("could not remove the Sync issues of %s", doc_id, exc_info=True)
     with _LISTING_MU:
         d = cached_listing(host)
         changed = False

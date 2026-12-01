@@ -6,7 +6,6 @@ Frames are applied by `pump()` (what the applier thread does), so each test deci
 """
 import datetime
 import json
-import sys
 import threading
 import time
 
@@ -149,9 +148,6 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENSWX_DOCUMENTS", str(tmp_path / "docs"))
     ids._forget()
     ids.set_user("u1", SERVER)
-    cloud = sys.modules.get("openswx.files.cloud")
-    if cloud is not None:  # (kept copies of an earlier test's parts: issues of whatever has their ids)
-        cloud.KEPT.clear()
     yield
     for c in list(D.CLIENTS.values()):
         c.close()

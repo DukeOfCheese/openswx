@@ -20,8 +20,9 @@ there (the trash); without one (the answer was lost, or openswx stopped while wa
 folder for a document of the same name made by this account since the transfer began whose first state (content at
 seq 0) has the same features as the content sent (a hash of them is in the record), and adopts it; only when there
 is none is the part created again. A local file changed since its content reached the Cloud is never trashed. A
-record that did not finish (failed, or cut short by openswx stopping) is a failed move (`failed()`), for Sync
-issues; a retry that succeeds clears it.
+record that did not finish (failed, or cut short by openswx stopping) is a failed move (`failed()`), an entry
+of the Sync issues list (collab/issues.py reads them from here); a retry that succeeds clears it, and so does
+dismissing it there (`drop`).
 
 Network calls go through commands_collab._server, which lets go of the command lock; the command lock is taken
 only to read an open part or switch it over.
@@ -150,6 +151,8 @@ def _put(server: str | None, rec: dict) -> None:
         rows = [r for r in rows if id(r) not in drop]
         p.parent.mkdir(parents=True, exist_ok=True)
         store._write_atomic(p, json.dumps({"transfers": rows}, indent=1).encode("utf-8"))
+    from openswx.collab import issues
+    issues._bump()  # (a move failed, finished or was dropped: the Sync issues, and the states, follow)
 
 
 def _me() -> str:
@@ -178,6 +181,20 @@ def failed(server: str | None = None) -> list[dict]:
             continue
         out.append({**r, "error": r.get("error") or INTERRUPTED})
     return out
+
+
+def drop(server: str | None, transfer_id: str) -> bool:
+    """Dismiss a failed move (the Sync issues list): its record is marked dropped, so it is no longer a failed
+    move and a later move of the file starts afresh. The local file and anything made in the Cloud stay as they
+    are. False when no failed move of the signed-in account has this id."""
+    rec = next((r for r in failed(server) if r["id"] == transfer_id), None)
+    if rec is None:
+        return False
+    rows = [r for r in _load(server) if r.get("id") == transfer_id]
+    if not rows:
+        return False
+    _put(server, {**rows[0], "state": "dropped"})
+    return True
 
 
 def _open_record(server: str | None, source: str) -> dict | None:

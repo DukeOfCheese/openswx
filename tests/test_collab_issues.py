@@ -1,0 +1,412 @@
+"""Tests: the Sync issues list (openswx/collab/issues.py and the collab_issue* commands), with the fake network of
+test_collab_doc.py and the real engine.
+
+Every rollback of a refused change is an issue (a kept copy file only under 2a's rule); a held queue, a kept
+copy and a failed move are issues too. Apply again makes the refused edit again on the part as it is now, as one
+change the engine judges and undo takes back in one step; when what it edited is gone, nothing is applied and
+the issue stays.
+"""
+import json
+import time
+
+import pytest
+
+pytest.importorskip("openswx_collab_core")
+pytest.importorskip("msgpack")
+
+from openswx import session as S  # noqa: E402
+from openswx.collab import auth, copies, ids, issues, store  # noqa: E402
+from openswx.collab import doc as D  # noqa: E402
+from openswx.collab.store import DocStore  # noqa: E402
+from test_collab_doc import (HOST, OTHER, SERVER, FakeNet, _offline_edit_then_close, accepted,  # noqa: E402
+                             block_part, feature, rejected, remote, settle, share, three_features, welcome)
+from test_collab_doc import _home  # noqa: E402, F401 (a fresh home for every test here too)
+
+
+@pytest.fixture
+def net():
+    return FakeNet()
+
+
+@pytest.fixture(autouse=True)
+def _signed_in(request):
+    request.getfixturevalue("_home")
+    auth._save_token("tok")
+    auth._save_config({"server": SERVER, "user": {"id": "u1", "name": "Me"}})
+    yield
+
+
+def sync_copies():
+    d = copies.folder()
+    return sorted(d.glob("*.oswprt")) if d.exists() else []
+
+
+def listed(kind=None):
+    got = S.collab_issues()["issues"]
+    return [i for i in got if kind is None or i["kind"] == kind]
+
+
+def conflict(fid, *rest):
+    return [{"path": ["features", fid, *rest], "seq": 1, "by": OTHER, "kind": "written"}]
+
+
+def refuse_depth(net, c, doc, depth=25, theirs=12):
+    """Ada set Boss-Extrude1's depth to `theirs` first; ours (`depth`) is refused and undone."""
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    S.edit_feature("Boss-Extrude1", {"depth": depth})
+    cid = net.changes("doc1")[-1]["change_id"]
+    c.on_frame(remote(1, [{"op": "set", "path": ["features", fid, "params", "depth"], "value": theirs}]))
+    c.on_frame(rejected(cid, "stale", conflict(fid, "params", "depth")))
+    settle(c)
+    return fid
+
+
+# ------------------------------------------------------------------------------------------- refusals
+
+
+def test_an_online_refusal_is_an_issue_without_a_copy_file(net):
+    doc = block_part()
+    c = share(net, doc)
+    rev = D.REVISION[0]
+    refuse_depth(net, c, doc)
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+    [it] = listed()
+    assert it["kind"] == "refused" and it["doc_id"] == "doc1" and it["part"] == doc.name
+    assert it["why"] == "Ada changed Boss-Extrude1 first; your change was undone" and it["who"] == ["Ada"]
+    assert it["copy"] is None and sync_copies() == []  # (online and answered at once: no file in Sync copies)
+    assert it["actions"] == ["open", "apply", "dismiss"] and abs(it["when"] - time.time()) < 60
+    st = c.status()
+    assert st["conflicts"][-1]["issue"] == it["id"] and st["notices"][-1]["issue"] == it["id"]  # (the toast's link)
+    assert st["sync_state"] == "Sync issue" and st["sync_issues"] == 1 and D.REVISION[0] > rev
+
+
+def test_an_offline_refusal_is_an_issue_with_its_kept_copy(net):
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 33})
+    net.connect("doc1", welcome(0, changes=[]))
+    settle(c)
+    c.on_frame(rejected(net.changes("doc1")[-1]["change_id"], "stale", conflict(fid)))
+    settle(c)
+    [it] = listed()
+    [path] = sync_copies()
+    assert it["kind"] == "refused" and it["copy"] == str(path) and it["copy_exists"]
+    assert it["copy"] == c.status()["notices"][-1]["copy"]
+
+
+def test_a_refusal_older_than_30_seconds_keeps_a_copy_too(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    S.edit_feature("Boss-Extrude1", {"depth": 27})
+    later = D._now_ms() + copies.COPY_AFTER_MS + 1000
+    monkeypatch.setattr(D, "_now_ms", lambda: later)
+    c.on_frame(rejected(net.changes("doc1")[-1]["change_id"], "stale", conflict(fid)))
+    settle(c)
+    assert listed()[0]["copy"] and len(sync_copies()) == 1
+
+
+def test_the_issue_keeps_the_base_and_your_version(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    [it] = listed()
+    base, yours = issues.versions(HOST, it["id"])
+    assert base == c.engine.live()  # (the engine's document right after the refusal)
+    depth = lambda d: next(f for f in d["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"]  # noqa: E731
+    assert (depth(base), depth(yours)) == (12, 25)
+
+
+# ------------------------------------------------------------------------------------------ Apply again
+
+
+def test_apply_again_makes_the_edit_again_on_the_newer_part_as_one_undoable_change(net):
+    doc = block_part()
+    c = share(net, doc)
+    fid = refuse_depth(net, c, doc)
+    sid = feature(doc, "Sketch1")["id"]
+    c.on_frame(remote(2, [{"op": "set", "path": ["features", sid, "params", "note"], "value": "Ada's"}]))
+    settle(c)  # (a newer change of Ada's, elsewhere)
+    [it] = listed()
+    sent = len(net.changes("doc1"))
+    out = S.collab_issue_apply(id=it["id"])
+    assert out["applied"] and out["changed"] and out["document_id"] == "doc1" and out["pending"] == 1
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 25 and feature(doc, "Sketch1")["params"]["note"] == "Ada's"
+    [change] = net.changes("doc1")[sent:]  # (one change, through the engine, judged by the server as any other)
+    assert change["ops"] == [{"op": "set", "path": ["features", fid, "params", "depth"], "value": 25}]
+    assert listed() == [] and c.status()["sync_state"] == "1 waiting"
+    S.undo()  # (one step takes it back)
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+    assert feature(doc, "Sketch1")["params"]["note"] == "Ada's"
+
+
+def test_apply_again_refused_again_is_a_new_issue(net):
+    doc = block_part()
+    c = share(net, doc)
+    fid = refuse_depth(net, c, doc)
+    S.collab_issue_apply(id=listed()[0]["id"])
+    c.on_frame(rejected(net.changes("doc1")[-1]["change_id"], "locked",
+                        [{"path": ["features", fid], "seq": 2, "by": OTHER, "kind": "locked"}]))
+    settle(c)
+    [it] = listed()
+    assert it["why"] == "Ada is editing Boss-Extrude1; your change was undone"
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+
+
+def test_apply_again_accepted_leaves_the_part_up_to_date(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    S.collab_issue_apply(id=listed()[0]["id"])
+    c.on_frame(accepted(net.changes("doc1")[-1]["change_id"], 2))
+    settle(c)
+    assert c.status()["sync_state"] == "Up to date" and c.status()["pending"] == 0
+
+
+def test_apply_again_after_what_it_edited_was_deleted_applies_nothing_and_keeps_the_issue(net):
+    """Review Focus 3: it says so, applies nothing, and the issue stays with Open available."""
+    doc = three_features()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude2")["id"]
+    S.edit_feature("Boss-Extrude2", {"depth": 9})
+    cid = net.changes("doc1")[-1]["change_id"]
+    c.on_frame(rejected(cid, "stale", conflict(fid)))
+    c.on_frame(remote(1, [{"op": "remove", "list": ["features"], "id": fid}]))  # (Ada deleted it)
+    settle(c)
+    names = [f["name"] for f in doc.features]
+    [it] = listed()
+    sent = len(net.changes("doc1"))
+    with pytest.raises(S.CommandError, match="cannot be applied again: what it changed is no longer in"):
+        S.collab_issue_apply(id=it["id"])
+    assert [f["name"] for f in doc.features] == names and net.changes("doc1")[sent:] == []
+    assert c.status()["pending"] == 0
+    [still] = listed()
+    assert still["id"] == it["id"] and "open" in still["actions"]
+    out = S.collab_issue_open(id=it["id"])  # (no copy was kept: one is made now, from your version)
+    [path] = sync_copies()
+    assert out["opened"] == str(path) and listed()[0]["copy"] == str(path)
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    assert next(f for f in kept["features"] if f["id"] == fid)["params"]["depth"] == 9
+    assert S.APP.doc is not doc  # (the copy is open beside the cloud part)
+
+
+def test_apply_again_on_a_view_only_part_is_refused(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    net.drop("doc1")
+    net.connect("doc1", welcome(1, changes=[], read_only=True))
+    settle(c)
+    with pytest.raises(S.CommandError, match="view only"):
+        S.collab_issue_apply(id=listed("refused")[0]["id"])
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+
+
+def test_only_a_refused_change_can_be_applied_again(net):
+    _failed_move("doc1")
+    with pytest.raises(S.CommandError, match="only a refused change"):
+        S.collab_issue_apply(id=listed()[0]["id"])
+
+
+# ------------------------------------------------------------------------------------- held, kept, moves
+
+
+def test_a_held_queue_is_an_issue_and_dismissing_it_gives_the_changes_up(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 40})
+    net.connect("doc1", welcome(0, changes=[], read_only=True))
+    settle(c)
+    [it] = listed()
+    assert it["kind"] == "held" and it["id"] == "held-doc1" and "1 change not sent" in it["why"]
+    assert it["actions"] == ["open", "dismiss"]
+    out = S.collab_issue_dismiss(id="held-doc1")  # (collab_discard_held)
+    assert out["discarded"] == 1 and not out["copy_deleted"]
+    assert c.status()["pending"] == 0 and feature(doc, "Boss-Extrude1")["params"]["depth"] == 10
+    [kept] = listed()  # (the copy it kept is in the list now)
+    assert kept["kind"] == "kept_copy" and kept["copy"] == str(sync_copies()[0])
+    S.collab_issue_dismiss(id=kept["id"])
+    assert listed() == [] and len(sync_copies()) == 1  # (the file stays)
+    assert c.status()["sync_state"] == "View only"
+
+
+def test_a_closed_part_s_held_queue_is_listed_from_its_store(net):
+    _offline_edit_then_close(net)
+    assert listed() == []
+    auth._save_config({"server": SERVER, "user": {"id": "u9", "name": "Someone else"}})
+    ids.set_user("u9", SERVER)
+    [it] = listed()
+    assert it["kind"] == "held" and it["doc_id"] == "doc1" and it["part"] == "Block"
+    assert "another account" in it["why"]
+
+
+def test_dismiss_with_delete_copy_puts_the_copy_in_the_trash(net, monkeypatch):
+    import send2trash
+    trashed = []
+    monkeypatch.setattr(send2trash, "send2trash", lambda p: (trashed.append(p), __import__("os").remove(p)))
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 40})
+    net.connect("doc1", welcome(0, changes=[], read_only=True))
+    settle(c)
+    out = S.collab_issue_dismiss(id="held-doc1", delete_copy=True)
+    assert out["copy_deleted"] and len(trashed) == 1 and sync_copies() == [] and listed() == []
+
+
+def test_dismiss_never_deletes_a_file_outside_sync_copies(net, tmp_path, monkeypatch):
+    import send2trash
+    monkeypatch.setattr(send2trash, "send2trash", lambda p: pytest.fail(f"would trash {p}"))
+    precious = tmp_path / "precious.oswprt"
+    precious.write_text("{}")
+    rec = issues.add(HOST, "kept_copy", "doc1", "Block", "x", copy=precious)  # (a record pointing elsewhere)
+    out = S.collab_issue_dismiss(id=rec["id"], delete_copy=True)
+    assert not out["copy_deleted"] and precious.exists() and listed() == []
+
+
+def _failed_move(doc_id, tid="0" * 31 + "1"):
+    from openswx.files import transfer
+    transfer._put(SERVER, {"id": tid, "kind": "move", "source": "C:/parts/Block.oswprt", "target": "project:p1",
+                           "doc_id": doc_id, "name": "Block", "state": "created", "error": "could not trash it",
+                           "user": transfer._me(), "started": time.time()})
+    return tid
+
+
+def test_a_failed_move_is_an_issue_until_dismissed(net):
+    from openswx.files import transfer
+    doc = block_part()
+    c = share(net, doc)
+    rev = D.REVISION[0]
+    tid = _failed_move("doc1")
+    assert D.REVISION[0] > rev  # (the status bar follows at once)
+    [it] = listed()
+    assert it["kind"] == "move_failed" and it["id"] == f"move-{tid}" and it["why"] == "could not trash it"
+    assert c.status()["sync_state"] == "Sync issue"
+    S.collab_issue_dismiss(id=it["id"])
+    assert listed() == [] and c.status()["sync_state"] == "Up to date"
+    assert transfer.records(SERVER)[-1]["state"] == "dropped"
+
+
+def test_failed_moves_are_the_signed_in_account_s(net):
+    doc = block_part()
+    c = share(net, doc)
+    _failed_move("doc1")
+    assert c.status()["sync_issues"] == 1
+    auth._save_config({"server": SERVER, "user": {"id": "u9", "name": "Someone else"}})
+    assert c.status()["sync_issues"] == 0  # (the cache knows whose they are)
+
+
+# ------------------------------------------------------------------------------------ restart, deletion
+
+
+def test_issues_survive_a_restart(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    [it] = listed()
+    c.close()
+    issues._CACHE.clear()  # (a new process: nothing in memory)
+    issues._GEN[0] += 1
+    [again] = listed()
+    assert again["id"] == it["id"] and again["why"] == it["why"]
+    base, yours = issues.versions(HOST, it["id"])
+    assert base and yours
+
+
+def test_a_part_gone_from_the_server_takes_its_issues_but_not_the_copy_files(net):
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 33})
+    net.connect("doc1", welcome(0, changes=[]))
+    settle(c)
+    c.on_frame(rejected(net.changes("doc1")[-1]["change_id"], "stale", conflict(fid)))
+    settle(c)
+    [copy] = sync_copies()
+    assert len(listed()) == 1
+    c.on_state("gone", "not_found")
+    assert listed() == [] and copy.exists()
+
+
+def test_a_closed_part_deleted_takes_its_issues_but_not_the_copy_files(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    S.collab_issue_open(id=listed()[0]["id"])  # (a copy file made)
+    [copy] = sync_copies()
+    issues.add(HOST, "kept_copy", "doc2", "Other", "x")  # (another part's: stays)
+    c.close()
+    assert store.forget_document(HOST, "doc1").outcome == store.REMOVED
+    assert [i["doc_id"] for i in listed()] == ["doc2"] and copy.exists()
+
+
+def test_a_part_gone_with_unsent_edits_is_a_kept_copy_issue(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 44})
+    c.on_state("gone", "not_found")
+    [it] = listed()
+    assert it["kind"] == "kept_copy" and it["copy"] == str(sync_copies()[0])
+    assert it["actions"] == ["open", "dismiss"]
+    out = S.collab_issue_open(id=it["id"])
+    assert out["opened"] == it["copy"]
+
+
+# --------------------------------------------------------------------------------------------- hostile
+
+
+@pytest.mark.parametrize("bad", ["../x", "", "held-../x", "held-con", "move-zz", "move-" + "a" * 32,
+                                 "a" * 32, "A" * 32, "x" * 5000, None, 7, ["a"]])
+def test_ids_that_are_no_issue_s_are_refused_plainly(net, bad):
+    for name in ("collab_issue_open", "collab_issue_apply", "collab_issue_dismiss"):
+        with pytest.raises(S.CommandError, match="no Sync issue|a Sync issue's id"):
+            S.call(name, {"id": bad})
+
+
+def test_delete_copy_must_be_true_or_false(net):
+    rec = issues.add(HOST, "kept_copy", "doc1", "Block", "x")
+    with pytest.raises(S.CommandError, match="true or false"):
+        S.call("collab_issue_dismiss", {"id": rec["id"], "delete_copy": "yes"})
+    assert len(listed()) == 1
+
+
+def test_damaged_records_are_skipped_and_versions_that_cannot_be_read_say_so(net):
+    d = issues.folder(HOST)
+    d.mkdir(parents=True)
+    (d / ("b" * 32 + ".json")).write_text("not json")
+    (d / ("c" * 32 + ".json")).write_text(json.dumps({"id": "d" * 32, "kind": "refused", "doc_id": "doc1",
+                                                        "when": 1.0}))  # (named for another id)
+    (d / "e.json").write_text(json.dumps({"id": "../e", "kind": "refused", "doc_id": "doc1", "when": 1.0}))
+    rec = issues.add(HOST, "refused", "doc1", "Block", "x", base={"a": 1}, yours={"a": 2})
+    (d / f"{rec['id']}.docs.json").write_text("{")
+    assert [i["id"] for i in listed()] == [rec["id"]]
+    with pytest.raises(S.CommandError, match="cannot be read"):
+        S.collab_issue_apply(id=rec["id"])
+
+
+def test_signed_out_there_are_no_issues():
+    auth._save_config({})
+    assert S.collab_issues() == {"issues": [], "count": 0}
+
+
+def test_the_store_keeps_at_most_so_many_issues(monkeypatch):
+    monkeypatch.setattr(issues, "MAX_STORED", 3)
+    made = [issues.add(HOST, "kept_copy", "doc1", "Block", str(i))["id"] for i in range(5)]
+    assert [i["id"] for i in issues.stored(HOST)] == made[2:]
+
+
+def test_a_store_in_use_does_not_hide_its_issues(net):
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    c.close()
+    other = DocStore(HOST, "doc1")  # (another window has the part)
+    try:
+        assert len(listed()) == 1
+    finally:
+        other.close()

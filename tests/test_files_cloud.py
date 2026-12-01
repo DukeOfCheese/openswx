@@ -16,7 +16,7 @@ httpx = pytest.importorskip("httpx")
 pytest.importorskip("msgpack")
 
 from openswx import files, session as S  # noqa: E402
-from openswx.collab import auth, ids, store  # noqa: E402
+from openswx.collab import auth, ids, issues, store  # noqa: E402
 from openswx.files import Entry, Provider  # noqa: E402
 from openswx.files import cloud as cloud_mod  # noqa: E402
 from openswx.files.cloud import Cloud, OfflineError, SignedOut  # noqa: E402
@@ -481,7 +481,8 @@ def test_a_404_on_a_stat_keeps_unsent_edits_as_a_copy_before_the_store_goes(serv
         cloud.stat("doc:doc1")
     assert not folder.exists()
     assert copied_depth(sync_copies) == 25  # (the user's version: the edit on top of the snapshot)
-    assert cloud.kept and cloud.kept[-1]["doc_id"] == "doc1" and cloud_mod.KEPT[-1]["copy"] == cloud.kept[-1]["copy"]
+    kept = [i for i in issues.stored(HOST) if i["kind"] == "kept_copy"]  # (a Sync issue, kept on disk)
+    assert [(i["doc_id"], i["copy"]) for i in kept] == [("doc1", str(next(sync_copies.glob("*.oswprt"))))]
 
 
 def test_a_document_dropped_from_a_listing_keeps_unsent_edits_as_a_copy(server, cloud):
@@ -500,7 +501,7 @@ def test_a_store_with_nothing_unsent_is_removed_without_a_copy(server, cloud):
         cloud.stat("doc:doc1")
     assert "kept" not in str(err.value) and not folder.exists()
     assert not sync_copies.exists() or not list(sync_copies.glob("*.oswprt"))
-    assert cloud.kept == []
+    assert issues.stored(HOST) == []
 
 
 def test_deleting_a_folder_keeps_unsent_edits_of_its_saved_documents(server, cloud):
@@ -525,7 +526,7 @@ def test_a_store_that_cannot_be_read_is_left_as_it_is_and_stays_listed(server, c
     assert (folder / "queue.bin").exists() and (folder / "snapshot.bin").exists()
     assert "doc1" in json.dumps(store.cached_listing(HOST)["contents"])
     assert [e.get("doc_id") for e in recent.entries()] == ["doc1"]
-    assert cloud.kept == [] and not (sync_copies.exists() and list(sync_copies.glob("*.oswprt")))
+    assert issues.stored(HOST) == [] and not (sync_copies.exists() and list(sync_copies.glob("*.oswprt")))
     for n in (1, 2):  # (each listing asks about it once, keeps showing it, and never raises)
         listed = cloud.list("project:p1")
         assert [(e.doc_id, e.sync, e.can) for e in listed] == [("doc1", {"gone": True}, frozenset({"open"}))]

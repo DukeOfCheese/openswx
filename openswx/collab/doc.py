@@ -62,7 +62,7 @@ from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode
 
 from openswx import session as S
 from openswx.collab import blobs as B
-from openswx.collab import copies, ids, patch, syncstate
+from openswx.collab import copies, ids, issues, patch, syncstate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (VERSION, DocumentError, PartDocument, consumed_sketches, feature_refs,
                                    rename_dimension_refs, rename_refs)
@@ -567,8 +567,14 @@ class DocClient:
             except OSError:
                 log.exception("could not remove the store of %s", self.doc_id)
             store.close()
-        self._notice("gone", "This cloud part was deleted or you no longer have access to it; it stays open as a "
-                             "local copy" + (f". Your unsent edits were kept: {path}" if path else ""), path)
+        try:
+            issues.forget(self.host, self.doc_id)  # (no longer yours: its issues go; copy files stay)
+        except OSError:
+            log.exception("could not remove the Sync issues of %s", self.doc_id)
+        text = ("This cloud part was deleted or you no longer have access to it; it stays open as a local copy"
+                + (f". Your unsent edits were kept: {path}" if path else ""))
+        issue = self._issue(issues.KEPT_COPY, text, copy=path) if path else None
+        self._notice("gone", text, path, issue)
         self.close()
         if self.doc is not None:
             self.doc.dirty = True  # (a local copy now, saved nowhere: closing it asks)
@@ -772,13 +778,35 @@ class DocClient:
         text = self._refusal_text(ev)
         if path is not None:
             text += f". A copy of your edits was kept: {path}"
+        who = sorted({self._name_of(c.get("by")) for c in ev.get("conflicts") or []})
+        issue = self._refused_issue(ev, text, who, path)
         with self.mu:
             self.conflicts.append({"time": time.time(), "change_id": ev.get("change_id"), "code": ev.get("code") or
                                    ev["kind"], "message": ev.get("message", ""), "text": text,
                                    "commands": [r.get("command") for r in rolled],
-                                   "conflicts": ev.get("conflicts") or [], "copy": str(path) if path else None})
+                                   "conflicts": ev.get("conflicts") or [], "copy": str(path) if path else None,
+                                   "issue": issue})
             self.conflicts = self.conflicts[-50:]
-        self._notice(ev["kind"], text, path)
+        self._notice(ev["kind"], text, path, issue)
+
+    def _refused_issue(self, ev: dict, text: str, who, path) -> str | None:
+        """Every rollback of a refused change is a Sync issue (issues.py), with what Apply again needs: the
+        engine's live() right after the refusal (the base) and the event's `before` (yours). Its id, or None
+        when it could not be written (logged: the rollback stands either way)."""
+        try:
+            with self.mu:
+                base = self.engine.live()
+        except (RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
+            log.exception("could not read the document of %s for its Sync issue", self.doc_id)
+            return None
+        return self._issue(issues.REFUSED, text, who=who, copy=path, base=base, yours=ev["before"])
+
+    def _issue(self, kind: str, why: str, **kw) -> str | None:
+        try:
+            return issues.add(self.host, kind, self.doc_id, self.part_name(), why, **kw)["id"]
+        except (OSError, ValueError, TypeError):
+            log.exception("could not record a Sync issue for %s", self.doc_id)
+            return None
 
     def _refusal_text(self, ev: dict) -> str:
         if ev["kind"] == "too_old":
@@ -855,7 +883,8 @@ class DocClient:
                     return self._patch(ops)
             except (ValueError, OSError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
                 log.exception("could not make %s's change again under a free name", self.doc_id)
-        self._notice("refused", f"{ev['name']} is taken; your change was undone", None)
+        text = f"{ev['name']} is taken; your change was undone"
+        self._notice("refused", text, None, self._refused_issue(ev, text, [], None))
         return self._patch(rollback_ops)
 
     def _lost_blob(self, ev: dict) -> bool:
@@ -1225,7 +1254,8 @@ class DocClient:
             res = self.engine.discard_pending()
             if res is None:
                 self.held_reason = None
-                return {"discarded": 0, "copy": None}
+                changed()
+                return {"discarded": 0, "copy": None, "issue": None}
             before, rolled = res
             self._snapshot()
             self.held_reason = None
@@ -1243,10 +1273,60 @@ class DocClient:
         if foreign and self.network is not None:
             self.network.attach(self)
         n = len(rolled)
-        self._notice("discarded", f"{n} held change{'s' if n != 1 else ''} given up" +
-                     (f"; a copy of your edits was kept: {path}" if path else ""), path)
+        text = (f"{n} held change{'s' if n != 1 else ''} given up"
+                + (f"; a copy of your edits was kept: {path}" if path else ""))
+        issue = self._issue(issues.KEPT_COPY, text, copy=path) if path else None
+        self._notice("discarded", text, path, issue)
         S.APP.bump("collab_sync", {"document": self.doc.name, "seq": self.engine.seq}, True, "", "collab")
-        return {"discarded": n, "copy": str(path) if path else None}
+        return {"discarded": n, "copy": str(path) if path else None, "issue": issue}
+
+    VIEW_KEYS = ("rollback", "active_config", "display_state")  # (each person's own: Apply again leaves them)
+
+    def apply_again(self, base: dict, yours: dict) -> dict:
+        """A refused change made again on top of the part as it is now (the Sync issues list's Apply again; APP.lock
+        held): the operations from `base` (the engine's document right after the refusal) to `yours` (the part as
+        you had it), applied to the open part as one new local change, which the engine judges as any other (and
+        undo takes back in one step). When they no longer fit (what they edit is gone), DocumentError and nothing
+        is applied. Returns {applied, changed (False: the part had your edit already), pending}."""
+        from openswx_collab_core import diff
+        doc = self.doc
+        if self.closed or not self._shown_here():
+            raise DocumentError("this cloud part is not open here")
+        with self.mu:
+            held = issues._held_client(self)
+        if self.read_only or held:
+            raise DocumentError(f"{doc.name} is view only for you now ({held or 'read only'}): your edit cannot be "
+                                f"applied again")
+        if not self._catch_up():
+            raise DocumentError(f"{doc.name} could not be brought up to date with the collaboration server, so your "
+                                f"edit was not applied again; close and open the part again")
+        try:
+            ops = [op for op in diff(base, yours) if (op.get("path") or op.get("list") or [""])[0] not in self.VIEW_KEYS]
+        except ValueError as exc:
+            raise DocumentError(f"the versions saved with this issue cannot be compared ({exc})") from exc
+        with self.mu:
+            before = self.engine.pending_count
+        if ops:
+            self._prime()
+            try:
+                first = patch.apply_ops(doc, self.blobs.internalize(ops))
+            except (patch.PatchError, B.MissingBlob) as exc:
+                log.info("Apply again on %s does not fit: %s", self.doc_id, exc)
+                raise DocumentError(f"your edit cannot be applied again: what it changed is no longer in {doc.name} "
+                                    f"as it was (someone deleted or replaced it since). Nothing was applied; the "
+                                    f"issue stays, and Open shows your version") from exc
+            if first is not None:
+                try:
+                    doc.rebuild()
+                except Exception as exc:  # noqa: BLE001 - never leave a half-built part: the engine's document again
+                    log.exception("rebuild of %s after Apply again failed", self.doc_id)
+                    self._reload()
+                    raise DocumentError(f"your edit could not be applied again: {doc.name} did not rebuild with it "
+                                        f"({type(exc).__name__}). Nothing was applied") from exc
+            self._local("apply again")  # (one change, judged by the engine; undone with the part on failure)
+        with self.mu:
+            after = self.engine.pending_count
+        return {"applied": True, "changed": after > before, "pending": after}
 
     def _stopped(self) -> None:
         """The engine stopped after an internal error: load it again from the store, show its document."""
@@ -1483,10 +1563,10 @@ class DocClient:
     def cloud_name(self) -> str:
         return self.meta.get("name") or self.part_name()
 
-    def _notice(self, kind: str, text: str, path) -> None:
+    def _notice(self, kind: str, text: str, path, issue: str | None = None) -> None:
         with self.mu:
             self.notices.append({"id": next(_NOTICE_IDS), "time": time.time(), "kind": kind, "text": text,
-                                 "copy": str(path) if path else None})
+                                 "copy": str(path) if path else None, "issue": issue})
             self.notices = self.notices[-50:]
         changed()
 
