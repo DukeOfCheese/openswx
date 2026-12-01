@@ -63,11 +63,68 @@ const MIXIN = {
 
   renderQuickAccessState() {
     const q = (k) => document.querySelector(`.qa[data-k="${k}"]`);
-    const cd = this.collabDoc(); // (a cloud document: undo takes back only your own changes, which the server keeps)
-    q("undo").disabled = !(cd ? cd.can_undo : this.model.can_undo); q("redo").disabled = !(cd ? cd.can_redo : this.model.can_redo);
+    const cd = this.collabDoc(), vo = this.viewOnly(); // (a cloud document: undo takes back only your own changes, which the server keeps)
+    q("undo").disabled = !!vo || !(cd ? cd.can_undo : this.model.can_undo); q("redo").disabled = !!vo || !(cd ? cd.can_redo : this.model.can_redo);
+    q("rebuild").disabled = !!vo;
+    const save = vo ? "Save a copy (Ctrl+S): this part is view only" : "Save (Ctrl+S)";
+    if (q("save").title !== save) { q("save").title = save; q("save").setAttribute("aria-label", save); }
+  },
+
+  // ---------------------------------------------------------------- view-only mode
+  // Why the active part can only be looked at ({reason, message}: session.view_only), or null: the cloud part's live
+  // status when it is one, else what the model says (a local file of a newer format, or one you cannot write). The
+  // one flag every edit tool is gated on.
+  viewOnly() {
+    const d = this.collabDoc?.();
+    return (d ? d.view_only : this.model?.view_only) || null;
+  },
+
+  // The banner at the top of the part saying why, and the edit tools hidden (the CommandManager shows the View tools
+  // only; Edit and Insert go; undo, redo and rebuild are off). An open feature panel or sketch closes when the part
+  // becomes view only (its edits could not be kept).
+  renderViewOnly() {
+    const vo = this.viewOnly(), bar = $("#viewonly");
+    if (!bar) return;
+    document.body.classList.toggle("view-only", !!vo);
+    for (const name of ["Edit", "Insert"]) $(`#menubar .menu-root[data-menu="${name}"]`)?.classList.toggle("hidden", !!vo); // (nothing in them)
+    const sig = vo ? `${vo.reason}|${vo.message}` : "";
+    if (sig === (this.voSig || "")) return;
+    const was = !!this.voSig; this.voSig = sig;
+    if (!vo) { bar.classList.add("hidden"); bar.innerHTML = ""; delete bar.dataset.reason; }
+    else {
+      const link = "Sync issues", msg = String(vo.message || "");
+      const text = vo.reason === "held" && msg.endsWith(link)
+        ? `${escapeHtml(msg.slice(0, -link.length))}<button class="vo-link" type="button">${link}</button>` : escapeHtml(msg);
+      bar.innerHTML = `${icon("eye")}<span class="vo-text">${text}</span>`;
+      bar.dataset.reason = vo.reason; bar.classList.remove("hidden");
+      const b = bar.querySelector(".vo-link"); if (b) b.onclick = () => this.collabOpenSyncIssues?.();
+    }
+    requestAnimationFrame(() => this.vp.resize()); // (the banner came, went or changed: the view's height did too)
+    if (!!vo !== was) {
+      if (vo && this.pm?.active) this.closePM();
+      if (vo && this.sk?.active) this.exitSketch(true);
+      $("#minitb")?.classList.add("hidden");
+      this.renderCommandManager(); this.renderConfirm();
+      if (this.model) this.renderTree(); // (its configuration pane offers edits only when the part can take them)
+    }
+    if (this.model) this.renderQuickAccessState();
+  },
+
+  // An edit started some other way (a key, a double-click) on a view-only part: says why instead (true: stop)
+  editBlocked() {
+    const vo = this.viewOnly();
+    if (vo) this.toast(vo.message, "warn");
+    return !!vo;
+  },
+
+  // Tools menu on a view-only part: what only looks (evaluate) and Options
+  viewOnlyTools(items) {
+    if (!this.viewOnly()) return items;
+    return items.filter((it) => it === "-" || /^(Evaluate > |Options\.\.\.$)/.test(it[0]));
   },
 
   undoRedo(which) {
+    if (this.viewOnly()) return Promise.resolve();
     const cd = this.collabDoc();
     if (cd && !cd[`can_${which}`]) return Promise.resolve();
     return this.run(which).catch(() => {});
@@ -131,18 +188,19 @@ const MIXIN = {
     const M = {
       File: () => [["Home", "Ctrl+Shift+H", () => this.homeShow()], "-", ["New Part...", "Ctrl+N", () => this.newPart()], ["New Assembly...", "", () => this.newAssembly()], ["Open...", "Ctrl+O", () => this.openFile()],
         ["Import STEP...", "", () => this.openFile("import")], ["Make Drawing from Part/Assembly", "", () => this.makeDrawing()], "-",
-        ["Save", "Ctrl+S", () => this.save()], ["Save As...", "", () => this.save(true)], ["Download .oswprt", "", () => window.open("/api/download?format=oswprt")],
+        ...(this.viewOnly() ? [["Save a Copy...", "Ctrl+S", () => this.save(true)]] : [["Save", "Ctrl+S", () => this.save()], ["Save As...", "", () => this.save(true)]]),
+        ["Download .oswprt", "", () => window.open("/api/download?format=oswprt")],
         ...(asm() ? [["Pack and Go...", "", () => this.packAndGoDialog()]] : []), "-",
         ["Export > STEP", "", () => this.exportAs("step")], ["Export > Parasolid (x_t)", "", () => this.exportAs("x_t")], ["Export > STL", "", () => this.exportAs("stl")],
         ["Export > IGES", "", () => this.exportAs("iges")], ["Export > 3MF (3D printing)", "", () => this.exportAs("3mf")], ["Export > glTF (GLB)", "", () => this.exportAs("glb")],
         ...this.pluginExports().map((f) => [`Export > ${f.name.replace(/>/g, "›")}`, "", () => this.exportAs(f.id)]),
         ["Export > Image (PNG)", "", () => (this.desk ? this.deskCall("save_image") : window.open("/api/image?view=isometric&width=1600&height=1200"))],
         ["Export > Flat Pattern DXF...", "", () => this.exportFlatDxf()], ["Export > Sketch as DXF...", "", () => this.exportSketchDxf()],
-        ["Import DXF into Sketch...", "", () => this.importDxf()], ["Publish eDrawings File...", "", () => this.publishEDrawing()], "-",
+        ...(this.viewOnly() ? [] : [["Import DXF into Sketch...", "", () => this.importDxf()]]), ["Publish eDrawings File...", "", () => this.publishEDrawing()], "-",
         ["PDM > Vault...", "", () => this.pdmDialog()], ["PDM > Check In...", "", () => this.pdmDialog()], "-",
         ["Close", "Ctrl+W", () => this.closeDocTab()], ...(window.pywebview ? [["Exit", "Alt+F4", () => window.close()]] : [])],
-      Edit: [["Undo", "Ctrl+Z", () => this.undoRedo("undo")], ["Redo", "Ctrl+Y", () => this.undoRedo("redo")], "-", ["Rebuild", "Ctrl+B", () => this.run("rebuild")],
-        ["Delete", "Del", () => this.deleteSelection()], ["Suppress", "", () => this.suppressSelected(true)], ["Unsuppress", "", () => this.suppressSelected(false)]],
+      Edit: () => (this.viewOnly() ? [] : [["Undo", "Ctrl+Z", () => this.undoRedo("undo")], ["Redo", "Ctrl+Y", () => this.undoRedo("redo")], "-", ["Rebuild", "Ctrl+B", () => this.run("rebuild")],
+        ["Delete", "Del", () => this.deleteSelection()], ["Suppress", "", () => this.suppressSelected(true)], ["Unsuppress", "", () => this.suppressSelected(false)]]),
       View: () => [["Zoom to Fit", "F", () => this.vp.zoomFit()], ["Zoom to Area", "", () => this.startZoomArea()], ["Zoom to Selection", "", () => this.zoomToSelection()],
         ["Previous View", "Ctrl+Shift+Z", () => this.vp.previousView()], "-",
         ...["front", "back", "left", "right", "top", "bottom", "isometric", "trimetric"].map((v, i) => [`Orientation > ${cap(v)}`, i < 7 ? `Ctrl+${i + 1}` : "", () => this.vp.setView(v)]),
@@ -154,8 +212,8 @@ const MIXIN = {
         ["Hide/Show > Planes", "", () => this.vp.togglePlanes()], ["Hide/Show > 3D Annotations (PMI)", "", () => this.togglePMI()],
         ["Hide/Show > View Cube", "", () => document.querySelector(".vcube")?.classList.toggle("hidden")], "-",
         [`${this.docTabsOff ? "" : "✓ "}Document Tabs`, "", () => this.showDocTabs(!!this.docTabsOff)]],
-      Insert: () => (asm() ? asmInsert : partInsert),
-      Tools: () => [["Sketch Entities > Line", "", () => this.setSketchTool("line")], ["Sketch Entities > Rectangle", "", () => this.setSketchTool("rectangle")], ["Sketch Entities > Equation Driven Curve...", "", () => this.equationCurve()],
+      Insert: () => (this.viewOnly() ? [] : asm() ? asmInsert : partInsert),
+      Tools: () => this.viewOnlyTools([["Sketch Entities > Line", "", () => this.setSketchTool("line")], ["Sketch Entities > Rectangle", "", () => this.setSketchTool("rectangle")], ["Sketch Entities > Equation Driven Curve...", "", () => this.equationCurve()],
         ["Sketch Entities > Circle", "", () => this.setSketchTool("circle")], ["Dimensions > Smart", "", () => this.setSketchTool("smart_dim")], "-",
         ["Evaluate > Measure", "", () => this.measure()], ["Evaluate > Mass Properties", "", () => this.massProps()], ["Evaluate > Section Properties", "", () => this.sectionPropsDialog()],
         ...(asm() ? [["Evaluate > Interference Detection", "", () => this.interference()]] : [["Evaluate > Check", "", () => this.checkGeometry()],
@@ -189,7 +247,7 @@ const MIXIN = {
         ["Design Library...", "", () => this.designLibraryDialog()], ["PDM Vault...", "", () => this.pdmDialog()],
         ["Macro > Record / Stop", "", () => this.macroRecord()], ["Macro > Stop and Save...", "", () => this.macroStop()], ["Macro > Run...", "", () => this.macroRun()], "-",
         ["Equations...", "", () => this.equationsDialog()], ["Dimension Tolerances...", "", () => this.toleranceDialog()], ["Requirements...", "", () => this.requirementsDialog()], ["Design Review", "", () => this.reviewDialog()], ["Export Script (.py)...", "", () => this.exportScript()], ["Hand-off Pack...", "", () => this.handoffPack()], "-", ["Assembly > Display States...", "", () => this.displayStatesDialog()], ["Assembly > Configurations...", "", () => this.asmConfigDialog()], ["User Settings...", "", () => this.userSettingsDialog()], ["Customize Keyboard...", "", () => this.customizeKeyboardDialog()], ["Design Table...", "", () => this.designTableDialog()], ["Material...", "", () => this.materialDialog()],
-        ["Appearance...", "", () => this.appearanceDialog()], ["Properties...", "", () => this.propertiesDialog()], ["Options...", "", () => this.optionsDialog()]],
+        ["Appearance...", "", () => this.appearanceDialog()], ["Properties...", "", () => this.propertiesDialog()], ["Options...", "", () => this.optionsDialog()]]),
       Collaborate: () => this.collabMenu(),
       Window: () => [...(this.docs?.documents || []).map((d) => [`${d.name === this.model.name ? "✓ " : ""}${d.name}`.replace(/ > /g, " › "), "", () => this.switchDocument(d.name)]),
         "-", ["Next Document", "Ctrl+Tab", () => this.nextDocument()], ["Close", "Ctrl+W", () => this.closeDocTab()]],
@@ -198,6 +256,7 @@ const MIXIN = {
     const bar = $("#menubar");
     for (const [name, items] of Object.entries(M)) {
       const root = el("div", "menu-root", name), drop = el("div", "menu-drop");
+      root.dataset.menu = name;
       // "A > B" labels become cascading submenus that open on hover
       const fill = () => renderMenu(drop, menuTree((typeof items === "function" ? items() : items).map((it) => Array.isArray(it) ? [it[0], this.menuKeyLabel(it[1]), it[2]] : it)), (fn) => { this.closeMenus(); fn(); });
       fill(); root.append(drop);
@@ -417,6 +476,12 @@ const MIXIN = {
         [B("export", "Publish<br>eDrawings", () => this.publishEDrawing()), B("appearance", "Final<br>Render", () => this.renderDialog())]];
       if (!tabs[this.tab]) this.tab = "Assembly";
     } else if (!tabs[this.tab]) this.tab = "Features";
+    let tab = this.tab, shown = tabs;
+    if (this.viewOnly()) { // (view only: what looks, nothing that edits)
+      tab = "View";
+      shown = { View: [[B("measure", "Measure", () => this.measure()), B("mass", "Mass<br>Properties", () => this.massProps()),
+        B("section", "Section<br>View", () => this.sectionDialog())], [B("save", "Save a<br>Copy", () => this.save(true))]] };
+    }
     const host = $("#cm-buttons"); host.innerHTML = "";
     const mk = (b, big) => {
       const btn = el("button", big ? "cm-big" : "cm-small", `${icon(b.k)}<span>${b.label}</span>`);
@@ -426,7 +491,7 @@ const MIXIN = {
       if (b.tool && !this.sk.active) btn.disabled = false;
       btn.onclick = b.fn; return btn;
     };
-    for (const group of tabs[this.tab]) {
+    for (const group of shown[tab]) {
       const g = el("div", "cm-group");
       for (const b of group) {
         if (b.stack) { const s = el("div", "cm-stack"); b.stack.forEach((x) => s.append(mk(x, false))); g.append(s); } else g.append(mk(b, true));
@@ -434,8 +499,8 @@ const MIXIN = {
       host.append(g);
     }
     const tabsEl = $("#cm-tabs"); tabsEl.innerHTML = "";
-    for (const t of Object.keys(tabs)) {
-      const b = el("button", "cm-tab" + (t === this.tab ? " active" : ""), t); b.onclick = () => { this.tab = t; this.renderCommandManager(); }; tabsEl.append(b);
+    for (const t of Object.keys(shown)) {
+      const b = el("button", "cm-tab" + (t === tab ? " active" : ""), t); b.onclick = () => { if (shown === tabs) this.tab = t; this.renderCommandManager(); }; tabsEl.append(b);
     }
   },
 

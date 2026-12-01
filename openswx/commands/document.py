@@ -70,7 +70,9 @@ def open_part(path: str, history: bool = True) -> dict:
     stored body as an imported part instead; reading the stored body or an assembly's components (component N
     of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open
     falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an
-    .oswasm whose part files are missing) the result has a "warning" saying what is missing."""
+    .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm
+    saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why):
+    edits are refused, and save_part needs a path (it saves a copy)."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(path)
@@ -84,7 +86,8 @@ def open_part(path: str, history: bool = True) -> dict:
 def _open(p: Path, history: bool) -> dict:
     ext = p.suffix.lower()
     if ext == ".oswprt":
-        doc = PartDocument.open(str(p))
+        doc = PartDocument.open(str(p), newer_ok=True)
+        doc.view_only = _local_view_only(p, doc)
         APP.documents[doc.name] = doc
         APP.active = doc.name
         return doc.summary()
@@ -125,12 +128,16 @@ def _open(p: Path, history: bool) -> dict:
     if ext == ".oswasm":
         import json as _json
         from openswx.core.assembly import AssemblyDocument
+        from openswx.exchange import migrate
         asm = AssemblyDocument(p.stem)
         asm.live_docs = APP.documents
-        asm.load_dict(_json.loads(p.read_text(encoding="utf-8")))
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        asm.newer_format = migrate.newer(data, "openswx-assembly")
+        asm.load_dict(data)
         asm.path = str(p)
         missing = asm.refresh_from_files()  # (each part from its own file, as saved since)
         asm.dirty = False
+        asm.view_only = _local_view_only(p, asm)
         APP.documents[asm.name] = asm
         APP.active = asm.name
         if missing:
@@ -247,15 +254,51 @@ def _open(p: Path, history: bool) -> dict:
     raise DocumentError(f"unsupported file type {ext}")
 
 
+def _local_view_only(p: Path, doc) -> dict | None:
+    """Why a native file just opened is view only (session.view_only), or None: a newer format than this openswx
+    reads (saving it with older rules could lose what the newer version added), or a file this user cannot write."""
+    import os
+    if getattr(doc, "newer_format", None):
+        return {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
+    if not os.access(p, os.W_OK):
+        return {"reason": "read_only_file", "message": _S.VIEW_ONLY_WORDS["read_only_file"]}
+    return None
+
+
+def _same_file(a: Path, b) -> bool:
+    import os
+    if b is None:
+        return False
+    try:
+        return a.exists() and os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 @command(category="document")
 def save_part(path: str | None = None) -> dict:
     """Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the
     extension is added when missing. Without path the document is written to the file it was opened from or last
     saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without
     path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no
-    saving: with a path, this writes a local copy of it, and it stays the cloud part. Returns {"saved": path}."""
+    saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's
+    view_only) is never saved over: without a path (or with its own) this is refused, and with another path it
+    writes a copy ("copy": true) and the open document stays the view-only one. Returns {"saved": path}."""
     d = APP.active_doc
     c = getattr(d, "_collab", None)
+    vo = getattr(d, "view_only", None) if c is None or getattr(c, "closed", True) else None
+    if vo is not None:
+        target = Path(path) if path else None
+        ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
+        if target is not None and target.suffix.lower() != ext:
+            target = target.with_suffix(ext)
+        if target is None or _same_file(target, getattr(d, "path", None)):
+            raise DocumentError(f"{d.name} is view only: {vo['message']} It is never saved over; give a path to "
+                                f"save a copy (Save As)")
+        saved = d.save_copy(str(target))
+        from openswx.system import recent
+        recent.add(saved)
+        return {"saved": saved, "copy": True}
     if c is not None and not getattr(c, "closed", True):
         if not path:
             raise DocumentError("cloud parts save automatically (every change goes to the server); give a path to "
@@ -427,8 +470,11 @@ def list_file_formats() -> dict:
 def get_model() -> dict:
     """Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies,
     volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part
-    (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status."""
+    (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status.
+    view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format"
+    | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them."""
     out = APP.active_doc.summary()
+    out["view_only"] = _S.view_only(APP.active_doc)
     c = getattr(APP.active_doc, "_collab", None)
     if c is not None and not c.closed:
         out["cloud_document_id"] = c.doc_id

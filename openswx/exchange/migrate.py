@@ -2,7 +2,9 @@
 
 A file carries `"format"` and `"version"`. Opening one runs every step from its version to the current one;
 a file written by a newer openswx is refused (reading it with older rules could silently drop what the newer
-version added, and saving would then lose it). Keys this version does not know are kept and written back.
+version added, and saving would then lose it), except where it is opened view-only (`newer_ok`: open_part, a cloud
+part): then it is read as it is, its version kept, and it is never saved over. Keys this version does not know are
+kept and written back.
 
 To change a format: bump its number in CURRENT and add a function to STEPS[(format, old_version)] that turns
 an old dictionary into the next version's. Add a file of the old version to tests/data/native/ so it keeps
@@ -63,9 +65,20 @@ class FormatError(ValueError):
     pass
 
 
-def migrate(d: dict, fmt: str) -> dict:
+def newer(d, fmt: str) -> int | None:
+    """The version of `d` (as read from a file) when it is a `fmt` file newer than this program reads, else None."""
+    if not isinstance(d, dict) or d.get("format") != fmt:
+        return None
+    v = d.get("version", 1)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v if v > CURRENT[fmt] else None
+
+
+def migrate(d: dict, fmt: str, newer_ok: bool = False) -> dict:
     """`d` (as read from a file) brought to the current version of `fmt`. Raises FormatError for another
-    format, a newer version, or a version there is no step from."""
+    format, a newer version, or a version there is no step from. newer_ok: a newer version is returned as it is
+    (for a document opened view-only, which keeps that version and is never saved over)."""
     if not isinstance(d, dict) or d.get("format") != fmt:
         raise FormatError(f"not an {fmt.replace('-', ' ')} file")
     try:
@@ -73,6 +86,8 @@ def migrate(d: dict, fmt: str) -> dict:
     except (TypeError, ValueError):
         raise FormatError(f"unreadable file version {d.get('version')!r}") from None
     cur = CURRENT[fmt]
+    if v > cur and newer_ok:
+        return d
     if v > cur:
         raise FormatError(f"this file was saved by a newer openswx (file version {v}, this program reads up to "
                           f"{cur}); update openswx to open it")

@@ -181,14 +181,17 @@ class AssemblyDocument:
 
     def load_dict(self, d: dict) -> None:
         from openswx.exchange import migrate
+        newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         try:
-            d = migrate.migrate(copy.deepcopy(d), FORMAT)
+            d = migrate.migrate(copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
         except migrate.FormatError as exc:
             raise DocumentError(str(exc)) from exc
         self._extra = migrate.extras(d, {"format", "version", "name", "mate_counter", "components", "mates", "features",
                                          "explode", "drawing", "study", "named_views", "alternate_positions",
                                          "large_assembly_mode", "render", "electrical", "composer", "journal", "requirements",
                                          "configurations", "active_config", "display_states", "display_state"})
+        if newer and migrate.newer(d, FORMAT):
+            self._extra["version"] = d["version"]
         self._parked, self._parked_mates = [], []
         self.configurations = d.get("configurations") or {"Default": {"suppressed": [], "mate_values": {}}}
         self.active_config = d.get("active_config", "Default") if d.get("active_config") in self.configurations else "Default"
@@ -215,6 +218,15 @@ class AssemblyDocument:
         self.composer = d.get("composer", {})
         self._park()
         self.solve()
+
+    def save_copy(self, path: str) -> str:
+        """Write the assembly to `path` (.oswasm) as a copy, as it was read (each component's stored copy and file
+        reference), writing no part files: the open document keeps its name, file and state (view-only Save a copy)."""
+        p = Path(path)
+        if p.suffix.lower() != ".oswasm":
+            p = p.with_suffix(".oswasm")
+        p.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        return str(p)
 
     def save(self, path: str | None = None) -> str:
         """Write the assembly to `path` (.oswasm). Each part (or subassembly) open in the session is saved to its own

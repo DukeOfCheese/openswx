@@ -16,6 +16,13 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- **View-only mode.** A part you can only look at opens with a banner over it saying why ("You can view this part.
+  Ask a project owner for edit access." for a viewer; "Made with a newer openswx: update to edit."; "Changes held
+  from another account: Sync issues"; the server's own reason; or a local file that is read only on this
+  computer), and the edit tools are hidden or switched off instead of edits being undone afterwards. Viewing,
+  measuring, section views, exports and Save a Copy still work; agents get the same reason when an edit is
+  refused (`get_model`'s `view_only`). An `.oswprt` / `.oswasm` saved by a newer openswx, which used to be refused,
+  now opens this way and is never saved over.
 - Live collaboration speaks protocol 2 and **needs openswx-collab server 0.2** (the Rust server); a 0.1.x server
   is named as too old, and openswx 0.5 or earlier cannot use a 0.2 server. An edit to a cloud part never waits for
   the server, and a change the server refuses is undone a moment later with a toast saying who changed it first.

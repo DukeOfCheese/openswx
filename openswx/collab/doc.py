@@ -64,8 +64,9 @@ from openswx import session as S
 from openswx.collab import blobs as B
 from openswx.collab import copies, ids, issues, patch, syncstate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
-from openswx.core.document import (VERSION, DocumentError, PartDocument, consumed_sketches, feature_refs,
+from openswx.core.document import (FORMAT, VERSION, DocumentError, PartDocument, consumed_sketches, feature_refs,
                                    rename_dimension_refs, rename_refs)
+from openswx.exchange import migrate
 
 log = logging.getLogger("openswx.collab")
 
@@ -235,7 +236,8 @@ class DocClient:
         self._live_conn = False
         self.needs_reconnect = False  # a desync: the network must connect again (the next hello asks for all)
         self.read_only, self.read_only_reason = False, None
-        self.role = self.meta.get("role")
+        self.role = self.meta.get("role")  # (the listing's until a welcome says: a viewer is view only offline too)
+        self.format_version = None  # the document's format version, from the welcome (newer than VERSION: view only)
         self.project_id = self.meta.get("project_id")
         self.you: dict = {}
         self.peers: dict[str, dict] = {}
@@ -432,6 +434,7 @@ class DocClient:
         cfgs = target.get("configurations")
         if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
             target.pop("active_config")
+        doc.newer_format = migrate.newer(target, FORMAT)  # (a newer format: shown as it is, view only)
         doc.load_dict(target)
         doc.dirty = False
         self._feature_json = None
@@ -1393,6 +1396,7 @@ class DocClient:
         if t == "welcome":
             self.role = m.get("role")
             self.read_only_reason = m.get("read_only_reason")
+            self.format_version = m.get("format_version")
             self.you = m.get("you") or {}
             self.project_id = m.get("project_id") or self.project_id
             me = self.you.get("client_id")
@@ -1577,14 +1581,34 @@ class DocClient:
             seq, confirmed = self.engine.seq, self.engine.confirmed()
         return seq, {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
 
+    def view_only(self) -> dict | None:
+        """Why this part can only be looked at here ({"reason", "message"}: session.view_only), or None. In order:
+        the role is viewer (the welcome's, or the listing's until one comes); the part's format is newer than this
+        openswx (the welcome's format_version, or the content's own version); changes held from another account;
+        the server says read_only for another reason (its reason is the message)."""
+        with self.mu:
+            words = S.VIEW_ONLY_WORDS
+            if self.role == "viewer":
+                return {"reason": "viewer", "message": words["viewer"]}
+            fv = self.format_version
+            newer = isinstance(fv, int) and not isinstance(fv, bool) and fv > VERSION
+            if newer or getattr(self.doc, "newer_format", None):
+                return {"reason": "newer_format", "message": words["newer_format"]}
+            if self.foreign:
+                return {"reason": "held", "message": words["held"]}
+            if self.read_only:
+                why = str(self.read_only_reason or "the collaboration server lets you only look at this part")
+                return {"reason": "read_only", "message": f"View only: {why.rstrip('.')}."}
+            return None
+
     def sync_status(self) -> dict:
         """The part's sync state (syncstate.py): {"sync_state" (the words), "sync_issues", "pending", "online"}."""
         with self.mu:
             pending = self.engine.pending_count if self.engine is not None else 0
             online = self.online
             issues = syncstate.issue_count(self.server, self.doc_id, client=self)
-            words = syncstate.word(out_of_date=self.diverged, issues=issues, view_only=self.read_only, online=online,
-                                   pending=pending)
+            words = syncstate.word(out_of_date=self.diverged, issues=issues, view_only=self.view_only() is not None,
+                                   online=online, pending=pending)
             return {"sync_state": words, "sync_issues": issues, "pending": pending, "online": online}
 
     def status(self) -> dict:
@@ -1594,9 +1618,10 @@ class DocClient:
             pending, online = sync["pending"], sync["online"]
             seq = eng.seq if eng is not None else None
             held = pending if self.read_only or self.held_reason else 0
+            view_only = self.view_only()
             try:  # (the engine's: an entry whose inverse still applies, whatever came in since)
-                can_undo = bool(eng is not None and eng.can_undo) and not self.read_only
-                can_redo = bool(eng is not None and eng.can_redo) and not self.read_only
+                can_undo = bool(eng is not None and eng.can_undo) and view_only is None
+                can_redo = bool(eng is not None and eng.can_redo) and view_only is None
             except EngineStopped:
                 can_undo = can_redo = False
             if self.closed:
@@ -1624,7 +1649,8 @@ class DocClient:
                 "document_id": self.doc_id, "document": self.part_name(), "cloud_name": self.cloud_name,
                 "project_id": self.project_id, "server": self.server, "state": self.state, "error": self.error,
                 "online": online, "connected": online, "seq": seq, "role": self.role, "read_only": self.read_only,
-                "read_only_reason": self.read_only_reason, "you": dict(self.you), "pending": pending, "held": held,
+                "read_only_reason": self.read_only_reason, "view_only": view_only, "you": dict(self.you),
+                "pending": pending, "held": held,
                 "summary": summary, "up_to_date": online and not pending and not self.inbox,
                 "sync_state": sync["sync_state"], "sync_issues": sync["sync_issues"], "out_of_date": self.diverged,
                 "offline_store": self.store is not None, "store_note": self.store_note,

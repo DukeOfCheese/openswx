@@ -86,10 +86,14 @@ def peer(client_id, name):
     return {"client_id": client_id, "user_id": client_id.split(".")[0], "name": name, "colour": "#3366ff"}
 
 
-def welcome(seq, content=None, changes=None, read_only=False):
-    m = {"t": "welcome", "seq": seq, "project_id": "p1", "role": "viewer" if read_only else "editor",
+def welcome(seq, content=None, changes=None, read_only=False, role=None, reason=None, format_version=None):
+    m = {"t": "welcome", "seq": seq, "project_id": "p1", "role": role or ("viewer" if read_only else "editor"),
          "read_only": read_only, "you": peer(me(), "Me"), "peers": [peer(OTHER, "Ada")], "locks": [],
          "broken": {}}
+    if reason is not None:
+        m["read_only_reason"] = reason
+    if format_version is not None:
+        m["format_version"] = format_version
     if content is not None:
         m["content"] = content
     if changes is not None:
@@ -1219,3 +1223,116 @@ def test_can_undo_follows_the_engine_when_the_inverse_no_longer_applies(net):
     with pytest.raises(S.CommandError, match="nothing"):
         S.undo()
     assert not c.status()["can_undo"]
+
+
+# ------------------------------------------------------------------------------------------- view-only mode
+
+VIEWER = "You can view this part. Ask a project owner for edit access."
+NEWER = "Made with a newer openswx: update to edit."
+HELD = "Changes held from another account: Sync issues"
+
+
+def _refused(c, message):
+    """Every kind of edit is refused before it runs, with `message`; nothing is sent or changed."""
+    sent = len(net_changes(c))
+    for name, args in [("edit_feature", {"name": "Boss-Extrude1", "params": {"depth": 9}}),
+                       ("create_sketch", {"plane": "Front"}), ("undo", {}), ("redo", {}),
+                       ("set_material", {"name": "Brass"})]:
+        with pytest.raises(S.CommandError) as exc:
+            S.call(name, args)
+        assert message in str(exc.value), (name, str(exc.value))
+    assert feature(c.doc, "Boss-Extrude1")["params"]["depth"] == 10
+    assert len(net_changes(c)) == sent and c.status()["pending"] == 0
+
+
+def net_changes(c):
+    return [m for m in c.network.sent.get(c.doc_id, []) if m["t"] == "change"] if c.network is not None else []
+
+
+def test_a_viewer_s_part_is_view_only_and_edits_refuse_before_they_run(net):
+    doc = block_part()
+    c = share(net, doc)
+    assert c.status()["view_only"] is None
+    net.connect("doc1", welcome(0, changes=[], read_only=True, reason="you have view access to this project"))
+    settle(c)
+    st = c.status()
+    assert st["view_only"] == {"reason": "viewer", "message": VIEWER}
+    assert S.get_model()["view_only"] == {"reason": "viewer", "message": VIEWER}
+    assert st["sync_state"] == "View only"
+    _refused(c, VIEWER)
+    assert S.get_mass_properties()["volume"] > 0  # (looking still works)
+    S.rollback(to_feature="Sketch1")  # (what you look at: never sent)
+    S.rollback()
+    assert net.changes("doc1") == []
+
+
+def test_the_server_s_read_only_reason_is_the_view_only_message(net):
+    doc = block_part()
+    c = share(net, doc)
+    why = "this file uses openswx file format 1 and this app uses 2; it is moved to format 2 before this app edits it"
+    net.connect("doc1", welcome(0, changes=[], read_only=True, role="editor", reason=why, format_version=1))
+    settle(c)
+    vo = c.status()["view_only"]
+    assert vo["reason"] == "read_only" and why in vo["message"]
+    _refused(c, why)
+
+
+def test_a_cloud_part_of_a_newer_format_is_view_only(net):
+    doc = block_part()
+    c = share(net, doc)
+    why = "this file uses openswx file format 9 and this app uses 2; update openswx to edit it"
+    net.connect("doc1", welcome(0, changes=[], read_only=True, role="editor", reason=why, format_version=9))
+    settle(c)
+    assert c.status()["view_only"] == {"reason": "newer_format", "message": NEWER}
+    _refused(c, NEWER)
+
+
+def test_a_cloud_part_whose_content_is_a_newer_format_opens_view_only(net):
+    src = block_part()
+    content = wire({**D.plain(src.to_dict()), "version": 9, "from_the_future": {"keep": 1}})
+    S.APP.documents.clear()
+    net.on_attach = lambda client: threading.Timer(0.05, lambda: net.connect(client.doc_id, welcome(
+        3, content=content, read_only=True, role="editor", format_version=9,
+        reason="this file uses openswx file format 9 and this app uses 2; update openswx to edit it"))).start()
+    doc = D.DocClient.open(SERVER, "doc2", META, network=net, timeout=5)
+    S.APP.documents["Block"] = doc
+    S.APP.active = "Block"
+    c = D.client_for(doc)
+    assert [f["name"] for f in doc.features] == ["Sketch1", "Boss-Extrude1"]
+    assert c.status()["view_only"] == {"reason": "newer_format", "message": NEWER}
+    assert doc.to_dict()["version"] == 9 and doc.to_dict()["from_the_future"] == {"keep": 1}
+    _refused(c, NEWER)
+    copy = S.save_part(str(ids.folder() / "copy.oswprt"))  # (Save a copy still works)
+    assert json.loads(open(copy["saved"], encoding="utf-8").read())["version"] == 9
+
+
+def test_held_changes_from_another_account_make_the_part_view_only(net):
+    _offline_edit_then_close(net)
+    ids.set_user("u9", SERVER)
+    doc, c = _reopen(FakeNet())
+    assert c.status()["view_only"] == {"reason": "held", "message": HELD}
+    with pytest.raises(S.CommandError) as exc:
+        S.edit_feature("Boss-Extrude1", {"depth": 7})
+    assert HELD in str(exc.value) and "collab_discard_held" in str(exc.value)  # (agents: what to do about it)
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 33
+    S.collab_discard_held()  # (allowed: it is how the hold ends)
+    assert c.status()["view_only"] is None
+
+
+def test_a_viewer_s_part_opened_offline_is_view_only_from_its_saved_role(net):
+    _offline_edit_then_close(net)
+    doc = D.DocClient.open(SERVER, "doc1", {**META, "role": "viewer"}, network=FakeNet(), timeout=1)
+    S.APP.documents["Block"] = doc
+    S.APP.active = "Block"
+    c = D.client_for(doc)
+    assert c.status()["view_only"] == {"reason": "viewer", "message": VIEWER}
+    with pytest.raises(S.CommandError, match="Ask a project owner"):
+        S.edit_feature("Boss-Extrude1", {"depth": 7})
+
+
+def test_an_editor_s_part_is_not_view_only(net):
+    doc = block_part()
+    c = share(net, doc)
+    assert c.status()["view_only"] is None and S.get_model()["view_only"] is None
+    S.edit_feature("Boss-Extrude1", {"depth": 9})
+    assert len(net.changes("doc1")) == 1

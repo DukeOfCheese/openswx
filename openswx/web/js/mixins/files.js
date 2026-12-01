@@ -76,7 +76,8 @@ const MIXIN = {
   // any desktop program. Cancelling the dialog leaves it unsaved, without a message.
   async save(as = false) {
     if (this.collabDoc?.()) return this.collabSave(as); // (a cloud part: kept by the server; Save As writes a local copy)
-    if (this.model?.path && !as) {
+    const copy = !!this.viewOnly(); // (a view-only file is never saved over: Save is Save a Copy)
+    if (this.model?.path && !as && !copy) {
       const res = await this.commandOrJob("save_part", {});
       if (res.ok) { await this.refresh(); return this.toast(`Saved ${escapeHtml(res.result.saved)}`); }
       await this.refresh();
@@ -84,14 +85,20 @@ const MIXIN = {
       // (the page's model was behind: the document has no file after all, so this is a Save As)
     }
     if (this.desk) return this.deskCall("save_as");
-    const def = this.model.path || `${this.model.name}.oswprt`;
+    const def = copy ? this.copyPathFor(this.model.path || `${this.model.name}.oswprt`) : this.model.path || `${this.model.name}.oswprt`;
     const exts = (this.fileFormats?.export || [".step", ".stl"]).join(" ");
-    this.modal("Save As", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${escapeHtml(def)}"></div><div class="pm-msg">Saved as an openswx document (.oswprt / .oswasm), or exported when the name ends in ${escapeHtml(exts)}.</div>`,
+    this.modal(copy ? "Save a Copy" : "Save As", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${escapeHtml(def)}"></div><div class="pm-msg">Saved as an openswx document (.oswprt / .oswasm), or exported when the name ends in ${escapeHtml(exts)}.</div>`,
       async () => {
         const path = $("#savepath").value, fmt = this.exportFormatFor(path);
         const r = fmt ? await this.run("export_file", { path, format: fmt.id }) : await this.run("save_part", { path });
         if (r?.ok) this.toast(`Saved ${escapeHtml(r.result.saved || r.result.exported)}`);
       }, "save");
+  },
+
+  // "Bracket.oswprt" -> "Bracket copy.oswprt": where Save a Copy of a view-only file suggests writing
+  copyPathFor(path) {
+    const m = String(path).match(/^(.*?)(\.[^.\\/]+)?$/);
+    return `${m[1]} copy${m[2] || ".oswprt"}`;
   },
 
   // a file path from the native dialog (desktop) or typed in (browser, server-side path)
@@ -141,6 +148,7 @@ const MIXIN = {
   // left, the selected material's properties on the right; library values can be edited for this part, and
   // a material can be saved to Custom Materials for other parts
   async materialDialog() {
+    if (this.editBlocked()) return; // (view only: ui.js)
     const lib = (await this.run("list_materials", {}, { quiet: true }).catch(() => null))?.result || {};
     const cats = {}; for (const [n, m] of Object.entries(lib)) (cats[m.category] ||= []).push(n);
     const order = Object.keys(cats).sort((a, b) => (a === "Custom Materials") - (b === "Custom Materials") || a.localeCompare(b));
@@ -185,6 +193,7 @@ const MIXIN = {
   },
 
   appearanceDialog() { // Edit Appearance: part, selected feature or selected face
+    if (this.editBlocked()) return; // (view only: ui.js)
     const face = this.selection.find((s) => s.kind === "face"), feat = this.selection.find((s) => s.kind === "feature" && !["sketch", "plane"].includes(s.type));
     const target = face ? "face" : feat ? "feature" : "part";
     const ap = this.model.appearance || {}, cur = (target === "feature" ? ap.features?.[feat.id] : target === "part" ? ap.part : null) || this.model.material?.color || "#c4cad3";
@@ -199,6 +208,7 @@ const MIXIN = {
   },
 
   propertiesDialog() { // File > Properties: custom properties
+    if (this.editBlocked()) return; // (view only: ui.js)
     const cur = this.model.properties || {};
     const props = { Description: "", PartNo: "", Author: "", Revision: "", ...cur };
     this.modal("Summary Information - Custom Properties", `<table class="prop-tab" style="width:100%">${Object.entries(props).map(([k, v]) =>

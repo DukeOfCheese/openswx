@@ -15,7 +15,7 @@ const MIXIN = {
       ...Object.fromEntries(Object.entries(views).map(([id, v]) => [id, () => this.vp.setView(v)])),
       ...Object.fromEntries(Object.entries(filters).map(([id, f]) => [id, () => { if (this.sk.active) return false; this.toggleFilter(f); }])),
       normal_to: () => this.normalTo(), undo: () => this.undoRedo("undo"), redo: () => this.undoRedo("redo"),
-      rebuild: () => this.run("rebuild"), force_rebuild: () => this.run("rebuild"), save: () => this.save(), new_part: () => this.newPart(),
+      rebuild: () => this.editBlocked() || this.run("rebuild"), force_rebuild: () => this.editBlocked() || this.run("rebuild"), save: () => this.save(), new_part: () => this.newPart(),
       open: () => this.openFile(), previous_view: () => this.vp.previousView(), next_document: () => this.nextDocument(),
       close: () => this.closeDocTab(),
       filter_toolbar: () => this.huFilter?.click(), shortcut_bar: () => this.shortcutBar(), zoom_fit: () => this.vp.zoomFit(),

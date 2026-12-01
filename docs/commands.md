@@ -52,7 +52,7 @@ Create a new, empty part document (like File > New > Part) and make it active; i
 open_part(path: str, history: bool = True)
 ```
 
-Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features when every feature is understood and the result matches the file's embedded Parasolid body; otherwise that body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the stored body as an imported part instead; reading the stored body or an assembly's components (component N of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an .oswasm whose part files are missing) the result has a "warning" saying what is missing.
+Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features when every feature is understood and the result matches the file's embedded Parasolid body; otherwise that body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the stored body as an imported part instead; reading the stored body or an assembly's components (component N of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why): edits are refused, and save_part needs a path (it saves a copy).
 
 ### `save_part`
 
@@ -60,7 +60,7 @@ Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasoli
 save_part(path: str | None = None)
 ```
 
-Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. Returns {"saved": path}.
+Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one. Returns {"saved": path}.
 
 ### `recent_files` *(read-only)*
 
@@ -287,7 +287,7 @@ Show a Local file or folder in the system's file manager (Show in Explorer on Wi
 get_model()
 ```
 
-Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status.
+Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status. view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format" | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them.
 
 ### `get_feature` *(read-only)*
 
@@ -3720,7 +3720,7 @@ Sign out of the collaboration server: every cloud document stops syncing (each s
 collab_status()
 ```
 
-Live collaboration status: the server and who is signed in, and for every open cloud document its connection state, sequence number (seq), role, the other people in it (peers, with their presence and drafts), locks (who is editing which feature), features broken by someone's change (broken: feature id -> {error, by_name, command}), refused changes (conflicts: who changed what first), recent changes from others, how many of your changes are still waiting for the server (pending), and its sync state (sync_state, in exactly these words: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue" or "Out of date"; sync_issues counts what needs you). Documents are keyed by document_id (two may share a name); "active" is the active document's id.
+Live collaboration status: the server and who is signed in, and for every open cloud document its connection state, sequence number (seq), role, the other people in it (peers, with their presence and drafts), locks (who is editing which feature), features broken by someone's change (broken: feature id -> {error, by_name, command}), refused changes (conflicts: who changed what first), recent changes from others, how many of your changes are still waiting for the server (pending), and its sync state (sync_state, in exactly these words: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue" or "Out of date"; sync_issues counts what needs you), and view_only: null, or why you can only look at it ({"reason": "viewer" | "read_only" | "newer_format" | "held", "message": the banner's words}; edits to it are refused with them). Documents are keyed by document_id (two may share a name); "active" is the active document's id.
 
 ### `collab_projects` *(read-only)*
 

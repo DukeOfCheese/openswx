@@ -148,7 +148,7 @@ const MIXIN = {
     const d = this.collabDoc();
     this.collabRenderPeople(d);
     this.collabRenderSync(d);
-    if (this.model) this.renderQuickAccessState();
+    if (this.model) { this.renderViewOnly(); this.renderQuickAccessState(); }
     const sig = d ? JSON.stringify([d.locks, d.broken, (d.peers || []).map((p) => [p.client_id, p.colour])]) : "";
     if (sig !== this.cl.treeSig) { this.cl.treeSig = sig; if (this.model) this.renderTree(); }
     this.collabConflicts(d);
@@ -190,7 +190,8 @@ const MIXIN = {
     b.className = issue ? "issue" : words === "Out of date" ? "stale" : d.pending > 0 ? "waiting" : "";
     b.textContent = words;
     const tip = issue ? "Open Sync issues" : "Open the People pane";
-    b.title = tip; b.setAttribute("aria-label", `Sync: ${words}. ${tip}`);
+    const why = words === "View only" ? String(d.view_only?.message || d.read_only_reason || "") : ""; // ("View only (with the reason)")
+    b.title = why ? `${why} ${tip}` : tip; b.setAttribute("aria-label", `Sync: ${words}${why ? ` (${why})` : ""}. ${tip}`);
     b.onclick = () => (issue ? this.collabOpenSyncIssues() : this.collabOpenPeople());
   },
 
@@ -256,7 +257,7 @@ const MIXIN = {
     const followed = others.find((p) => p.client_id === cl.follow);
     const html = `<div class="tp-h">${icon("people")} People</div>`
       + `<div class="pp-status"><span class="cl-state cl-${esc(st)}" title="${esc(d.error || `${d.cloud_name}: live collaboration`)}"><i></i>${esc(state)}</span>`
-      + (d.read_only ? `<span class="cl-ro" title="You can watch, not change">Read-only${d.read_only_reason ? `: ${esc(d.read_only_reason)}` : ""}</span>` : "") + `</div>`
+      + `</div>` // (view only: the banner over the part says why, ui.js renderViewOnly)
       + this.collabHeldHtml(d)
       + (followed ? `<div class="cl-following" style="--c:${colour(followed.colour)}"><span>Following <b>${esc(followed.name)}</b></span><button class="cl-stop">Stop</button></div>` : "")
       + `<div class="pp-list" role="list">${others.map((p) => `<div role="listitem">${person(p)}</div>`).join("")}<div role="listitem">${person(me)}</div></div>`
@@ -394,7 +395,7 @@ const MIXIN = {
     if (!f) return true;
     const target = f.id, held = this.cl.held[slot]; // (locked by id: the lock path is ["features", id])
     if (held && held.target === target && held.doc === d.document_id) return true;
-    if (d.read_only) { this.toast(`This cloud document is read-only for you${d.read_only_reason ? ` (${d.read_only_reason})` : ""}: ${name} cannot be changed`, "err"); return false; }
+    if (this.editBlocked()) return false; // (view only: the banner's reason)
     const r = await this.api("/api/command", { name: "collab_lock", args: { features: [target], document: d.document_id, owner: this.cl.page } })
       .catch((e) => ({ ok: false, error: String(e) }));
     if (!r.ok) { this.toast(`${name} cannot be opened for editing: ${r.error}`, "err"); return false; }
@@ -1191,7 +1192,7 @@ const MIXIN = {
     const N = (v) => (Number.isFinite(Number(v)) ? Number(v) : "?"); // (numbers from the server: only numbers go in)
     const rows = (h.history || []).map((x) => `<tr><td>${N(x.seq)}</td><td>${esc(when(x.time))}</td><td>${esc(x.author?.name || "")}</td>
       <td>${esc(x.command || "")}${x.reverts ? ` <span class="muted">(undoes ${N(x.reverts)})</span>` : ""}${x.reverted_by ? ` <span class="muted">(undone by ${N(x.reverted_by)})</span>` : ""}${x.broke && Object.keys(x.broke).length ? ' <span class="cl-warn">broke features</span>' : ""}</td>
-      <td>${!x.reverted_by && !d.read_only ? `<button class="btn cl-revert" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})" title="Take back this change alone, for everyone">Undo</button>` : ""}
+      <td>${!x.reverted_by && !d.view_only ? `<button class="btn cl-revert" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})" title="Take back this change alone, for everyone">Undo</button>` : ""}
         ${N(x.seq) < h.seq ? `<button class="btn cl-restore" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})">Restore</button>` : '<span class="muted">now</span>'}</td></tr>`).join("");
     const vers = (h.versions || []).map((v) => `<tr><td><b>${esc(v.name)}</b>${v.note ? `<div class="muted">${esc(v.note)}</div>` : ""}</td><td>${N(v.seq)}</td><td>${esc(v.author?.name || "")}</td><td>${esc(when(v.created_at))}</td>
       <td><button class="btn cl-restore" data-version="${esc(v.name)}" data-label="version ${esc(v.name)}">Restore</button></td></tr>`).join("");

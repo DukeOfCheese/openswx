@@ -401,21 +401,23 @@ const MIXIN = {
   renderConfigPane() {
     const pane = $("#config"); const m = this.model; if (!pane || !m) return;
     pane.innerHTML = "";
+    const vo = !!this.viewOnly(); // (view only: configurations can be shown, not changed)
     pane.append(el("div", "t-row t-root", `<span class="tw"></span>${icon("part")}<span class="lbl">${escapeHtml(m.name)} Configuration(s)</span>`));
     for (const c of m.configurations || ["Default"]) {
       const r = el("div", "t-row" + (c === m.active_config ? " selected" : ""), `<span class="tw"></span>${icon("config_item")}<span class="lbl">${escapeHtml(c)} [ ${escapeHtml(m.name)} ]${c === m.active_config ? "  ✓" : ""}</span>`);
       r.style.paddingLeft = "14px";
       r.ondblclick = () => this.run("activate_configuration", { name: c });
       r.oncontextmenu = (e) => { e.preventDefault(); this.ctxMenu(e, [["config_item", "Show Configuration", () => this.run("activate_configuration", { name: c })],
-        ["edit", "Override a Dimension...", () => this.configValueDialog(c)], ...(c !== "Default" ? [["trash", "Delete", () => this.run("delete_configuration", { name: c })]] : [])]); };
+        ...(vo ? [] : [["edit", "Override a Dimension...", () => this.configValueDialog(c)]]), ...(c !== "Default" && !vo ? [["trash", "Delete", () => this.run("delete_configuration", { name: c })]] : [])]); };
       pane.append(r);
     }
-    if (m.design_table) {
+    if (m.design_table && !vo) {
       const t = el("div", "t-row", `<span class="tw"></span>${icon("properties")}<span class="lbl">Design Table</span>`); t.style.paddingLeft = "14px";
       t.ondblclick = () => this.designTableDialog();
       t.oncontextmenu = (e) => { e.preventDefault(); this.ctxMenu(e, [["edit", "Edit Table...", () => this.designTableDialog()], ["trash", "Delete", () => this.run("delete_design_table", {})]]); };
       pane.append(t);
     }
+    if (vo) return pane.append(el("div", "pm-msg", "Double-click to show a configuration."));
     const dt = el("button", "btn", "Design Table..."); dt.style.margin = "8px 0 0 14px"; dt.onclick = () => this.designTableDialog(); pane.append(dt);
     const add = el("button", "btn", "Add Configuration..."); add.style.margin = "8px 14px";
     add.onclick = () => this.modal("Add Configuration", `<div class="field"><label>Configuration name</label><input id="cfgname" value="Config${(m.configurations || []).length}"></div>`,
@@ -542,7 +544,7 @@ const MIXIN = {
   // FeatureManager drag: drop a feature on another to move it after that one (or on Origin: to the top),
   // or on a folder to put it in the folder
   treeDragStart(e, name) {
-    if (e.button !== 0 || this.pm.active) return;
+    if (e.button !== 0 || this.pm.active || this.viewOnly()) return; // (view only: features are not reordered)
     const tree = $("#tree"), y0 = e.clientY; let target = null, dragging = false;
     const mark = el("div", "tree-drop");
     const mv = (m) => {
@@ -603,6 +605,7 @@ const MIXIN = {
     if (f.type === "sketch") add(f.hidden ? "eye" : "eye_off", f.hidden ? "Show" : "Hide", () => this.toggleSketchVisibility(f.name));
     if (f.type === "plane") add("eye", "Hide / Show", () => this.togglePlane(f.name));
     add("rollback", "Rollback", () => this.rollbackAbove(f.name));
+    if (this.viewOnly()) [...tb.children].slice(0, -1).forEach((b) => b.remove()); // (view only: the rollback bar alone)
     const g = this.graphics.getBoundingClientRect(), r = e.currentTarget?.getBoundingClientRect?.() || { right: g.left, top: e.clientY };
     tb.style.left = `${Math.max(4, r.right - g.left + 6)}px`; tb.style.top = `${Math.max(4, r.top - g.top - 6)}px`; tb.classList.remove("hidden");
   },
@@ -662,6 +665,10 @@ const MIXIN = {
     if (f.type === "plane") items.push(["eye", "Hide / Show", () => this.togglePlane(f.name)]);
     if (["ref_axis", "ref_point", "csys", ...CURVE_TYPES].includes(f.type)) items.push(["eye", "Hide / Show", () => this.run("set_feature_visibility", { name: f.name, hidden: !this.treeItemHidden(f.name) })]);
     items.push(["rename", "Rename (F2)", () => this.renameFeature(f.name)], "-", ["trash", "Delete...", () => this.deleteFeature(f.name)]);
+    if (this.viewOnly()) { // (view only: what looks, nothing that edits)
+      const look = new Set(["Parent/Child...", "Rollback", "Roll to Previous", "Roll to End"]);
+      return this.ctxMenu(e, items.filter((it) => it !== "-" && look.has(it[1])));
+    }
     this.ctxMenu(e, items);
   },
 
@@ -684,6 +691,7 @@ const MIXIN = {
   },
 
   addToNewFolder(name) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     const sel = this.selection.filter((s) => s.kind === "feature").map((s) => s.id);
     const names = sel.includes(name) ? sel : [name];
     let n = 1; while ((this.model.folders || []).some((f) => f.name === `Folder${n}`)) n++;
@@ -715,6 +723,7 @@ const MIXIN = {
   },
 
   renameFeature(name) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     this.modal("Rename", `<div class="field"><label>New name</label><input id="rn" value="${escapeHtml(name)}"></div>`, async () => {
       const v = $("#rn").value.trim(); if (v && v !== name) await this.run("rename_feature", { name, new_name: v });
     }, "rename");
@@ -722,6 +731,7 @@ const MIXIN = {
   },
 
   deleteFeature(name) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     const f = this.model.features.find((x) => x.name === name);
     const sk = this.model.features.find((k) => k.absorbed_by === name);
     this.modal("Confirm Delete", `<p>Delete <b>${escapeHtml(name)}</b>?</p>${sk ? `<label class="pm-check"><input type="checkbox" id="delabs" checked> Also delete absorbed feature <b>${escapeHtml(sk.name)}</b></label>` : ""}`,

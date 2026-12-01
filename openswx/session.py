@@ -170,6 +170,62 @@ def _hooks_after(tokens: list, ok: bool) -> None:
                 _LOG.exception("command hook failed after a failed command")
 
 
+# View-only mode: a document you may look at but not change. Why, in the words the page's banner shows (and agents
+# get when an edit is refused): the cloud part's reasons come from its client (collab/doc.py: DocClient.view_only),
+# a local file's from open_part (a newer format, or a file this user cannot write).
+VIEW_ONLY_WORDS = {
+    "viewer": "You can view this part. Ask a project owner for edit access.",
+    "newer_format": "Made with a newer openswx: update to edit.",
+    "held": "Changes held from another account: Sync issues",
+    "read_only_file": "This file is read only on this computer: save a copy to edit it.",
+}
+# what an agent can do about it (after the banner's words, in a refused command's error)
+_VIEW_ONLY_HINTS = {
+    "newer_format": " (save_part with a path saves a copy)",
+    "read_only_file": " (save_part with a path saves a copy)",
+    "held": " (collab_issues lists them; collab_discard_held gives them up and keeps a copy)",
+}
+# Mutating commands a view-only document still allows: other documents and files, what you look at (the rollback
+# bar, the active configuration and display state are each person's own, never sent), Save a copy (save_part
+# refuses a Save itself), copying out to the libraries, and the collaboration commands (that is how a hold ends).
+# batch checks each of its commands. Every other mutating command on a view-only active document is refused before
+# it runs, with the reason.
+VIEW_ONLY_ALLOWED = frozenset({
+    "new_part", "new_assembly", "open_part", "save_part", "activate_document", "close_document", "recover_document",
+    "discard_recovered", "save_custom_material", "delete_custom_material", "rollback", "activate_configuration",
+    "activate_display_state", "edit_in_context", "return_to_assembly", "save_library_feature",
+    "add_part_to_design_library", "delete_library_item", "batch",
+})
+VIEW_ONLY_REFUSED = frozenset({"collab_restore"})  # (a collab_ command that changes the part: refused like an edit)
+
+
+def view_only(doc) -> dict | None:
+    """Why `doc` is view only ({"reason", "message"}), or None: it can be edited. A cloud part's client says (role,
+    the server's read_only, a newer format, held changes); a local document carries what open_part found. The one
+    flag the page, the command gate and autosave read."""
+    if doc is None:
+        return None
+    c = getattr(doc, "_collab", None)
+    if c is not None and getattr(c, "closed", True) is False:
+        return c.view_only()
+    return getattr(doc, "view_only", None)
+
+
+def view_only_refusal(name: str) -> str | None:
+    """Why command `name` may not run on the active document now (None: it may): a mutating command, not one view-only
+    mode allows, on a view-only document. Call with APP.lock held."""
+    meta = COMMANDS.get(name)
+    if meta is None or not meta["mutates"] or name in VIEW_ONLY_ALLOWED:
+        return None
+    if name.startswith(("collab_", "files_")) and name not in VIEW_ONLY_REFUSED:
+        return None
+    doc = APP.documents.get(APP.active) if APP.active else None
+    vo = view_only(doc)
+    if vo is None:
+        return None
+    return f"{doc.name} is view only: {vo['message']}{_VIEW_ONLY_HINTS.get(vo['reason'], '')}"
+
+
 def command(mutates: bool = True, category: str = "general", mcp: bool = True, lock: bool = True):
     """Register a command. lock=False: it runs without the command lock, for queries that read nothing of the
     documents (job_status, cancel_job), so they answer while another command holds the lock."""
@@ -211,6 +267,10 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             _TL.depth = depth + 1
             hooked = None  # [(hook, token)] while the hooks wait for this command's outcome
             try:
+                if mutates and outer is None and not getattr(_TL, "preview", False):
+                    refusal = view_only_refusal(fn.__name__)  # (before anything runs: nothing to undo or send)
+                    if refusal is not None:
+                        raise DocumentError(refusal)
                 if COMMAND_HOOKS and mutates and outer is None and not getattr(_TL, "preview", False):
                     hooked = []
                     for h in list(COMMAND_HOOKS):
@@ -218,6 +278,8 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 result = fn(*bound.args, **bound.kwargs)  # (as bound: the workspace check may have resolved paths)
                 if watch is not None:  # (before the hooks: a hook may say the change is kept elsewhere)
                     _mark_dirty(watch)
+                    if getattr(watch, "view_only", None) is not None:  # (a view-only file: never saved, never asks)
+                        watch.dirty, watch._clean = False, None
                 if hooked is not None:
                     done, hooked = hooked, None
                     _hooks_after(done, True)

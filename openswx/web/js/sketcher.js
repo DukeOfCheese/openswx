@@ -511,6 +511,7 @@ export class Sketcher {
   // lengths shown/entered in document units, returned in mm. As in SOLIDWORKS the box takes arithmetic, a unit
   // ("1in", "25.4mm"), or "=" and an equation ("=\"width\"/2"), which links the dimension (target) to it.
   openModify(x, y, title, value, isAngle, onOK, target = null) {
+    if (this.app.editBlocked?.()) return; // (view only: a dimension shown on the model is not changed)
     if (typeof isAngle === "function") { onOK = isAngle; isAngle = false; }
     if (!isAngle && UNITS.f !== 1) { const cb = onOK; onOK = (v) => cb(UNITS.toMM(v)); value = UNITS.len(+value); title = `${title} (${UNITS.name})`; }
     this.closeModify();

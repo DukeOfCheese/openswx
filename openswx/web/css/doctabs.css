@@ -182,3 +182,38 @@
   width: 16px;
   height: 16px;
 }
+/* view-only mode (ui.js renderViewOnly): a banner over the part saying why it can only be looked at */
+#viewonly {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  color: var(--note-fg);
+  background: var(--note-bg);
+  border-bottom: 1px solid var(--note-line);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+#viewonly.hidden {
+  display: none;
+}
+#viewonly svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+#viewonly .vo-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+#viewonly .vo-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

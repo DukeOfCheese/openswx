@@ -221,6 +221,7 @@ class App {
       this.openedDrawingDoc = this.model.drawing_document; this.dwg.open();
     } else if (this.model.show_drawing) this.dwg.open(); // a SOLIDWORKS drawing was opened
     if (first) requestAnimationFrame(() => { this.vp.resize(); this.vp.zoomFit(false); });
+    this.renderViewOnly();
     this.collabApply();
   }
 

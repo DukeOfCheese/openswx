@@ -192,8 +192,9 @@ def collab_status() -> dict:
     {error, by_name, command}), refused changes (conflicts: who changed what first), recent changes from others,
     how many of your changes are still waiting for the server (pending), and its sync state (sync_state, in
     exactly these words: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue" or "Out of
-    date"; sync_issues counts what needs you). Documents are keyed by document_id (two may share a name); "active"
-    is the active document's id."""
+    date"; sync_issues counts what needs you), and view_only: null, or why you can only look at it ({"reason":
+    "viewer" | "read_only" | "newer_format" | "held", "message": the banner's words}; edits to it are refused
+    with them). Documents are keyed by document_id (two may share a name); "active" is the active document's id."""
     if not available():
         return {"available": False, "message": MISSING, "server": None, "user": None, "documents": []}
     auth, client = _need()

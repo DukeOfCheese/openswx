@@ -20,12 +20,6 @@
 .cl-state.cl-connecting i {
   background: var(--warn);
 }
-.cl-ro {
-  color: var(--note-fg);
-  background: var(--note-bg);
-  border-radius: 3px;
-  padding: 1px 6px;
-}
 .cl-peers {
   display: flex;
   align-items: center;

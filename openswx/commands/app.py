@@ -88,6 +88,10 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
     results = []
     try:
         for i, c in enumerate(commands):
+            refusal = S.view_only_refusal(c["name"])  # (each command as if called alone: view-only mode's gate)
+            if refusal is not None:
+                raise DocumentError(f"command {i + 1} ({c['name']}) failed: {refusal}"
+                                    + ("; nothing was changed" if atomic else f"; the {i} before it were kept"))
             try:
                 results.append(S.COMMANDS[c["name"]]["fn"](**(c.get("args") or {})))
             except (S.CommandError, TypeError) as exc:

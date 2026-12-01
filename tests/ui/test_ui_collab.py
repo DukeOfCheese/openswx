@@ -13,6 +13,7 @@ are saved there.
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -639,14 +640,58 @@ def _bob_role(world, role: str) -> None:
     http.put(f"/api/projects/{project['id']}/members/{me}", headers=h, json={"role": role}).raise_for_status()
 
 
-def test_changes_made_while_read_only_are_held_and_can_be_given_up_with_a_kept_copy(world):
+def _held_edit(world, depth: int) -> None:
+    """Changes held for a viewer: Bob edits offline while still an editor, and is a viewer by the time the server is
+    back (his role changed in its database while it was stopped), so the welcome holds the change instead of
+    sending it. (Online, a viewer's edit is refused before it runs: view-only mode.)"""
+    b, http, h, server = world["b"], world["http"], world["ada_h"], world["server"]
+    me = b.evaluate("async () => (await T.run('collab_status')).result.user.id")
+    project = next(p for o in http.get("/api/orgs", headers=h).json()
+                   for p in http.get(f"/api/orgs/{o['id']}/projects", headers=h).json() if p["name"] == "Rover")["id"]
+    server.stop()
+    try:
+        b.wait_for_function("window.app.collabDoc()?.state === 'offline'", timeout=20000)
+        b.evaluate("async (d) => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: d}}); }", depth)
+        db = sqlite3.connect(server.work / "collab.db")
+        try:
+            with db:
+                n = db.execute("UPDATE project_members SET role = 'viewer' WHERE project_id = ? AND user_id = ?",
+                               (project, me)).rowcount
+        finally:
+            db.close()
+        assert n == 1
+    finally:
+        server.start()
+    b.wait_for_function("window.app.collabDoc()?.read_only === true && window.app.collabDoc().state === 'online'", timeout=60000)
+    b.wait_for_function("window.app.collabDoc().held === 1")
+
+
+def test_a_viewer_sees_the_banner_and_no_edit_tools_and_edits_are_refused(world):
     b = world["b"]
     b.evaluate("async () => { await window.app.switchDocument('Bracket'); }")
     b.wait_for_function("window.app.collabDoc()?.document === 'Bracket'")
     _bob_role(world, "viewer")
     b.wait_for_function("window.app.collabDoc()?.read_only === true && window.app.collabDoc().state === 'online'", timeout=20000)
-    b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 18}}); }")
-    b.wait_for_function("window.app.collabDoc().held === 1")
+    viewer = "You can view this part. Ask a project owner for edit access."
+    b.wait_for_function("(w) => !document.querySelector('#viewonly').classList.contains('hidden')"
+                        " && document.querySelector('#viewonly').innerText.trim() === w", arg=viewer)
+    assert b.evaluate("[...document.querySelectorAll('#cm-tabs .cm-tab')].map((t) => t.textContent)") == ["View"]
+    assert b.evaluate("document.querySelector('.qa[data-k=\"undo\"]').disabled")
+    assert viewer in b.get_attribute("#sb-sync", "title") and b.inner_text("#sb-sync") == "View only"
+    r = b.evaluate("async () => T.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 18}})")
+    assert not r["ok"] and viewer in r["error"]
+    assert b.evaluate("window.app.collabDoc().pending") == 0  # (refused before it ran: nothing to send or hold)
+    _bob_role(world, "editor")
+    b.wait_for_function("window.app.collabDoc()?.read_only === false && window.app.collabDoc().state === 'online'", timeout=20000)
+    b.wait_for_function("document.querySelector('#viewonly').classList.contains('hidden')")
+    assert "Features" in b.evaluate("[...document.querySelectorAll('#cm-tabs .cm-tab')].map((t) => t.textContent)")
+
+
+def test_changes_made_while_read_only_are_held_and_can_be_given_up_with_a_kept_copy(world):
+    b = world["b"]
+    b.evaluate("async () => { await window.app.switchDocument('Bracket'); }")
+    b.wait_for_function("window.app.collabDoc()?.document === 'Bracket'")
+    _held_edit(world, 18)
     b.wait_for_function("document.querySelector('#sb-sync')?.innerText === 'Sync issue'")
     people_pane(b, False)
     b.click("#sb-sync")  # (Sync issues, on Home: the held changes are one)
@@ -680,10 +725,7 @@ def test_a_reopened_part_s_notices_still_show(world):
     b.evaluate("async (id) => { await window.app.run('collab_open', {document_id: id}); }", doc_id)
     b.wait_for_function("window.app.collabDoc()?.document === 'Bracket' && window.app.collabDoc().state === 'online'", timeout=20000)
     b.evaluate("document.querySelectorAll('#toasts .toast').forEach((t) => t.remove())")
-    _bob_role(world, "viewer")
-    b.wait_for_function("window.app.collabDoc()?.read_only === true && window.app.collabDoc().state === 'online'", timeout=20000)
-    b.evaluate("async () => { await window.app.run('edit_feature', {name: 'Boss-Extrude1', params: {depth: 19}}); }")
-    b.wait_for_function("window.app.collabDoc().held === 1")
+    _held_edit(world, 19)
     r = b.evaluate("async () => T.run('collab_discard_held')")  # (not through the dialog: the notice alone says it)
     assert r["ok"] and r["result"]["copy"]
     b.wait_for_selector("#toasts .cl-notice[data-kind='discarded'] .cl-open-copy", timeout=10000)

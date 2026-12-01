@@ -8,6 +8,7 @@ import { cap, applicableRelations, planeBasis } from "../lib/helpers.js";
 
 const MIXIN = {
   async feature(key, initial = {}) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     const spec = SPECS[key];
     this.remember(spec?.title || key, () => this.feature(key));
     if (["extrude", "cut_extrude", "revolve", "cut_revolve"].includes(key)) {
@@ -63,6 +64,7 @@ const MIXIN = {
   },
 
   openPM(spec, { initial = {}, edit = null } = {}) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     this.editing = edit;
     this.pm.open(spec, {
       initial, title: edit ? `${edit}` : spec.title,
@@ -111,6 +113,7 @@ const MIXIN = {
   },
 
   async editFeature(name) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     const f = this.model.features.find((x) => x.name === name);
     if (!f) return;
     if (f.type === "sketch") return this.enterSketch(name);
@@ -131,6 +134,7 @@ const MIXIN = {
   },
 
   sketchCommand() {
+    if (this.editBlocked()) return; // (view only: ui.js)
     const s = this.selection[0];
     if (s && (s.kind === "face" || s.kind === "plane")) return this.createSketch(s.id);
     if (s && s.kind === "feature" && (s.type === "plane" || s.type === "csys")) return this.createSketch(s.id);
@@ -154,6 +158,7 @@ const MIXIN = {
   },
 
   async createSketch(plane) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     try {
       const res = await this.run("create_sketch", { plane });
       this.newSketch = res.result.sketch;
@@ -164,6 +169,7 @@ const MIXIN = {
   },
 
   async enterSketch(name) {
+    if (this.editBlocked()) return; // (view only: ui.js)
     if (!(this.sk.active && this.sk.name === name) && !(await this.collabLock(name, "sketch"))) return; // (a cloud document: yours alone while open)
     if (this.pm.active) this.closePM();
     this.hideFeatureDims();
@@ -312,6 +318,7 @@ const MIXIN = {
   },
 
   async deleteSelection() {
+    if (this.editBlocked()) return; // (view only: ui.js)
     if (this.sk.active) {
       for (const id of this.selDims) await this.run("sketch_delete", { sketch: this.sk.name, item: id }).catch(() => {});
       this.selDims.clear();
@@ -322,7 +329,7 @@ const MIXIN = {
     if (f) this.deleteFeature(f.id);
   },
 
-  suppressSelected(on) { const f = this.selection.find((s) => s.kind === "feature"); if (f) this.run("suppress_feature", { name: f.id, suppressed: on }); },
+  suppressSelected(on) { if (this.editBlocked()) return; const f = this.selection.find((s) => s.kind === "feature"); if (f) this.run("suppress_feature", { name: f.id, suppressed: on }); },
 
   normalTo() {
     if (this.sk.active) { const ov = this.mesh.sketches.find((s) => s.name === this.sk.name); if (ov) return this.vp.normalTo(ov.z, ov.x); }
