@@ -157,8 +157,8 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     Local to Cloud (to_key: a project or folder key): each openswx part (.oswprt) becomes a cloud document there,
     and its local file goes to the recycle bin once the server has it; a part open in openswx stays open as the
     cloud part. A folder goes with its structure; assemblies and other files are skipped and stay. If assemblies
-    in the Local folders use any of the parts, nothing is moved and the answer is {needs: "confirm_assemblies",
-    assemblies: [their files], parts: [...]}: call again with confirm_assemblies "copy" (the parts are copied to the
+    in the Local folders use any of the parts (or there are too many to check them all: complete false), nothing
+    is moved and the answer is {needs: "confirm_assemblies", assemblies: [their files], parts: [...], complete}: call again with confirm_assemblies "copy" (the parts are copied to the
     Cloud and the local files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show
     them as missing). Cloud to Local copies (the cloud part stays). A move that failed partway can be run again:
     what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok,
@@ -206,10 +206,14 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
         keep = not move
         if move:
             parts = transfer.parts_in([entry])
-            users = transfer.assemblies_using(parts)
-            if users and confirm is None:
-                return {"needs": "confirm_assemblies", "assemblies": [str(p) for p in users],
-                        "parts": [str(p) for p in parts], "moved": False}
+            users, complete = transfer.assembly_check(parts)
+            if (users or not complete) and confirm is None:
+                out = {"needs": "confirm_assemblies", "assemblies": [str(p) for p in users],
+                       "parts": [str(p) for p in parts], "moved": False, "complete": complete}
+                if not complete:
+                    out["message"] = ("the Local folders hold too many assemblies to check them all: some not "
+                                      "looked at may use these parts")
+                return out
             keep = confirm == "copy"
         return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep)).to_dict()
     if isinstance(src, Cloud) and isinstance(dst, Local):

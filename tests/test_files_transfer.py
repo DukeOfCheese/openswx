@@ -459,3 +459,129 @@ def test_the_lock_is_free_while_a_part_uploads(server, trash, docs, monkeypatch)
     release.set()
     t.join(20)
     assert free and not err and out[0]["ok"] == 1
+
+
+# ------------------------------------------------------------------------- changes while the part uploads
+
+
+def during_create(server, monkeypatch, action, **move_args):
+    """files_move with `action()` run (from this thread, the lock free) while the server makes the document."""
+    inside, release = threading.Event(), threading.Event()
+    original = server.handler
+
+    def slow(request):
+        if request.method == "POST" and request.url.path.endswith("/documents") and not inside.is_set():
+            inside.set()
+            assert release.wait(20)
+        return original(request)
+    mock = httpx.MockTransport(slow)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    out, err = [], []
+
+    def run():
+        try:
+            out.append(move(**move_args))
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+    t = threading.Thread(target=run)
+    t.start()
+    assert inside.wait(10)
+    try:
+        action()
+    finally:
+        release.set()
+        t.join(30)
+    assert not err, err
+    return out[0]
+
+
+def test_a_closed_file_opened_edited_and_saved_during_the_upload_is_kept(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+
+    def edit():
+        call("open_part", path=str(gear))
+        S.edit_feature("Boss-Extrude1", {"depth": 77})
+        S.save_part()
+    out = during_create(server, monkeypatch, edit, key="Gear.oswprt")
+    assert out["failed"] == 1 and "changed while it was being moved" in state_of(out, "Gear.oswprt")["reason"]
+    assert gear.exists() and not (trash / "Gear.oswprt").exists() and len(server.created()) == 1
+    assert "77" in gear.read_text(encoding="utf-8") and S.APP.active_doc.path  # (still the local part, saved)
+    [fail] = transfer.failed(SERVER)
+    assert "changed while" in fail["error"]
+
+
+def test_a_closed_file_rewritten_during_the_upload_is_kept(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    out = during_create(server, monkeypatch, lambda: saved_part(gear, depth=21), key="Gear.oswprt")
+    assert out["failed"] == 1 and gear.exists() and not (trash / "Gear.oswprt").exists()
+
+
+def test_an_open_part_closed_with_save_during_the_upload_is_kept(server, trash, docs, monkeypatch, net):
+    gear = saved_part(docs / "Gear.oswprt")
+    call("open_part", path=str(gear))
+
+    def close_with_save():
+        S.edit_feature("Boss-Extrude1", {"depth": 55})
+        S.save_part()
+        S.close_document(S.APP.active)
+    out = during_create(server, monkeypatch, close_with_save, key="Gear.oswprt")
+    assert out["failed"] == 1 and gear.exists() and "55" in gear.read_text(encoding="utf-8")
+    assert not (trash / "Gear.oswprt").exists() and len(server.created()) == 1
+
+
+def test_an_open_part_closed_without_saving_during_the_upload_still_moves(server, trash, docs, monkeypatch, net):
+    gear = saved_part(docs / "Gear.oswprt")
+    call("open_part", path=str(gear))
+    S.edit_feature("Boss-Extrude1", {"depth": 66})  # (unsaved: the cloud part has it, the file does not)
+    out = during_create(server, monkeypatch, lambda: S.close_document(S.APP.active), key="Gear.oswprt")
+    assert out["ok"] == 1 and (trash / "Gear.oswprt").exists()
+    [made] = server.created()
+    ext = next(x for x in server.contents[made["id"]]["features"] if x["type"] == "extrude")
+    assert ext["params"]["depth"] == 66
+
+
+# ---------------------------------------------------------------------- a retry into another folder
+
+
+def test_a_retry_into_another_folder_puts_the_part_there_not_twice(server, trash, docs):
+    a = server.folder("p1", "A")
+    b = server.folder("p1", "B")
+    saved_part(docs / "Gear.oswprt")
+    server.lose_answer = True
+    assert move("Gear.oswprt", f"folder:{a}")["failed"] == 1
+    out = move("Gear.oswprt", f"folder:{b}")
+    [made] = server.created()
+    assert out["ok"] == 1 and made["folder_id"] == b and state_of(out, "Gear.oswprt")["doc_id"] == made["id"]
+    assert (trash / "Gear.oswprt").exists() and transfer.failed(SERVER) == []
+
+
+def test_a_retry_into_another_project_says_where_the_part_is(server, trash, docs):
+    saved_part(docs / "Gear.oswprt")
+    server.lose_answer = True
+    assert move("Gear.oswprt", "project:p1")["failed"] == 1
+    out = move("Gear.oswprt", "project:p2")
+    assert out["failed"] == 1 and "another project" in state_of(out, "Gear.oswprt")["reason"]
+    assert (docs / "Gear.oswprt").exists() and len(server.created()) == 1
+
+
+# ---------------------------------------------------------------------- an assembly check cut short
+
+
+def test_an_assembly_check_cut_short_asks_first(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    for i in range(5):
+        (docs / f"Other{i}.oswasm").write_text(json.dumps({"components": []}), encoding="utf-8")
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLIES", 2)
+    users, complete = transfer.assembly_check([gear])
+    assert users == [] and complete is False
+    out = move("Gear.oswprt")
+    assert out["needs"] == "confirm_assemblies" and out["complete"] is False and "too many" in out["message"]
+    assert server.created() == [] and gear.exists()
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLIES", 5000)
+    monkeypatch.setattr(transfer, "MAX_SCAN", 3)
+    assert transfer.assembly_check([gear])[1] is False
+    monkeypatch.setattr(transfer, "MAX_SCAN", 200_000)
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLY_BYTES", 5)
+    assert transfer.assembly_check([gear])[1] is False  # (an assembly too large to read: not looked at)
+    assert move("Gear.oswprt", confirm_assemblies="move")["ok"] == 1

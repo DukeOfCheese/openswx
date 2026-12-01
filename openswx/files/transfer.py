@@ -233,7 +233,20 @@ def _features_sha(content: dict) -> str:
 
 
 def _same(a: Path, b: Path) -> bool:
-    return os.path.normcase(str(a)) == os.path.normcase(str(b))
+    """Whether two paths are one file: the same file on disk (whatever the case of the names, on a disk that ignores
+    it), else equal names (normcase: Windows ignores case)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def _file_key(p: Path) -> tuple | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
 
 
 def _open_part(path: Path):
@@ -283,20 +296,32 @@ def _walk(top: Path) -> tuple[list[Path], list[Path]]:
 
 
 def assemblies_using(paths: list[Path]) -> list[Path]:
-    """The .oswasm files in the Local roots that refer to any of `paths` (by resolved path): the assemblies that
-    would show those parts as missing if they left. Bounded: Local roots only (links to folders not followed,
-    hidden folders skipped), at most MAX_ASSEMBLIES files and MAX_SCAN folder entries; a file that cannot be read
-    is skipped."""
+    """The .oswasm files in the Local roots that refer to any of `paths`, as far as the bounded check got (see
+    assembly_check, which also says whether it looked at everything)."""
+    return assembly_check(paths)[0]
+
+
+def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
+    """The .oswasm files in the Local roots that refer to any of `paths` (the same file: by resolved path, or the
+    same file on disk): the assemblies that would show those parts as missing if they left; and whether the check
+    looked at every assembly. Bounded: Local roots only (links to folders not followed, hidden folders skipped),
+    at most MAX_ASSEMBLIES files and MAX_SCAN folder entries, none larger than MAX_ASSEMBLY_BYTES; hitting a bound
+    makes the check incomplete (an assembly not looked at may use a part). A file that cannot be read as an
+    assembly is skipped (it is not one openswx can open either)."""
     from openswx.core.assembly import referenced_files
-    wanted = set()
+    wanted, keys = set(), set()
     for p in paths:
         try:
             wanted.add(os.path.normcase(str(Path(p).resolve())))
         except OSError:
             continue
+        k = _file_key(Path(p))
+        if k is not None:
+            keys.add(k)
     if not wanted:
-        return []
+        return [], True
     out: list[Path] = []
+    complete = True
     seen_files = scanned = 0
     seen_roots: set[str] = set()
     for root in _local_roots().values():
@@ -309,26 +334,28 @@ def assemblies_using(paths: list[Path]) -> list[Path]:
             scanned += len(dirnames) + len(filenames)
             if scanned > MAX_SCAN:
                 log.warning("assembly check stopped after %d entries", MAX_SCAN)
-                return sorted(out)
+                return sorted(set(out)), False
             for f in filenames:
                 if not f.lower().endswith(".oswasm") or f.startswith("."):
                     continue
                 seen_files += 1
                 if seen_files > MAX_ASSEMBLIES:
-                    return sorted(out)
+                    log.warning("assembly check stopped after %d assemblies", MAX_ASSEMBLIES)
+                    return sorted(set(out)), False
                 p = Path(dirpath) / f
                 try:
                     if p.stat().st_size > MAX_ASSEMBLY_BYTES:
+                        complete = False  # (not read: it may use a part)
                         continue
                     refs = referenced_files(p)
                 except (OSError, ValueError, UnicodeDecodeError, RecursionError):
                     continue
-                if any(os.path.normcase(str(r)) in wanted for r in refs):
+                if any(os.path.normcase(str(r)) in wanted or (keys and _file_key(r) in keys) for r in refs):
                     try:
                         out.append(p.resolve())
                     except OSError:
                         continue
-    return sorted(set(out))
+    return sorted(set(out)), complete
 
 
 def parts_in(entries: list[Entry]) -> list[Path]:
@@ -476,11 +503,14 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
                                         f"open both to compare")
                 rec.update(doc_id=doc_id, state="created", error=None)
                 _put(server, rec)
+                if rec.get("target") != target:  # (in the Cloud already, elsewhere: it goes where asked now)
+                    _relocate(rec, project, fid, target)
+                    _put(server, rec)
                 with APP.lock:
                     if not keep_local and _open_part(real) is not None:
                         raise DocumentError("it is in the Cloud already, and still open here as a local file: "
                                             "close it and move it again to finish")
-                _finish(result, server, rec, real, link, keep_local)
+                _finish(result, server, rec, real, link, keep_local, sha=sha)
                 return
             if doc_id:  # (gone from the server since: the move starts again)
                 rec.update(state="dropped", error=None)
@@ -508,19 +538,22 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
 
         with APP.lock:
             doc = _open_part(real)
+        switched = None
         if doc is not None and not keep_local:  # (the open part becomes the cloud part)
-            _cc().share_part(doc, project, name=real.stem, folder_id=fid, before_create=before, on_created=created)
+            _, c = _cc().share_part(doc, project, name=real.stem, folder_id=fid, before_create=before,
+                                    on_created=created)
             with APP.lock:
-                if any(d is doc for d in APP.documents.values()):
+                if c is not None and any(d is doc for d in APP.documents.values()):
                     doc.path = None  # (its file goes to the trash: it is saved by the server now)
                     doc.dirty = False
                     APP.version += 1
+                    switched = doc
         else:
             with APP.lock:
                 content, sink = _cc().part_content(doc) if doc is not None else _file_content(real)
             before(content)
             created(_cc().create_document(project["id"], real.stem, content, sink, fid, server))
-        _finish(result, server, rec, real, link, keep_local)
+        _finish(result, server, rec, real, link, keep_local, sha=sha, switched=switched)
     except (DocumentError, OSError, ValueError) as exc:
         reason = str(exc)
         if rec is not None:
@@ -537,22 +570,48 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
                 _ACTIVE.discard(rec["id"])
 
 
-def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Path, keep_local: bool) -> None:
+def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Path, keep_local: bool, *,
+            sha: str, switched=None) -> None:
     """The server has the document: the local file goes to the trash (a move), Recent forgets it, and the record
-    is done."""
+    is done. The command lock was let go while the part was sent, so the file is looked at again first, with the
+    lock held: it goes to the trash only when the open part it was became the cloud part (`switched`), or when it
+    is still what was sent (the same bytes) and nothing has it open. Otherwise it stays, and the move fails."""
+    from openswx.session import APP
     from openswx.system import recent
     if not keep_local:
-        try:
-            send2trash(str(link))
-        except FileNotFoundError:
-            pass  # (already gone: what the move wanted)
-        except OSError as exc:
-            raise DocumentError(f"it is in the Cloud, but the local file could not be put in the trash: {exc}") \
-                from exc
+        with APP.lock:  # (between commands: nothing opens or saves the file while it is checked and trashed)
+            if switched is None:
+                try:
+                    now = _sha_file(real)
+                except FileNotFoundError:
+                    now = sha  # (gone already: nothing to keep)
+                if now != sha or _open_part(real) is not None:
+                    raise DocumentError(f"it changed while it was being moved (opened or saved meanwhile), so the "
+                                        f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
+                                        f"was when the move began")
+            try:
+                send2trash(str(link))
+            except FileNotFoundError:
+                pass  # (already gone: what the move wanted)
+            except OSError as exc:
+                raise DocumentError(f"it is in the Cloud, but the local file could not be put in the trash: {exc}") \
+                    from exc
         recent.remove(path=str(real))
     rec.update(state="done", error=None)
     _put(server, rec)
     result.add(real.name, real, "ok", doc_id=rec["doc_id"])
+
+
+def _relocate(rec: dict, project: dict, fid: str | None, target: str) -> None:
+    """A part an earlier move put in another Cloud folder: moved to the one asked for now (same project), or, in
+    another project, a DocumentError saying where it is (documents move only inside their project)."""
+    if rec.get("project_id") != project["id"]:
+        raise DocumentError(f"it is in the Cloud already, as {rec.get('name')!r} in another project (from an earlier "
+                            f"move that did not finish): move it there to finish, or delete that cloud part first")
+    cc = _cc()
+    with cc._server() as s:
+        cc._ok(s.patch(f"/api/documents/{rec['doc_id']}", json={"folder_id": fid}), "moving the cloud part")
+    rec.update(target=target, folder_id=fid)
 
 
 def _exists(doc_id: str) -> bool:
