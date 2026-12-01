@@ -412,6 +412,8 @@ def activate_document(name: str) -> dict:
 def close_document(name: str | None = None) -> dict:
     """Close a document (default: the active one). Unsaved changes are discarded."""
     name = name or APP.active
+    from openswx.system import autosave
+    autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)
     APP.documents.pop(name, None)
     APP.active = next(iter(APP.documents), None)
     return _S.list_documents.__wrapped__()

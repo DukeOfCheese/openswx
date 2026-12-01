@@ -321,6 +321,8 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 if outer is None:
                     from openswx.system import recovery
                     recovery.start(APP)  # (autosave thread: started by the first change, see recovery.py)
+                    from openswx.system import autosave
+                    autosave.schedule(APP, APP.documents.get(APP.active))  # (local autosave, off by default)
             return result
         COMMANDS[fn.__name__] = {"fn": wrapper, "mutates": mutates, "category": category, "mcp": mcp,
                                  "doc": inspect.getdoc(fn) or ""}

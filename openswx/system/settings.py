@@ -48,6 +48,7 @@ SETTINGS = {
     "new_part_location": {"default": "local", "choices": ["local", "cloud"],
                           "doc": "Where New Part creates a part when there is a choice (the last one picked)"},
     "local_roots": {"default": [], "doc": "Extra folders shown beside the documents folder in the file browser (a list of paths)"},
+    "autosave_local": {"default": False, "doc": "Save local parts automatically"},
     # window
     "show_document_tabs": {"default": True, "doc": "Show the document tabs over the graphics area (View > Document Tabs)"},
     "taskbar_previews": {"default": True,
