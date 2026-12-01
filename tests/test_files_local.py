@@ -276,3 +276,21 @@ def test_case_only_rename_keeps_the_name_asked_for(root, loc):
     assert "foo.oswprt" in os.listdir(root) and "Foo.oswprt" not in os.listdir(root)
     assert "foo (2).oswprt" not in os.listdir(root)
     assert loc.rename("foo.oswprt", "  FOO.oswprt ").key == "FOO.oswprt"
+
+
+def test_the_test_trash_folder_takes_what_would_go_to_the_recycle_bin(tmp_path, monkeypatch):
+    """OPENSWX_TEST_TRASH (tests only, for openswx run as a separate process): trash() moves into that folder and
+    never calls send2trash; a name taken there gets " (2)"."""
+    monkeypatch.setattr(local_mod.send2trash, "send2trash", lambda p: pytest.fail(f"would trash {p}"))
+    bin_ = tmp_path / "bin"
+    monkeypatch.setenv(local_mod.TEST_TRASH_ENV, str(bin_))
+    for _ in range(2):
+        f = tmp_path / "Gear.oswprt"
+        f.write_text("x", encoding="utf-8")
+        local_mod.trash(f)
+        assert not f.exists()
+    (tmp_path / "Sub").mkdir()
+    local_mod.trash(tmp_path / "Sub")
+    assert sorted(p.name for p in bin_.iterdir()) == ["Gear (2).oswprt", "Gear.oswprt", "Sub"]
+    with pytest.raises(FileNotFoundError):
+        local_mod.trash(tmp_path / "Missing.oswprt")

@@ -59,7 +59,7 @@ def world(tmp_path_factory):
         for who in ("ada", "bob"):
             p = free_port()
             homes.append(tempfile.mkdtemp(prefix=f"openswx-ui-{who}-"))
-            env = dict(os.environ, OPENSWX_HOME=homes[-1], OPENSWX_TOKEN=TOKEN,
+            env = dict(os.environ, OPENSWX_HOME=homes[-1], OPENSWX_TEST_TRASH=str(Path(homes[-1]) / "trash"), OPENSWX_TOKEN=TOKEN,
                        OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_UI_EVAL="1",
                        OPENSWX_COLLAB_PAGE_GRACE="1",
                        PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))

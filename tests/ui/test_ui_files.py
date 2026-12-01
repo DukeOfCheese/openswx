@@ -56,9 +56,12 @@ SHOWN = "!document.querySelector('#home').classList.contains('hidden')"
 HIDDEN = "document.querySelector('#home').classList.contains('hidden')"
 
 
-def start_openswx(home: Path, docs: Path, extra_env: dict | None = None):
+def start_openswx(home: Path, docs: Path, trash: Path, extra_env: dict | None = None):
+    """openswx in its own process; what it sends to the recycle bin goes into `trash` (OPENSWX_TEST_TRASH, tests
+    only), never the test machine's."""
     port = free_port()
-    env = dict(os.environ, OPENSWX_HOME=str(home), OPENSWX_DOCUMENTS=str(docs), OPENSWX_TOKEN=TOKEN,
+    env = dict(os.environ, OPENSWX_HOME=str(home), OPENSWX_DOCUMENTS=str(docs), OPENSWX_TEST_TRASH=str(trash),
+               OPENSWX_TOKEN=TOKEN,
                OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_SHOW_HOME="1",
                OPENSWX_UI_EVAL="1", PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]),
                **(extra_env or {}))
@@ -120,13 +123,13 @@ def new_page(browser):
 @pytest.fixture(scope="module")
 def local(tmp_path_factory, browser):
     home, docs = tmp_path_factory.mktemp("home"), tmp_path_factory.mktemp("docs")
-    extra = tmp_path_factory.mktemp("extra")
-    base, proc = start_openswx(home, docs)
+    extra, trash = tmp_path_factory.mktemp("extra"), tmp_path_factory.mktemp("trash")
+    base, proc = start_openswx(home, docs, trash)
     try:
         wait_http(base + "/api/health", proc, "openswx", tries=480)
         page = new_page(browser)
         load(page, f"{base}/?token={TOKEN}")
-        yield {"page": page, "docs": docs, "extra": extra, "base": base}
+        yield {"page": page, "docs": docs, "extra": extra, "base": base, "trash": trash}
         page.context.close()
     finally:
         proc.kill()
@@ -198,9 +201,23 @@ def test_del_deletes_after_a_confirmation_and_leaves_the_model_alone(local):
     assert "Jigs" in page.evaluate("T.text()") and "recycle bin" in page.evaluate("T.text()").lower()
     page.evaluate("T.ok()")
     page.wait_for_function("!T.rows().includes('Jigs')")
-    assert not (docs / "Jigs").exists()
+    assert not (docs / "Jigs").exists() and (local["trash"] / "Jigs").is_dir()  # (in the recycle bin)
     assert page.evaluate("window.__delSel || null") is None  # (the key went to the browser, not to the model's selection)
     page.evaluate("() => { window.app.deleteSelection = window.app.cl.delSel; }")
+
+
+def test_keys_on_a_focused_button_are_the_button_s_not_the_list_s(local):
+    page, docs = local["page"], local["docs"]
+    page.click(row("Base plate.oswprt"))
+    page.focus("#home .fb-bar [data-act='folder']")
+    page.keyboard.press("Delete")
+    page.keyboard.press("F2")
+    assert not page.evaluate("T.open()")  # (nothing asked to delete or rename the selected file)
+    assert (docs / "Base plate.oswprt").exists()
+    page.keyboard.press("Enter")  # (the button's own: New Folder, not opening the file)
+    page.wait_for_function("T.open() && document.querySelector('#fb-name')?.value === 'New Folder'")
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    assert page.evaluate("window.app.homeOpen")
 
 
 def test_show_in_explorer_or_finder_on_a_local_entry(local):
@@ -375,7 +392,7 @@ def cloud(tmp_path_factory, browser):
         server.start()
         docs = home / "docs"
         docs.mkdir()
-        base, proc = start_openswx(home / "home", docs, {"OPENSWX_COLLAB_PAGE_GRACE": "1"})
+        base, proc = start_openswx(home / "home", docs, home / "trash", {"OPENSWX_COLLAB_PAGE_GRACE": "1"})
         wait_http(base + "/api/health", proc, "openswx", tries=1200)
         http = httpx.Client(base_url=server.url, timeout=30)
         tok = http.post("/api/auth/register", json={"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}).json()["token"]
@@ -387,7 +404,7 @@ def cloud(tmp_path_factory, browser):
         assert r["ok"], r
         org = page.evaluate("async () => (await T.run('collab_projects')).result.orgs[0].id")
         assert page.evaluate("async (org) => (await T.run('collab_create_project', {name: 'Rover', org})).ok", org)
-        yield {"page": page, "docs": docs, "base": base, "server": server}
+        yield {"page": page, "docs": docs, "base": base, "server": server, "trash": home / "trash"}
         assert page.errors == [], page.errors
         page.context.close()
     finally:
@@ -437,7 +454,7 @@ def test_dragging_a_local_part_onto_a_cloud_folder_moves_it_to_the_cloud(cloud):
     page.drag_and_drop(row("Plate.oswprt"), target)
     page.wait_for_function("!document.querySelector(\"#home .fb-row[data-key='Plate.oswprt']\")", timeout=30000)
     assert page.evaluate("window.app.fb.hint") == "Move to Cloud"
-    assert not (docs / "Plate.oswprt").exists()  # (in the recycle bin once the server had it)
+    assert not (docs / "Plate.oswprt").exists() and (cloud["trash"] / "Plate.oswprt").exists()  # (in the recycle bin once the server had it)
     page.click(target)
     page.wait_for_selector(row("Plate"))
     assert page.inner_text(f"{row('Plate')} .fb-sync").strip() in STATES
@@ -486,6 +503,7 @@ def test_moving_a_folder_shows_its_progress(cloud):
     page.drag_and_drop(row("Batch"), expand_to(page, "Rover"))
     page.wait_for_function("!document.querySelector(\"#home .fb-row[data-key='Batch']\")", timeout=60000)
     assert page.evaluate("window.__progress") is True
+    assert all((cloud["trash"] / f"{n}.oswprt").exists() for n in "ABC") and (cloud["trash"] / "Batch").is_dir()
     page.click(expand_to(page, "Rover"))
     page.dblclick(row("Batch"))
     page.wait_for_function("T.rows().join() === 'A,B,C'")

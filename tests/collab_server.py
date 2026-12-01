@@ -127,6 +127,7 @@ class Peer:
         self.home = home or Path(tempfile.mkdtemp(prefix=f"openswx-{label}-"))
         self.documents = self.home / "Documents"  # (kept copies go to <documents>/Sync copies, never the user's)
         env = dict(os.environ, PYTHONHASHSEED=seed, OPENSWX_HOME=str(self.home), OPENSWX_DOCUMENTS=str(self.documents),
+                   OPENSWX_TEST_TRASH=str(self.home / "trash"),  # (never the machine's recycle bin)
                    PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))
         self.label = label
         self.err = tempfile.TemporaryFile("w+")

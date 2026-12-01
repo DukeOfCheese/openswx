@@ -115,7 +115,7 @@ def trash(monkeypatch, tmp_path, events):
         p = Path(p)
         events.append(("trash", p.name))
         shutil.move(str(p), str(bin_ / p.name))
-    monkeypatch.setattr(transfer, "send2trash", to_trash)
+    monkeypatch.setattr(transfer, "trash", to_trash)
     return bin_
 
 
@@ -261,14 +261,14 @@ def test_closed_between_the_answer_and_the_trash_a_retry_trashes_without_a_secon
 
     def die(p):
         raise Killed()
-    monkeypatch.setattr(transfer, "send2trash", die)
+    monkeypatch.setattr(transfer, "trash", die)
     with pytest.raises(Killed):
         transfer.move_in([transfer.local_entry("local", "Gear.oswprt")], "project:p1")
     assert (docs / "Gear.oswprt").exists() and len(server.created()) == 1
     transfer._reset()  # (openswx starts again: only what is on disk is known)
     [fail] = transfer.failed(SERVER)
     assert fail["doc_id"] == server.created()[0]["id"] and "interrupted" in fail["error"]
-    monkeypatch.setattr(transfer, "send2trash", lambda p: shutil.move(str(p), str(trash / Path(p).name)))
+    monkeypatch.setattr(transfer, "trash", lambda p: shutil.move(str(p), str(trash / Path(p).name)))
     out = move("Gear.oswprt")
     assert out["ok"] == 1 and len(server.created()) == 1
     assert server.count("POST", "/api/projects/p1/documents") == 1
@@ -277,12 +277,12 @@ def test_closed_between_the_answer_and_the_trash_a_retry_trashes_without_a_secon
 
 def test_a_file_changed_after_it_reached_the_cloud_is_kept_not_trashed(server, trash, docs, monkeypatch):
     saved_part(docs / "Gear.oswprt")
-    monkeypatch.setattr(transfer, "send2trash", lambda p: (_ for _ in ()).throw(Killed()))
+    monkeypatch.setattr(transfer, "trash", lambda p: (_ for _ in ()).throw(Killed()))
     with pytest.raises(Killed):
         transfer.move_in([transfer.local_entry("local", "Gear.oswprt")], "project:p1")
     transfer._reset()
     saved_part(docs / "Gear.oswprt", depth=20)  # (edited and saved again before the retry)
-    monkeypatch.setattr(transfer, "send2trash", lambda p: pytest.fail("a changed file was trashed"))
+    monkeypatch.setattr(transfer, "trash", lambda p: pytest.fail("a changed file was trashed"))
     out = move("Gear.oswprt")
     assert out["failed"] == 1 and "changed" in state_of(out, "Gear.oswprt")["reason"]
     assert (docs / "Gear.oswprt").exists() and len(server.created()) == 1
@@ -290,13 +290,13 @@ def test_a_file_changed_after_it_reached_the_cloud_is_kept_not_trashed(server, t
 
 def test_a_retry_after_the_cloud_part_was_deleted_moves_it_again(server, trash, docs, monkeypatch):
     saved_part(docs / "Gear.oswprt")
-    monkeypatch.setattr(transfer, "send2trash", lambda p: (_ for _ in ()).throw(Killed()))
+    monkeypatch.setattr(transfer, "trash", lambda p: (_ for _ in ()).throw(Killed()))
     with pytest.raises(Killed):
         transfer.move_in([transfer.local_entry("local", "Gear.oswprt")], "project:p1")
     transfer._reset()
     first = server.created()[0]["id"]
     del server.docs[first]
-    monkeypatch.setattr(transfer, "send2trash", lambda p: shutil.move(str(p), str(trash / Path(p).name)))
+    monkeypatch.setattr(transfer, "trash", lambda p: shutil.move(str(p), str(trash / Path(p).name)))
     out = move("Gear.oswprt")
     assert out["ok"] == 1 and state_of(out, "Gear.oswprt")["doc_id"] != first
     assert (trash / "Gear.oswprt").exists()

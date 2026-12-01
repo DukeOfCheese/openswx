@@ -404,7 +404,10 @@ const MIXIN = {
   },
 
   fbKey(e) {
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+    // only on the list itself (a row, or its body): a focused button keeps Enter, and Del never trashes the selected
+    // file while focus is on a button or a team list
+    const at = document.activeElement;
+    if (!at?.closest?.("#home .fb-row") && !at?.classList?.contains("fb-body")) return;
     if (!$("#modal").classList.contains("hidden")) return;
     const fb = this.fbState(), x = this.fbSelected();
     const keys = ["F2", "Delete", "Enter", "Backspace", "ArrowUp", "ArrowDown"];
@@ -567,6 +570,7 @@ const MIXIN = {
     }
     if (!isCloud(x) && isCloud(to)) {
       if (!/^(project|folder):/.test(to.key || "") || !can(to, "create") || !can(x, "move")) return null;
+      if (x.kind !== "folder" && !/\.oswprt$/i.test(x.name)) return null; // (only parts go into the Cloud, as in the menu)
       return { label: "Move to Cloud", op: "in" };
     }
     if (isCloud(x) && !isCloud(to)) {

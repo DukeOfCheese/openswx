@@ -2,12 +2,13 @@
 
 Keys are paths below the root with "/" separators ("" or None is the root). A key that leaves the root (`..`,
 an absolute path, a symlink pointing out) is refused with ValueError. Deleting never removes a file outright:
-it goes to the recycle bin / trash (send2trash).
+it goes to the recycle bin / trash (send2trash), through `trash()`, the one way openswx trashes a file.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 import send2trash
@@ -42,6 +43,26 @@ def _unique(parent: Path, name: str) -> Path:
     while os.path.lexists(parent / f"{stem} ({n}){ext}"):
         n += 1
     return parent / f"{stem} ({n}){ext}"
+
+
+# TESTS ONLY: a folder that trash() moves items into instead of the system trash. A test that runs openswx as a
+# separate process (the UI tests) cannot replace send2trash there; with this set, nothing reaches the test
+# machine's real recycle bin. Not a user setting, and not documented for users.
+TEST_TRASH_ENV = "OPENSWX_TEST_TRASH"
+
+
+def trash(path) -> None:
+    """Send a file or folder to the system's recycle bin / Trash (never deleted outright). Tests only: with
+    OPENSWX_TEST_TRASH set to a folder, it is moved into that folder instead (a name taken there gets " (2)")."""
+    folder = os.environ.get(TEST_TRASH_ENV, "").strip()
+    if folder:
+        if not os.path.lexists(path):
+            raise FileNotFoundError(str(path))
+        dest = Path(folder)
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(_unique(dest, Path(path).name)))
+        return
+    send2trash.send2trash(str(path))
 
 
 def _is_same(a: Path, b: Path) -> bool:
@@ -188,7 +209,7 @@ class Local:
         return self._entry(target, self._join(key, target.name, dparts))
 
     def delete(self, key: str) -> None:
-        send2trash.send2trash(str(self._item(key)))
+        trash(self._item(key))
 
     def _item(self, key: str | None) -> Path:
         """An existing item that can be changed: its path with the last name unresolved."""

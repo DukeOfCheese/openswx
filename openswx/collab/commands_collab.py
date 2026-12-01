@@ -1069,9 +1069,9 @@ def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
     else:
         issues.remove(host, it["id"])
     if delete_copy and copy and issues.in_copies(copy):
-        from send2trash import send2trash
+        from openswx.files.local import trash
         try:
-            send2trash(str(copy))
+            trash(copy)
             out["copy_deleted"] = True
         except OSError as exc:
             raise DocumentError(f"the issue was dismissed, but its copy could not be put in the trash: {exc}") from exc

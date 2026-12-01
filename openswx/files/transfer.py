@@ -41,10 +41,9 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from send2trash import send2trash
-
 from openswx.core.document import DocumentError
 from openswx.files import Entry
+from openswx.files.local import trash
 
 log = logging.getLogger(__name__)
 
@@ -475,7 +474,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
         for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
             try:
                 if folder.is_dir() and not any(folder.iterdir()):
-                    send2trash(str(folder))
+                    trash(folder)
             except OSError as exc:
                 log.info("could not trash the emptied folder %s: %s", folder, exc)
     if on_progress is not None:
@@ -607,7 +606,7 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
                                         f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
                                         f"was when the move began")
             try:
-                send2trash(str(link))
+                trash(link)
             except FileNotFoundError:
                 pass  # (already gone: what the move wanted)
             except OSError as exc:
