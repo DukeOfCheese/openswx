@@ -236,7 +236,7 @@ Make a folder called name in a folder of a root (parent: its key; none is the ro
 files_rename(root: str, key: str, name: str)
 ```
 
-Rename a folder or file (a Cloud part keeps its open tab and Recent entry). Returns the entry.
+Rename a folder or file. A Cloud part keeps its open tab and Recent entry; a Local file that is open in openswx stays open and is saved to its new name. Returns the entry.
 
 ### `files_move`
 
@@ -244,7 +244,7 @@ Rename a folder or file (a Cloud part keeps its open tab and Recent entry). Retu
 files_move(root: str, key: str, to_root: str, to_key: str | None = None)
 ```
 
-Move a folder or file into the folder to_key (none is the root itself) of to_root. Moving between roots (Local to Cloud and back) is not available yet; within a root, a Cloud part moves only inside its project. Returns the entry in its new place.
+Move a folder or file into the folder to_key (none is the root itself) of to_root. Moving between roots (Local to Cloud and back) is not available yet; within a root, a Cloud part moves only inside its project. A Local file that is open in openswx stays open and is saved to its new place. Returns the entry in its new place.
 
 ### `files_delete`
 
@@ -252,7 +252,7 @@ Move a folder or file into the folder to_key (none is the root itself) of to_roo
 files_delete(root: str, key: str)
 ```
 
-Delete a folder or file. Local ones go to the recycle bin; a Cloud one is deleted on the server (a folder with everything in it) and cannot be got back from here. Returns {deleted: key}.
+Delete a folder or file. Local ones go to the recycle bin (refused while the file, or a file in the folder, is open in openswx: close it first); a Cloud one is deleted on the server (a folder with everything in it) and cannot be got back from here. Returns {deleted: key}.
 
 ### `files_open`
 

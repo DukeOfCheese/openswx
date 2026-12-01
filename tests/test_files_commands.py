@@ -107,7 +107,8 @@ def test_cloud_operations_and_open_goes_through_collab_open(fake_server, monkeyp
     m = call("files_move", root="cloud", key=f"doc:{d}", to_root="cloud", to_key="project:p1")
     assert m["path"][-2:] == ["Rover", "Front wheel"]
     seen = []
-    monkeypatch.setitem(S.COMMANDS["collab_open"], "fn", lambda document_id: seen.append(document_id) or {"ok": 1})
+    from openswx.collab import commands_collab as cc
+    monkeypatch.setattr(cc, "open_cloud_document", lambda document_id: seen.append(document_id) or {"ok": 1})
     assert call("files_open", root="cloud", key=f"doc:{d}")["opened"] == d and seen == [d]
     assert "not a document" in fails("files_open", root="cloud", key="project:p1")
     call("files_delete", root="cloud", key=f"doc:{d}")
@@ -153,3 +154,98 @@ def test_no_command_holds_the_lock_while_the_server_is_slow(fake_server, docs, m
         t.join(10)
         assert free, f"{name} held the command lock while the server was slow"
         assert not err, err
+
+
+def test_opening_a_cloud_part_does_not_hold_the_lock_while_the_server_is_slow(fake_server, monkeypatch):
+    """files_open -> the real open path (GET of the document, then the welcome): the lock is free meanwhile."""
+    d = fake_server.doc("p1", "Wheel")
+    inside, release = threading.Event(), threading.Event()
+    original = fake_server.handler
+    gets = []
+
+    def slow(request):
+        if request.method == "GET" and request.url.path == f"/api/documents/{d}":
+            gets.append(1)
+        if len(gets) == 2 and not inside.is_set():  # (the first is files_open looking the entry up; the second is the open's own)
+            inside.set()
+            assert release.wait(10)
+        return original(request)
+    mock = httpx.MockTransport(slow)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    from openswx.collab import doc as client_doc
+    reached = []
+
+    def stop(*a, **k):
+        reached.append(1)
+        raise S.DocumentError("stop here")
+    monkeypatch.setattr(client_doc.DocClient, "open", stop)
+    err = []
+
+    def run():
+        try:
+            S.call("files_open", {"root": "cloud", "key": f"doc:{d}"})
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+    t = threading.Thread(target=run)
+    t.start()
+    assert inside.wait(10), "files_open never asked the server for the document"
+    free = S.APP.lock.acquire(timeout=2)
+    if free:
+        S.APP.lock.release()
+    release.set()
+    t.join(10)
+    assert free, "files_open held the command lock while the server was slow"
+    assert reached and "stop here" in str(err[0])
+
+
+def _open_saved(docs, name="Gear"):
+    call("files_roots")
+    call("new_part", name=name)
+    call("save_part", path=str(docs / f"{name}.oswprt"))
+    return S.APP.documents[S.APP.active]
+
+
+def test_renaming_or_moving_an_open_file_updates_the_open_document(docs):
+    from pathlib import Path
+
+    from openswx.system import recent
+    doc = _open_saved(docs)
+    recent.add(docs / "Gear.oswprt")
+    call("files_rename", root="local", key="Gear.oswprt", name="Cog.oswprt")
+    assert Path(doc.path) == docs / "Cog.oswprt" and doc.name == "Cog" and S.APP.active == "Cog"
+    assert [e["name"] for e in recent.entries() if e.get("path")] == ["Cog.oswprt"]
+    call("files_mkdir", root="local", name="Sub")
+    call("files_move", root="local", key="Cog.oswprt", to_root="local", to_key="Sub")
+    assert Path(doc.path) == docs / "Sub" / "Cog.oswprt"
+    call("save_part")
+    assert (docs / "Sub" / "Cog.oswprt").exists() and not (docs / "Cog.oswprt").exists()
+
+
+def test_a_folder_holding_an_open_file_renames_and_moves_with_it(docs):
+    from pathlib import Path
+    call("files_roots")
+    (docs / "A").mkdir()
+    (docs / "B").mkdir()
+    call("new_part", name="Part9")
+    call("save_part", path=str(docs / "A" / "Part9.oswprt"))
+    doc = S.APP.documents["Part9"]
+    call("files_rename", root="local", key="A", name="A2")
+    assert Path(doc.path) == docs / "A2" / "Part9.oswprt" and doc.name == "Part9"
+    call("files_move", root="local", key="A2", to_root="local", to_key="B")
+    assert Path(doc.path) == docs / "B" / "A2" / "Part9.oswprt"
+    call("save_part")
+    assert (docs / "B" / "A2" / "Part9.oswprt").exists()
+
+
+def test_deleting_an_open_file_or_its_folder_is_refused(docs):
+    call("files_roots")
+    (docs / "A").mkdir()
+    call("new_part", name="Part9")
+    call("save_part", path=str(docs / "A" / "Part9.oswprt"))
+    assert "Part9.oswprt is open in openswx; close it first" in fails("files_delete", root="local", key="A/Part9.oswprt")
+    assert "open in openswx" in fails("files_delete", root="local", key="A")
+    assert (docs / "A" / "Part9.oswprt").exists()
+    call("close_document", name="Part9")
+    call("files_delete", root="local", key="A")
+    assert not (docs / "A").exists()

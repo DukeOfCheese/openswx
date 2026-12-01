@@ -491,6 +491,13 @@ def collab_open(document_id: str) -> dict:
     made active. A part opened on this computer before opens offline too, from what is kept here (your changes
     wait on disk and go when the server is back); one never opened here needs the server, and otherwise nothing
     is opened. Returns its status (role, read_only and why, peers)."""
+    return open_cloud_document(document_id)
+
+
+def open_cloud_document(document_id: str) -> dict:
+    """What collab_open does, for callers that are commands themselves (files_open): a command called by a command
+    runs with the command lock held throughout, so they call this from their own context instead, where the
+    server is waited for without the lock."""
     _, client = _need()
     c = client.CLIENTS.get(document_id)
     if c is not None and not c.closed:
