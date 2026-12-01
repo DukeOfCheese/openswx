@@ -212,3 +212,67 @@ def test_local_roots_setting_is_validated(tmp_path, monkeypatch):
         with pytest.raises(settings.SettingsError):
             settings.update({"local_roots": bad})
     assert settings.get("local_roots") == []
+
+
+def _link(root, name, target):
+    try:
+        os.symlink(target, root / name, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted here")
+
+
+def test_delete_of_an_in_root_link_trashes_the_link_not_the_target(root, loc, monkeypatch):
+    touch(root / "real" / "p.oswprt")
+    _link(root, "alias", root / "real")
+    sent = []
+    monkeypatch.setattr(local_mod.send2trash, "send2trash", lambda path: sent.append(path))
+    loc.delete("alias")
+    assert sent == [str(loc._real / "alias")]  # the link, not <root>/real
+    assert (root / "real" / "p.oswprt").exists()
+
+
+def test_rename_and_move_of_an_in_root_link_act_on_the_link(root, loc):
+    touch(root / "real" / "p.oswprt")
+    (root / "dest").mkdir()
+    _link(root, "alias", root / "real")
+    e = loc.rename("alias", "alias2")
+    assert e.key == "alias2" and (root / "real" / "p.oswprt").exists() and (root / "real").is_dir()
+    assert os.path.islink(root / "alias2") and not os.path.lexists(root / "alias")
+    e = loc.move("alias2", "dest")
+    assert e.key == "dest/alias2" and os.path.islink(root / "dest" / "alias2")
+    assert (root / "real").is_dir() and not (root / "real").is_symlink()
+    assert os.path.realpath(root / "dest" / "alias2") == os.path.realpath(root / "real")
+
+
+def test_a_link_pointing_out_can_be_trashed_as_a_link_never_followed(tmp_path, root, loc, monkeypatch):
+    outside = tmp_path / "outside"
+    touch(outside / "secret.oswprt")
+    _link(root, "out", outside)
+    sent = []
+    monkeypatch.setattr(local_mod.send2trash, "send2trash", lambda path: sent.append(path))
+    loc.delete("out")
+    assert sent == [str(loc._real / "out")] and (outside / "secret.oswprt").exists()
+    loc.rename("out", "out2")
+    assert os.path.islink(root / "out2") and (outside / "secret.oswprt").exists()
+
+
+def test_keys_are_the_path_the_caller_used_through_a_link(root, loc):
+    touch(root / "real" / "p.oswprt")
+    _link(root, "alias", root / "real")
+    assert [e.key for e in loc.list("alias")] == ["alias/p.oswprt"]
+    assert loc.stat("alias/p.oswprt").key == "alias/p.oswprt"
+    assert loc.stat("alias").key == "alias"
+    assert loc.mkdir("alias", "n").key == "alias/n"
+    assert loc.rename("alias/p.oswprt", "q.oswprt").key == "alias/q.oswprt"
+    touch(root / "x.oswprt")
+    assert loc.move("x.oswprt", "alias").key == "alias/x.oswprt"
+    assert loc.rename("alias/x.oswprt", "alias/x.oswprt".split("/")[-1]).key == "alias/x.oswprt"
+
+
+def test_case_only_rename_keeps_the_name_asked_for(root, loc):
+    touch(root / "Foo.oswprt")
+    e = loc.rename("Foo.oswprt", "foo.oswprt")
+    assert e.key == "foo.oswprt"
+    assert "foo.oswprt" in os.listdir(root) and "Foo.oswprt" not in os.listdir(root)
+    assert "foo (2).oswprt" not in os.listdir(root)
+    assert loc.rename("foo.oswprt", "  FOO.oswprt ").key == "FOO.oswprt"

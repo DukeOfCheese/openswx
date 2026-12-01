@@ -44,6 +44,14 @@ def _unique(parent: Path, name: str) -> Path:
     return parent / f"{stem} ({n}){ext}"
 
 
+def _is_same(a: Path, b: Path) -> bool:
+    """Whether two paths are one file (a rename that only changes the case of a name, on a case-insensitive disk)."""
+    try:
+        return os.path.samefile(a, b) and a.parent == b.parent and a.name.lower() == b.name.lower()
+    except OSError:
+        return False
+
+
 def _check_name(name: str) -> str:
     name = (name or "").strip()
     if not name or name in (".", "..") or any(c in name for c in _BAD_NAME):
@@ -59,27 +67,46 @@ class Local:
         self._real = self.root.resolve()
 
     # --- keys ---
-    def _resolve(self, key: str | None) -> Path:
-        """The real path of a key, or ValueError when it is not inside the root."""
+    def _parts(self, key: str | None) -> list[str]:
+        """The names of a key, or ValueError when it cannot stay inside the root."""
         k = (key or "").replace("\\", "/")
         if k.startswith("/") or (len(k) > 1 and k[1] == ":") or "\0" in k:
             raise ValueError(f"key outside the root: {key!r}")
         parts = [p for p in k.split("/") if p not in ("", ".")]
         if ".." in parts:
             raise ValueError(f"key outside the root: {key!r}")
-        p = self._real.joinpath(*parts).resolve()
+        return parts
+
+    def _inside(self, p: Path, key) -> None:
         if p != self._real and not p.is_relative_to(self._real):
             raise ValueError(f"key outside the root: {key!r}")
+
+    def _resolve(self, key: str | None) -> Path:
+        """The real path of a key (links followed), or ValueError when it is not inside the root."""
+        p = self._real.joinpath(*self._parts(key)).resolve()
+        self._inside(p, key)
         return p
 
-    def _key(self, real: Path) -> str:
-        rel = real.relative_to(self._real).as_posix()
-        return "" if rel == "." else rel
+    def _locate(self, key: str | None) -> Path:
+        """The path of a key with its last name NOT followed (a link stays a link): only the folder holding it
+        is resolved, and that must be inside the root."""
+        parts = self._parts(key)
+        if not parts:
+            return self._real
+        parent = self._real.joinpath(*parts[:-1]).resolve()
+        self._inside(parent, key)
+        return parent / parts[-1]
 
-    def _entry(self, real: Path, key: str | None = None) -> Entry:
-        """The entry of an existing path; `key` when it is reached through a link inside the root."""
-        st = real.stat()
-        key = self._key(real) if key is None else key
+    @staticmethod
+    def _join(key: str | None, name: str, parts: list[str]) -> str:
+        return "/".join([*parts, name])
+
+    def _entry(self, real: Path, key: str) -> Entry:
+        """The entry of an existing path, keyed by the (unresolved) key the caller used."""
+        try:
+            st = real.stat()
+        except OSError:  # a link whose target is gone
+            st = real.lstat()
         path = tuple(key.split("/")) if key else ()
         if real.is_dir():
             can = {"open", "mkdir", "create"} | ({"rename", "move", "delete"} if key else set())
@@ -124,47 +151,53 @@ class Local:
         real = self._resolve(key)
         if not real.exists():
             raise FileNotFoundError(key)
-        return self._entry(real)
+        return self._entry(real, "/".join(self._parts(key)))
 
     def mkdir(self, parent_key: str | None, name: str) -> Entry:
+        parts = self._parts(parent_key)
         parent = self._resolve(parent_key)
         if not parent.is_dir():
             raise NotADirectoryError(parent_key)
         target = _unique(parent, _check_name(name))
         target.mkdir()
-        return self._entry(target.resolve())
+        return self._entry(target, self._join(parent_key, target.name, parts))
 
     def rename(self, key: str, name: str) -> Entry:
         src = self._item(key)
-        if name == src.name:
-            return self._entry(src)
-        target = _unique(src.parent, _check_name(name))
-        src.rename(target)
-        return self._entry(target.resolve())
+        parts = self._parts(key)[:-1]
+        name = _check_name(name)
+        wanted = src.parent / name
+        if name != src.name and os.path.lexists(wanted) and not _is_same(wanted, src):
+            wanted = _unique(src.parent, name)
+        if wanted.name != src.name or wanted.parent != src.parent:  # (Path equality ignores case on Windows)
+            src.rename(wanted)
+        return self._entry(wanted, self._join(key, wanted.name, parts))
 
     def move(self, key: str, new_parent_key: str | None) -> Entry:
         src = self._item(key)
         dest = self._resolve(new_parent_key)
         if not dest.is_dir():
             raise NotADirectoryError(new_parent_key)
-        if dest == src or dest.is_relative_to(src):
+        if not src.is_symlink() and (dest == src or dest.is_relative_to(src)):
             raise ValueError("a folder cannot be moved into itself")
+        dparts = self._parts(new_parent_key)
         if dest == src.parent:
-            return self._entry(src)
+            return self._entry(src, self._join(key, src.name, dparts))
         target = _unique(dest, src.name)
         src.rename(target)
-        return self._entry(target.resolve())
+        return self._entry(target, self._join(key, target.name, dparts))
 
     def delete(self, key: str) -> None:
         send2trash.send2trash(str(self._item(key)))
 
     def _item(self, key: str | None) -> Path:
-        real = self._resolve(key)
-        if real == self._real:
+        """An existing item that can be changed: its path with the last name unresolved."""
+        p = self._locate(key)
+        if p == self._real:
             raise ValueError("the root itself cannot be changed")
-        if not real.exists():
+        if not os.path.lexists(p):
             raise FileNotFoundError(key)
-        return real
+        return p
 
 
 def local_roots() -> list[Local]:
