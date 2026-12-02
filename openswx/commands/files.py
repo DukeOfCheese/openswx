@@ -4,6 +4,10 @@ delete and open, over the providers of openswx/files (Local folders, and the Clo
 Entries come back as plain dicts (`can` a sorted list, `path` a list). A provider may talk to the collaboration
 server; the command lock is let go while it does, so another command is never held up by a slow
 server (the Cloud provider does it around each request). Opening one runs with the lock.
+
+A Local file open in this openswx follows a rename or move made here and cannot be deleted from here. One open
+in another openswx window (another process) is not known here: renamed, moved or deleted from this window, that
+window keeps its old path, and its next save writes the file there again.
 """
 from __future__ import annotations
 
@@ -37,11 +41,13 @@ def _root(root_id: str):
 
 
 def _target(prov, key) -> Path | None:
-    """The file or folder a Local key names, resolved; None for a provider that is not on this disk."""
+    """The file or folder a Local key names, resolved; None for a provider that is not on this disk, and for a
+    link (renaming, moving or deleting a link changes the link only, never a file open through it)."""
     from openswx.files.local import Local
     if not isinstance(prov, Local):
         return None
-    return prov.root.joinpath(*prov._parts(key)).resolve()
+    p = prov._locate(key)
+    return None if p.is_symlink() else p.resolve()
 
 
 def _open_under(target: Path | None) -> list[tuple]:
@@ -84,15 +90,7 @@ def _follow_local(found: list[tuple], old: Path, new: Path) -> None:
                     APP.active = name
                 if isinstance(APP.context, dict) and APP.context.get("part") == key:
                     APP.context["part"] = name
-    for e in recent.entries():
-        if e.get("path"):
-            try:
-                p = Path(e["path"]).resolve()
-            except OSError:
-                continue
-            if p == old or old in p.parents:
-                recent.remove(path=e["path"])
-                recent.add(new / p.relative_to(old) if p != old else new)
+    recent.relocate(old, new)
     APP.version += 1
 
 
@@ -313,10 +311,19 @@ def files_open(root: str, key: str) -> dict:
         from openswx.collab.commands_collab import open_cloud_document
         return {"opened": e.doc_id, **open_cloud_document(e.doc_id)}
     from openswx.commands.document import _open
+    from openswx.files.local import Local
+    from openswx.session import confine
     from openswx.system import recent
+    if not isinstance(prov, Local):
+        raise DocumentError(f"{e.name} cannot be opened: it is not a document")
     path = prov.root.joinpath(*e.path)
-    if not path.exists():
+    # Looked at again just before it is read (open_part's own checks do not run here; files_open's ran on its
+    # arguments before): still inside the root, and for an agent the workspace, links followed. A link swapped
+    # in between this look and the read is not caught.
+    real = prov._resolve(e.key)
+    if not real.is_file():
         raise FileNotFoundError(str(path))
+    confine("files_open", real)
     APP.drop_throwaway()
     got = _open(path, True)
     recent.add(path)

@@ -123,6 +123,33 @@ def follow(doc_id: str, *, name: str | None = None, folder: str | None = None) -
             _write(entries)
 
 
+def relocate(old: str | os.PathLike, new: str | os.PathLike) -> None:
+    """A local file or folder was renamed or moved from `old` to `new`: the entries of the files at or below `old`
+    point where they are now, keeping their place in the list (a path then listed twice keeps its newer entry)."""
+    old, new = Path(old).resolve(), Path(new).resolve()
+    with _MU:
+        entries = _read()
+        hit = False
+        for e in entries:
+            if "doc_id" in e:
+                continue
+            try:
+                p = Path(e["path"]).resolve()
+            except OSError:
+                continue
+            if p == old or old in p.parents:
+                e["path"], hit = str(new / p.relative_to(old)) if p != old else str(new), True
+        if not hit:
+            return
+        seen, kept = set(), []
+        for e in entries:
+            k = ("doc", e["doc_id"]) if "doc_id" in e else ("path", _key(e["path"]))
+            if k not in seen:
+                seen.add(k)
+                kept.append(e)
+        _write(kept)
+
+
 def remove(path: str | None = None, doc_id: str | None = None) -> list[dict]:
     """Forget a local file (path) or a cloud part (doc_id); returns the list left (as `entries` gives it)."""
     with _MU:

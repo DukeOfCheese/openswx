@@ -49,6 +49,11 @@ formats or commands; files are migrated automatically and the change is listed h
     refused, now opens this way and is never saved over.
   - **Save local parts automatically** (Tools > User Settings, `autosave_local`, off by default): a local part
     that has a file is written a moment after each change and when it closes. Off, saving is as before.
+  - Local names that would not work on every system are refused when making or renaming a folder or file:
+    the characters Windows refuses, its device names (CON, NUL, COM1...), a name ending in "." and a name
+    starting with "." (the browser hides those). A rename or move no longer writes over a file that takes
+    the chosen name at the same moment; renaming or moving a link leaves a document open through it where it is;
+    a renamed file keeps its place in Recent.
   - **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an
     older part format (with no changes of theirs waiting on it), openswx updates it for everyone and a toast
     says so; anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as
