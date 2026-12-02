@@ -141,7 +141,7 @@ def test_killed_while_offline_it_opens_from_this_computer_and_syncs(world):
     a, st = world["a"], world["state"]
     # (the snapshot is rewritten once a part has been quiet for 2 s, not after every answer: a crash sooner brings
     # the changes answered since back as pending, resent and answered accepted again - safe, but counted here)
-    time.sleep(3)
+    wait_for(lambda: a.ask(kept=True)["kept"], timeout=60, what="Ada's part kept on this computer")
     offline(world, "a")
     a.call("edit_feature", name=st["ext"], params={"depth": 26})
     before = a.ask(digest=True)["digest"]
@@ -368,7 +368,8 @@ def test_drive_bob_sees_it_and_later_opens_a_part_offline(drive):
     wait_for(lambda: (doc_status(b, st["doc"]) or {}).get("state") == "online", what="Bob online")
     assert depth_of(b) == 20
     b.ask(settle=None)
-    time.sleep(3)  # (the kept snapshot is written once a part has been quiet for 2 s)
+    wait_for(lambda: b.ask(kept=True)["kept"], timeout=60, what="Bob's part kept on this computer")  # (its
+    # snapshot is written once the part has been quiet for 2 s)
     b.call("close_document", name="Hinge")
     assert listed(b, st["chassis"])["Hinge"]["sync"]["state"] == "Up to date"
 
@@ -422,7 +423,7 @@ def test_drive_a_format_upgrade_keeps_bob_s_old_format_work_as_a_copy(drive):
     assert doc_status(b, st["doc"])["pending"] == 1
     # Ada updates openswx: the same openswx folder, a newer part format
     a.ask(settle=None)
-    time.sleep(3)
+    wait_for(lambda: a.ask(kept=True)["kept"], timeout=60, what="Ada's part kept on this computer")
     a.kill()
     drive["a"] = a = Peer("ada", "1", home=a.home, env=FMT3)
     a.call("files_open", root="cloud", key=st["hinge"])

@@ -23,6 +23,7 @@ bar, active configuration, name, ...), with long strings as blob references.
 
 from __future__ import annotations
 
+import contextlib
 import faulthandler
 import hashlib
 import json
@@ -137,6 +138,11 @@ def main() -> None:
                 while time.time() < end and (c := _client()) is not None and (c.online or c.state == "online"):
                     time.sleep(0.05)
                 out = {"state": _client().state if _client() else None}
+            elif "kept" in req:  # (the open cloud part is on disk whole: its snapshot holds every change)
+                c = _client()
+                with c.mu if c is not None else contextlib.nullcontext():
+                    out = {"kept": c is not None and c.store is not None and c._unsaved_at is None
+                           and (c.store.dir / "snapshot.bin").exists()}
             elif "dump" in req:
                 out = dump()
             elif "builds" in req:
