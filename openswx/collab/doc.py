@@ -74,7 +74,7 @@ from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode
 
 from openswx import session as S
 from openswx.collab import blobs as B
-from openswx.collab import copies, ids, issues, patch, syncstate
+from openswx.collab import copies, ids, issues, patch, protected, syncstate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (FORMAT, DocumentError, PartDocument, consumed_sketches, feature_refs, part_version,
                                    rename_dimension_refs, rename_refs)
@@ -86,8 +86,6 @@ CLIENTS: dict[str, "DocClient"] = {}  # cloud document id -> its client
 _NOTICE_IDS = itertools.count(1)  # notice ids, unique for this run across every client (a reopened part's go on)
 REVISION = [0]  # goes up whenever anything a screen shows about collaboration changes
 
-# top-level keys the server owns and the engine never writes (oswx-core op::PROTECTED): this user's own
-PROTECTED = ("rollback", "active_config", "display_state", "journal", "name", "next_id", "counters")
 ROLLBACK_EVENTS = ("refused", "name_taken", "too_old")
 FATAL = ("signed_out", "gone", "server_too_old", "replaced", "error")  # (states the network stops in)
 DIRECT = frozenset({"peer.joined", "peer.left", "presence", "draft", "presence.batch", "peer.list", "lock.result",
@@ -451,13 +449,8 @@ class DocClient:
         with self.mu:
             live = self.engine.live()
         target = dict(self.blobs.internalize(live))  # (MissingBlob: nothing changed)
-        for k in PROTECTED:
-            target.pop(k, None)
+        target = protected.carry(protected.strip(target), doc.to_dict())  # (this user's own view kept)
         target["name"] = doc.name
-        for k in ("rollback", "active_config", "display_state"):
-            v = getattr(doc, k, None)
-            if v is not None:
-                target[k] = v
         if isinstance(target.get("rollback"), int):
             target["rollback"] = min(target["rollback"], len(target.get("features") or []))
         cfgs = target.get("configurations")
@@ -787,11 +780,7 @@ class DocClient:
             live = self.engine.live()
             new = migrate.migrate(self.blobs.internalize(live, strict=False), FORMAT)
             new = plain(self.blobs.externalize(new))
-            for k in PROTECTED:  # (each user's own keys: the engine never writes them)
-                if k in live:
-                    new[k] = live[k]
-                else:
-                    new.pop(k, None)
+            new = protected.carry(protected.strip(new), live)  # (each user's own keys: the engine never writes them)
             change_id = uuid.uuid4().hex
             self._snapshot()  # (a part opened from the server has none yet: its record needs one before it)
             made = self.engine.upgrade(new, cur, change_id, f"update to part format {cur}")
@@ -1295,8 +1284,7 @@ class DocClient:
         if self.foreign:
             with self.mu:
                 live = self.engine.live()
-            if {k: v for k, v in after.items() if k not in PROTECTED} != \
-                    {k: v for k, v in live.items() if k not in PROTECTED}:
+            if not protected.same(after, live):
                 self._reload()
                 raise DocumentError("this cloud part holds changes saved on this computer by another account: give "
                                     "them up first (collab_discard_held; a copy is kept)")
@@ -1443,7 +1431,7 @@ class DocClient:
         except OSError:
             self._reload()
             return
-        if {k: v for k, v in cur.items() if k not in PROTECTED} != {k: v for k, v in live.items() if k not in PROTECTED}:
+        if not protected.same(cur, live):
             self._reload()
 
     def undo_redo(self, which: str) -> dict:

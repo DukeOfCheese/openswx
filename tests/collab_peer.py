@@ -97,7 +97,8 @@ def dump() -> dict:
         live = client.plain(c.blobs.externalize(S.APP.active_doc.to_dict(), full=True))
         with c.mu:
             confirmed = c.engine.confirmed()
-    strip = lambda d: {k: v for k, v in d.items() if k not in client.PROTECTED}  # noqa: E731
+    from openswx.collab import protected
+    strip = protected.strip
     return {"live": strip(live), "confirmed": strip(confirmed)}
 
 

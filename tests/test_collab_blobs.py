@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from openswx.collab import protected
+
 pytest.importorskip("openswx_collab_core")
 pytest.importorskip("websockets")
 httpx = pytest.importorskip("httpx")
@@ -236,8 +238,7 @@ def test_a_part_opened_from_a_welcome_shows_its_bodies(tmp_path):
     net = FakeNet()
     body = "W" * 40_000
     content = D.plain(PartDocument("Block").to_dict())
-    for k in D.PROTECTED:
-        content.pop(k, None)
+    content = protected.strip(content)
     content["features"] = [{"id": "u2.zyxwvuts99.1", "type": "import", "name": "Imported1", "suppressed": False,
                             "params": {"brep": {"$blob": sha(body), "len": len(body)}}}]
 

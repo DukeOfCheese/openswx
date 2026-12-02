@@ -45,13 +45,15 @@ SKIP_REASON = (f"no openswx-collab server program: set OPENSWX_COLLAB_SERVER_BIN
                f"{ROOT.parent / 'openswx-collab'} (cargo build -p oswx-serverd)")
 
 
-# top-level keys each user keeps for themself, never on the server (openswx.collab.doc.PROTECTED)
-PROTECTED = ("rollback", "active_config", "display_state", "journal", "name", "next_id", "counters")
+# paths each user keeps for themself, never on the server (the wheel's list)
+import openswx_collab_core  # noqa: E402
+PROTECTED = openswx_collab_core.PROTECTED
 
 
 def fingerprint(d: dict) -> str:
     """A document as the server keeps it, hashed: per-user keys left out, keys in order."""
-    shared = {k: v for k, v in d.items() if k not in PROTECTED}
+    from openswx.collab import protected
+    shared = protected.strip(d)
     return hashlib.sha256(json.dumps(shared, sort_keys=True, default=str).encode()).hexdigest()
 
 
