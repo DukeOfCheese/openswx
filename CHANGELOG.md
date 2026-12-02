@@ -51,7 +51,8 @@ formats or commands; files are migrated automatically and the change is listed h
     the file changed on disk since. A macro's edits of a view-only document are refused like any other.
   - **Save local parts automatically** (Tools > User Settings, `autosave_local`, off by default): a local part
     that has a file is written a moment after each change and when it closes. Off, saving is as before. On, the
-    question when closing such a part says that it is written either way; every part a command changed is
+    question when closing such a part says that it is written either way (when the setting cannot be read at
+    that moment, it says both cases rather than that the changes are lost); every part a command changed is
     written, not only the active one; a temp file left by a write that was cut short (openswx killed) goes once
     it is an hour old; quitting from the tray no longer waits for a command that never ends.
   - Local names that would not work on every system are refused when making or renaming a folder or file:
@@ -65,13 +66,17 @@ formats or commands; files are migrated automatically and the change is listed h
     open part's tab, and Recent follows a part only on its own server.
   - The browser's context menu has **Move to…** (into another folder of the same root, or of the same cloud
     project), as dragging does. After a dialog closes, the list keeps the keyboard (F2, Del, arrows) without a
-    click first; deleting a cloud folder says that it is counting what is in it (Del again does not ask twice);
+    click first; deleting a cloud folder says that it is counting what is in it (Del again says it is still
+    counting, and does not ask twice); Move to… is shown disabled for a cloud part or folder reached outside its
+    project (from Recent or Sync issues), and says when its list of folders was cut short;
     Enter in User Settings' folder path adds the folder instead of closing the dialog.
   - Moves and copies between Local and the Cloud: a cancelled move or copy stops between files and still says
-    what it did (`cancelled: true`, the rest listed as skipped), even when the cancel comes after the last file;
+    what it did (`cancelled: true`, the rest listed as skipped), even when the cancel comes after the last file,
+    and leaves local folders it did not get to, or that were empty to begin with, where they are;
     an open part moved in keeps its local file when that file was rewritten or opened again meanwhile; a part
     copied out never writes over a file that takes its name at the same moment. The move records
-    (transfers.json) are locked against a second openswx process, a damaged one is set aside as
+    (transfers.json) are locked against a second openswx process (on Windows a lock file still being deleted is
+    waited for, and one that cannot be removed after the write no longer fails it), a damaged one is set aside as
     `transfers.json.corrupt-<time>` instead of being written over, and a retry of a move into a folder still
     finds the Cloud folder an earlier attempt made after many other moves. An open part moved in goes with its
     unsaved edits, and closing it with "Don't save" while it is being sent leaves them in the cloud part.
@@ -79,7 +84,8 @@ formats or commands; files are migrated automatically and the change is listed h
     recorded (beyond 500 per server the oldest go, as before); none is recorded while signed out. Apply again
     no longer blames someone else when it is your imported body that is missing, and does nothing when the
     issue was applied or dismissed while its part was opening; Dismiss of held changes gives up nothing when,
-    once the part is open, they are no longer held.
+    once the part is open, they are no longer held. A deleted part whose copy on this computer cannot be
+    removed (a file in it held open) is kept as one copy with one Sync issue, not one more on every refresh.
   - **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an
     older part format (with no changes of theirs waiting on it), openswx updates it for everyone and the
     banner over the part says so (until closed with its x); anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as
@@ -89,7 +95,8 @@ formats or commands; files are migrated automatically and the change is listed h
     this computer.
   - Behaviour that changes: a local file you cannot write opens view only, including a file whose POSIX mode is
     read only (0444) for you; with autosave on, closing a local part writes it, even when you choose "Don't
-    save"; Sync issues belong to the account signed in, so another account on the same computer neither sees
+    save", and every unsaved local part that has a file is written a moment after the next change to any part,
+    including one left unsaved before autosave was turned on; Sync issues belong to the account signed in, so another account on the same computer neither sees
     nor applies yours. Home's separate Local and Cloud tabs are gone. This needs openswx-collab server 0.2 with
     folder delete and format upgrade (as for 2a, openswx is not released until `openswx-collab-core` and that
     server are published).
