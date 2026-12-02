@@ -683,7 +683,8 @@ const MIXIN = {
   },
 
   // the cloud part's notices (a kept copy, the disk, held changes, the part gone, the saved changes damaged): each
-  // shown once as a toast; refusals are the conflict toasts already
+  // shown once as a toast; refusals are the conflict toasts already. The part updated to this openswx's format says so
+  // in the banner over the part instead (ui.js renderViewOnly), where it said it could only be viewed.
   collabNotices() {
     const cl = this.cl;
     for (const key of Object.keys(cl.noticed)) if (!cl.byId.has(key)) cl.noticed[key] = 0; // (closed: a reopened part's notices are all news)
@@ -698,6 +699,7 @@ const MIXIN = {
       for (const n of list) {
         if (!(Number(n.id) > last)) continue;
         if (["refused", "too_old"].includes(n.kind) && (d.conflicts || []).some((c) => c.text === n.text)) continue;
+        if (n.kind === "upgraded") { cl.upgraded = { document_id: key, text: n.text }; if (this.model) this.renderViewOnly(); continue; }
         const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged", "upgrade_failed"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
         t.dataset.kind = n.kind || "";
         if (n.copy) this.collabOpenButton(t, n.copy);

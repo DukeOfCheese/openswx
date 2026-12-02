@@ -251,3 +251,36 @@ def test_each_cloud_reason_shows_its_banner_and_hides_the_edit_tools(page, files
     finally:
         page.unroute("**/api/collab")
         page.evaluate("delete window.app.model.cloud_document_id; window.app.refreshCollab()")
+
+
+def test_a_cloud_part_updated_to_this_format_says_so_in_the_banner(page, files):
+    """The spec: openswx updates an older cloud part's format without asking, and the banner says it was updated
+    (where it said the part could only be viewed), not a toast that goes by."""
+    open_file(page, files["plain"])
+    name = page.evaluate("window.app.model.name")
+    old = {"reason": "read_only", "message": "View only: this file uses openswx file format 1 and this app uses 2; "
+                                             "it is moved to format 2 before this app edits it."}
+    current = {"v": _cloud(name, old, "View only", reason="format")}
+    page.route("**/api/collab", lambda route: route.fulfill(json=current["v"]))
+    text = "This part was updated to the part format of this openswx (format 2) and you can edit it"
+    try:
+        page.evaluate("window.app.model.cloud_document_id = 'd1'; window.app.refreshCollab()")
+        page.wait_for_function("(w) => T.banner() === w", arg=old["message"])
+        page.evaluate("document.querySelectorAll('#toasts .toast').forEach((t) => t.remove())")
+        current["v"] = _cloud(name, None, "Up to date", read_only=False)
+        current["v"]["documents"][0]["notices"] = [{"id": 1, "kind": "upgraded", "text": text, "time": time.time() + 5}]
+        page.evaluate("window.app.refreshCollab()")
+        page.wait_for_function("(w) => T.banner() === w", arg=text)
+        assert page.get_attribute("#viewonly", "data-reason") == "upgraded"
+        assert "Features" in page.evaluate("T.tabs()")  # (editable: the tools are back)
+        assert page.evaluate("document.querySelectorAll('#toasts .cl-notice').length") == 0
+        page.click("#viewonly .vo-x")
+        page.wait_for_function("T.banner() === null")
+        current["v"] = _cloud(name, None, "Up to date", read_only=False)
+        current["v"]["documents"][0]["notices"] = [{"id": 1, "kind": "upgraded", "text": text, "time": time.time()}]
+        page.evaluate("window.app.refreshCollab()")
+        page.wait_for_timeout(300)
+        assert page.evaluate("T.banner()") is None  # (said once)
+    finally:
+        page.unroute("**/api/collab")
+        page.evaluate("delete window.app.model.cloud_document_id; window.app.refreshCollab()")

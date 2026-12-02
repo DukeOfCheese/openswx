@@ -81,16 +81,23 @@ const MIXIN = {
 
   // The banner at the top of the part saying why, and the edit tools hidden (the CommandManager shows the View tools
   // only; Edit and Insert go; undo, redo and rebuild are off). An open feature panel or sketch closes when the part
-  // becomes view only (its edits could not be kept).
+  // becomes view only (its edits could not be kept). A cloud part just updated to this openswx's format (collab.js
+  // collabNotices) says so in the same place until it is closed with its x.
   renderViewOnly() {
     const vo = this.viewOnly(), bar = $("#viewonly");
     if (!bar) return;
     document.body.classList.toggle("view-only", !!vo);
     for (const name of ["Edit", "Insert"]) $(`#menubar .menu-root[data-menu="${name}"]`)?.classList.toggle("hidden", !!vo); // (nothing in them)
-    const sig = vo ? `${vo.reason}|${vo.message}` : "";
+    const up = !vo && this.cl?.upgraded && this.cl.upgraded.document_id === this.model?.cloud_document_id ? this.cl.upgraded : null;
+    const sig = vo ? `${vo.reason}|${vo.message}` : up ? `upgraded|${up.text}` : "";
     if (sig === (this.voSig || "")) return;
-    const was = !!this.voSig; this.voSig = sig;
-    if (!vo) { bar.classList.add("hidden"); bar.innerHTML = ""; delete bar.dataset.reason; }
+    const was = !!this.voOn; this.voSig = sig; this.voOn = !!vo;
+    if (up) {
+      bar.innerHTML = `${icon("check")}<span class="vo-text">${escapeHtml(String(up.text || ""))}</span>
+        <button class="vo-x" type="button" title="Close" aria-label="Close">${icon("tab_close")}</button>`;
+      bar.dataset.reason = "upgraded"; bar.classList.remove("hidden");
+      bar.querySelector(".vo-x").onclick = () => { this.cl.upgraded = null; this.renderViewOnly(); };
+    } else if (!vo) { bar.classList.add("hidden"); bar.innerHTML = ""; delete bar.dataset.reason; }
     else {
       const link = "Sync issues", msg = String(vo.message || "");
       const text = vo.reason === "held" && msg.endsWith(link)

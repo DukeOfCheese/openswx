@@ -688,6 +688,8 @@ class DocClient:
         """engine.receive (call with mu held): the snapshot after a rollback, state from the welcome and other
         messages, and the frames to send. Returns the outcome for _after_receive."""
         pre = None
+        # (the engine handles each frame on its own, nothing is buffered for later, and a frame that moves the format
+        # sets the key "version", which MessagePack holds as plain text: a frame without those bytes cannot)
         if self._old_live is None and not self._newer() and b"version" in frame:
             try:  # (it may bring a newer format: our waiting work as it is now, before it is rebased onto that)
                 if self.engine.has_pending:
@@ -1386,7 +1388,10 @@ class DocClient:
         `state` was written: the queue is empty then). What refers to a blob: the engine's state (the confirmed
         and live documents, the changes waiting, the undo history) and the saved versions of the part's Sync
         issues. Any 64 hex digits in them count, which errs on keeping; so do blobs written here moments ago
-        (blobs.GC_GRACE: a change or a frame about to refer to them). Never raises: a file left is only space."""
+        (blobs.GC_GRACE: a change or a frame about to refer to them). Never raises: a file left is only space.
+        The scan relies on engine.save() holding the hashes as plain text (uncompressed MessagePack): were it ever
+        compressed, every blob would look unreferenced, and test_collab_upgrade's
+        test_blob_files_nothing_refers_to_are_removed_when_the_snapshot_is_written fails."""
         if self.blobs is None or self.store is None:
             return
         try:
