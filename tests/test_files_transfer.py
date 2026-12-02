@@ -585,3 +585,82 @@ def test_an_assembly_check_cut_short_asks_first(server, trash, docs, monkeypatch
     monkeypatch.setattr(transfer, "MAX_ASSEMBLY_BYTES", 5)
     assert transfer.assembly_check([gear])[1] is False  # (an assembly too large to read: not looked at)
     assert move("Gear.oswprt", confirm_assemblies="move")["ok"] == 1
+
+
+# ------------------------------------------------------------------------------- a part of a newer format
+
+
+NEWER_REFUSAL = "made with a newer openswx"
+
+
+def newer_part(path: Path) -> Path:
+    """A saved part rewritten as a newer openswx would save it (a higher version, a field this one does not know)."""
+    from openswx.exchange import migrate
+    saved_part(path)
+    d = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**d, "version": migrate.CURRENT["openswx-part"] + 1, "from_the_future": {"k": 1}}),
+                    encoding="utf-8")
+    return path
+
+
+def test_an_open_part_of_a_newer_format_is_not_moved_into_the_cloud(server, trash, docs, net):
+    p = newer_part(docs / "Gear.oswprt")
+    before = p.read_bytes()
+    call("open_part", path=str(p))
+    doc = S.APP.active_doc
+    assert getattr(doc, "newer_format", None)
+    out = move("Gear.oswprt")
+    assert out["ok"] == 0 and out["failed"] == 1
+    assert NEWER_REFUSAL in state_of(out, "Gear.oswprt")["reason"].lower()
+    assert server.created() == [] and p.read_bytes() == before and not (trash / "Gear.oswprt").exists()
+    assert D.client_for(doc) is None and doc.path  # (still the local file, view only)
+
+
+def test_an_open_part_of_a_newer_format_is_not_copied_into_the_cloud(server, trash, docs, net):
+    p = newer_part(docs / "Gear.oswprt")
+    call("open_part", path=str(p))
+    out = call("files_copy", root="local", key="Gear.oswprt", to_root="cloud", to_key="project:p1")
+    assert out["failed"] == 1 and NEWER_REFUSAL in state_of(out, "Gear.oswprt")["reason"].lower()
+    assert server.created() == []
+
+
+def test_collab_enable_refuses_a_part_of_a_newer_format(server, trash, docs, net):
+    p = newer_part(docs / "Gear.oswprt")
+    call("open_part", path=str(p))
+    with pytest.raises(S.CommandError) as exc:
+        call("collab_enable", project="p1")
+    assert NEWER_REFUSAL in str(exc.value).lower()
+    assert server.created() == [] and D.client_for(S.APP.active_doc) is None
+
+
+def test_copying_out_an_open_cloud_part_of_a_newer_format_writes_the_server_s_content(server, docs, monkeypatch):
+    """Not this version's reading of it (defaults filled in, values coerced, labelled with the newer version)."""
+    did = _cloud_part(server, "Wheel")
+    original = {"format": "openswx-part", "version": 99, "features": [], "from_the_future": {"k": 1}}
+
+    class Doc:
+        newer_format = 99
+
+        def to_dict(self):
+            return {"format": "openswx-part", "version": 99, "features": [], "rewritten": True}
+
+    class Client:
+        closed = False
+        doc = Doc()
+        server = SERVER
+        meta = {"name": "Wheel"}
+        host = "elsewhere.test"  # (the sync state of the listing does not ask it)
+
+        def close(self):
+            pass
+
+        def _shown_here(self):
+            return True
+
+        def original_content(self):
+            return dict(original)
+    monkeypatch.setitem(D.CLIENTS, did, Client())
+    out = call("files_copy", root="cloud", key=f"doc:{did}", to_root="local")
+    assert out["ok"] == 1
+    data = json.loads((docs / "Wheel.oswprt").read_text(encoding="utf-8"))
+    assert data["from_the_future"] == {"k": 1} and "rewritten" not in data and data["version"] == 99

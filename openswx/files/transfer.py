@@ -768,8 +768,8 @@ def _cloud_content(cloud, doc_id: str) -> dict:
     c = _clients().get(doc_id)
     if c is not None and not c.closed and c.doc is not None:
         with APP.lock:
-            if c._shown_here():
-                return c.doc.to_dict()
+            if c._shown_here():  # (a newer format: the server's content as it is, never this version's reading)
+                return c.original_content() if getattr(c.doc, "newer_format", None) else c.doc.to_dict()
     try:
         info = cloud._doc(doc_id, "copying the part")
         r = cloud._request("GET", f"/api/documents/{doc_id}/content", "copying the part")

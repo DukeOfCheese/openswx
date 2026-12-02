@@ -376,7 +376,8 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     change is sent to the server as you make it (offline, changes wait on disk and go when the connection is
     back); changes from others appear in the model as they come. Undo takes back only your own changes, and a
     change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud
-    document's name (default: the part's). Parts only for now. Returns the document id and status."""
+    document's name (default: the part's). Parts only for now; a part made with a newer openswx is refused (this
+    version would change it). Returns the document id and status."""
     auth, client = _need()
     doc = APP.active_doc
     if getattr(doc, "kind", "part") != "part":
@@ -397,8 +398,16 @@ def part_content(doc) -> tuple[dict, dict[str, bytes]]:
     (imported bodies) as blob references, and those blobs (sha -> bytes)."""
     _, client = _need()
     from openswx.collab import blobs
+    if getattr(doc, "newer_format", None):  # (this version's reading of it would go up labelled as the newer one)
+        raise DocumentError(newer_refusal(doc))
     sink: dict[str, bytes] = {}
     return client.plain(blobs.externalize(doc.to_dict(), sink)), sink
+
+
+def newer_refusal(doc) -> str:
+    """Why a part of a newer format is not put in the Cloud from here."""
+    return (f"{getattr(doc, 'name', 'this part')} was made with a newer openswx: update to edit it or put it in the "
+            f"Cloud (this version would change it on the way)")
 
 
 def create_document(project_id: str, name: str, content: dict, sink: dict[str, bytes],
@@ -441,6 +450,8 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
             raise DocumentError(f"{doc.name} is already a cloud document")
         if id(doc) in _SHARING:
             raise DocumentError(f"{doc.name} is being shared already")
+        if getattr(doc, "newer_format", None):  # (refused before anything is sent: see part_content)
+            raise DocumentError(newer_refusal(doc))
         _SHARING.add(id(doc))
     url = auth.server()
     try:

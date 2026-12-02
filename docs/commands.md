@@ -3752,7 +3752,7 @@ The cloud documents in a project (project id or name): [{id, name, kind, seq, up
 collab_enable(project: str, name: str | None = None)
 ```
 
-Turn live collaboration on for the active part: it becomes a cloud document in the given project (id or name; see collab_projects), which others open with collab_open and edit at the same time. From then on every change is sent to the server as you make it (offline, changes wait on disk and go when the connection is back); changes from others appear in the model as they come. Undo takes back only your own changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud document's name (default: the part's). Parts only for now. Returns the document id and status.
+Turn live collaboration on for the active part: it becomes a cloud document in the given project (id or name; see collab_projects), which others open with collab_open and edit at the same time. From then on every change is sent to the server as you make it (offline, changes wait on disk and go when the connection is back); changes from others appear in the model as they come. Undo takes back only your own changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud document's name (default: the part's). Parts only for now; a part made with a newer openswx is refused (this version would change it). Returns the document id and status.
 
 ### `collab_open`
 
