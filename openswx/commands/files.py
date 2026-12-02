@@ -252,8 +252,10 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
         entry = _run(src.stat, key)
         keep = not move
         if move:
-            parts = transfer.parts_in([entry])
-            users, complete = transfer.assembly_check(parts)
+            from openswx.session import unlocked
+            with unlocked():  # (it only reads the disk, perhaps for a long while: other commands run meanwhile)
+                parts = transfer.parts_in([entry])
+                users, complete = transfer.assembly_check(parts)
             if (users or not complete) and confirm is None:
                 out = {"needs": "confirm_assemblies", "assemblies": [str(p) for p in users],
                        "parts": [str(p) for p in parts], "moved": False, "complete": complete}

@@ -664,3 +664,33 @@ def test_copying_out_an_open_cloud_part_of_a_newer_format_writes_the_server_s_co
     assert out["ok"] == 1
     data = json.loads((docs / "Wheel.oswprt").read_text(encoding="utf-8"))
     assert data["from_the_future"] == {"k": 1} and "rewritten" not in data and data["version"] == 99
+
+
+def test_the_lock_is_free_while_the_assembly_check_reads_the_disk(server, trash, docs, monkeypatch):
+    """The check walks the Local roots and reads every assembly there: other commands run meanwhile."""
+    saved_part(docs / "Gear.oswprt")
+    inside, release = threading.Event(), threading.Event()
+    original = transfer.assembly_check
+
+    def slow(paths):
+        inside.set()
+        assert release.wait(10)
+        return original(paths)
+    monkeypatch.setattr(transfer, "assembly_check", slow)
+    out, err = [], []
+
+    def run():
+        try:
+            out.append(move("Gear.oswprt"))
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+    t = threading.Thread(target=run)
+    t.start()
+    assert inside.wait(10), "the move never reached the assembly check"
+    free = S.APP.lock.acquire(timeout=2)
+    if free:
+        S.APP.lock.release()
+    release.set()
+    t.join(20)
+    assert free, "files_move held the command lock during the assembly check"
+    assert not err and out[0]["ok"] == 1
