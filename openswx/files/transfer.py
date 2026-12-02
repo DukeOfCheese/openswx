@@ -213,10 +213,14 @@ def _file_lock(p: Path):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             break
-        except _LOCK_BUSY:
-            if _take_stale(lock):
+        except _LOCK_BUSY as exc:
+            # (at once again only after a lock file was there and has gone: a PermissionError with no lock file is
+            # a folder that does not let the file be made, and must end at the deadline like any wait)
+            if _take_stale(lock) and isinstance(exc, FileExistsError):
                 continue
             if time.monotonic() > deadline:
+                if isinstance(exc, PermissionError) and not lock.exists():
+                    raise OSError(f"the transfer records lock {lock.name} could not be made: {exc}") from exc
                 raise OSError(f"the transfer records are in use by another openswx ({lock.name})") from None
             time.sleep(0.02)
     try:
@@ -636,7 +640,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
                     continue
                 files.append((fr, f, str(f.parent)))
             emptied += [real, *subs]
-            empty_before |= {str(d) for d in (real, *subs) if not any(d.iterdir())}
+            empty_before |= {str(d) for d in (real, *subs) if _empty(d)}
         else:
             files.append((real, link, ""))
     total = len(folder_jobs) + len(files)
@@ -689,6 +693,15 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
                 log.info("could not trash the emptied folder %s: %s", folder, exc)
     _done(result, on_progress)
     return result
+
+
+def _empty(folder: Path) -> bool:
+    """Whether a folder holds nothing; one that cannot be read counts as not empty (it is kept, as the walk that
+    found it skipped what is in it)."""
+    try:
+        return not any(folder.iterdir())
+    except OSError:
+        return False
 
 
 def _cloud_folder(cloud, server: str, folder: Path, parent_key: str, pid: str) -> str:

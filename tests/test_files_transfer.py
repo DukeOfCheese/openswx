@@ -859,6 +859,31 @@ def test_a_lock_being_deleted_is_busy_and_one_that_cannot_be_removed_is_not_a_fa
     assert len(refused) == 3 and len(transfer.records(SERVER)) == 2
 
 
+def test_a_lock_file_that_cannot_be_made_at_all_ends_in_an_error_at_the_deadline(server, monkeypatch):
+    """Windows: PermissionError with no lock file there (a folder that does not let files be made) is waited out
+    to LOCK_WAIT, sleeping between tries, then raised; it never spins on with the records' lock held."""
+    import os
+    transfer._put(SERVER, _rec(1))
+    p = transfer._records_file(SERVER)
+    lock = p.with_name(p.name + ".lock")
+    monkeypatch.setattr(transfer, "_LOCK_BUSY", (FileExistsError, PermissionError))
+    monkeypatch.setattr(transfer, "LOCK_WAIT", 0.3)
+    real_open, tries = os.open, []
+
+    def refused(path, *a, **k):
+        if Path(path) == lock:
+            tries.append(path)
+            raise PermissionError(13, "access denied")
+        return real_open(path, *a, **k)
+    monkeypatch.setattr(transfer.os, "open", refused)
+    t0 = time.monotonic()
+    with pytest.raises(OSError, match="could not be made"):
+        transfer._put(SERVER, _rec(2))
+    assert time.monotonic() - t0 < 3 and len(tries) < 100
+    monkeypatch.setattr(transfer.os, "open", real_open)
+    assert len(transfer.records(SERVER)) == 1
+
+
 def test_a_lock_taken_over_meanwhile_is_neither_taken_again_nor_removed_by_its_old_holder(server, monkeypatch):
     """Two processes that both saw a stale lock: the second's rename finds the first's fresh lock (made meanwhile)
     and puts it back; and a holder whose lock was taken over leaves the new holder's lock in place."""
@@ -965,6 +990,22 @@ def test_a_cancelled_move_keeps_empty_folders_it_did_not_get_to_or_that_were_emp
     assert (docs / "Box" / "Full" / "A.oswprt").exists()
     got = transfer.move_in(entries, "project:p1").to_dict()  # (moved again, to the end: all of it goes)
     assert got["ok"] == 1 and not (docs / "Box").exists() and not (docs / "Later").exists()
+
+
+def test_a_subfolder_that_cannot_be_read_does_not_stop_the_move_and_is_kept(server, trash, docs, monkeypatch):
+    saved_part(docs / "Box" / "A.oswprt")
+    locked = docs / "Box" / "Locked"
+    locked.mkdir()
+    real = Path.iterdir
+
+    def iterdir(self):
+        if self == locked.resolve() or self == locked:
+            raise PermissionError(13, "denied")
+        return real(self)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    got = transfer.move_in([transfer.local_entry("local", "Box")], "project:p1").to_dict()
+    monkeypatch.setattr(Path, "iterdir", real)
+    assert got["ok"] == 1 and locked.is_dir() and not (docs / "Box" / "A.oswprt").exists()
 
 
 def test_a_cancel_after_the_last_file_still_gives_the_result(server, trash, docs, monkeypatch):
