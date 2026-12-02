@@ -62,6 +62,9 @@ KEEP_DONE = 200  # finished part moves and copies remembered (the newest)
 KEEP_FOLDERS = 2000  # folder records remembered (the newest)
 LOCK_STALE = 10.0  # seconds: a records lock file older than this was left by a process that died
 LOCK_WAIT = 15.0  # seconds a write waits for another process's records lock
+# what making the lock file raises while another process holds it (elsewhere than on Windows, PermissionError is a
+# folder that cannot be written, not a busy lock)
+_LOCK_BUSY = (FileExistsError, PermissionError) if os.name == "nt" else (FileExistsError,)
 FIND_SLACK = 600.0  # seconds: a document made up to this long before the transfer's start (clocks differ) may be it
 CANCELLED = "the job was cancelled before it got to this one"
 INTERRUPTED = "interrupted: openswx stopped before the move finished; move it again to finish it"
@@ -197,34 +200,73 @@ def _load_to_write(p: Path) -> list[dict]:
 @contextlib.contextmanager
 def _file_lock(p: Path):
     """The records file locked against other openswx processes (one per user is usual; two windows of different
-    installs can still share a home): a lock file made with O_EXCL beside it, held only while the records are read
-    and written back. One older than LOCK_STALE seconds is left from a process that died and is taken over.
-    OSError when another process holds it for longer than LOCK_WAIT."""
+    installs can still share a home): a lock file made with O_EXCL beside it, holding this holder's own token, held
+    only while the records are read and written back. On Windows making it can also fail with PermissionError (a
+    lock file just removed is still being deleted, or an antivirus has it open): that too means busy. One older
+    than LOCK_STALE seconds is left from a process that died and is taken over (`_take_stale`). OSError when
+    another process holds it for longer than LOCK_WAIT. Letting go removes the lock file only while it still holds
+    this token, and a lock file that cannot be removed is logged, never raised: the records were written."""
     lock = p.with_name(p.name + ".lock")
+    token = f"{os.getpid()} {uuid.uuid4().hex}".encode("ascii")
     deadline = time.monotonic() + LOCK_WAIT
     while True:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             break
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > LOCK_STALE:
-                    lock.unlink()
-                    continue
-            except FileNotFoundError:
+        except _LOCK_BUSY:
+            if _take_stale(lock):
                 continue
             if time.monotonic() > deadline:
                 raise OSError(f"the transfer records are in use by another openswx ({lock.name})") from None
             time.sleep(0.02)
     try:
-        os.write(fd, str(os.getpid()).encode("ascii"))
-        os.close(fd)
+        try:
+            os.write(fd, token)
+        finally:
+            os.close(fd)
         yield
     finally:
         try:
-            lock.unlink()
+            if lock.read_bytes() == token:  # (never another holder's lock: ours was taken over as stale)
+                lock.unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            log.warning("the transfer records lock %s could not be removed: %s", lock, exc)
+
+
+def _take_stale(lock: Path) -> bool:
+    """Take over a lock file older than LOCK_STALE (its holder died); True when the caller may try to make its own
+    now. Two processes may see the same stale lock: each first renames it to a name of its own, and only the one
+    whose rename succeeds goes on. The renamed file is looked at again, as the lock may have been replaced by a
+    live holder's between the look and the rename: a fresh one is put back."""
+    try:
+        if time.time() - lock.stat().st_mtime <= LOCK_STALE:
+            return False
+    except FileNotFoundError:
+        return True  # (gone meanwhile: try again at once)
+    except OSError:
+        return False  # (being deleted, or held open: busy)
+    aside = lock.with_name(f"{lock.name}.stale-{uuid.uuid4().hex}")
+    try:
+        os.rename(lock, aside)
+    except OSError:
+        return False  # (another process took it first, or it is held open: busy)
+    try:
+        if time.time() - aside.stat().st_mtime <= LOCK_STALE:  # (a live holder's: not ours to take)
+            try:
+                if os.name == "nt":
+                    os.rename(aside, lock)  # (never over a lock made meanwhile)
+                else:
+                    os.link(aside, lock)
+            except OSError:
+                log.warning("the transfer records lock %s was taken over while in use", lock)
+            aside.unlink(missing_ok=True)
+            return False
+        aside.unlink()
+    except OSError:
+        pass
+    return True
 
 
 def _put(server: str | None, rec: dict) -> None:

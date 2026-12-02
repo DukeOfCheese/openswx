@@ -290,6 +290,28 @@ def test_a_failed_move_is_an_issue_until_dismissed(net):
     assert transfer.records(SERVER)[-1]["state"] == "dropped"
 
 
+def test_dismissing_a_failed_move_waits_for_the_records_lock_without_the_command_lock(net, monkeypatch):
+    """The records lock may be another openswx's for up to LOCK_WAIT seconds: other commands run meanwhile."""
+    import threading
+    from openswx.files import transfer
+    from openswx.session import APP
+    doc = block_part()
+    share(net, doc)
+    tid = _failed_move("doc1")
+    real, free = transfer.drop, []
+
+    def drop(server, transfer_id):
+        got = []
+        t = threading.Thread(target=lambda: got.append(APP.lock.acquire(timeout=1) and (APP.lock.release() or True)))
+        t.start()
+        t.join()
+        free.append(got == [True])
+        return real(server, transfer_id)
+    monkeypatch.setattr(transfer, "drop", drop)
+    S.collab_issue_dismiss(id=f"move-{tid}")
+    assert free == [True] and listed() == []
+
+
 def test_failed_moves_are_the_signed_in_account_s(net):
     doc = block_part()
     c = share(net, doc)

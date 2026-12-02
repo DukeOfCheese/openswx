@@ -829,6 +829,59 @@ def test_the_records_wait_for_another_process_s_lock_and_take_over_a_stale_one(s
     assert len(transfer.records(SERVER)) == 2 and not lock.exists()
 
 
+def test_a_lock_being_deleted_is_busy_and_one_that_cannot_be_removed_is_not_a_failure(server, monkeypatch):
+    """Windows: making the lock file can fail with PermissionError while one just removed is still being deleted
+    (or an antivirus has it open): the write waits, as for a held lock. Removing the lock after the write can fail
+    the same way: the records were written, so the write does not fail."""
+    import os
+    transfer._put(SERVER, _rec(1))
+    p = transfer._records_file(SERVER)
+    lock = p.with_name(p.name + ".lock")
+    monkeypatch.setattr(transfer, "_LOCK_BUSY", (FileExistsError, PermissionError))
+    real_open, refused = os.open, []
+
+    def deleting(path, *a, **k):
+        if Path(path) == lock and len(refused) < 3:
+            refused.append(path)
+            raise PermissionError(13, "delete pending")
+        return real_open(path, *a, **k)
+    monkeypatch.setattr(transfer.os, "open", deleting)
+    real_unlink = Path.unlink
+
+    def held(self, *a, **k):
+        if self == lock:
+            raise PermissionError(13, "in use")
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(Path, "unlink", held)
+    transfer._put(SERVER, _rec(2))
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    monkeypatch.setattr(transfer.os, "open", real_open)
+    assert len(refused) == 3 and len(transfer.records(SERVER)) == 2
+
+
+def test_a_lock_taken_over_meanwhile_is_neither_taken_again_nor_removed_by_its_old_holder(server, monkeypatch):
+    """Two processes that both saw a stale lock: the second's rename finds the first's fresh lock (made meanwhile)
+    and puts it back; and a holder whose lock was taken over leaves the new holder's lock in place."""
+    import os
+    transfer._put(SERVER, _rec(1))
+    p = transfer._records_file(SERVER)
+    lock = p.with_name(p.name + ".lock")
+    lock.write_bytes(b"1 fresh")  # (the first taker's, just made)
+    real_time = time.time
+    looks = iter([real_time() + transfer.LOCK_STALE + 5])  # (the second taker looked before the first made it)
+    monkeypatch.setattr(transfer.time, "time", lambda: next(looks, None) or real_time())
+    assert transfer._take_stale(lock) is False
+    monkeypatch.setattr(transfer.time, "time", real_time)
+    assert lock.read_bytes() == b"1 fresh" and not list(p.parent.glob("*.stale-*"))
+    lock.unlink()
+    with transfer._file_lock(p):
+        lock.write_bytes(b"2 other")  # (taken over as stale meanwhile)
+    assert lock.read_bytes() == b"2 other"
+    old = real_time() - transfer.LOCK_STALE - 5
+    os.utime(lock, (old, old))
+    assert transfer._take_stale(lock) is True and not lock.exists() and not list(p.parent.glob("*.stale-*"))
+
+
 def test_folder_records_are_not_pushed_out_by_finished_moves(server, monkeypatch):
     monkeypatch.setattr(transfer, "KEEP_DONE", 2)
     monkeypatch.setattr(transfer, "KEEP_FOLDERS", 3)

@@ -1087,7 +1087,8 @@ def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
         if delete_copy and got.get("issue"):
             issues.remove(host, got["issue"])  # (its copy goes too: nothing of it is left to list)
     elif it["kind"] == "move_failed":
-        transfer.drop(url, it["id"].removeprefix("move-"))
+        with unlocked():  # (records on disk only, behind another openswx's records lock: other commands run meanwhile)
+            transfer.drop(url, it["id"].removeprefix("move-"))
     else:
         issues.remove(host, it["id"])
     if delete_copy and copy and issues.in_copies(copy):
