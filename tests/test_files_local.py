@@ -171,6 +171,12 @@ def test_names_that_do_not_work_on_every_system_are_refused(root, loc, bad):
     assert sorted(os.listdir(root)) == ["p.oswprt"]
 
 
+def test_a_rename_that_changes_nothing_is_never_refused(root, loc):
+    touch(root / ".x.oswprt", b"mine")  # (made elsewhere: the rules refuse the name for a new one)
+    assert loc.rename(".x.oswprt", ".x.oswprt").key == ".x.oswprt"
+    assert sorted(os.listdir(root)) == [".x.oswprt"] and (root / ".x.oswprt").read_bytes() == b"mine"
+
+
 @pytest.mark.parametrize("good", ["CONSOLE", "icon.oswprt", "com10", "a.b.c", "lpt", "con-rod.oswprt", "x..y"])
 def test_names_close_to_reserved_ones_are_fine(loc, good):
     assert loc.mkdir(None, good).name == good

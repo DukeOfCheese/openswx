@@ -260,6 +260,8 @@ class Local:
     def rename(self, key: str, name: str) -> Entry:
         src = self._item(key)
         parts = self._parts(key)[:-1]
+        if name == src.name:  # (nothing changes: never refused, even for a name the rules would not give now)
+            return self._entry(src, self._join(src.name, parts))
         name = _check_name(name)
         wanted = src.parent / name
         if name != src.name:
