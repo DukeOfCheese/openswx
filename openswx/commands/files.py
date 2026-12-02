@@ -215,7 +215,8 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     them as missing). Cloud to Local copies (the cloud part stays). A move that failed partway can be run again:
     what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok,
     skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files
-    take a while, so run it with start_job to follow its progress."""
+    take a while, so run it with start_job to follow its progress (a cancel stops it between files: the result
+    then has cancelled: true, the files not reached listed as skipped)."""
     if to_root != root:
         return _across(root, key, to_root, to_key, move=True, confirm=confirm_assemblies)
     prov = _root(root)
@@ -234,7 +235,8 @@ def files_copy(root: str, key: str, to_root: str, to_key: str | None = None) -> 
     (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)".
     Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
     local file stays. Returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok,
-    skipped, failed}; run it with start_job to follow the progress of many files."""
+    skipped, failed}; run it with start_job to follow the progress of many files (a cancel stops it between
+    files: cancelled: true, the rest listed as skipped)."""
     if to_root == root:
         raise DocumentError("files_copy copies between the Local roots and the Cloud; inside one root, use "
                             "files_move")

@@ -58,6 +58,19 @@ formats or commands; files are migrated automatically and the change is listed h
     online and offline; a part the server says is gone stays marked so offline too. A viewer's part with
     changes of yours waiting shows Sync issue whether it is open or not. A cloud rename always reaches the
     open part's tab, and Recent follows a part only on its own server.
+  - Moves and copies between Local and the Cloud: a cancelled move or copy stops between files and still says
+    what it did (`cancelled: true`, the rest listed as skipped), even when the cancel comes after the last file;
+    an open part moved in keeps its local file when that file was rewritten or opened again meanwhile; a part
+    copied out never writes over a file that takes its name at the same moment. The move records
+    (transfers.json) are locked against a second openswx process, a damaged one is set aside as
+    `transfers.json.corrupt-<time>` instead of being written over, and a retry of a move into a folder still
+    finds the Cloud folder an earlier attempt made after many other moves. An open part moved in goes with its
+    unsaved edits, and closing it with "Don't save" while it is being sent leaves them in the cloud part.
+  - Sync issues: a refused change or kept copy older than 90 days goes by itself when the next issue is
+    recorded (beyond 500 per server the oldest go, as before); none is recorded while signed out. Apply again
+    no longer blames someone else when it is your imported body that is missing, and does nothing when the
+    issue was applied or dismissed while its part was opening; Dismiss of held changes gives up nothing when,
+    once the part is open, they are no longer held.
   - **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an
     older part format (with no changes of theirs waiting on it), openswx updates it for everyone and a toast
     says so; anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as

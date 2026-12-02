@@ -3,7 +3,8 @@
 Local -> Cloud is a move. For each part: its content is uploaded (with its imported bodies, as collab_enable
 does), the document is created in the target folder, and only once the server has answered with the document
 does the local file go to the system trash (never deleted outright). A part open in openswx stays open and
-becomes the cloud part. A folder goes in with its structure (its folders made first, then its parts, one by
+becomes the cloud part; it goes as it is on screen, edits not saved to its file included, and closing it with
+"Don't save" while it is being sent does not take those edits back out of the cloud part. A folder goes in with its structure (its folders made first, then its parts, one by
 one); what is not an openswx part (assemblies, other files) is skipped, listed, and left where it is, and so is
 the folder that still holds it. `keep_local` (Copy to Cloud instead) uploads the same way and keeps the local
 file, and an open part stays the local one.
@@ -26,10 +27,16 @@ dismissing it there (`drop`).
 
 Network calls go through commands_collab._server, which lets go of the command lock; the command lock is taken
 only to read an open part or switch it over.
+
+transfers.json is read and written back under a lock file beside it (`_file_lock`), so two openswx processes
+sharing a home do not lose each other's records. A damaged transfers.json is set aside (`.corrupt-<time>`) before
+fresh records are written. A cancelled job (files_move, files_copy with start_job) stops between files and
+finishes with what it did, the rest listed as skipped.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -51,8 +58,12 @@ PART = ".oswprt"
 MAX_ASSEMBLIES = 5000  # .oswasm files read by one assembly check, at most
 MAX_ASSEMBLY_BYTES = 256 * 2**20  # an .oswasm larger than this is not read by the check
 MAX_SCAN = 200_000  # folder entries looked at by one assembly check, at most
-KEEP_DONE = 200  # finished transfers remembered (the newest)
+KEEP_DONE = 200  # finished part moves and copies remembered (the newest)
+KEEP_FOLDERS = 2000  # folder records remembered (the newest)
+LOCK_STALE = 10.0  # seconds: a records lock file older than this was left by a process that died
+LOCK_WAIT = 15.0  # seconds a write waits for another process's records lock
 FIND_SLACK = 600.0  # seconds: a document made up to this long before the transfer's start (clocks differ) may be it
+CANCELLED = "the job was cancelled before it got to this one"
 INTERRUPTED = "interrupted: openswx stopped before the move finished; move it again to finish it"
 
 Progress = Callable[[float, str], None]
@@ -73,6 +84,7 @@ class Item:
 @dataclasses.dataclass
 class TransferResult:
     items: list[Item] = dataclasses.field(default_factory=list)
+    cancelled: bool = False  # (the job was cancelled: the files not reached are skipped)
 
     def add(self, name: str, source, state: str, reason: str | None = None, **kw) -> Item:
         it = Item(name, str(source), state, reason, **kw)
@@ -83,8 +95,31 @@ class TransferResult:
         return sum(1 for i in self.items if i.state == state)
 
     def to_dict(self) -> dict:
-        return {"items": [dataclasses.asdict(i) for i in self.items], "ok": self.count("ok"),
-                "skipped": self.count("skipped"), "failed": self.count("failed")}
+        out = {"items": [dataclasses.asdict(i) for i in self.items], "ok": self.count("ok"),
+               "skipped": self.count("skipped"), "failed": self.count("failed")}
+        return {**out, "cancelled": True} if self.cancelled else out
+
+
+def _report(result: TransferResult, on_progress: Progress | None, fraction: float, message: str) -> bool:
+    """on_progress(fraction, message); False once the job was cancelled (jobs.progress raises then), so the caller
+    stops between files and still returns what it did."""
+    if on_progress is None or result.cancelled:
+        return not result.cancelled
+    from openswx.system.jobs import Cancelled
+    try:
+        on_progress(fraction, message)
+    except Cancelled:
+        result.cancelled = True
+        return False
+    return True
+
+
+def _done(result: TransferResult, on_progress: Progress | None) -> None:
+    """The last progress report. Inside a job, a cancel is answered by this result (jobs.handled_cancel), whenever
+    it came: files already moved or copied are never hidden behind a cancelled job."""
+    from openswx.system import jobs
+    _report(result, on_progress, 1.0, "Done")
+    jobs.handled_cancel()
 
 
 # ------------------------------------------------------------------------------------------- the records
@@ -124,32 +159,93 @@ def _records_file(server: str | None) -> Path | None:
         return None
 
 
+def _rows(d) -> list[dict] | None:
+    got = d.get("transfers") if isinstance(d, dict) else None
+    return [r for r in got if isinstance(r, dict) and isinstance(r.get("id"), str)] if isinstance(got, list) else None
+
+
 def _load(server: str | None) -> list[dict]:
     p = _records_file(server)
     if p is None:
         return []
     try:
-        d = json.loads(p.read_text(encoding="utf-8"))
+        return _rows(json.loads(p.read_text(encoding="utf-8"))) or []
     except (OSError, ValueError):
         return []
-    got = d.get("transfers") if isinstance(d, dict) else None
-    return [r for r in got if isinstance(r, dict) and isinstance(r.get("id"), str)] if isinstance(got, list) else []
+
+
+def _load_to_write(p: Path) -> list[dict]:
+    """The records as _put starts from them (its lock held). A file that cannot be read is not taken for an empty
+    one: it raises, so nothing is written over records that may be there. A damaged file (not JSON, or not a list
+    of records) is set aside as transfers.json.corrupt-<time> first, with a warning, and the records start afresh."""
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        return []
+    try:
+        rows = _rows(json.loads(raw.decode("utf-8")))
+    except ValueError:
+        rows = None
+    if rows is not None:
+        return rows
+    aside = p.with_name(f"{p.name}.corrupt-{int(time.time())}")
+    os.replace(p, aside)
+    log.warning("the transfer records %s could not be read; kept as %s and started afresh", p, aside.name)
+    return []
+
+
+@contextlib.contextmanager
+def _file_lock(p: Path):
+    """The records file locked against other openswx processes (one per user is usual; two windows of different
+    installs can still share a home): a lock file made with O_EXCL beside it, held only while the records are read
+    and written back. One older than LOCK_STALE seconds is left from a process that died and is taken over.
+    OSError when another process holds it for longer than LOCK_WAIT."""
+    lock = p.with_name(p.name + ".lock")
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE:
+                    lock.unlink()
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() > deadline:
+                raise OSError(f"the transfer records are in use by another openswx ({lock.name})") from None
+            time.sleep(0.02)
+    try:
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        os.close(fd)
+        yield
+    finally:
+        try:
+            lock.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _put(server: str | None, rec: dict) -> None:
-    """Write one record (replacing the one with its id), atomically; finished ones beyond KEEP_DONE are dropped."""
+    """Write one record (replacing the one with its id), atomically, with the records file locked (_file_lock).
+    Finished moves beyond KEEP_DONE are dropped, the oldest first, and so are folder records beyond KEEP_FOLDERS
+    (a folder record lets a retry put parts into the Cloud folder an earlier move made; one dropped makes a retry
+    of that folder's move make a new Cloud folder)."""
     from openswx.collab import store
     p = _records_file(server)
     if p is None:
         raise DocumentError("not signed in to a collaboration server")
     with _MU:
-        rows = [r for r in _load(server) if r.get("id") != rec["id"]]
-        rows.append({**rec, "time": time.time()})
-        done = [r for r in rows if r.get("state") == "done"]
-        drop = {id(r) for r in done[:-KEEP_DONE]}
-        rows = [r for r in rows if id(r) not in drop]
         p.parent.mkdir(parents=True, exist_ok=True)
-        store._write_atomic(p, json.dumps({"transfers": rows}, indent=1).encode("utf-8"))
+        with _file_lock(p):
+            rows = [r for r in _load_to_write(p) if r.get("id") != rec["id"]]
+            rows.append({**rec, "time": time.time()})
+            done = [r for r in rows if r.get("state") == "done" and r.get("kind") != "folder"]
+            folders = [r for r in rows if r.get("kind") == "folder"]
+            drop = {id(r) for r in done[:-KEEP_DONE]} | {id(r) for r in folders[:-KEEP_FOLDERS]}
+            rows = [r for r in rows if id(r) not in drop]
+            store._write_atomic(p, json.dumps({"transfers": rows}, indent=1).encode("utf-8"))
     from openswx.collab import issues
     issues._bump()  # (a move failed, finished or was dropped: the Sync issues, and the states, follow)
 
@@ -502,14 +598,15 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     total = len(folder_jobs) + len(files)
     step = 0
 
-    def progress(message: str) -> None:
+    def progress(message: str) -> bool:
         nonlocal step
-        if on_progress is not None:
-            on_progress(min(step / total, 1.0) if total else 1.0, message)
+        go = _report(result, on_progress, min(step / total, 1.0) if total else 1.0, message)
         step += 1
+        return go
 
     for folder, parent in folder_jobs:  # (folders first, each after its parent)
-        progress(f"Making the folder {folder.name}")
+        if not progress(f"Making the folder {folder.name}"):
+            break
         parent_key = cloud_folder_key if parent == "" else made.get(parent)
         if parent_key is None:
             made[str(folder)] = None
@@ -521,7 +618,9 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
             made[str(folder)] = None
             result.add(folder.name, folder, "failed", f"the folder could not be made in the Cloud: {exc}")
     for real, link, parent in files:
-        progress(f"Moving {real.name}")
+        if result.cancelled or not progress(f"Moving {real.name}"):
+            result.add(real.name, real, "skipped", CANCELLED)
+            continue
         if real.suffix.lower() != PART:
             why = ("assemblies stay on this computer for now" if real.suffix.lower() in (".oswasm", ".sldasm")
                    else "only openswx parts (.oswprt) go into the Cloud: open it and share it to put it there")
@@ -540,8 +639,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
                     trash(folder)
             except OSError as exc:
                 log.info("could not trash the emptied folder %s: %s", folder, exc)
-    if on_progress is not None:
-        on_progress(1.0, "Done")
+    _done(result, on_progress)
     return result
 
 
@@ -597,7 +695,10 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
                 with _MU:
                     _ACTIVE.discard(rec["id"])
             rec = None if doc_id else rec
-        if rec is None:
+        if rec is not None:  # (an earlier attempt that made nothing to be found: what it noted goes before it starts
+            for k in ("features_sha", "failed_at", "doc_id"):  # again, so no hash or time of it outlives it)
+                rec.pop(k, None)
+        else:
             rec = {"id": uuid.uuid4().hex, "kind": "copy" if keep_local else "move", "source": src,
                    "target": target, "project_id": project["id"], "folder_id": fid, "name": real.stem,
                    "user": _me(), "state": "started", "started": time.time()}
@@ -653,23 +754,26 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
             sha: str, switched=None, guard=None) -> None:
     """The server has the document: the local file goes to the trash (a move), Recent forgets it, and the record
     is done. The command lock was let go while the part was sent, so the file is looked at again first, with the
-    lock held: it goes to the trash only when the open part it was became the cloud part (`switched`), or when it
-    is still what was sent (the same bytes) and nothing has it open. Otherwise it stays, and the move fails.
-    guard(real), when given, names an assembly that started using the part since the move was checked: the file
-    stays then too (the assembly would show it missing)."""
+    lock held: it goes to the trash only when it still has the bytes it had when the move began and no open
+    document has it as its file (the open part that became the cloud part, `switched`, no longer does). Otherwise
+    it stays, and the move fails. guard(real), when given, names an assembly that started using the part since the
+    move was checked: the file stays then too (the assembly would show it missing)."""
     from openswx.session import APP
     from openswx.system import recent
     if not keep_local:
         with APP.lock:  # (between commands: nothing opens or saves the file while it is checked and trashed)
-            if switched is None:
-                try:
-                    now = _sha_file(real)
-                except FileNotFoundError:
-                    now = sha  # (gone already: nothing to keep)
-                if now != sha or _open_part(real) is not None:
-                    raise DocumentError(f"it changed while it was being moved (opened or saved meanwhile), so the "
-                                        f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
-                                        f"was when the move began")
+            try:
+                now = _sha_file(real)
+            except FileNotFoundError:
+                now = sha  # (gone already: nothing to keep)
+            if switched is not None and (now != sha or _open_part(real) is not None):
+                raise DocumentError(f"the local file changed while the part was being moved (saved or opened "
+                                    f"again meanwhile), so it was kept; the open part is the cloud part "
+                                    f"{rec.get('name')!r} now")
+            if now != sha or _open_part(real) is not None:
+                raise DocumentError(f"it changed while it was being moved (opened or saved meanwhile), so the "
+                                    f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
+                                    f"was when the move began")
             user = guard(real) if guard is not None else None
             if user is not None:
                 raise DocumentError(f"the assembly {user.name} started using it while it was being moved, so the "
@@ -780,8 +884,9 @@ def copy_out(entries: list[Entry], local_folder_key: str | None, *, on_progress:
     for e in entries:
         plan(e, dest)
     for i, (e, into) in enumerate(jobs):
-        if on_progress is not None:
-            on_progress(i / len(jobs), f"Copying {e.name}")
+        if result.cancelled or not _report(result, on_progress, i / len(jobs), f"Copying {e.name}"):
+            result.add(e.name, e.key, "skipped", CANCELLED)
+            continue
         if e.kind != "part" or not e.doc_id:
             result.add(e.name, e.key, "skipped", "assemblies are not copied out yet")
             continue
@@ -792,8 +897,7 @@ def copy_out(entries: list[Entry], local_folder_key: str | None, *, on_progress:
             result.add(e.name, e.key, "failed", str(exc), doc_id=e.doc_id)
             continue
         result.add(e.name, e.key, "ok", doc_id=e.doc_id, path=str(path))
-    if on_progress is not None:
-        on_progress(1.0, "Done")
+    _done(result, on_progress)
     return result
 
 
@@ -806,27 +910,29 @@ def _new_folder(parent: Path, name: str) -> Path:
 
 
 def _write_part(folder: Path, name: str, data: dict) -> Path:
+    """The part written whole into a hidden temporary file of its own, then put in place under its name or the next
+    free one, never over a file that took the name meanwhile (local._place). The temporary file never outlives
+    this call, and none left by another one is touched."""
     from openswx.collab.copies import _safe
-    from openswx.files.local import _unique
+    from openswx.files.local import _place, _unique
     path = _unique(folder, _safe(name) + PART)
     from openswx.core.document import FORMAT, part_version
     body = {k: v for k, v in data.items() if not (isinstance(k, str) and k.startswith("~"))}
     if "format" not in body:  # (a content without its header: the part as this openswx writes it)
         body["format"], body["version"] = FORMAT, part_version()
     body["name"] = path.stem
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = folder / f".{uuid.uuid4().hex}.oswprt.tmp"
+    made = False
     try:
         with open(tmp, "x", encoding="utf-8") as fh:
+            made = True
             json.dump(body, fh, indent=1)
             fh.flush()
             os.fsync(fh.fileno())
-        if os.path.lexists(path):  # (taken meanwhile: the next free name)
-            path = _unique(folder, path.name)
-        os.replace(tmp, path)
+        return _place(tmp, folder, path.name)
     finally:
-        if tmp.exists():
+        if made and os.path.lexists(tmp):
             tmp.unlink()
-    return path
 
 
 def _cloud_content(cloud, doc_id: str) -> dict:

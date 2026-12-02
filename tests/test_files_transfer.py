@@ -23,6 +23,7 @@ from openswx import session as S  # noqa: E402
 from openswx.collab import auth, blobs as B  # noqa: E402
 from openswx.collab import doc as D  # noqa: E402
 from openswx.core import assembly  # noqa: E402
+from openswx.core.document import DocumentError  # noqa: E402
 from openswx.files import transfer  # noqa: E402
 from test_collab_doc import SERVER, FakeNet  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
@@ -776,3 +777,152 @@ def test_an_agent_s_folder_move_leaves_out_a_link_to_a_file_outside_the_workspac
     out = S.call("files_move", {"root": "local", "key": "ws/Two", "to_root": "cloud", "to_key": "project:p1",
                                 "confirm_assemblies": "move"}, "ui")
     assert state_of(out, "Secret.oswprt")["state"] == "ok"
+
+
+# ------------------------------------------------------------------------------------- deferred minors (Task 4)
+
+
+def _rec(i, **kw):
+    return {"id": f"{i:032x}", "kind": "move", "source": f"/x/{i}.oswprt", "user": "u1", "state": "done", **kw}
+
+
+def test_a_damaged_transfers_file_is_set_aside_not_written_over(server):
+    p = transfer._records_file(SERVER)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('{"transfers": [{"id": "a", "state": "started"', encoding="utf-8")  # (cut short)
+    transfer._put(SERVER, _rec(1))
+    [aside] = list(p.parent.glob("transfers.json.corrupt-*"))
+    assert aside.read_text(encoding="utf-8").startswith('{"transfers": [{"id": "a"')
+    assert [r["id"] for r in transfer.records(SERVER)] == [_rec(1)["id"]]
+
+
+def test_a_transfers_file_that_cannot_be_read_now_is_not_written_over(server, monkeypatch):
+    transfer._put(SERVER, _rec(1))
+    p = transfer._records_file(SERVER)
+    before = p.read_bytes()
+    real = Path.read_bytes
+
+    def busy(self):
+        if self == p:
+            raise PermissionError("in use")
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", busy)
+    with pytest.raises(PermissionError):
+        transfer._put(SERVER, _rec(2))
+    monkeypatch.setattr(Path, "read_bytes", real)
+    assert p.read_bytes() == before
+
+
+def test_the_records_wait_for_another_process_s_lock_and_take_over_a_stale_one(server, monkeypatch):
+    import os
+    transfer._put(SERVER, _rec(1))
+    p = transfer._records_file(SERVER)
+    lock = p.with_name(p.name + ".lock")
+    lock.write_text("12345")  # (another openswx writing now)
+    monkeypatch.setattr(transfer, "LOCK_WAIT", 0.2)
+    with pytest.raises(OSError, match="in use by another openswx"):
+        transfer._put(SERVER, _rec(2))
+    assert len(transfer.records(SERVER)) == 1
+    old = time.time() - transfer.LOCK_STALE - 5  # (left by a process that died)
+    os.utime(lock, (old, old))
+    transfer._put(SERVER, _rec(2))
+    assert len(transfer.records(SERVER)) == 2 and not lock.exists()
+
+
+def test_folder_records_are_not_pushed_out_by_finished_moves(server, monkeypatch):
+    monkeypatch.setattr(transfer, "KEEP_DONE", 2)
+    monkeypatch.setattr(transfer, "KEEP_FOLDERS", 3)
+    folder = _rec(100, kind="folder", folder_id="f1", target="project:p1")
+    transfer._put(SERVER, folder)
+    for i in range(5):
+        transfer._put(SERVER, _rec(i))
+    ids = [r["id"] for r in transfer.records(SERVER)]
+    assert folder["id"] in ids and len(ids) == 3  # (the folder record and the 2 newest moves)
+    for i in range(3):
+        transfer._put(SERVER, _rec(200 + i, kind="folder", folder_id=f"f{i}", target="project:p1"))
+    ids = [r["id"] for r in transfer.records(SERVER)]
+    assert folder["id"] not in ids and len(ids) == 5  # (the oldest folder record went beyond 3)
+
+
+def test_a_retry_starts_its_record_afresh(server, trash, docs, monkeypatch):
+    saved_part(docs / "Gear.oswprt")
+    server.lose_answer = True
+    assert move("Gear.oswprt")["failed"] == 1
+    [first] = transfer.failed(SERVER)
+    assert first.get("features_sha") and first.get("failed_at")
+    for did in [d["id"] for d in server.created()]:
+        del server.docs[did]  # (nothing of the first attempt is found: the move starts again on its record)
+    monkeypatch.setattr(transfer, "_file_content", lambda p: (_ for _ in ()).throw(DocumentError("unreadable")))
+    assert move("Gear.oswprt")["failed"] == 1
+    [again] = transfer.failed(SERVER)
+    assert again["id"] == first["id"] and "features_sha" not in again and again["failed_at"] > first["failed_at"]
+
+
+def test_copying_out_never_writes_over_a_file_that_took_the_name_meanwhile(server, docs, monkeypatch):
+    import os
+    did = _cloud_part(server, "Wheel")
+    (docs / "Wheel.oswprt.tmp").write_text("someone else's")  # (left by an older openswx, or another copy)
+    real, there = os.fsync, set(docs.iterdir())
+
+    def meanwhile(fd):  # (the part's temporary file is written: the name is taken now)
+        real(fd)
+        if any(p.name.endswith(".tmp") for p in set(docs.iterdir()) - there) and not (docs / "Wheel.oswprt").exists():
+            (docs / "Wheel.oswprt").write_text("theirs")
+    monkeypatch.setattr(os, "fsync", meanwhile)
+    out = call("files_copy", root="cloud", key=f"doc:{did}", to_root="local")
+    assert out["ok"] == 1 and state_of(out, "Wheel")["path"].endswith("Wheel (2).oswprt")
+    assert (docs / "Wheel.oswprt").read_text() == "theirs"
+    assert (docs / "Wheel.oswprt.tmp").read_text() == "someone else's"
+    assert not list(docs.glob(".*.tmp"))
+
+
+def test_a_cancel_stops_between_files_and_keeps_what_was_done(server, trash, docs):
+    from openswx.system.jobs import Cancelled
+    saved_part(docs / "A.oswprt")
+    saved_part(docs / "B.oswprt")
+    calls = []
+
+    def progress(f, m):
+        calls.append(m)
+        if len(calls) == 2:
+            raise Cancelled("cancelled")
+    got = transfer.move_in([transfer.local_entry("local", "A.oswprt"), transfer.local_entry("local", "B.oswprt")],
+                           "project:p1", on_progress=progress).to_dict()
+    assert got["cancelled"] is True and got["ok"] == 1 and got["skipped"] == 1
+    assert state_of(got, "B.oswprt")["reason"] == transfer.CANCELLED
+    assert not (docs / "A.oswprt").exists() and (docs / "B.oswprt").exists()
+
+
+def test_a_cancel_after_the_last_file_still_gives_the_result(server, trash, docs, monkeypatch):
+    from openswx.system import jobs
+    saved_part(docs / "Gear.oswprt")
+    inside, release = threading.Event(), threading.Event()
+    original = server.handler
+
+    def slow(request):
+        if request.method == "POST" and request.url.path.endswith("/documents"):
+            inside.set()
+            assert release.wait(20)
+        return original(request)
+    mock = httpx.MockTransport(slow)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    job = call("start_job", name="files_move",
+               args={"root": "local", "key": "Gear.oswprt", "to_root": "cloud", "to_key": "project:p1"})
+    assert inside.wait(10)
+    jobs.cancel(job["id"])  # (the only file is being sent: it is moved all the same)
+    release.set()
+    done = jobs.wait(job["id"], 30)
+    assert done["state"] == "done" and done["result"]["ok"] == 1 and done["result"]["cancelled"] is True
+    assert (trash / "Gear.oswprt").exists()
+
+
+def test_an_open_part_whose_file_is_rewritten_during_the_upload_keeps_the_file(server, trash, docs, monkeypatch,
+                                                                                 net):
+    gear = saved_part(docs / "Gear.oswprt")
+    call("open_part", path=str(gear))
+    doc = S.APP.active_doc
+    out = during_create(server, monkeypatch, lambda: gear.write_bytes(gear.read_bytes() + b"\n"), key="Gear.oswprt")
+    assert out["failed"] == 1 and "the open part is the cloud part" in state_of(out, "Gear.oswprt")["reason"]
+    assert gear.exists() and not (trash / "Gear.oswprt").exists()
+    assert D.client_for(doc) is not None and not doc.path  # (the open part became the cloud part all the same)
