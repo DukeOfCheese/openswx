@@ -133,6 +133,35 @@ def test_quit_writes_a_pending_local_autosave_first(monkeypatch):
     assert seen == [S.APP] and codes == [0]
 
 
+def test_quit_does_not_wait_for_a_command_that_never_ends(monkeypatch):
+    import threading
+    import time
+    from openswx.system import autosave
+    S.call("new_part", {})
+    monkeypatch.setattr(tray, "LOCK_WAIT", 0.2)
+    monkeypatch.setattr(autosave, "EXIT_WAIT", 0.2)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with S.APP.lock:
+            holding.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    holding.wait(5)
+    codes = []
+    t0 = time.monotonic()
+    try:
+        tray.shutdown(exit=codes.append)
+        took = time.monotonic() - t0
+    finally:
+        release.set()
+        t.join()
+        recovery.clean_exit()
+    assert codes == [0] and took < 2
+
+
 def test_quit_when_relaying_needs_no_documents(monkeypatch):
     monkeypatch.delitem(sys.modules, "openswx.session")  # (the relay never imports the session)
     codes = []

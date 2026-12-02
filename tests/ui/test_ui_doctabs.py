@@ -183,6 +183,33 @@ def test_save_then_close(page, tmp_path):
     assert path.stat().st_size > size_before  # (the saved file has the new extrusion in it)
 
 
+def test_the_close_prompt_says_autosave_writes_a_local_part_anyway(page, tmp_path):
+    path = tmp_path / "Washer.oswprt"
+    page.evaluate("""async (path) => {
+        await T.run('new_part', {name: 'Washer'});
+        await T.run('save_part', {path});
+        const sk = (await T.run('create_sketch', {plane: 'Front'})).result.sketch;
+        await T.run('sketch_circle', {sketch: sk, center: [0, 0], radius: 8});
+        await T.run('set_settings', {values: {autosave_local: true}});  // (after the edit: nothing scheduled)
+        await window.app.refresh();
+    }""", str(path))
+    try:
+        page.wait_for_function("T.tab('Washer') && T.tab('Washer').classList.contains('dirty')")
+        page.click(TAB.format("Washer") + " .dt-close")
+        page.wait_for_function(MODAL_SHOWN)
+        body = page.inner_text("#modal-box .mb-body")
+        assert "Save local parts automatically is on" in body and "are lost" not in body
+        page.click("#modal-box .mb-foot button:has-text('Cancel')")
+        page.wait_for_function(MODAL_HIDDEN)
+    finally:
+        page.evaluate("T.run('set_settings', {values: {autosave_local: false}})")
+    page.click(TAB.format("Washer") + " .dt-close")
+    page.wait_for_function(MODAL_SHOWN)
+    assert "If you don't save, your changes are lost." in page.inner_text("#modal-box .mb-body")
+    page.click("#modal-box .mb-foot button:has-text(\"Don't Save\")")
+    page.wait_for_function("!T.tabs().includes('Washer')")
+
+
 def test_plus_opens_home(page):
     page.click("#doctabs .dt-new")
     page.wait_for_function("!document.querySelector('#home').classList.contains('hidden')")

@@ -18,6 +18,7 @@ import threading
 import webbrowser
 from typing import Callable
 
+LOCK_WAIT = 5.0  # seconds quitting waits for a running command before it leaves the recovery copies as they are
 
 def unavailable_reason() -> str | None:
     """Why no tray icon can be shown here, or None when it can."""
@@ -111,15 +112,20 @@ def shutdown(app=None, exit: Callable[[int], object] = os._exit) -> None:
         from openswx.system import autosave
         autosave.flush_all(app)  # (a pending local autosave: os._exit skips atexit)
     try:
-        dirty = False
-        if app is not None:
-            with app.lock:
-                dirty = any(getattr(d, "dirty", False) for d in app.documents.values())
-        if dirty:
-            recovery.save_now(app)
-            recovery._state["stop"].set()  # (no more autosaves while exiting)
-        else:
-            recovery.clean_exit()
+        # (the lock is held through the recovery copies, which take it again; a command that never ends must not
+        # stop the quit: then the copies the recovery thread already wrote are kept as they are)
+        if app is not None and not app.lock.acquire(timeout=LOCK_WAIT):
+            raise TimeoutError("a command is still running")
+        try:
+            dirty = app is not None and any(getattr(d, "dirty", False) for d in app.documents.values())
+            if dirty:
+                recovery.save_now(app)
+                recovery._state["stop"].set()  # (no more autosaves while exiting)
+            else:
+                recovery.clean_exit()
+        finally:
+            if app is not None:
+                app.lock.release()
     except Exception as exc:  # noqa: BLE001 - quitting must work even if recovery cannot be written
         print(f"openswx: recovery copies not written ({exc})", file=sys.stderr)
     try:

@@ -333,3 +333,105 @@ def test_two_writes_of_one_file_do_not_share_a_temp_name(tmp_path):
     assert a != b and a.exists() and b.exists()
     a.unlink()
     b.unlink()
+
+
+def test_dirty_stays_after_a_change_that_did_not_move_the_version(tmp_path, monkeypatch):
+    """A change made to the part without a command (so app.version did not move) between the snapshot and the
+    replace: the file lacks it, so the part stays unsaved."""
+    _on()
+    p = _saved_block(tmp_path)
+    real = autosave._write
+    seen = []
+
+    def write(path, data):
+        if not seen:
+            seen.append(1)
+            monkeypatch.setattr(autosave, "DEBOUNCE", 30)
+            APP.active_doc.set_material("Brass", None, None)  # (straight on the document: no bump)
+        return real(path, data)
+
+    monkeypatch.setattr(autosave, "_write", write)
+    S.set_material("Bronze")
+    assert autosave.wait_idle(5)
+    assert seen and "Brass" not in p.read_text() and S.get_model()["dirty"]
+
+
+def test_a_temp_file_is_removed_when_a_check_raises(tmp_path, monkeypatch):
+    _on()
+    _saved_block(tmp_path)
+    monkeypatch.setattr(autosave, "DEBOUNCE", 30)
+    S.set_material("Brass")
+    real = autosave.eligible
+    calls = {"n": 0}
+
+    def eligible(doc):
+        calls["n"] += 1
+        if calls["n"] == 3:  # (flush, the snapshot, then the check before the replace)
+            raise RuntimeError("boom")
+        return real(doc)
+
+    monkeypatch.setattr(autosave, "eligible", eligible)
+    autosave.flush(APP, APP.active_doc)
+    assert calls["n"] == 3 and not list(tmp_path.glob("*.tmp"))
+
+
+def test_an_orphaned_temp_file_is_swept_once_old(tmp_path, monkeypatch):
+    _on()
+    p = _saved_block(tmp_path)
+    old = tmp_path / f"{p.name}.123.456.789.tmp"
+    new = tmp_path / f"{p.name}.123.456.790.tmp"
+    other = tmp_path / f"{p.name}.notours.tmp"
+    for f in (old, new, other):
+        f.write_bytes(b"{}")
+    hour_ago = time.time() - autosave.STALE_TEMP - 60
+    os.utime(old, (hour_ago, hour_ago))
+    os.utime(other, (hour_ago, hour_ago))
+    S.set_material("Brass")
+    assert autosave.wait_idle(5) and _same_as_document(p)
+    assert not old.exists() and new.exists() and other.exists()  # (only ours, and only old ones)
+
+
+def test_flush_all_waits_for_a_held_lock_once_not_per_part(tmp_path, monkeypatch):
+    _on()
+    p1 = _saved_block(tmp_path, "one")
+    S.set_material("Brass")
+    p2 = _saved_block(tmp_path, "two")
+    S.set_material("Brass")
+    autosave.cancel_all()
+    for d in APP.documents.values():
+        d.dirty = True
+    monkeypatch.setattr(autosave, "EXIT_WAIT", 0.3)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with APP.lock:
+            holding.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    holding.wait(5)
+    t0 = time.monotonic()
+    try:
+        autosave.flush_all()
+        took = time.monotonic() - t0
+    finally:
+        release.set()
+        t.join()
+    assert took < 1.0 and p1.exists() and p2.exists()
+
+
+def test_a_part_changed_by_a_command_that_ends_on_another_is_written(tmp_path, monkeypatch):
+    """Every part a command leaves unsaved is scheduled, not only the active one."""
+    _on()
+    p = _saved_block(tmp_path, "first")
+    first = APP.active
+    monkeypatch.setattr(autosave, "DEBOUNCE", 30)
+    S.set_material("Brass")
+    autosave.cancel_all()  # (as if that change had not been scheduled: only the active part was, before)
+    _saved_block(tmp_path, "second")
+    assert APP.active != first and APP.documents[first].dirty
+    monkeypatch.setattr(autosave, "DEBOUNCE", 0.05)
+    S.set_material("Bronze")  # (on the second part)
+    assert autosave.wait_idle(5)
+    assert "Brass" in p.read_text() and not APP.documents[first].dirty

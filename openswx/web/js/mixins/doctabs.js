@@ -148,17 +148,21 @@ const MIXIN = {
     const doc = (this.docs?.documents || []).find((d) => d.name === name);
     const cloud = this.cl?.all?.some((c) => c.document === name); // (a cloud part: the server keeps every change already)
     if (doc?.dirty && !cloud) {
-      const answer = await this.askSaveChanges(name);
+      // (with "Save local parts automatically" on, closing a local part that has a file writes it either way)
+      const s = doc.kind === "part" && doc.path ? await this.api("/api/command", { name: "get_settings", args: {} }).catch(() => null) : null;
+      const answer = await this.askSaveChanges(name, !!(s?.ok && s.result.settings.autosave_local));
       if (answer === "cancel") return;
       if (answer === "save") return this.saveThenClose(name);
     }
     await this.run("close_document", { name }).then(() => this.vp.zoomFit()).catch(() => {});
   },
 
-  askSaveChanges(name) {
+  askSaveChanges(name, autosaved = false) {
     return new Promise((resolve) => {
+      const after = autosaved ? "Save local parts automatically is on: closing it writes the changes to its file even if you don't save."
+        : "If you don't save, your changes are lost.";
       this.modal("Unsaved changes", `<p>Save the changes to <b>${escapeHtml(name.replace(/ > /g, " › "))}</b> before closing it?</p>
-        <p class="pm-msg">If you don't save, your changes are lost.</p>`, null, "save");
+        <p class="pm-msg">${after}</p>`, null, "save");
       const box = $("#modal-box"), foot = box.querySelector(".mb-foot");
       const done = (a) => { $("#modal").classList.add("hidden"); resolve(a); };
       const save = el("button", "btn primary", "Save"); save.onclick = () => done("save");

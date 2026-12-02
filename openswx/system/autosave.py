@@ -10,9 +10,16 @@ it, and when it is closed or openswx exits. It is a second route to the same fil
   after the lock is released.
 - The file is written to a temp file and replaced (with 2a's Windows retry): a failure leaves the old file whole.
   The replace happens under the lock after checking the part is still open at that path and the file still exists:
-  autosave never creates a file (one the user trashed or moved stays gone).
-- `dirty` is cleared only when nothing changed between the snapshot and the write: an edit the file does not hold
-  keeps the part unsaved (and has scheduled a write of its own).
+  autosave never creates a file (one the user trashed or moved stays gone). Another program that deletes the file
+  in the instant between that check and the replace gets it back: no portable replace can refuse a missing target.
+  A temp file left behind by a process that was killed mid-write is removed by the next write of that file, once
+  it is an hour old.
+- `dirty` is cleared only when the part is still exactly what was written: an edit the file does not hold keeps
+  the part unsaved (and has scheduled a write of its own).
+- A write that fails is logged and leaves the part marked unsaved (its tab shows it, and closing it asks), so the
+  user still sees that the file does not have the changes.
+- Every part a command left with unsaved changes is scheduled, not only the active one (a command may change one
+  part and end with another active).
 - A view-only part (a newer format, a read-only file), a cloud part (its server keeps it), an assembly (saving one
   writes its component files too: Save, as before) and a part with no file yet are never written.
 Crash recovery (recovery.py) is unchanged and keeps running either way.
@@ -21,14 +28,18 @@ Crash recovery (recovery.py) is unchanged and keeps running either way.
 from __future__ import annotations
 
 import atexit
+import glob
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
 
 DEBOUNCE = 2.0  # seconds of quiet after the last command before the file is written (tests shorten it)
+STALE_TEMP = 3600.0  # seconds after which a temp file of ours beside a part is an orphan (its writer was killed)
+EXIT_WAIT = 5.0  # seconds flush_all waits for the command lock in all, however many parts there are
 
 _LOG = logging.getLogger("openswx")
 _cv = threading.Condition()
@@ -64,6 +75,18 @@ def schedule(app, doc) -> None:
             _pending[id(doc)] = [doc, time.monotonic() + DEBOUNCE]
             _start(app)
             _cv.notify_all()
+    except Exception:  # noqa: BLE001 - autosave must never fail a command
+        _LOG.exception("autosave: could not schedule")
+
+
+def schedule_changed(app) -> None:
+    """After a command: schedule every open part with unsaved changes (the command may have changed a part other
+    than the one now active). Called after the command released the lock; never raises."""
+    try:
+        if not enabled():
+            return
+        for doc in list(app.documents.values()):
+            schedule(app, doc)
     except Exception:  # noqa: BLE001 - autosave must never fail a command
         _LOG.exception("autosave: could not schedule")
 
@@ -105,6 +128,7 @@ def _write(path: str, data: bytes) -> Path:
     """Stage the new content: a temp file beside the file (a name of its own per write), flushed to disk. It becomes
     the file only in `_commit`, under the lock."""
     p = Path(path)
+    _sweep(p)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp")
     try:
         with open(tmp, "wb") as fh:
@@ -115,6 +139,22 @@ def _write(path: str, data: bytes) -> Path:
         tmp.unlink(missing_ok=True)
         raise
     return tmp
+
+
+def _sweep(p: Path) -> None:
+    """Remove temp files of ours beside `p` (the `_write` name pattern) older than STALE_TEMP: a process killed
+    between staging and replacing leaves one, and nothing else would ever remove it. Never raises."""
+    pattern = re.compile(re.escape(p.name) + r"\.\d+\.\d+\.\d+\.tmp")
+    try:
+        old = time.time() - STALE_TEMP
+        for f in p.parent.glob(glob.escape(p.name) + ".*.tmp"):
+            try:
+                if pattern.fullmatch(f.name) and f.stat().st_mtime < old:
+                    f.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _commit(tmp: Path, path: str) -> None:
@@ -129,16 +169,23 @@ def _commit(tmp: Path, path: str) -> None:
     store._fsync_dir(p.parent)
 
 
-def _lock(app, timeout):
-    return app.lock.acquire() if timeout is None else app.lock.acquire(timeout=timeout)
+def _lock(app, deadline):
+    if deadline is None:
+        return app.lock.acquire()
+    return app.lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
 
 
-def _save(app, doc, force: bool = False, lock_timeout: float | None = None) -> str:
+def _dump(doc) -> bytes:
+    return json.dumps(doc.to_dict(), indent=1).encode("utf-8")
+
+
+def _save(app, doc, force: bool = False, deadline: float | None = None) -> str:
     """Write `doc` if it still qualifies. Returns "saved", "skipped" or "later" (a command is running; force: the
     caller holds the lock and is that command, or the program is ending). The temp file is written outside the
     lock; under it the part is checked again (still open, still at that path) and the file must still exist: autosave
-    only replaces a file, it never makes one (a file the user trashed or moved away stays gone)."""
-    if not _lock(app, lock_timeout):
+    only replaces a file, it never makes one (a file the user trashed or moved away stays gone). `deadline` (a
+    time.monotonic() value) bounds the waits for the lock: past it, the part is skipped."""
+    if not _lock(app, deadline):
         return "skipped"
     try:
         if not any(d is doc for d in app.documents.values()):  # (closed since, or only a preview's clone)
@@ -148,23 +195,29 @@ def _save(app, doc, force: bool = False, lock_timeout: float | None = None) -> s
         if not eligible(doc) or not enabled():
             return "skipped"
         path, version = doc.path, app.version
-        data = json.dumps(doc.to_dict(), indent=1).encode("utf-8")  # (the real document, whole: nothing is running)
+        data = _dump(doc)  # (the real document, whole: nothing is running)
     finally:
         app.lock.release()
     tmp = _write(path, data)
-    if not _lock(app, lock_timeout):
-        tmp.unlink(missing_ok=True)
-        return "skipped"
+    staged = True  # (the temp file is ours to remove until _commit takes it over)
     try:
-        if (not any(d is doc for d in app.documents.values()) or doc.path != path or not Path(path).is_file()
-                or not eligible(doc)):
-            tmp.unlink(missing_ok=True)  # (closed, renamed, moved or deleted meanwhile: nothing is written)
+        if not _lock(app, deadline):
             return "skipped"
-        _commit(tmp, path)
-        if app.version == version:  # (nothing changed since the snapshot: the file has it all)
-            doc.dirty, doc._clean = False, None
+        try:
+            if (not any(d is doc for d in app.documents.values()) or doc.path != path or not Path(path).is_file()
+                    or not eligible(doc)):
+                return "skipped"  # (closed, renamed, moved or deleted meanwhile: nothing is written)
+            staged = False  # (_commit removes the temp file itself if the replace fails)
+            _commit(tmp, path)
+            # (the file has it all only if the part is still what was written: a change that did not run as a
+            # command, so did not move app.version, is caught by comparing the content)
+            if app.version == version and _dump(doc) == data:
+                doc.dirty, doc._clean = False, None
+        finally:
+            app.lock.release()
     finally:
-        app.lock.release()
+        if staged:
+            tmp.unlink(missing_ok=True)
     return "saved"
 
 
@@ -180,13 +233,16 @@ def flush(app, doc) -> None:
 
 
 def flush_all(app=None) -> None:
-    """openswx is ending: write every part that has unsaved changes (the lock is waited for a few seconds)."""
+    """openswx is ending: write every part that has unsaved changes. The lock is waited for EXIT_WAIT seconds in all
+    (a command that never ends cannot hold the exit up once per part); a part not written by then keeps its
+    recovery copy."""
     try:
         if app is None:
             from openswx.session import APP as app
         with _cv:
             _pending.clear()
-        if not enabled() or not app.lock.acquire(timeout=5):
+        deadline = time.monotonic() + EXIT_WAIT
+        if not enabled() or not _lock(app, deadline):
             return
         try:
             docs = list(app.documents.values())
@@ -195,7 +251,7 @@ def flush_all(app=None) -> None:
         for doc in docs:
             if eligible(doc):
                 try:
-                    _save(app, doc, force=True, lock_timeout=5)
+                    _save(app, doc, force=True, deadline=deadline)
                 except Exception:  # noqa: BLE001
                     _LOG.warning("autosave: %s not written on exit", getattr(doc, "path", "?"), exc_info=True)
     except Exception:  # noqa: BLE001
