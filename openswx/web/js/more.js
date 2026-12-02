@@ -981,6 +981,11 @@ const MIXIN = {
       $("#us-root-type").classList.remove("hidden"); $("#us-root-path").focus();
     };
     $("#us-root-ok").onclick = () => { addRoot($("#us-root-path").value); $("#us-root-path").value = ""; $("#us-root-type").classList.add("hidden"); };
+    $("#us-root-path").onkeydown = (e) => { // (Enter adds the folder; it is not the dialog's OK)
+      if (e.key !== "Enter") return;
+      e.preventDefault(); e.stopPropagation();
+      $("#us-root-ok").click();
+    };
   },
 
   // Tools > Assembly > Display States: named sets of hidden components

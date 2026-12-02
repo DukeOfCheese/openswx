@@ -573,13 +573,26 @@ const MIXIN = {
     const box = $("#modal-box");
     box.innerHTML = `<div class="mb-title">${icon(ic)}<span>${escapeHtml(title)}</span></div><div class="mb-body">${body}</div><div class="mb-foot"></div>`;
     const foot = box.querySelector(".mb-foot");
-    const close = () => $("#modal").classList.add("hidden");
+    const back = document.activeElement;
+    const close = () => { $("#modal").classList.add("hidden"); this.modalRefocus(back); };
     if (onOK) { const ok = el("button", "btn primary", "OK"); ok.onclick = async () => { try { await onOK(); close(); } catch { /* toast shown */ } }; foot.append(ok); }
     const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = close; foot.append(c);
     $("#modal").classList.remove("hidden");
     dragDialog(box, box.querySelector(".mb-title"), title);
     box.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter" && onOK) foot.querySelector(".primary").click(); if (e.key === "Escape") close(); };
     setTimeout(() => box.querySelector("input")?.focus());
+  },
+
+  // a dialog closed: the focus goes back where it was (or, that gone, to Home's file list), so the keys work again
+  // without a click first
+  modalRefocus(back) {
+    setTimeout(() => {
+      if (!$("#modal").classList.contains("hidden")) return; // (another dialog opened meanwhile: its focus stays)
+      const at = document.activeElement;
+      if (at && at !== document.body && !at.closest("#modal")) return; // (something took it meanwhile)
+      if (back?.isConnected && back !== document.body && back.getClientRects().length) back.focus();
+      else if (this.homeOpen) this.fbFocus?.();
+    });
   },
 
   // msg is HTML, except error messages, which are escaped (they may carry text from files or the server) unless

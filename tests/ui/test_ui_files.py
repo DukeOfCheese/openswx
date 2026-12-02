@@ -190,6 +190,35 @@ def test_f2_renames(local):
     page.evaluate("T.ok()")
     page.wait_for_selector(row("Jigs"))
     assert (docs / "Jigs").is_dir() and not (docs / "Fixtures").exists()
+    # the dialog gone, the keys are the list's again without a click (the renamed row has the focus)
+    page.wait_for_function("document.activeElement?.closest?.('#home .fb-row')?.innerText.includes('Jigs')")
+    page.keyboard.press("F2")
+    page.wait_for_function("T.open() && document.querySelector('#fb-name')?.value === 'Jigs'")
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open() && document.activeElement?.closest?.('#home .fb-row') !== null")
+
+
+def test_move_to_from_the_menu_moves_into_another_folder_of_the_root(local):
+    page, docs = local["page"], local["docs"]
+    (docs / "Moving").mkdir()
+    (docs / "Moving" / "Inner").mkdir()
+    (docs / "Target").mkdir()
+    page.evaluate("window.app.fbDrawView()")
+    page.wait_for_selector(row("Moving"))
+    page.click(row("Moving"), button="right")
+    page.click("#ctxmenu .cx-item:has-text('Move to…')")
+    page.wait_for_function("T.open() && document.querySelector('#fb-into')")
+    options = page.evaluate("[...document.querySelectorAll('#fb-into option')].map((o) => o.textContent)")
+    assert f"{docs.name} › Target" in options and f"{docs.name} › Brackets" in options
+    assert not any("Moving" in o for o in options) and docs.name not in options  # (not into itself, nor where it is)
+    page.select_option("#fb-into", label=f"{docs.name} › Target")
+    page.evaluate("T.ok()")
+    page.wait_for_function("!T.rows().includes('Moving')")
+    assert (docs / "Target" / "Moving" / "Inner").is_dir() and not (docs / "Moving").exists()
+    # the keys work again after the dialog, with no row clicked (the moved row is gone: the list has the focus)
+    page.wait_for_function("!T.open() && document.activeElement?.classList.contains('fb-body')")
+    page.keyboard.press("ArrowDown")
+    page.wait_for_function("document.querySelector('#home .fb-row.selected')?.innerText.includes('Brackets')")
 
 
 def test_del_deletes_after_a_confirmation_and_leaves_the_model_alone(local):
@@ -249,8 +278,9 @@ def test_preferences_add_folder_adds_a_local_root_and_remove_takes_it_away(local
     page.wait_for_selector("#modal-box #us-root-add")
     page.click("#us-root-add")
     page.fill("#us-root-path", str(extra))  # (in a browser: typed; the desktop app picks it in a folder dialog)
-    page.click("#us-root-ok")
+    page.press("#us-root-path", "Enter")  # (Enter adds it: not the dialog's OK)
     page.wait_for_selector("#modal-box .us-root")
+    assert page.evaluate("T.open()")
     assert str(extra) in page.inner_text("#modal-box .us-roots")
     page.evaluate("T.ok()")
     page.wait_for_function("!T.open()")

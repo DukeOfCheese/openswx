@@ -6,8 +6,9 @@
 //   * on the right: breadcrumbs, New Part / New Assembly (Local only, until cloud assemblies) / New Folder / Open,
 //     and the folder: name, the sync state of each cloud part, who is in it now, last change;
 //   * double click opens; F2 renames, Del deletes (a cloud folder's confirmation names it and how many parts go),
-//     Enter opens, Backspace goes up; a context menu has these and Move to Cloud, Copy to This Computer and Show
-//     in Explorer/Finder;
+//     Enter opens, Backspace goes up; a context menu has these and Move to… (a folder in the same root, or the same
+//     cloud project), Move to Cloud, Copy to This Computer and Show in Explorer/Finder (a copy within one root is
+//     not available yet: files_copy goes between roots);
 //   * drag and drop within a root (a move) and between roots: a local part or folder onto a cloud project or folder
 //     is moved into the Cloud (files_move, with the assembly check: "Copy to Cloud instead" or "Move anyway"); a
 //     cloud part or folder onto a local folder is copied to this computer. Either runs as a job, with its
@@ -24,7 +25,8 @@ const esc = (s) => escapeHtml(String(s ?? ""));
 const REFRESH_MS = 10000; // a cloud folder on screen: listed again this often (who is in each part, new parts)
 const KIND_ICON = { folder: "folder", part: "part", assembly: "assembly", file: "drawing" };
 const ISSUE_KIND = { refused: "Change refused", held: "Changes held", kept_copy: "Kept copy", move_failed: "Move failed" };
-const MAX_COUNT_LISTS = 400; // a cloud folder's delete confirmation: at most this many folders listed to count its parts
+const MAX_COUNT_LISTS = 400; // a cloud folder's delete confirmation, Move to…: at most this many folders listed
+const LIST_AT_ONCE = 4; // those listings: this many at a time
 const idOf = (e) => `${e.root}|${e.key || ""}`;
 const isCloud = (e) => e?.root === "cloud";
 const can = (e, what) => Array.isArray(e?.can) && e.can.includes(what);
@@ -105,7 +107,7 @@ const MIXIN = {
         <div class="fb-banner hidden" role="status"></div>
         <div class="fb-progress hidden" role="status"><div><b class="fb-ptitle"></b> <span class="fb-pmsg"></span></div>
           <div class="fb-ptrack"><div class="fb-pbar"></div></div><button class="btn fb-pcancel">Cancel</button></div>
-        <div class="fb-body"></div>
+        <div class="fb-body" tabindex="-1"></div>
       </section>`;
     box.querySelector(".hm-close").onclick = () => this.homeHide();
     box.querySelector(".fb-pcancel").onclick = () => { if (fb.job) { this.api("/api/command", { name: "cancel_job", args: { id: fb.job.id } }); fb.job.msg = "cancelling…"; this.fbDrawProgress(); } };
@@ -398,6 +400,11 @@ const MIXIN = {
     document.querySelector(`#home .fb-row.selected`)?.focus({ preventScroll: false });
   },
 
+  // the keys' place (after a dialog closed): the selected row, else the list itself
+  fbFocus() {
+    ($("#home .fb-row.selected") || $("#home .fb-body"))?.focus({ preventScroll: true });
+  },
+
   fbSelected() {
     const fb = this.fbState();
     return (fb.listing?.entries || []).find((x) => x.key === fb.sel) || null;
@@ -433,6 +440,7 @@ const MIXIN = {
     if (x) {
       items.push([KIND_ICON[x.kind] || "open", "Open", () => this.fbOpenEntry(x)]);
       if (can(x, "rename")) items.push(["rename", "Rename (F2)", () => this.fbRename(x)]);
+      if (can(x, "move") && (!isCloud(x) || /^(doc|folder):/.test(x.key))) items.push(["folder", "Move to…", () => this.fbMoveTo(x)]);
       if (can(x, "delete")) items.push(["trash", "Delete (Del)", () => this.fbDelete(x)]);
       const local = fb.roots.find((r) => r.root === "local"), cloud = fb.roots.find((r) => isCloud(r) && r.sync?.signed_in);
       if (!isCloud(x) && cloud && can(x, "move") && (x.kind === "folder" || /\.oswprt$/i.test(x.name))) items.push("-", ["cloud", "Move to Cloud…", () => this.fbPickTarget(x)]);
@@ -501,7 +509,14 @@ const MIXIN = {
     let body;
     if (!isCloud(x)) body = `<p>Move <b>${esc(x.name)}</b>${x.kind === "folder" ? " and everything in it" : ""} to the recycle bin (Trash)? It can be put back from there.</p>`;
     else if (x.kind === "folder") {
-      const n = await this.fbCountParts(x);
+      const fb = this.fbState();
+      if (fb.counting) return; // (Del again while it counts: still the one confirmation)
+      fb.counting = true;
+      const b = $("#home .fb-banner"), was = b && !b.classList.contains("hidden") ? [b.className.replace(/^fb-banner\s*/, ""), b.innerHTML] : null;
+      const say = (k) => this.fbBanner("info", `Counting what is in <b>${esc(x.name)}</b>…${k ? ` ${k} folder${k === 1 ? "" : "s"} looked at` : ""}`);
+      say(0);
+      let n;
+      try { n = await this.fbCountParts(x, say); } finally { fb.counting = false; if (was) this.fbBanner(...was); else this.fbBanner(null); }
       const parts = n.partial ? `at least ${n.parts} part${n.parts === 1 ? "" : "s"}` : `${n.parts} part${n.parts === 1 ? "" : "s"}`;
       body = `<p>Delete the folder <b>${esc(x.name)}</b> and everything in it: <b>${parts}</b>${n.folders ? ` in ${n.folders + 1} folders` : ""}?</p>
         <p class="cl-warn">They are removed for everyone in the project, and cannot be got back from here.</p>`;
@@ -515,23 +530,30 @@ const MIXIN = {
     }, "trash");
   },
 
-  // how many parts a cloud folder holds, folders inside it included (listed one by one, at most MAX_COUNT_LISTS)
-  async fbCountParts(x) {
+  // how many parts a cloud folder holds, folders inside it included (listed LIST_AT_ONCE at a time, at most
+  // MAX_COUNT_LISTS); progress(n): n folders looked at so far
+  async fbCountParts(x, progress = null) {
     let parts = 0, folders = 0, lists = 0, partial = false;
     const queue = [x];
     while (queue.length) {
-      if (++lists > MAX_COUNT_LISTS) { partial = true; break; }
-      const f = queue.shift();
-      const r = await this.api("/api/command", { name: "files_list", args: { root: f.root, key: f.key } }).catch(() => null);
-      if (!r?.ok) { partial = true; continue; }
-      for (const e of r.result.entries) { if (e.kind === "folder") { folders++; queue.push(e); } else parts++; }
+      if (lists >= MAX_COUNT_LISTS) { partial = true; break; }
+      const batch = queue.splice(0, Math.min(LIST_AT_ONCE, MAX_COUNT_LISTS - lists));
+      lists += batch.length;
+      const got = await Promise.all(batch.map((f) => this.api("/api/command", { name: "files_list", args: { root: f.root, key: f.key } }).catch(() => null)));
+      for (const r of got) {
+        if (!r?.ok) { partial = true; continue; }
+        for (const e of r.result.entries) { if (e.kind === "folder") { folders++; queue.push(e); } else parts++; }
+      }
+      progress?.(lists);
     }
     return { parts, folders, partial };
   },
 
   // New Part in a cloud project or folder: made in the project, then put in the folder
   fbNewCloudPart(at) {
-    const pid = this.fbState().trail.find((e) => (e.key || "").startsWith("project:"))?.key.slice(8) || (at.key || "").slice(8);
+    const proj = this.fbState().trail.find((e) => (e.key || "").startsWith("project:"))?.key || ((at.key || "").startsWith("project:") ? at.key : "");
+    const pid = proj.slice(8);
+    if (!pid) return this.toast("Open the project first: a cloud part is made in a project", "err");
     this.modal("New Cloud Part", `<div class="field"><label>Name</label><input id="cl-cname" value="Part" maxlength="200"></div>
       <p class="muted">Made in <b>${esc(at.name)}</b> on the server: everyone in the project can open it and edit it with you, whether or not you are online.</p>`, async () => {
       const r = await this.run("collab_new_part", { project: pid, name: $("#cl-cname").value.trim() || "Part" });
@@ -624,6 +646,43 @@ const MIXIN = {
     await this.fbChanged([this.fbParentOf(x), to]);
   },
 
+  // Move to… from the menu: into another folder of the same root (a cloud part or folder: of its project), as
+  // dragging it there does
+  async fbMoveTo(x) {
+    const fb = this.fbState();
+    const top = isCloud(x) ? fb.trail.find((e) => (e.key || "").startsWith("project:")) : fb.roots.find((r) => r.root === x.root);
+    if (!top) return;
+    const from = fb.parent.get(idOf(x)) || idOf(fb.trail[fb.trail.length - 1]);
+    const places = (await this.fbFolders(top, x)).filter(([f]) => idOf(f) !== from && this.fbDropAction(x, f));
+    if (!places.length) return this.toast(`There is no other folder to move ${esc(x.name)} into`, "err");
+    this.modal("Move to", `<div class="field"><label>Move <b>${esc(x.name)}</b> into</label><select id="fb-into">${places.map(([, label], i) => `<option value="${i}">${esc(label)}</option>`).join("")}</select></div>`, async () => {
+      await this.fbMove(x, places[+$("#fb-into").value][0]);
+    }, "folder");
+  },
+
+  // the folders under `top`, itself first, as [entry, "top › a › b"]: listed LIST_AT_ONCE at a time, at most
+  // MAX_COUNT_LISTS; `skip` and what is inside it are left out (a folder never goes into itself)
+  async fbFolders(top, skip) {
+    const fb = this.fbState(), out = [[top, top.name]], queue = [[top, top.name]];
+    let lists = 0;
+    while (queue.length && lists < MAX_COUNT_LISTS) {
+      const batch = queue.splice(0, Math.min(LIST_AT_ONCE, MAX_COUNT_LISTS - lists));
+      lists += batch.length;
+      const got = await Promise.all(batch.map(([f]) => this.api("/api/command", { name: "files_list", args: { root: f.root, key: f.key || null } }).catch(() => null)));
+      got.forEach((r, i) => {
+        if (!r?.ok) return;
+        const [f, label] = batch[i];
+        for (const e of r.result.entries) {
+          if (e.kind !== "folder" || idOf(e) === idOf(skip)) continue;
+          fb.info.set(idOf(e), e); fb.parent.set(idOf(e), idOf(f));
+          const item = [e, `${label} › ${e.name}`];
+          out.push(item); queue.push(item);
+        }
+      });
+    }
+    return out;
+  },
+
   // Move to Cloud… from the menu: pick the project or folder (the Cloud tree's projects and the folders opened in it)
   async fbPickTarget(x) {
     const fb = this.fbState();
@@ -681,7 +740,7 @@ const MIXIN = {
         ${res.complete === false ? `<p class="cl-warn">${esc(res.message || "Not every assembly could be checked: some may use these parts.")}</p>` : ""}
         <p><b>Copy to Cloud instead</b> keeps the local files, so the assemblies keep working. <b>Move anyway</b> sends them to the recycle bin once the server has them; the assemblies then show them as missing.</p>`, null, "assembly");
       const box = $("#modal-box"), foot = box.querySelector(".mb-foot"), close = foot.querySelector(".btn");
-      const done = (v) => { $("#modal").classList.add("hidden"); resolve(v); };
+      const done = (v) => { $("#modal").classList.add("hidden"); this.modalRefocus(null); resolve(v); };
       const copy = el("button", "btn primary", "Copy to Cloud instead"), move = el("button", "btn", "Move anyway");
       copy.onclick = () => done("copy"); move.onclick = () => done("move");
       close.textContent = "Cancel"; close.onclick = () => done(null);

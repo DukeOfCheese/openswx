@@ -60,6 +60,10 @@ formats or commands; files are migrated automatically and the change is listed h
     online and offline; a part the server says is gone stays marked so offline too. A viewer's part with
     changes of yours waiting shows Sync issue whether it is open or not. A cloud rename always reaches the
     open part's tab, and Recent follows a part only on its own server.
+  - The browser's context menu has **Move to…** (into another folder of the same root, or of the same cloud
+    project), as dragging does. After a dialog closes, the list keeps the keyboard (F2, Del, arrows) without a
+    click first; deleting a cloud folder says that it is counting what is in it (Del again does not ask twice);
+    Enter in User Settings' folder path adds the folder instead of closing the dialog.
   - Moves and copies between Local and the Cloud: a cancelled move or copy stops between files and still says
     what it did (`cancelled: true`, the rest listed as skipped), even when the cancel comes after the last file;
     an open part moved in keeps its local file when that file was rewritten or opened again meanwhile; a part
