@@ -671,6 +671,34 @@ def test_a_part_open_here_in_a_deleted_folder_is_listed_in_the_place_above(serve
         assert [(e.doc_id, e.sync) for e in listed] == [("doc1", {"gone": True})]
 
 
+@pytest.mark.parametrize("parent_listed", ["now", "never"])
+def test_a_part_that_had_to_stay_is_listed_above_when_that_place_was_never_listed_here(server, cloud, monkeypatch,
+                                                                                       parent_listed):
+    """The folder was reached without listing the project here (a link, Recent): the place above is listed when the
+    folder is deleted, or, if that fails, saved with only the part that had to stay; it is reachable in Home."""
+    share(FakeNet(), block_part())
+    f = server.folder("p1", "Chassis")
+    server.doc("p1", "Block", folder=f, doc_id="doc1")
+    server.doc("p1", "Other", doc_id="doc2")
+    cloud.list(f"folder:{f}")
+    real, blocked = cloud._contents, [parent_listed == "never"]
+
+    def contents(kind, ident):
+        if blocked[0]:
+            raise OSError("offline")
+        return real(kind, ident)
+    monkeypatch.setattr(cloud, "_contents", contents)
+    cloud.delete(f"folder:{f}")
+    blocked[0] = False
+    server.down = True
+    listed = {e.doc_id: e.sync for e in cloud.list("project:p1")}
+    assert listed["doc1"] == {"gone": True}
+    assert ("doc2" in listed) == (parent_listed == "now")  # (only what the server said is listed offline)
+    server.down = False
+    listed = {e.doc_id: e.sync for e in cloud.list("project:p1")}
+    assert listed["doc1"] == {"gone": True} and "doc2" in listed
+
+
 def test_a_listing_that_cannot_be_saved_after_the_store_went_still_reports_the_copy(server, cloud, monkeypatch):
     folder, sync_copies = closed_with_edits(server)
     cloud.list("project:p1")

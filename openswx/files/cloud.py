@@ -747,8 +747,17 @@ class Cloud:
             up = folders[ident].get("parent_id") if ident in folders else None
             up_key = key_of("folder", up) if up in folders and up not in gone else key_of("project", pid)
             kept = self._saved_only("contents", up_key)
+            if kept is None or not isinstance(kept["data"], dict):  # (never listed here: listed now, to hold them)
+                try:
+                    self._contents(*_parse(up_key))
+                except (DocumentError, OSError, ValueError):
+                    pass
+                kept = self._saved_only("contents", up_key)
             if kept is not None and isinstance(kept["data"], dict):
-                moved = {d["id"] for d in stays}
-                docs = [d for d in kept["data"].get("documents") or []
-                        if isinstance(d, dict) and d.get("id") not in moved]
-                _cc()._save_listing("contents", up_key, {**kept["data"], "documents": docs + stays})
+                data = kept["data"]
+            else:  # (that failed too: a listing of the place above that holds only them, and its folders)
+                data = {"project_id": pid, "folders": [f for x, f in folders.items() if x not in gone],
+                        "documents": []}
+            moved = {d["id"] for d in stays}
+            docs = [d for d in data.get("documents") or [] if isinstance(d, dict) and d.get("id") not in moved]
+            _cc()._save_listing("contents", up_key, {**data, "documents": docs + stays})
