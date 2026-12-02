@@ -456,6 +456,39 @@ def test_cancel_all_stops_the_thread_and_the_next_change_starts_another(tmp_path
     assert "Bronze" in p.read_text()
 
 
+@pytest.mark.parametrize("meanwhile", ["later", "schedule"])
+def test_cancel_all_holds_against_a_write_put_off_or_a_schedule_while_it_stops(tmp_path, monkeypatch, meanwhile):
+    """A write under way that finds a command running ("later") is not put back once stopping, and a change
+    scheduled while cancel_all stops the thread is dropped with the rest: cancel_all ends at once, nothing pending."""
+    _on()
+    p = _saved_block(tmp_path)
+    doc = APP.active_doc
+    inside, go = threading.Event(), threading.Event()
+
+    def save(app, d, force=False, deadline=None):
+        inside.set()
+        go.wait(5)
+        return "later"
+    monkeypatch.setattr(autosave, "_save", save)
+    S.set_material("Brass")
+    assert inside.wait(5)
+    got = []
+    t = threading.Thread(target=lambda: got.append(autosave.cancel_all(5)))
+    t.start()
+    deadline = time.monotonic() + 5
+    while not autosave._state["cancelling"] and time.monotonic() < deadline:
+        time.sleep(0.005)
+    if meanwhile == "schedule":
+        doc.dirty = True
+        autosave.schedule(APP, doc)
+    t0 = time.monotonic()
+    go.set()
+    t.join(10)
+    assert got == [True] and time.monotonic() - t0 < 2 and autosave.pending() == 0
+    assert autosave._state["thread"] is None or not autosave._state["thread"].is_alive()
+    assert p.exists()
+
+
 def test_a_command_reads_the_setting_only_when_a_part_qualifies(tmp_path, monkeypatch):
     """schedule_changed runs after every command on whatever thread ran it: with no unsaved local part that has a
     file, it does not open settings.json."""

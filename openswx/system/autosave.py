@@ -44,7 +44,7 @@ EXIT_WAIT = 5.0  # seconds flush_all waits for the command lock in all, however 
 _LOG = logging.getLogger("openswx")
 _cv = threading.Condition()
 _pending: dict[int, list] = {}  # id(doc) -> [doc, due time]
-_state = {"thread": None, "busy": 0, "exit": False, "stop": False}
+_state = {"thread": None, "busy": 0, "exit": False, "stop": False, "cancelling": 0}
 
 
 def enabled() -> bool:
@@ -72,6 +72,8 @@ def schedule(app, doc) -> None:
         if not eligible(doc) or not enabled():
             return
         with _cv:
+            if _state["cancelling"]:  # (cancel_all is dropping every write: this one too)
+                return
             _pending[id(doc)] = [doc, time.monotonic() + DEBOUNCE]
             _start(app)
             _cv.notify_all()
@@ -89,6 +91,8 @@ def schedule_changed(app) -> None:
         if not docs or not enabled():
             return
         with _cv:
+            if _state["cancelling"]:  # (cancel_all is dropping every write: these too)
+                return
             due = time.monotonic() + DEBOUNCE
             for doc in docs:
                 _pending[id(doc)] = [doc, due]
@@ -128,7 +132,8 @@ def _loop(app) -> None:
         try:
             if _save(app, doc) == "later":  # (a command is running: the next quiet moment)
                 with _cv:
-                    _pending.setdefault(id(doc), [doc, time.monotonic() + DEBOUNCE])
+                    if not _state["stop"]:  # (stopping: cancel_all dropped it)
+                        _pending.setdefault(id(doc), [doc, time.monotonic() + DEBOUNCE])
         except Exception:  # noqa: BLE001 - a failed write leaves the file whole and the part unsaved
             _LOG.warning("autosave: %s not written", getattr(doc, "path", "?"), exc_info=True)
         finally:
@@ -282,15 +287,22 @@ def cancel_all(timeout: float = 5.0) -> bool:
     write and no read of the settings happens behind the next test. False if that took longer than `timeout`."""
     end = time.monotonic() + timeout
     with _cv:
+        _state["cancelling"] += 1  # (a schedule meanwhile is dropped, and cannot undo the stop)
         _pending.clear()
         _state["stop"] = True
         _cv.notify_all()
         t = _state["thread"]
-    if t is not None and t is not threading.current_thread():
-        t.join(max(0.0, end - time.monotonic()))
-        if t.is_alive():
-            return False
-    return wait_idle(max(0.0, end - time.monotonic()))
+    try:
+        if t is not None and t is not threading.current_thread():
+            t.join(max(0.0, end - time.monotonic()))
+            if t.is_alive():
+                return False
+        with _cv:
+            _pending.clear()
+        return wait_idle(max(0.0, end - time.monotonic()))
+    finally:
+        with _cv:
+            _state["cancelling"] -= 1
 
 
 def wait_idle(timeout: float = 5.0) -> bool:
