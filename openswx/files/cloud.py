@@ -511,7 +511,7 @@ class Cloud:
         if got.outcome == store.REMOVED:
             recent.remove(doc_id=doc_id, server=self.host)
         copy = got.copy
-        if copy is not None:
+        if copy is not None and not got.again:  # (again: the same copy as the last try, already reported)
             from openswx.collab import issues
             log.warning("cloud document %s is gone; its unsent edits were kept as %s", doc_id, copy)
             try:

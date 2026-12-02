@@ -379,6 +379,30 @@ def test_a_part_gone_with_unsent_edits_is_a_kept_copy_issue(net):
     assert out["opened"] == it["copy"]
 
 
+def test_a_store_that_cannot_be_removed_gets_one_copy_and_one_issue_until_it_changes(net, monkeypatch):
+    """A gone part whose store cannot be removed (a handle held on one of its files) is looked at again on every
+    listing: its unsent changes are copied, and reported, once, not once per listing."""
+    from openswx.files import cloud as cloud_mod
+    monkeypatch.setattr(store, "_KEPT", {})
+    _offline_edit_then_close(net)
+    real = DocStore.remove
+
+    def held(self):
+        raise PermissionError(13, "in use")
+    monkeypatch.setattr(DocStore, "remove", held)
+    provider = cloud_mod.root()
+    first = provider._gone("doc1")
+    assert first.outcome == store.UNKEPT and first.copy is not None and not first.again
+    for _ in range(3):
+        again = provider._gone("doc1")
+        assert again.outcome == store.UNKEPT and again.copy == first.copy and again.again
+    assert len(sync_copies()) == 1 and [i["kind"] for i in listed()] == ["kept_copy"]
+    first.copy.unlink()  # (the copy went: the next try keeps another)
+    assert not provider._gone("doc1").again and len(sync_copies()) == 1
+    monkeypatch.setattr(DocStore, "remove", real)
+    assert provider._gone("doc1").outcome == store.REMOVED and not store._KEPT
+
+
 # --------------------------------------------------------------------------------------------- hostile
 
 

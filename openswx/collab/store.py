@@ -511,10 +511,18 @@ class Forgotten(NamedTuple):
     """What `forget_document` did. outcome: REMOVED (store and saved rows gone; `copy` is the kept copy of the
     changes never sent, if there were any), OPEN (the part is open here: its store stays with it, and so do its
     rows) or UNKEPT (its changes never sent could not be read or copied, or the store could not be removed: the
-    store and its rows stay; `copy` is set when the copy was made and only the removal failed)."""
+    store and its rows stay; `copy` is set when the copy was made and only the removal failed). `again`: the copy
+    is the one an earlier try made of this store as it still is (its removal failed then too): no new copy was
+    made, and nothing new is to be reported."""
 
     outcome: str
     copy: Path | None = None
+    again: bool = False
+
+
+# (a store's folder -> (its snapshot's and queue's size and time, the copy kept of it)) for stores whose removal
+# failed after their unsent changes were copied: the next try, until the store changes, keeps no second copy
+_KEPT: dict[str, tuple[tuple, Path | None]] = {}
 
 
 REMOVED, OPEN, UNKEPT = "removed", "open", "unkept"
@@ -529,10 +537,19 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
         st = DocStore(host, doc_id)
     except StoreInUse:
         return Forgotten(OPEN)
+    key = str(st.dir)
+    try:
+        sig = (_sig(st.dir / "snapshot.bin"), _sig(st.dir / "queue.bin"))
+    except OSError:
+        sig = None
     try:
         from openswx.collab import copies
+        with _PEEK_MU:
+            before = _KEPT.get(key)
+        again = sig is not None and before is not None and before[0] == sig and (before[1] is None
+                                                                                  or before[1].exists())
         try:
-            copy = copies.keep_unsent(st)
+            copy = before[1] if again else copies.keep_unsent(st)
         except Exception:  # noqa: BLE001 - unreadable, newer, damaged, or the copy not written: keep the store
             log.warning("the store of %s holds work that could not be kept as a copy: left as it is", doc_id,
                         exc_info=True)
@@ -542,10 +559,15 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
         except OSError:
             if st.dir.exists():  # (not even renamed away: the store stays, its unsent work already copied)
                 log.warning("the store of %s could not be removed: left as it is", doc_id, exc_info=True)
-                return Forgotten(UNKEPT, copy)
+                if sig is not None:
+                    with _PEEK_MU:
+                        _KEPT[key] = (sig, copy)
+                return Forgotten(UNKEPT, copy, again)
             log.warning("the removed store of %s left files behind (cleaned up later)", doc_id, exc_info=True)
     finally:
         st.close()
+    with _PEEK_MU:
+        _KEPT.pop(key, None)
     _peek_forget(str(st.dir))
     from openswx.collab import issues
     try:
