@@ -45,8 +45,8 @@ bottom, then `openswx/collab/commands_collab.py`, then calls `openswx.system.plu
    (`argument_problem`), sets the thread-local origin (`ui` or `agent`), and invokes the decorated wrapper.
 4. **Wrapper.** The `@command` wrapper in `session.py`:
    - confines file arguments to `OPENSWX_WORKSPACE` for agent calls (`FILE_ARGS`, `_check_workspace`; the
-     file tree's root and key through `files.check_workspace`, a batch's commands one by one, and files a
-     command finds itself through `confine`);
+     file tree's root and key through `WORKSPACE_CHECKS` (`files.check_workspace`), a batch's commands one
+     by one, and files a command finds itself through `confine`);
    - takes `APP.lock` (a 30 s timeout, not a wait forever) and records the command in `APP.running`, which
      `/api/health` reports as `busy`;
    - runs collaboration hooks (`COMMAND_HOOKS`, `before` / `after`) for the outermost mutating command;

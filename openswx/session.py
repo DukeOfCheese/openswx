@@ -344,6 +344,11 @@ FILE_ARGS = {
 }
 
 
+# Commands that name files otherwise than by a path argument, with how to check them against the workspace:
+# {name: check(name, workspace, arguments)}, raising CommandError (the files_* commands register theirs).
+WORKSPACE_CHECKS: dict[str, Any] = {}
+
+
 def workspace() -> Path | None:
     """The folder agents are confined to (OPENSWX_WORKSPACE / --workspace), or None: no limit."""
     w = os.environ.get("OPENSWX_WORKSPACE", "").strip()
@@ -356,9 +361,9 @@ def _check_workspace(name: str, arguments) -> None:
     ws = workspace()
     if ws is None:
         return
-    if name.startswith("files_"):  # (they name a root and a key, not a path: see files.check_workspace)
-        from openswx.commands.files import check_workspace
-        check_workspace(name, ws, arguments)
+    check = WORKSPACE_CHECKS.get(name)
+    if check is not None:  # (a command naming files otherwise than by path: the file tree's root and key)
+        check(name, ws, arguments)
         return
     for arg in FILE_ARGS.get(name, ()):
         v = arguments.get(arg)

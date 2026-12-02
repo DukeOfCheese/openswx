@@ -139,6 +139,10 @@ def check_workspace(name: str, ws: Path, arguments) -> None:
                                f"may only read and change files there")
 
 
+from openswx import session as _S  # noqa: E402
+_S.WORKSPACE_CHECKS.update(dict.fromkeys(_PLACES, check_workspace))
+
+
 def _run(fn, *args):
     """A provider call (the Cloud lets go of the command lock itself while it waits for the server, and takes it
     only to rename an open part); a disk error becomes a readable one."""
