@@ -61,6 +61,7 @@ REFUSED, HELD, KEPT_COPY, MOVE_FAILED = "refused", "held", "kept_copy", "move_fa
 KINDS = (REFUSED, HELD, KEPT_COPY, MOVE_FAILED)
 STORED = (REFUSED, KEPT_COPY)
 MAX_STORED = 500  # records kept per server, at most (the oldest go first)
+PRUNE_STEP = 50  # records removed below MAX_STORED at once when it is passed, so the next adds read nothing
 MAX_AGE = 90 * 86400.0  # seconds: a stored issue older than this goes (dismissed or not)
 ORPHAN_AGE = 3600.0  # seconds: saved versions without their record go once older than this
 WHY_MAX = 1000  # characters of an issue's text
@@ -140,7 +141,8 @@ def _prune(d: Path) -> None:
     """Old issues go (_MU held): any older than MAX_AGE, then the oldest beyond MAX_STORED; and versions left without
     their record (a crash between the two writes) once older than ORPHAN_AGE. Only the records that may go are
     read: those whose file is older than MAX_AGE (a record's file is never older than its `when`), or every
-    record when there are more than MAX_STORED."""
+    record when there are more than MAX_STORED; then it goes down to PRUNE_STEP below MAX_STORED, so the records
+    are read once per PRUNE_STEP adds at the cap, not on every add."""
     now = time.time()
     try:
         entries = list(os.scandir(d))
@@ -175,7 +177,7 @@ def _prune(d: Path) -> None:
     got.sort(key=lambda r: r["when"])
     old = [r for r in got if now - r["when"] > MAX_AGE]
     keep = [r for r in got if now - r["when"] <= MAX_AGE]
-    for r in old + (keep[:max(0, len(keep) - MAX_STORED)] if many else []):
+    for r in old + (keep[:max(0, len(keep) - max(1, MAX_STORED - PRUNE_STEP))] if many else []):
         _unlink(d, r["id"])
 
 

@@ -440,10 +440,22 @@ def test_signed_out_there_are_no_issues():
     assert S.collab_issues() == {"issues": [], "count": 0}
 
 
-def test_the_store_keeps_at_most_so_many_issues(monkeypatch):
-    monkeypatch.setattr(issues, "MAX_STORED", 3)
-    made = [issues.add(HOST, "kept_copy", "doc1", "Block", str(i))["id"] for i in range(5)]
-    assert [i["id"] for i in issues.stored(HOST)] == made[2:]
+def test_the_store_keeps_at_most_so_many_issues_and_reads_them_once_per_step(monkeypatch):
+    """Past MAX_STORED the oldest go, down to PRUNE_STEP below it: the adds that follow read no record."""
+    from pathlib import Path
+    monkeypatch.setattr(issues, "MAX_STORED", 5)
+    monkeypatch.setattr(issues, "PRUNE_STEP", 2)
+    reads = []
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (reads.append(self), real(self, *a, **k))[1])
+    made = [issues.add(HOST, "kept_copy", "doc1", "Block", str(i))["id"] for i in range(6)]
+    assert len(reads) == 6  # (the sixth passed the cap: every record read once)
+    assert [i["id"] for i in issues.stored(HOST)] == made[3:]
+    reads.clear()
+    made += [issues.add(HOST, "kept_copy", "doc1", "Block", str(i))["id"] for i in range(6, 8)]
+    assert reads == []  # (back under the cap: nothing read)
+    made.append(issues.add(HOST, "kept_copy", "doc1", "Block", "8")["id"])
+    assert [i["id"] for i in issues.stored(HOST)] == made[6:]
 
 
 def test_a_store_in_use_does_not_hide_its_issues(net):
