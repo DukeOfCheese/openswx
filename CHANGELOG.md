@@ -16,20 +16,48 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
-- **View-only mode.** A part you can only look at opens with a banner over it saying why ("You can view this part.
-  Ask a project owner for edit access." for a viewer; "Made with a newer openswx: update to edit."; "Changes held
-  from another account: Sync issues"; the server's own reason; or a local file that is read only on this
-  computer), and the edit tools are hidden or switched off instead of edits being undone afterwards. Viewing,
-  measuring, section views, exports and Save a Copy still work; agents get the same reason when an edit is
-  refused (`get_model`'s `view_only`). An `.oswprt` / `.oswasm` saved by a newer openswx, which used to be refused,
-  now opens this way and is never saved over.
-- **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an older
-  part format (and has no changes of theirs waiting on it), openswx updates it for everyone and a toast says so;
-  anyone still on an older openswx sees it view only ("Made with a newer openswx: update to edit."), and changes
-  they had waiting on it are given up with a kept copy and a Sync issue. A viewer never updates a part.
-- A part held because the server refused one of its imported bodies stays held after openswx restarts, until its
-  changes are given up. Imported bodies a cloud part no longer uses are removed from the copy kept on this
-  computer.
+- **The synced drive: Home is a file browser.** Local files and cloud parts sit side by side in one browser:
+  the documents folder (and folders added in Tools > User Settings, `local_roots`) as Local roots, and the
+  Cloud as organisation › project › folders › parts, online and offline (the listing last seen). Folders can be
+  made, renamed, moved and deleted in either root (Local deletes go to the recycle bin; deleting a cloud folder
+  deletes everything in it for everyone in the project, after a confirmation that says how many parts go), with
+  F2, Del, a context menu and drag and drop; Recent is a section of it. Agents get the same operations as the
+  `files_*` commands (`files_roots`, `files_list`, `files_open`, `files_mkdir`, `files_rename`, `files_move`,
+  `files_copy`, `files_delete`, `files_reveal`).
+  - **Move in, copy out.** A local part or folder dragged onto the Cloud moves there: each part becomes a cloud
+    part (an open one stays open as the cloud part) and its local file goes to the recycle bin only once the
+    server has it. If local assemblies use a part, openswx lists them and offers to copy it instead. A cloud
+    part or folder dragged onto a Local folder is copied to this computer and the cloud part stays. A move that
+    stopped partway can be run again without making anything twice.
+  - **Sync states.** Every cloud part shows its state in the browser and the open one in the status bar: Up to
+    date, N waiting, Offline, N waiting, Not on this computer, View only, Sync issue or Out of date.
+  - **Sync issues** lists everything that needs you: a change the server refused, changes held on this
+    computer, a kept copy, a move into the Cloud that did not finish. Open shows your version, **Apply again**
+    makes your refused edit again on top of the part as it is now (one undoable change, judged by the server
+    like any other), and Dismiss removes the entry (`collab_issues`, `collab_issue_open`, `collab_issue_apply`,
+    `collab_issue_dismiss`). Every refused change becomes an issue, online or offline.
+  - **View-only mode.** A part you can only look at opens with a banner saying why ("You can view this part.
+    Ask a project owner for edit access." for a viewer; "Made with a newer openswx: update to edit."; "Changes
+    held from another account: Sync issues"; the server's own reason; or a local file that is read only on this
+    computer), and the edit tools are hidden or switched off instead of edits being undone afterwards. Viewing,
+    measuring, section views, exports and Save a Copy still work; agents get the same reason when an edit is
+    refused (`get_model`'s `view_only`). An `.oswprt` / `.oswasm` saved by a newer openswx, which used to be
+    refused, now opens this way and is never saved over.
+  - **Save local parts automatically** (Tools > User Settings, `autosave_local`, off by default): a local part
+    that has a file is written a moment after each change and when it closes. Off, saving is as before.
+  - **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an
+    older part format (with no changes of theirs waiting on it), openswx updates it for everyone and a toast
+    says so; anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as
+    a copy in the old format, with a Sync issue. A viewer never updates a part.
+  - A part held because the server refused one of its imported bodies stays held after openswx restarts, until
+    its changes are given up. Imported bodies a cloud part no longer uses are removed from the copy kept on
+    this computer.
+  - Behaviour that changes: a local file you cannot write opens view only, including a file whose POSIX mode is
+    read only (0444) for you; with autosave on, closing a local part writes it, even when you choose "Don't
+    save"; Sync issues belong to the account signed in, so another account on the same computer neither sees
+    nor applies yours. Home's separate Local and Cloud tabs are gone. This needs openswx-collab server 0.2 with
+    folder delete and format upgrade (as for 2a, openswx is not released until `openswx-collab-core` and that
+    server are published).
 - Live collaboration speaks protocol 2 and **needs openswx-collab server 0.2** (the Rust server); a 0.1.x server
   is named as too old, and openswx 0.5 or earlier cannot use a 0.2 server. An edit to a cloud part never waits for
   the server, and a change the server refuses is undone a moment later with a toast saying who changed it first.

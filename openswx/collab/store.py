@@ -12,8 +12,8 @@ Kept in `<home>/collab/docs/<server host>/<document id>/` (home: OPENSWX_HOME, e
                    refers to any more (the snapshot, the queue or a Sync issue's saved versions) are removed when
                    the snapshot is written (doc.py `_collect_blobs`), and with the rest when the store is removed
 
-and, per server, `<host>/listings.json`: the last organisations, projects, folders and documents the Cloud tab
-and the file browser saw (`{kind: {key: {"user", "time", "data"}}}`; the browser adds "folders", keyed by
+and, per server, `<host>/listings.json`: the last organisations, projects, folders and documents the Cloud
+listings and the file browser saw (`{kind: {key: {"user", "time", "data"}}}`; the browser adds "folders", keyed by
 project id, and "contents", keyed `project:<id>` / `folder:<id>`, its data `{"project_id", "folders": every
 folder of the project, "documents": those directly inside}`). A document the server says is gone leaves every listing and its store
 (`forget_document`).

@@ -743,7 +743,7 @@ const MIXIN = {
       the model shows their version:</p><table class="dw-bom cl-refused"><tr><th>Your change</th><th>Refused</th><th>Why</th></tr>${rows}</table>`, null, "warning");
   },
 
-  // (signing in, opening and creating cloud parts, and the team are on Home's Cloud tab)
+  // (signing in, opening and creating cloud parts, and the team are on Home, in the file browser's Cloud)
   collabMenu() {
     const d = this.collabDoc();
     const peers = d ? (d.peers || []).filter((p) => !p.you) : [];

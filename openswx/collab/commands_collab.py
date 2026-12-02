@@ -217,7 +217,7 @@ def collab_projects() -> dict:
 
 def _fetch_orgs(s) -> list:
     """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role}]}]), as the
-    Cloud tab and the file browser's Cloud root (files/cloud.py) list and save them."""
+    collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them."""
     orgs = _ok(s.get("/api/orgs"), "listing organisations")
     for o in orgs:
         o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
@@ -268,7 +268,7 @@ def _save_listing(kind: str, key: str, data) -> None:
 
 
 def _listing(kind: str, key: str, fetch):
-    """A Cloud tab listing: fetched from the server and saved on this computer (store.save_listing), or, when
+    """A Cloud listing (collab_orgs, collab_documents): fetched from the server and saved on this computer (store.save_listing), or, when
     the server cannot be reached, the one saved last for this account ({"offline": True, "saved_at": time}).
     Returns (data, extra fields)."""
     from openswx.collab import store

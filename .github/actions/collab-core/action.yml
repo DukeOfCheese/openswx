@@ -8,7 +8,7 @@ description: >
 inputs:
   ref:
     description: Commit of DukeOfCheese/openswx-collab to build (pinned, so CI does not move by itself)
-    default: acc5443afd046c5677e89eb94e532eac09497838
+    default: e9bf913d243dec19fb0d9c351a85f8a66d3989ba
 
 runs:
   using: composite
