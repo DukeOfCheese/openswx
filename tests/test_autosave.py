@@ -400,6 +400,7 @@ def test_flush_all_waits_for_a_held_lock_once_not_per_part(tmp_path, monkeypatch
     autosave.cancel_all()
     for d in APP.documents.values():
         d.dirty = True
+    before = (p1.read_bytes(), p2.read_bytes())
     monkeypatch.setattr(autosave, "EXIT_WAIT", 0.3)
     holding, release = threading.Event(), threading.Event()
 
@@ -418,7 +419,10 @@ def test_flush_all_waits_for_a_held_lock_once_not_per_part(tmp_path, monkeypatch
     finally:
         release.set()
         t.join()
-    assert took < 1.0 and p1.exists() and p2.exists()
+    assert took < 1.0  # (one EXIT_WAIT in all, not one per part)
+    # (the lock was never free: neither part was written, and both still show they are unsaved)
+    assert (p1.read_bytes(), p2.read_bytes()) == before
+    assert all(d.dirty for d in APP.documents.values())
 
 
 def test_a_part_changed_by_a_command_that_ends_on_another_is_written(tmp_path, monkeypatch):
@@ -435,3 +439,31 @@ def test_a_part_changed_by_a_command_that_ends_on_another_is_written(tmp_path, m
     S.set_material("Bronze")  # (on the second part)
     assert autosave.wait_idle(5)
     assert "Brass" in p.read_text() and not APP.documents[first].dirty
+
+
+def test_cancel_all_stops_the_thread_and_the_next_change_starts_another(tmp_path):
+    """Between tests (conftest) nothing of autosave runs on: a write, or its read of the settings, behind the next
+    test's back made that test's reset of settings.json fail on Windows (the file was open)."""
+    _on()
+    p = _saved_block(tmp_path)
+    S.set_material("Brass")
+    t = autosave._state["thread"]
+    assert t is not None and t.is_alive()
+    assert autosave.cancel_all(5)
+    assert not t.is_alive() and autosave.pending() == 0
+    S.set_material("Bronze")
+    assert autosave._state["thread"] is not t and autosave.wait_idle(5)
+    assert "Bronze" in p.read_text()
+
+
+def test_a_command_reads_the_setting_only_when_a_part_qualifies(tmp_path, monkeypatch):
+    """schedule_changed runs after every command on whatever thread ran it: with no unsaved local part that has a
+    file, it does not open settings.json."""
+    _on()
+    reads = []
+    real = settings.get
+    monkeypatch.setattr(settings, "get", lambda key: (reads.append(key), real(key))[1])
+    S.new_part()
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 10])  # (unsaved, but no file: nothing to write)
+    assert "autosave_local" not in reads

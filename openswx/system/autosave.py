@@ -44,7 +44,7 @@ EXIT_WAIT = 5.0  # seconds flush_all waits for the command lock in all, however 
 _LOG = logging.getLogger("openswx")
 _cv = threading.Condition()
 _pending: dict[int, list] = {}  # id(doc) -> [doc, due time]
-_state = {"thread": None, "busy": 0, "exit": False}
+_state = {"thread": None, "busy": 0, "exit": False, "stop": False}
 
 
 def enabled() -> bool:
@@ -81,17 +81,27 @@ def schedule(app, doc) -> None:
 
 def schedule_changed(app) -> None:
     """After a command: schedule every open part with unsaved changes (the command may have changed a part other
-    than the one now active). Called after the command released the lock; never raises."""
+    than the one now active). Called after the command released the lock; never raises. The setting is read only
+    when a part qualifies: this runs after every command, on whatever thread ran it, and most commands leave no
+    local part with a file unsaved."""
     try:
-        if not enabled():
+        docs = [d for d in list(app.documents.values()) if eligible(d)]
+        if not docs or not enabled():
             return
-        for doc in list(app.documents.values()):
-            schedule(app, doc)
+        with _cv:
+            due = time.monotonic() + DEBOUNCE
+            for doc in docs:
+                _pending[id(doc)] = [doc, due]
+            _start(app)
+            _cv.notify_all()
     except Exception:  # noqa: BLE001 - autosave must never fail a command
         _LOG.exception("autosave: could not schedule")
 
 
 def _start(app) -> None:
+    """Start the thread if none runs (called with _cv held); a thread told to stop that has not yet stopped is
+    kept instead (it sees the new pending write)."""
+    _state["stop"] = False
     if _state["thread"] is None or not _state["thread"].is_alive():
         t = threading.Thread(target=_loop, args=(app,), name="openswx-autosave-local", daemon=True)
         _state["thread"] = t
@@ -105,6 +115,9 @@ def _loop(app) -> None:
     while True:
         with _cv:
             while True:
+                if _state["stop"]:  # (cancel_all: the thread ends; the next schedule starts another)
+                    _state["thread"] = None
+                    return
                 now = time.monotonic()
                 due = [k for k, (_, t) in _pending.items() if t <= now]
                 if due:
@@ -263,10 +276,21 @@ def pending() -> int:
         return len(_pending)
 
 
-def cancel_all() -> None:
+def cancel_all(timeout: float = 5.0) -> bool:
+    """Drop every pending write and stop the autosave thread: a write under way is finished, then the thread ends
+    and is joined (the next schedule starts a new one). Between tests nothing of autosave is left running, so no
+    write and no read of the settings happens behind the next test. False if that took longer than `timeout`."""
+    end = time.monotonic() + timeout
     with _cv:
         _pending.clear()
-    wait_idle(5)
+        _state["stop"] = True
+        _cv.notify_all()
+        t = _state["thread"]
+    if t is not None and t is not threading.current_thread():
+        t.join(max(0.0, end - time.monotonic()))
+        if t.is_alive():
+            return False
+    return wait_idle(max(0.0, end - time.monotonic()))
 
 
 def wait_idle(timeout: float = 5.0) -> bool:

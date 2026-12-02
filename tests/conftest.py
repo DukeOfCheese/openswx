@@ -26,6 +26,10 @@ def _fresh_application():
     S.APP.context = None
     S.APP.macro = None
     yield
+    import sys
+    autosave = sys.modules.get("openswx.system.autosave")
+    if autosave is not None:  # (no autosave write, nor its read of the settings, runs on behind the next test)
+        assert autosave.cancel_all(10), "an autosave write did not finish"
 
 
 def pytest_configure(config):
