@@ -648,7 +648,7 @@ const MIXIN = {
     const drop = cl.drops[key];
     if (drop) { // offline: what the server refuses when the queued changes go in is listed once, after
       drop.refused.push(...fresh);
-      if (d.state === "online" && !d.pending) { delete cl.drops[key]; if (drop.refused.length) this.collabRefusedDialog(drop.refused); }
+      if (d.state === "online" && !d.pending) { delete cl.drops[key]; if (drop.refused.length) this.collabRefusedToast(drop.refused); }
       return;
     }
     for (const c of fresh) this.collabConflictToast(c);
@@ -737,10 +737,18 @@ const MIXIN = {
     }, "cancel");
   },
 
-  collabRefusedDialog(list) {
-    const rows = list.map((c) => `<tr><td>${esc((c.commands || []).filter(Boolean).join(", ") || c.command || "change")}</td><td>${esc(c.code || "-")}</td><td>${esc(c.text || c.message)}</td></tr>`).join("");
-    this.modal("Changes not applied", `<p>While you were offline, others changed the same things. These changes of yours were not applied;
-      the model shows their version:</p><table class="dw-bom cl-refused"><tr><th>Your change</th><th>Refused</th><th>Why</th></tr>${rows}</table>`, null, "warning");
+  // back online, what the server refused of the changes made offline: one toast for them all, linking to Sync
+  // issues, where each is listed (Apply again, Open, Dismiss) like a refusal made online
+  collabRefusedToast(list) {
+    const cl = this.cl, n = list.length;
+    for (const c of list) cl.texts.set(c.text || c.message || "", Date.now());
+    const head = `${n} change${n === 1 ? "" : "s"} you made offline ${n === 1 ? "was" : "were"} not applied`;
+    const body = "Others changed the same things first. Sync issues lists them: apply yours again, or open your version.";
+    const t = el("div", "toast err cl-conflict cl-refused", `<b>${esc(head)}</b><div>${esc(body)}</div>`);
+    const ids = list.map((c) => c.issue).filter(Boolean);
+    this.collabIssueButton(t, ids.length === 1 ? ids[0] : null);
+    $("#toasts").append(t);
+    setTimeout(() => t.remove(), 20000);
   },
 
   // (signing in, opening and creating cloud parts, and the team are on Home, in the file browser's Cloud)

@@ -390,23 +390,30 @@ def test_history_dialog_names_a_version(world):
     a.evaluate("document.querySelector('#modal').classList.add('hidden')")
 
 
-def test_changes_refused_after_a_reconnect_are_listed_once(world):
-    """Offline, changes queue up; what the server refuses when they go in is listed in one dialog, not toasted.
+def test_changes_refused_after_a_reconnect_are_one_toast_linking_to_sync_issues(world):
+    """Offline, changes queue up; what the server refuses when they go in is one toast, once they are all answered,
+    with a link to Sync issues (where each is listed, as online refusals are), never a separate dialog listing them.
     (Driven with states as GET /api/collab gives them: the servers stay up.)"""
     b = world["b"]
     refused = {"change_id": "c1", "commands": ["edit_feature"], "code": "stale", "message": "no", "conflicts": [],
-               "text": "Ada changed Fillet1 first; your change was undone"}
+               "text": "Ada changed Fillet1 first; your change was undone", "issue": "refused-c1"}
+    b.evaluate("document.querySelectorAll('#toasts .toast').forEach((t) => t.remove())")
     b.evaluate("""(c) => { const app = window.app, d = {document_id: 'elsewhere', state: 'online', pending: 0, conflicts: []};
         app.collabConflicts(d);
         app.collabConflicts({...d, state: 'offline', pending: 1});
         app.collabConflicts({...d, state: 'online', pending: 1, conflicts: [c]});
-        if (T.open()) throw new Error('listed before the queued changes were all answered');
+        if (document.querySelector('#toasts .cl-refused')) throw new Error('shown before the queued changes were all answered');
         app.collabConflicts({...d, state: 'online', pending: 0, conflicts: [c]});
         app.collabConflicts({...d, state: 'online', pending: 0, conflicts: [c]}); }""", refused)
-    assert b.evaluate("T.open()") and "Changes not applied" in b.evaluate("T.text()")
-    assert "Ada changed Fillet1" in b.evaluate("T.text()")
-    assert "Fillet1" not in b.inner_text("#toasts")
-    b.evaluate("document.querySelector('#modal').classList.add('hidden')")
+    assert not b.evaluate("T.open()")  # (no dialog)
+    assert b.locator("#toasts .cl-refused").count() == 1
+    text = b.inner_text("#toasts .cl-refused")
+    assert "1 change you made offline was not applied" in text and "Sync issues" in text
+    assert "their version" not in text and "Fillet1" not in b.inner_text("#toasts")
+    b.click("#toasts .cl-refused .cl-open-issue")
+    b.wait_for_function("window.app.cl.issue === 'refused-c1'")
+    assert b.locator("#toasts .cl-refused").count() == 0
+    b.evaluate("window.app.homeHide()")
 
 
 def _watch_previews(page) -> None:
