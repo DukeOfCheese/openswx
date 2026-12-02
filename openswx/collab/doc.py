@@ -1819,7 +1819,8 @@ class DocClient:
 
     def original_content(self) -> dict:
         """The part as the server confirmed it, in file form (blobs back in): what Save a copy of a part of a newer
-        format writes, never this version's reading of it."""
+        format writes, never this version's reading of it. Its "name" is the part's name here (as every copy saved
+        from openswx has it): a key every format version reads alike, so nothing of the newer version is lost."""
         with self.mu:
             confirmed = self.engine.confirmed()
         return {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
@@ -1919,14 +1920,17 @@ class DocClient:
     def close(self) -> None:
         """Stop syncing. The open part stays, as a local copy; the store keeps what waits for the server. A part of a
         newer format stays view only as that local copy (session.view_only), keeping the content as the server had
-        it for Save a copy (this version's reading of it is never written under the newer version)."""
+        it for Save a copy (this version's reading of it is never written under the newer version). That content is a
+        full copy of the part, held in memory while the part stays open: the server may be out of reach by the time
+        a copy is saved. If it cannot be read now (an imported body not readable), Save a copy tries again then."""
         if self.closed:
             return
         doc = self.doc
-        if doc is not None and getattr(doc, "_collab", None) is self and getattr(doc, "newer_format", None):
+        newer = self._newer() or getattr(doc, "newer_format", None)
+        if doc is not None and getattr(doc, "_collab", None) is self and newer:
             try:
                 doc.newer_source = self.original_content()
-            except Exception:  # noqa: BLE001 - a blob not on disk: Save a copy is refused instead of guessing
+            except Exception:  # noqa: BLE001 - not readable now: Save a copy tries again, else refuses (never guesses)
                 log.exception("could not keep the content of %s", self.doc_id)
                 doc.newer_source = None
             doc.view_only = {"reason": "newer_format", "message": S.VIEW_ONLY_WORDS["newer_format"]}

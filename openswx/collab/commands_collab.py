@@ -13,7 +13,7 @@ import time
 from typing import Any, Literal
 
 from openswx.core.document import DocumentError
-from openswx.session import APP, command, confine, unlocked
+from openswx.session import APP, command, confine, newer_format, unlocked
 from openswx.collab import MISSING, available
 
 __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_status", "collab_projects", "collab_create_project",
@@ -398,7 +398,7 @@ def part_content(doc) -> tuple[dict, dict[str, bytes]]:
     (imported bodies) as blob references, and those blobs (sha -> bytes)."""
     _, client = _need()
     from openswx.collab import blobs
-    if getattr(doc, "newer_format", None):  # (this version's reading of it would go up labelled as the newer one)
+    if newer_format(doc):  # (this version's reading of it would go up labelled as the newer one)
         raise DocumentError(newer_refusal(doc))
     sink: dict[str, bytes] = {}
     return client.plain(blobs.externalize(doc.to_dict(), sink)), sink
@@ -450,7 +450,7 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
             raise DocumentError(f"{doc.name} is already a cloud document")
         if id(doc) in _SHARING:
             raise DocumentError(f"{doc.name} is being shared already")
-        if getattr(doc, "newer_format", None):  # (refused before anything is sent: see part_content)
+        if newer_format(doc):  # (refused before anything is sent: see part_content)
             raise DocumentError(newer_refusal(doc))
         _SHARING.add(id(doc))
     url = auth.server()

@@ -3605,7 +3605,7 @@ Tools > Macro > Stop: end recording and save the macro as a Python script (.py) 
 run_macro(path: str)
 ```
 
-Tools > Macro > Run: execute a macro (.py, Python using the openswx API as `S`). Macros run with your permissions: run only ones you trust.
+Tools > Macro > Run: execute a macro (.py, Python using the openswx API as `S`). Macros run with your permissions: run only ones you trust. Each command the macro calls is checked as if called alone: an edit of a view-only document is refused (and stops the macro) with the reason.
 
 ### `start_job` *(read-only)*
 

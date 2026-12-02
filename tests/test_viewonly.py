@@ -186,3 +186,112 @@ def test_edit_in_context_is_refused_in_a_view_only_assembly(tmp_path):
     with pytest.raises(S.CommandError, match="update to edit"):
         S.edit_in_context(comp)
     assert S.get_model()["view_only"]["reason"] == "newer_format"
+
+
+def test_a_macro_s_edits_of_a_view_only_document_are_refused(newer, tmp_path):
+    """run_macro is not an edit itself, but every command its macro calls passes the same gate as when called alone."""
+    S.open_part(str(newer))
+    edit = tmp_path / "edit.py"
+    edit.write_text("S.edit_feature('Boss-Extrude1', {'depth': 9})\n", encoding="utf-8")
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.run_macro(str(edit))
+    assert S.get_feature("Boss-Extrude1")["params"]["depth"] == 6
+    look = tmp_path / "look.py"
+    look.write_text("S.get_mass_properties()\nS.rollback(to_feature='Sketch1')\nS.rollback()\n", encoding="utf-8")
+    assert S.run_macro(str(look))["commands"] >= 2  # (looking, and what view-only mode allows, still run)
+    with pytest.raises(S.CommandError, match="update to edit"):  # (each call checked, however deep the macro is)
+        S.batch([{"name": "run_macro", "args": {"path": str(edit)}}])
+    S.new_part()  # (an editable document: the macro's edits go through)
+    sketch = tmp_path / "sketch.py"
+    sketch.write_text("S.create_sketch('Top')\n", encoding="utf-8")
+    S.run_macro(str(sketch))
+    assert S.get_model()["features"][-1]["type"] == "sketch"
+
+
+def test_save_a_copy_of_a_newer_file_is_the_file_as_it_was_opened(newer, tmp_path):
+    before = newer.read_bytes()
+    S.open_part(str(newer))
+    newer.write_text(json.dumps({**json.loads(before), "changed_meanwhile": True}))  # (another openswx saved it)
+    copy = tmp_path / "copy.oswprt"
+    S.save_part(str(copy))
+    assert copy.read_bytes() == before
+
+
+def _newer_parts_pair(tmp_path, assembly_newer: bool) -> Path:
+    d = json.loads((NATIVE / "v1_pair.oswasm").read_text())
+    for c in d["components"]:
+        c["part"]["version"] = migrate.CURRENT["openswx-part"] + 1
+    if assembly_newer:
+        d["version"] = migrate.CURRENT["openswx-assembly"] + 1
+    p = tmp_path / ("newer_pair.oswasm" if assembly_newer else "pair.oswasm")
+    p.write_text(json.dumps(d))
+    return p
+
+
+@pytest.mark.parametrize("assembly_newer", [False, True])
+def test_an_assembly_holding_parts_of_a_newer_format_opens_view_only(tmp_path, assembly_newer):
+    """Its parts are read as they are (it used to fail to open), and nothing in it can be edited: not the assembly,
+    and not a part through Edit Part in context. Save a copy still works."""
+    p = _newer_parts_pair(tmp_path, assembly_newer)
+    S.open_part(str(p))
+    m = S.get_model()
+    assert m["view_only"] == {"reason": "newer_format", "message": NEWER}
+    assert len(m["components"]) == 2
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.edit_in_context(m["components"][0]["name"])
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.save_part()
+    copy = tmp_path / "copy.oswasm"
+    S.save_part(str(copy))
+    out = json.loads(copy.read_text())
+    assert all(c["part"]["version"] == migrate.CURRENT["openswx-part"] + 1 for c in out["components"])
+
+
+def test_a_component_part_of_a_newer_format_is_view_only_when_edited_in_context():
+    from openswx.core.assembly import Component
+    d = json.loads((NATIVE / "v1_pair.oswasm").read_text())["components"][0]["part"]
+    c = Component("Bracket-1", {**d, "version": migrate.CURRENT["openswx-part"] + 1}, None, [0.0] * 6, True)
+    assert S.view_only(c.doc()) == {"reason": "newer_format", "message": NEWER}
+    assert S.view_only(Component("Bracket-2", d, None, [0.0] * 6, True).doc()) is None
+
+
+class _Client:
+    """A cloud part's client, as far as view-only mode asks: syncing, and the welcome said a newer format."""
+    closed = False
+
+    def __init__(self, content=None):
+        self.content = content
+
+    def view_only(self):
+        return {"reason": "newer_format", "message": NEWER}
+
+    def original_content(self):
+        if self.content is None:
+            raise OSError("an imported body is not readable")
+        return self.content
+
+
+def test_newer_format_follows_the_cloud_part_s_view_only_reason_not_only_its_content():
+    """A cloud part whose welcome says a newer format is treated as one by Save a copy and Share even when its content
+    does not carry the newer version."""
+    class Doc:
+        newer_format = None
+        _collab = _Client()
+    assert S.newer_format(Doc())
+    Doc._collab = None
+    assert not S.newer_format(Doc())
+
+
+def test_save_a_copy_tries_the_cloud_content_again_when_it_could_not_be_kept(tmp_path):
+    from openswx.commands import document as cmd
+    client = _Client()
+    client.closed = True
+
+    class Doc:
+        name, kind, path, newer_format, newer_source, _collab = "Cloudy", "part", None, 3, None, client
+    d = Doc()
+    with pytest.raises(Exception, match="original content is not available"):
+        cmd._save_original(d, tmp_path / "a.oswprt", cmd._newer_source(d))
+    client.content = {"format": "openswx-part", "version": 3, "name": "Cloudy"}
+    saved = cmd._save_original(d, tmp_path / "b.oswprt", cmd._newer_source(d))
+    assert json.loads(Path(saved).read_text())["version"] == 3 and d.newer_source == client.content

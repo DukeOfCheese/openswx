@@ -650,7 +650,10 @@ def _bob_role(world, role: str) -> None:
 def _held_edit(world, depth: int) -> None:
     """Changes held for a viewer: Bob edits offline while still an editor, and is a viewer by the time the server is
     back (his role changed in its database while it was stopped), so the welcome holds the change instead of
-    sending it. (Online, a viewer's edit is refused before it runs: view-only mode.)"""
+    sending it. (Online, a viewer's edit is refused before it runs: view-only mode.) The role is written into the
+    server's SQLite database directly because REST needs the server running, and it must change while the server is
+    away; this ties the test to the server's project_members table, which a server schema change would break loudly
+    (the UPDATE must change one row)."""
     b, http, h, server = world["b"], world["http"], world["ada_h"], world["server"]
     me = b.evaluate("async () => (await T.run('collab_status')).result.user.id")
     project = next(p for o in http.get("/api/orgs", headers=h).json()

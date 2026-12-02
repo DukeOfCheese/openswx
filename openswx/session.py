@@ -209,7 +209,20 @@ def view_only(doc) -> dict | None:
     c = getattr(doc, "_collab", None)
     if c is not None and getattr(c, "closed", True) is False:
         return c.view_only()
-    return getattr(doc, "view_only", None)
+    vo = getattr(doc, "view_only", None)
+    if vo is None and getattr(doc, "newer_format", None):  # (a component's part shown by Edit Part in context)
+        return {"reason": "newer_format", "message": VIEW_ONLY_WORDS["newer_format"]}
+    return vo
+
+
+def newer_format(doc) -> bool:
+    """Whether `doc` is view only for a newer format: its content's own version says so, or (a cloud part) the
+    welcome's format_version does. Save a copy and putting a part in the Cloud then use its original content, never
+    this version's reading of it."""
+    if getattr(doc, "newer_format", None):
+        return True
+    vo = view_only(doc)
+    return vo is not None and vo.get("reason") == "newer_format"
 
 
 def view_only_refusal(name: str) -> str | None:
@@ -269,7 +282,8 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             _TL.depth = depth + 1
             hooked = None  # [(hook, token)] while the hooks wait for this command's outcome
             try:
-                if mutates and outer is None and not getattr(_TL, "preview", False):
+                gated = outer is None or depth == getattr(_TL, "macro_depth", None)  # (a macro's own calls too)
+                if mutates and gated and not getattr(_TL, "preview", False):
                     refusal = view_only_refusal(fn.__name__)  # (before anything runs: nothing to undo or send)
                     if refusal is not None:
                         raise DocumentError(refusal)

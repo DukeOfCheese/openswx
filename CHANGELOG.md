@@ -46,7 +46,9 @@ formats or commands; files are migrated automatically and the change is listed h
     computer), and the edit tools are hidden or switched off instead of edits being undone afterwards. Viewing,
     measuring, section views, exports and Save a Copy still work; agents get the same reason when an edit is
     refused (`get_model`'s `view_only`). An `.oswprt` / `.oswasm` saved by a newer openswx, which used to be
-    refused, now opens this way and is never saved over.
+    refused, now opens this way and is never saved over. So does an assembly holding a part saved by a newer
+    openswx (it failed to open before), and Save a Copy of a newer file writes it as it was when opened, even if
+    the file changed on disk since. A macro's edits of a view-only document are refused like any other.
   - **Save local parts automatically** (Tools > User Settings, `autosave_local`, off by default): a local part
     that has a file is written a moment after each change and when it closes. Off, saving is as before.
   - Local names that would not work on every system are refused when making or renaming a folder or file:
