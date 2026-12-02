@@ -1047,6 +1047,8 @@ def collab_issue_apply(id: str) -> dict:
     except issues.IssueError as exc:
         raise DocumentError(str(exc)) from exc
     c = _issue_client(it)
+    if issues.get(host, it["id"]) is None:  # (opening it let go of the lock: applied or dismissed meanwhile)
+        raise DocumentError(f"the Sync issue {it['id']} was applied or dismissed meanwhile: nothing was applied")
     out = c.apply_again(base, yours)
     issues.remove(host, it["id"])
     return {**out, "document_id": c.document_id, "issue": it["id"]}
@@ -1073,13 +1075,13 @@ def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
     copy = it.get("copy")
     if it["kind"] == "held":
         c = _issue_client(it)
-        with c.mu:  # (opening it may have ended the hold: a welcome that is not read only, a store read whole)
-            still = issues._held_client(c)
-        if not still:
+        # (opening it may have ended the hold: a welcome that is not read only, a store read whole; looked at and
+        # given up in one hold of the part's lock)
+        got = c.discard_pending(only_held=True)
+        if got.get("held") is False:
             out.update(discarded=0, message=f"{c.part_name()} holds nothing any more (its changes go to the server "
                                             f"as usual): nothing was given up")
             return out
-        got = c.discard_pending()
         out["discarded"] = got["discarded"]
         copy = got.get("copy")
         if delete_copy and got.get("issue"):

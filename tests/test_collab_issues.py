@@ -562,3 +562,101 @@ def test_an_agent_whose_workspace_holds_sync_copies_opens_them(net, tmp_path, mo
     [it] = listed()
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(copies.documents_folder()))
     assert S.collab_issue_open(id=it["id"])["opened"] == it["copy"]
+
+
+# ------------------------------------------------------------------------------------- deferred minors (Task 6)
+
+
+def _age(d, issue_id, seconds):
+    import os
+    p = d / f"{issue_id}.json"
+    rec = json.loads(p.read_text(encoding="utf-8"))
+    rec["when"] -= seconds
+    p.write_text(json.dumps(rec), encoding="utf-8")
+    old = time.time() - seconds
+    os.utime(p, (old, old))
+
+
+def test_issues_older_than_the_age_limit_go_when_the_next_is_recorded():
+    d = issues.folder(HOST)
+    old = issues.add(HOST, "kept_copy", "doc1", "Block", "old")["id"]
+    recent = issues.add(HOST, "kept_copy", "doc1", "Block", "recent")["id"]
+    _age(d, old, issues.MAX_AGE + 60)
+    _age(d, recent, issues.MAX_AGE - 3600)
+    new = issues.add(HOST, "kept_copy", "doc1", "Block", "new")["id"]
+    assert [i["id"] for i in issues.stored(HOST)] == [recent, new]
+
+
+def test_a_record_that_cannot_be_written_leaves_no_versions_behind(monkeypatch):
+    real = store._write_atomic
+
+    def fail_record(p, data):
+        if not p.name.endswith(".docs.json"):
+            raise OSError("disk full")
+        real(p, data)
+    monkeypatch.setattr(store, "_write_atomic", fail_record)
+    with pytest.raises(OSError):
+        issues.add(HOST, "refused", "doc1", "Block", "x", base={"features": []}, yours={"features": []})
+    assert list(issues.folder(HOST).iterdir()) == []
+
+
+def test_versions_left_without_their_record_go_once_old():
+    import os
+    d = issues.folder(HOST)
+    d.mkdir(parents=True)
+    stale, fresh = d / f"{'a' * 32}.docs.json", d / f"{'b' * 32}.docs.json"
+    for p in (stale, fresh):
+        p.write_text("{}", encoding="utf-8")
+    old = time.time() - issues.ORPHAN_AGE - 60
+    os.utime(stale, (old, old))
+    issues.add(HOST, "kept_copy", "doc1", "Block", "x")
+    assert not stale.exists() and fresh.exists()  # (a fresh one may be a record being written)
+
+
+def test_signed_out_no_issue_is_kept():
+    auth._save_config({})
+    ids._SIGNED_IN.clear()
+    rec = issues.add(HOST, "kept_copy", "doc1", "Block", "x")
+    assert rec["id"] is None and issues.stored(HOST) == []
+
+
+def test_apply_again_whose_imported_body_is_gone_says_so(net, monkeypatch):
+    from openswx.collab import blobs as B
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    [it] = listed()
+
+    def missing(*a, **k):
+        raise B.MissingBlob("ab" * 32)
+    monkeypatch.setattr(c.blobs, "internalize", missing)
+    with pytest.raises(S.CommandError, match="imported body it uses is no longer on this computer") as e:
+        S.collab_issue_apply(id=it["id"])
+    assert "someone" not in str(e.value) and [i["id"] for i in listed()] == [it["id"]]
+
+
+def test_an_issue_applied_while_its_part_was_opening_is_not_applied_twice(net, monkeypatch):
+    from openswx.collab import commands_collab as cc
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    [it] = listed()
+    real = cc.open_cloud_document
+
+    def opening(doc_id):  # (the lock let go while it opens: another command applied the issue meanwhile)
+        issues.remove(HOST, it["id"])
+        return real(doc_id)
+    monkeypatch.setattr(cc, "open_cloud_document", opening)
+    sent = len(net.changes("doc1"))
+    with pytest.raises(S.CommandError, match="applied or dismissed meanwhile"):
+        S.collab_issue_apply(id=it["id"])
+    assert net.changes("doc1")[sent:] == [] and feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+
+
+def test_giving_up_only_held_changes_gives_up_nothing_once_they_are_not_held(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 40})  # (offline: waiting, not held)
+    got = c.discard_pending(only_held=True)
+    assert got["held"] is False and got["discarded"] == 0 and c.status()["pending"] == 1

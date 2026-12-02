@@ -1472,11 +1472,16 @@ class DocClient:
         return {**self.doc.summary(), "undone" if which == "undo" else "redone": True,
                 "pending": self.engine.pending_count}
 
-    def discard_pending(self, why: str | None = None) -> dict:
+    def discard_pending(self, why: str | None = None, *, only_held: bool = False) -> dict:
         """Give up every change waiting for the server (held while read-only, or never answered): the snapshot
         first, then a kept copy of the part with them, then the part as the server has it (APP.lock held). `why`:
-        what the notice and the Sync issue say happened (else "N held changes given up")."""
+        what the notice and the Sync issue say happened (else "N held changes given up"). only_held: only when
+        they are held (the Sync issues list's Dismiss), looked at in the same hold of `mu` that gives them up, so
+        a welcome that ends the hold in between cannot have changes given up that would have been sent; else
+        nothing is done and the answer has held: False."""
         with self.mu:
+            if only_held and issues._held_client(self) is None:
+                return {"discarded": 0, "copy": None, "issue": None, "held": False}
             res = self.engine.discard_pending()
             if res is None:
                 if self.held_reason is not None:
@@ -1540,8 +1545,15 @@ class DocClient:
         if ops:
             self._prime()
             try:
-                first = patch.apply_ops(doc, self.blobs.internalize(ops))
-            except (patch.PatchError, B.MissingBlob) as exc:
+                ops = self.blobs.internalize(ops)
+            except B.MissingBlob as exc:
+                log.info("Apply again on %s lacks an imported body: %s", self.doc_id, exc)
+                raise DocumentError("your edit cannot be applied again: an imported body it uses is no longer on "
+                                    "this computer. Nothing was applied; the issue stays, and Open shows your "
+                                    "version as far as it can") from exc
+            try:
+                first = patch.apply_ops(doc, ops)
+            except patch.PatchError as exc:
                 log.info("Apply again on %s does not fit: %s", self.doc_id, exc)
                 raise DocumentError(f"your edit cannot be applied again: what it changed is no longer in {doc.name} "
                                     f"as it was (someone deleted or replaced it since). Nothing was applied; the "
