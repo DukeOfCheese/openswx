@@ -95,6 +95,7 @@ const MIXIN = {
 
   applyUserSettings(s) {
     if (!s) return;
+    this.userSettings = s; // (the last settings this window saw: the close prompt reads autosave_local from them)
     const themed = s.view_background_top === "#cfdae8" && s.view_background_bottom === "#ffffff"; // (the settings' defaults)
     this.graphics.style.background = themed ? "" : `linear-gradient(${s.view_background_top}, ${s.view_background_bottom})`;
     this.vp.setColors({ body: s.view_body_color, edge: s.view_edge_color, hover: s.view_highlight_color, sel: s.view_selection_color });

@@ -210,6 +210,40 @@ def test_the_close_prompt_says_autosave_writes_a_local_part_anyway(page, tmp_pat
     page.wait_for_function("!T.tabs().includes('Washer')")
 
 
+def test_the_close_prompt_without_an_answer_on_settings_never_says_the_changes_are_lost_for_sure(page, tmp_path):
+    """get_settings can fail or wait behind a long command: the prompt then goes by the settings the window last saw,
+    and says both cases when it has none."""
+    path = tmp_path / "Shim.oswprt"
+    page.evaluate("""async (path) => {
+        await T.run('new_part', {name: 'Shim'});
+        await T.run('save_part', {path});
+        const sk = (await T.run('create_sketch', {plane: 'Front'})).result.sketch;
+        await T.run('sketch_circle', {sketch: sk, center: [0, 0], radius: 5});
+        await window.app.refresh();
+        const app = window.app;
+        app._realApi = app.api;
+        app.api = (url, body) => body?.name === 'get_settings' ? Promise.reject(new Error('busy')) : app._realApi(url, body);
+        app._seen = app.userSettings;
+    }""", str(path))
+    try:
+        page.wait_for_function("T.tab('Shim') && T.tab('Shim').classList.contains('dirty')")
+        for held, words in (("{autosave_local: true}", "Save local parts automatically is on: closing it writes"),
+                            ("undefined", "lost, unless Save local parts automatically is on")):
+            page.evaluate(f"window.app.userSettings = {held}")
+            page.click(TAB.format("Shim") + " .dt-close")
+            page.wait_for_function(MODAL_SHOWN)
+            body = page.inner_text("#modal-box .mb-body")
+            assert words in body and "your changes are lost." not in body
+            page.click("#modal-box .mb-foot button:has-text('Cancel')")
+            page.wait_for_function(MODAL_HIDDEN)
+    finally:
+        page.evaluate("window.app.api = window.app._realApi; window.app.userSettings = window.app._seen")
+    page.click(TAB.format("Shim") + " .dt-close")
+    page.wait_for_function(MODAL_SHOWN)
+    page.click("#modal-box .mb-foot button:has-text(\"Don't Save\")")
+    page.wait_for_function("!T.tabs().includes('Shim')")
+
+
 def test_plus_opens_home(page):
     page.click("#doctabs .dt-new")
     page.wait_for_function("!document.querySelector('#home').classList.contains('hidden')")
