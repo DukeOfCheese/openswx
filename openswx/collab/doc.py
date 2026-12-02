@@ -255,6 +255,7 @@ class DocClient:
         self.upgrade_id: str | None = None  # (our upgrade of the part's format, waiting for its answer)
         self._upgrade_due = False  # (the last welcome offered an upgrade: made once the frames are handled)
         self._upgrade_tries = 0  # (upgrades refused stale since the last one accepted)
+        self._upgrade_gave_up = False  # (refused for good, and said so: not offered again until the part is reopened)
         self._newer_drop = False  # (the part is now of a newer format: our waiting changes are given up, kept)
         # (live() and how many changes waited, as the frame that brought a newer format found them: the user's work
         # on the old format, kept as the copy instead of those changes rebased onto the migrated document)
@@ -776,7 +777,7 @@ class DocClient:
         fv = self.format_version
         if (self.foreign or self.held_reason is not None or self.role not in ("editor", "owner")
                 or not isinstance(fv, int) or isinstance(fv, bool) or fv >= cur
-                or self._upgrade_tries > UPGRADE_TRIES):
+                or self._upgrade_gave_up):
             return
         try:
             if not self.engine.can_upgrade:
@@ -797,6 +798,7 @@ class DocClient:
             return
         except (ValueError, OSError, RecursionError, KeyError, TypeError) as exc:  # (FormatError is a ValueError)
             log.warning("could not upgrade %s to part format %s: %s", self.doc_id, cur, exc)
+            self._upgrade_gave_up = True  # (it would fail the same way at every welcome: said once)
             self._notice("upgrade_failed", f"This part could not be updated to the part format of this openswx "
                                            f"({exc}); it stays view only", None)
             return
@@ -806,7 +808,7 @@ class DocClient:
 
     def _upgraded(self) -> None:
         """Our upgrade is durable: the part is of our format and editable (call with mu held)."""
-        self.upgrade_id, self._upgrade_tries = None, 0
+        self.upgrade_id, self._upgrade_tries, self._upgrade_gave_up = None, 0, False
         self.read_only = bool(self.engine.read_only)
         self.format_version, self.read_only_reason = part_version(), None
         self._notice("upgraded", f"This part was updated to the part format of this openswx (format "
@@ -815,17 +817,25 @@ class DocClient:
 
     def _upgrade_refused(self, ev: dict) -> None:
         """Our upgrade was refused: stale (someone changed the part first) asks for the next welcome at once, which
-        offers it again; anything else is said, and the part stays view only."""
-        if ev.get("code") == "stale" and self._upgrade_tries < UPGRADE_TRIES and self.network is not None:
-            self._upgrade_tries += 1
-            try:
-                self.network.reconnect(self.doc_id)
-            except Exception:  # noqa: BLE001
-                log.exception("reconnect of %s failed", self.doc_id)
+        offers it again, UPGRADE_TRIES times in a row; after that, or refused for any other reason, it is said once
+        and the part stays view only: no welcome offers it again until the part is opened again (a new client)."""
+        why = ev.get("message") or ev.get("code")
+        if ev.get("code") == "stale":
+            if self._upgrade_tries < UPGRADE_TRIES and self.network is not None:
+                self._upgrade_tries += 1
+                try:
+                    self.network.reconnect(self.doc_id)
+                except Exception:  # noqa: BLE001
+                    log.exception("reconnect of %s failed", self.doc_id)
+                return
+            self._upgrade_gave_up = True
+            self._notice("upgrade_failed", f"This part could not be updated to the part format of this openswx "
+                                           f"(others kept changing it: {why}); it stays view only until you open it "
+                                           f"again", None)
             return
-        self._notice("upgrade_failed", f"This part could not be updated to the part format of this openswx "
-                                       f"({ev.get('message') or ev.get('code')}); it stays view only until you open "
-                                       f"it again", None)
+        self._upgrade_gave_up = True
+        self._notice("upgrade_failed", f"The server refused to update this part to the part format of this openswx "
+                                       f"({why}); it stays view only", None)
 
     def _give_up_newer(self) -> None:
         """The part is of a newer format now (someone upgraded it): our waiting changes were made on the old one

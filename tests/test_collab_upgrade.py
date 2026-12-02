@@ -196,6 +196,12 @@ def test_a_stale_upgrade_reconnects_five_times_then_stays_view_only_until_reopen
     assert net.reconnects == D.UPGRADE_TRIES and len(upgrades(net)) == D.UPGRADE_TRIES + 1
     [n] = c.status()["notices"]
     assert n["kind"] == "upgrade_failed" and "until you open it again" in n["text"]
+    for _ in range(2):  # (later welcomes, a reconnect after a network blip say: no upgrade, no new notice)
+        net.drop("doc2")
+        net.connect("doc2", welcome(seq, changes=[], read_only=True, format_version=2, upgradable=True))
+        settle(c)
+    assert len(upgrades(net)) == D.UPGRADE_TRIES + 1 and len(c.status()["notices"]) == 1
+    assert c.status()["view_only"]["reason"] == "read_only"
 
 
 def test_an_upgrade_refused_for_another_reason_says_so_and_is_not_made_again(fmt3):
@@ -205,8 +211,14 @@ def test_an_upgrade_refused_for_another_reason_says_so_and_is_not_made_again(fmt
     c.on_frame(rejected(first["change_id"], "invalid", message="no"))
     settle(c)
     st = c.status()
-    assert [n["kind"] for n in st["notices"]] == ["upgrade_failed"] and "could not be updated" in st["notices"][0]["text"]
+    [n] = st["notices"]
+    assert n["kind"] == "upgrade_failed" and "server refused to update this part" in n["text"] and "(no)" in n["text"]
+    assert "until you open it again" not in n["text"]
     assert net.reconnects == 0 and st["view_only"]["reason"] == "read_only" and issues.mine(HOST) == []
+    net.drop("doc2")  # (a later welcome: not sent again, nothing said again)
+    net.connect("doc2", welcome(3, changes=[], read_only=True, format_version=2, upgradable=True))
+    settle(c)
+    assert upgrades(net) == [first] and len(c.status()["notices"]) == 1
 
 
 # ----------------------------------------------------------------------------- an old openswx meanwhile
