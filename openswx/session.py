@@ -258,7 +258,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             if outer is None:
                 APP.running[threading.get_ident()] = (fn.__name__, time.time())
             watch = None  # a document without unsaved changes: did this command change it? (see _mark_dirty)
-            if mutates and outer is None and not getattr(_TL, "preview", False):
+            if mutates and outer is None and not getattr(_TL, "preview", False) and                     not fn.__name__.startswith("files_"):  # (the file tree: never an edit of the part on screen)
                 watch = APP.documents.get(APP.active)
                 if watch is not None and getattr(getattr(watch, "_collab", None), "closed", True) is False:
                     watch = None  # (a cloud document: the server keeps it, it is never "unsaved")
@@ -377,6 +377,8 @@ NO_JOURNAL = {"new_part", "new_assembly", "open_part", "save_part", "save_drawin
               "recover_document", "discard_recovered", "save_custom_material", "delete_custom_material",
               "inspection_report", "composer_export", "electrical_formboard", "export_script", "export_handoff_pack",
               "standard_part", "simulation_report"}
+# (the vault, macros, collaboration and the file tree: about files and the session, never the document itself)
+NO_JOURNAL_PREFIXES = ("pdm_", "macro_", "collab_", "files_")
 
 
 def _journal(name: str, arguments) -> None:
@@ -387,7 +389,7 @@ def _journal(name: str, arguments) -> None:
         if doc is not None and getattr(doc, "journal", None) == [] and getattr(doc, "features", None):
             doc.journal = [{"command": "import_file", "args": {"path": str(arguments.get("path"))}}]
         return
-    if name in NO_JOURNAL or name.startswith(("pdm_", "macro_", "collab_")) or name == "run_macro":
+    if name in NO_JOURNAL or name.startswith(NO_JOURNAL_PREFIXES) or name == "run_macro":
         return
     doc = APP.documents.get(APP.active)
     if doc is None or getattr(doc, "journal", None) is None:

@@ -280,3 +280,32 @@ def test_files_reveal_shows_a_local_entry_in_the_file_manager(docs, fake_server,
     assert fc._reveal_command(docs / "Sub") == ["open", "-R", str(docs / "Sub")]
     monkeypatch.setattr(fc.sys, "platform", "linux")
     assert fc._reveal_command(docs / "Sub" / "Gear.oswprt") == ["xdg-open", str(docs / "Sub")]
+
+
+def test_file_operations_are_not_part_of_the_open_part(docs):
+    """Browsing and arranging files is not an edit of the part on screen: nothing goes into its journal (the
+    script export_script writes and the .oswprt keeps) and it does not become unsaved."""
+    touch(docs / "a.oswprt", b"123")
+    call("new_part", name="Open")
+    doc = S.APP.active_doc
+    doc.dirty = False
+    before = list(doc.journal or [])
+    call("files_list", root="local")
+    made = call("files_mkdir", root="local", name="Dir")
+    call("files_rename", root="local", key="a.oswprt", name="b.oswprt")
+    call("files_move", root="local", key="b.oswprt", to_root="local", to_key=made["key"])
+    call("files_delete", root="local", key="Dir/b.oswprt")
+    assert S.APP.active_doc is doc
+    assert (doc.journal or []) == before and doc.dirty is False
+    assert not any(str(e.get("command", "")).startswith("files_") for e in doc.journal or [])
+    script = call("export_script")
+    assert "files_" not in str(script)
+
+
+def test_opening_a_file_from_the_tree_does_not_enter_its_journal(docs):
+    call("files_roots")
+    call("new_part", name="Src")
+    call("save_part", path=str(docs / "Gear.oswprt"))
+    call("close_document", name="Src")
+    call("files_open", root="local", key="Gear.oswprt")
+    assert not any(str(e.get("command", "")).startswith("files_") for e in S.APP.active_doc.journal or [])
