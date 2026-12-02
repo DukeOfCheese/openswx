@@ -178,6 +178,26 @@ def test_a_refused_upgrade_is_made_again_after_the_next_welcome(fmt3):
     assert c.status()["view_only"] is None
 
 
+def test_a_stale_upgrade_reconnects_five_times_then_stays_view_only_until_reopened(fmt3):
+    net = FakeNet()
+    doc, c = old_part_for_an_editor(net)
+    seq = 3
+    for n in range(D.UPGRADE_TRIES + 1):
+        up = upgrades(net)[-1]
+        seq += 1
+        c.on_frame(remote(seq, [{"op": "set", "path": ["properties"], "value": {"n": n}}]))
+        c.on_frame(rejected(up["change_id"], "stale", message="someone changed the part first"))
+        settle(c)
+        if n < D.UPGRADE_TRIES:
+            assert net.reconnects == n + 1 and c.status()["notices"] == []
+            net.drop("doc2")
+            net.connect("doc2", welcome(seq, changes=[], read_only=True, format_version=2, upgradable=True))
+            settle(c)
+    assert net.reconnects == D.UPGRADE_TRIES and len(upgrades(net)) == D.UPGRADE_TRIES + 1
+    [n] = c.status()["notices"]
+    assert n["kind"] == "upgrade_failed" and "until you open it again" in n["text"]
+
+
 def test_an_upgrade_refused_for_another_reason_says_so_and_is_not_made_again(fmt3):
     net = FakeNet()
     doc, c = old_part_for_an_editor(net)
@@ -192,8 +212,31 @@ def test_an_upgrade_refused_for_another_reason_says_so_and_is_not_made_again(fmt
 # ----------------------------------------------------------------------------- an old openswx meanwhile
 
 
+def migrated_params(params):
+    """What a real 2 -> 3 migration might do to an extrusion: `depth` renamed `distance` (so an old client's edit of
+    `depth`, rebased by path onto the migrated part, would land on a key format 3 no longer has)."""
+    out = {k: v for k, v in params.items() if k != "depth"}
+    out["distance"] = params["depth"]
+    return out
+
+
 def v3_of(doc):
-    return {**D.plain(doc.to_dict()), "version": 3, "test_migrated": "2 -> 3"}
+    d = {**D.plain(doc.to_dict()), "version": 3, "test_migrated": "2 -> 3"}
+    for f in d["features"]:
+        if f["name"] == "Boss-Extrude1":
+            f["params"] = migrated_params(f["params"])
+    return d
+
+
+def assert_old_work_kept(it, depth=33):
+    """The issue's copy is the part as the user had it before the upgrade: format 2, `depth` edited, nothing of
+    format 3 in it."""
+    assert it["kind"] == "kept_copy" and it["doc_id"] == "doc1" and "newer openswx" in it["why"]
+    kept = json.loads(Path(it["copy"]).read_text(encoding="utf-8"))
+    assert kept["version"] == 2 and "test_migrated" not in kept
+    params = next(f for f in kept["features"] if f["name"] == "Boss-Extrude1")["params"]
+    assert params["depth"] == depth and "distance" not in params
+    return kept
 
 
 def test_an_old_client_hearing_the_upgrade_becomes_view_only_at_once():
@@ -224,13 +267,35 @@ def test_an_old_client_s_waiting_changes_become_issues_with_copies_after_the_upg
     assert st["pending"] == 0 and st["view_only"] == {"reason": "newer_format", "message": NEWER}
     assert net.changes("doc1") == []  # (never sent: made on the old format)
     [it] = issues.mine(HOST)
-    assert it["kind"] == "kept_copy" and it["doc_id"] == "doc1" and "newer openswx" in it["why"]
-    kept = json.loads(Path(it["copy"]).read_text(encoding="utf-8"))
-    assert next(f for f in kept["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"] == 33
+    assert_old_work_kept(it)
     assert any(n["kind"] == "discarded" and n["issue"] == it["id"] for n in st["notices"])
-    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 10  # (the server's part, shown view only)
+    assert feature(doc, "Boss-Extrude1")["params"]["distance"] == 10  # (the server's part, shown view only)
     c.close()  # (stays view only as a local copy, as any newer part)
     assert S.get_model()["view_only"]["reason"] == "newer_format"
+
+
+def test_an_old_client_connected_during_the_upgrade_keeps_its_old_format_work_when_refused():
+    net = FakeNet()
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    params = migrated_params(D.plain(feature(doc, "Boss-Extrude1")["params"]))
+    S.edit_feature("Boss-Extrude1", {"depth": 33})  # (sent; the server decides it after the upgrade)
+    [mine] = net.changes("doc1")
+    c.on_frame(remote(1, [{"op": "set", "path": ["version"], "value": 3},
+                          {"op": "set", "path": ["test_migrated"], "value": "2 -> 3"},
+                          {"op": "set", "path": ["features", fid, "params"], "value": params}], command="upgrade"))
+    c.on_frame(rejected(mine["change_id"], "read_only", message="the part was upgraded"))
+    settle(c)
+    st = c.status()
+    assert st["pending"] == 0 and st["view_only"] == {"reason": "newer_format", "message": NEWER}
+    [it] = issues.mine(HOST)  # (one kept copy of the old-format work; no refused issue to apply again)
+    assert_old_work_kept(it)
+    assert [n["kind"] for n in st["notices"]] == ["discarded"]
+    net.drop("doc1")  # (then closed 4403; the welcome finds nothing more to give up)
+    net.connect("doc1", welcome(1, changes=[], read_only=True, format_version=3))
+    settle(c)
+    assert len(issues.mine(HOST)) == 1
 
 
 # --------------------------------------------------------------------------------------- the upload hold
@@ -283,6 +348,34 @@ def _blob_file(folder: Path, s: str) -> str:
     sha = _sha(s)
     (folder / sha).write_bytes(s.encode("utf-8"))
     return sha
+
+
+def test_a_hold_left_with_nothing_waiting_is_not_restored():
+    net = FakeNet()
+    doc = block_part()
+    c = share(net, doc)
+    c.store.write_meta(held_reason="too large")  # (a crash between giving the changes up and clearing the hold)
+    c.close()
+    S.APP.documents.clear()
+    doc2 = D.DocClient.open(SERVER, "doc1", META, network=FakeNet(), timeout=1)
+    assert D.client_for(doc2).held_reason is None and store.peek(HOST, "doc1").held is None
+
+
+def test_a_frame_s_blobs_already_here_are_not_collected_before_the_client_has_it(tmp_path, monkeypatch):
+    import asyncio
+    from openswx.collab import net as N
+    blobs = B.Blobs(tmp_path / "blobs")
+    sha = _blob_file(tmp_path / "blobs", "R" * 20_000)  # (on disk from long ago; nothing refers to it yet)
+    frame = msgpack.packb({"t": "change", "seq": 1, "ops": [{"op": "set", "path": ["x"],
+                                                            "value": {"$blob": sha, "len": 20_000}}]})
+
+    class Conn:
+        client = type("Client", (), {"blobs": blobs})()
+
+    assert asyncio.run(N.Network._incoming(N.Network(), Conn(), frame)) == frame
+    assert blobs.collect(set()) == 0 and (tmp_path / "blobs" / sha).is_file()
+    monkeypatch.setattr(B, "GC_GRACE", 0.0)
+    assert blobs.collect(set()) == 1
 
 
 def test_blob_files_nothing_refers_to_are_removed_when_the_snapshot_is_written(monkeypatch):
@@ -451,4 +544,5 @@ def test_live_the_old_client_s_waiting_change_becomes_an_issue_with_a_copy(world
     assert len(kept) == 1 and kept[0]["copy_exists"]
     copy = json.loads(Path(kept[0]["copy"]).read_text(encoding="utf-8"))
     assert next(f for f in copy["features"] if f["name"] == world["ext"])["params"]["depth"] == 44
+    assert copy["version"] == 2 and "test_migrated" not in copy  # (his work as he made it, before the upgrade)
     assert _on_server(world)["version"] == 3

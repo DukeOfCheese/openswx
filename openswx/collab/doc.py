@@ -101,7 +101,7 @@ SNAPSHOT_EVERY = 50
 SNAPSHOT_IDLE = 2.0
 MAX_READS = 1000
 HELD_REASON_MAX = 200  # characters of the server's reason shown for a held part
-UPGRADE_TRIES = 5  # upgrades refused stale in a row (someone keeps editing) before the part is left view only
+UPGRADE_TRIES = 5  # reconnects after upgrades refused stale in a row (someone keeps editing), then view only
 _HEX64 = re.compile(rb"[0-9a-f]{64}")  # (a blob hash, as the engine's saved state holds it: `_collect_blobs`)
 _LABEL = re.compile(r"([A-Za-z]+)(\d+)")
 
@@ -256,6 +256,9 @@ class DocClient:
         self._upgrade_due = False  # (the last welcome offered an upgrade: made once the frames are handled)
         self._upgrade_tries = 0  # (upgrades refused stale since the last one accepted)
         self._newer_drop = False  # (the part is now of a newer format: our waiting changes are given up, kept)
+        # (live() and how many changes waited, as the frame that brought a newer format found them: the user's work
+        # on the old format, kept as the copy instead of those changes rebased onto the migrated document)
+        self._old_live: tuple[dict, int] | None = None
         self.project_id = self.meta.get("project_id")
         self.you: dict = {}
         self.peers: dict[str, dict] = {}
@@ -323,6 +326,10 @@ class DocClient:
             self.doc = doc
         elif self.store is not None:
             self.engine = self._load_store(want)
+            if self.held_reason is not None and (self.engine is None or not self.engine.has_pending):
+                self.held_reason = None  # (given up just before a crash: the meta was not cleared yet)
+                with self.mu:
+                    self._write_hold()
         waiting = self.engine is None
         if waiting:
             if self.network is None:
@@ -679,6 +686,13 @@ class DocClient:
     def _receive_locked(self, frame: bytes) -> dict | None:
         """engine.receive (call with mu held): the snapshot after a rollback, state from the welcome and other
         messages, and the frames to send. Returns the outcome for _after_receive."""
+        pre = None
+        if self._old_live is None and not self._newer() and b"version" in frame:
+            try:  # (it may bring a newer format: our waiting work as it is now, before it is rebased onto that)
+                if self.engine.has_pending:
+                    pre = (self.engine.live(), self.engine.pending_count)
+            except EngineStopped:
+                pre = None
         try:
             out = self.engine.receive(frame)
         except ValueError as exc:
@@ -723,8 +737,15 @@ class DocClient:
         for f in out["send"]:
             self._send(f, change=True)
         self._format_from(out["apply"])
-        if welcomed and self._newer() and self.engine.has_pending and not self.foreign:
+        if pre is not None and self._newer() and self._old_live is None:
+            self._old_live = pre
+            if self.blobs is not None:
+                self.blobs.touch(B.refs(pre[0]))  # (its blobs stay for the copy)
+        if self._newer() and not self.foreign and self._old_live is not None and (
+                welcomed or any(ev["kind"] == "refused" and ev.get("code") == "read_only" for ev in events)):
             self._newer_drop = True  # (made on the old format: never sent; given up with a kept copy)
+        elif welcomed and self._newer() and self.engine.has_pending and not self.foreign:
+            self._newer_drop = True
         if self._upgrade_due:
             self._upgrade_due = False
             self._upgrade()
@@ -755,7 +776,7 @@ class DocClient:
         fv = self.format_version
         if (self.foreign or self.held_reason is not None or self.role not in ("editor", "owner")
                 or not isinstance(fv, int) or isinstance(fv, bool) or fv >= cur
-                or self._upgrade_tries >= UPGRADE_TRIES):
+                or self._upgrade_tries > UPGRADE_TRIES):
             return
         try:
             if not self.engine.can_upgrade:
@@ -795,7 +816,7 @@ class DocClient:
     def _upgrade_refused(self, ev: dict) -> None:
         """Our upgrade was refused: stale (someone changed the part first) asks for the next welcome at once, which
         offers it again; anything else is said, and the part stays view only."""
-        if ev.get("code") == "stale" and self._upgrade_tries + 1 < UPGRADE_TRIES and self.network is not None:
+        if ev.get("code") == "stale" and self._upgrade_tries < UPGRADE_TRIES and self.network is not None:
             self._upgrade_tries += 1
             try:
                 self.network.reconnect(self.doc_id)
@@ -803,17 +824,36 @@ class DocClient:
                 log.exception("reconnect of %s failed", self.doc_id)
             return
         self._notice("upgrade_failed", f"This part could not be updated to the part format of this openswx "
-                                       f"({ev.get('message') or ev.get('code')}); it stays view only", None)
+                                       f"({ev.get('message') or ev.get('code')}); it stays view only until you open "
+                                       f"it again", None)
 
     def _give_up_newer(self) -> None:
         """The part is of a newer format now (someone upgraded it): our waiting changes were made on the old one
-        and can never be sent. Given up as held changes are (a kept copy, a Sync issue), APP.lock held."""
+        and can never be sent. Those still waiting are given up (the snapshot first); the copy kept is the part as
+        it was before the frame that brought the new format (`_old_live`: the old format, as the user made it, its
+        version marker kept), not the changes rebased onto the migrated document, which a migration that moved what
+        they wrote would make meaningless. A Sync issue points at it. APP.lock held."""
         with self.mu:
-            n = self.engine.pending_count
-        if not n:
-            return
-        self.discard_pending(why=f"{_n(n)} of yours could not be sent: someone updated this part with a newer "
-                                 f"openswx, so this openswx can only view it")
+            old, self._old_live = self._old_live, None
+            res = self.engine.discard_pending() if self.engine.has_pending else None
+            if old is None and res is None:
+                return
+            n = old[1] if old is not None else len(res[1])
+            work = old[0] if old is not None else res[0]
+            work = self.blobs.internalize(work, strict=False)  # (before the snapshot may remove its blobs)
+            if res is not None:
+                self._snapshot()
+        path = None
+        try:
+            path = copies.keep(work, self.part_name())
+        except OSError:
+            log.exception("could not keep a copy of %s", self.doc_id)
+        self._reload()
+        text = (f"{_n(n)} of yours could not be sent: someone updated this part with a newer openswx, so this "
+                f"openswx can only view it" + (f"; a copy of your edits was kept: {path}" if path else ""))
+        issue = self._issue(issues.KEPT_COPY, text, copy=path) if path else None
+        self._notice("discarded", text, path, issue)
+        S.APP.bump("collab_sync", {"document": self.doc.name, "seq": self.engine.seq}, True, "", "collab")
 
     def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
         """Apply an outcome to the open part (APP.lock held) and show its events. Returns (anything applied,
@@ -845,6 +885,8 @@ class DocClient:
                 touched = self._touched(ops) | self._my_sketches
             for ev in events:
                 kind = ev["kind"]
+                if kind == "refused" and ev.get("code") == "read_only" and self._newer_drop:
+                    continue  # (the part became newer: _give_up_newer keeps the old-format work instead)
                 if kind in ("refused", "too_old"):
                     self._refused(ev)
                 elif kind == "remote":
