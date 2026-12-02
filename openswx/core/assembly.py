@@ -7,9 +7,11 @@ The first inserted component is fixed, as in SOLIDWORKS.
 
 from __future__ import annotations
 
+import collections
 import copy
 import json
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -103,6 +105,18 @@ class _AssemblyFrame(Component):
 
     def __init__(self):
         super().__init__(ASSEMBLY, {}, None, [0.0] * 6, True)
+
+
+# The assembly files this process wrote lately, as (time.time(), resolved path): moving parts into the Cloud looks
+# at those saved after its check of the Local folders began, so an assembly saved meanwhile keeps its part.
+SAVED: collections.deque = collections.deque(maxlen=1000)
+
+
+def _note_saved(p: Path) -> None:
+    try:
+        SAVED.append((time.time(), p.resolve()))
+    except OSError:
+        pass
 
 
 def referenced_files(path: str | Path) -> list[Path]:
@@ -226,6 +240,7 @@ class AssemblyDocument:
         if p.suffix.lower() != ".oswasm":
             p = p.with_suffix(".oswasm")
         p.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        _note_saved(p)
         return str(p)
 
     def save(self, path: str | None = None) -> str:
@@ -253,6 +268,7 @@ class AssemblyDocument:
             if cd.get("file"):
                 cd["file"] = _relative(cd["file"], p.parent)
         p.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        _note_saved(p)
         self.path, self.name, self.dirty = str(p), p.stem, False
         return str(p)
 

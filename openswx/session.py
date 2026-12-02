@@ -258,7 +258,8 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             if outer is None:
                 APP.running[threading.get_ident()] = (fn.__name__, time.time())
             watch = None  # a document without unsaved changes: did this command change it? (see _mark_dirty)
-            if mutates and outer is None and not getattr(_TL, "preview", False) and                     not fn.__name__.startswith("files_"):  # (the file tree: never an edit of the part on screen)
+            if mutates and outer is None and not getattr(_TL, "preview", False) and \
+                    not fn.__name__.startswith("files_"):  # (the file tree: never an edit of the part on screen)
                 watch = APP.documents.get(APP.active)
                 if watch is not None and getattr(getattr(watch, "_collab", None), "closed", True) is False:
                     watch = None  # (a cloud document: the server keeps it, it is never "unsaved")
@@ -365,6 +366,9 @@ def _check_workspace(name: str, arguments) -> None:
     if check is not None:  # (a command naming files otherwise than by path: the file tree's root and key)
         check(name, ws, arguments)
         return
+    if name.startswith("files_"):  # (a file-tree command that registered no check: refused, not let through)
+        raise CommandError(f"{name}: not available to agents while an agent workspace is set (it has no check of "
+                           f"which files it touches)")
     for arg in FILE_ARGS.get(name, ()):
         v = arguments.get(arg)
         if not isinstance(v, str) or not v:
@@ -377,6 +381,13 @@ def _check_workspace(name: str, arguments) -> None:
             raise CommandError(f"{name}: {v!r} is outside the agent workspace {str(ws)!r}; agents may only read and "
                                f"write files there (relative paths are taken from it)")
         arguments[arg] = str(target)
+
+
+def agent_workspace() -> Path | None:
+    """The workspace the request being run is confined to: workspace() for an agent's request, None for the
+    user's own (or with no workspace set)."""
+    ws = workspace()
+    return ws if ws is not None and getattr(_TL, "origin", "agent") == "agent" else None
 
 
 def confine(name: str, path, what: str = "file") -> None:

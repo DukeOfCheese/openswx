@@ -11,6 +11,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -97,8 +98,10 @@ def _follow_local(found: list[tuple], old: Path, new: Path) -> None:
 
 # The Local places each command reads or changes, as (root argument, key argument, changed): with an agent
 # workspace set, an agent's request may name only places inside it (a changed item strictly inside: renaming or
-# moving the workspace itself would take it out). Cloud entries are not on this disk and are not limited.
+# moving the workspace itself would take it out). Cloud entries are not on this disk and are not limited. Every
+# files_* command must be listed (session refuses an agent's request for one that is not); () names no place.
 _PLACES = {
+    "files_roots": (),
     "files_list": (("root", "key", False),),
     "files_mkdir": (("root", "parent", False),),
     "files_rename": (("root", "key", True),),
@@ -253,10 +256,13 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
         raise DocumentError(f"confirm_assemblies is 'copy' or 'move', not {confirm!r}"[:200])
     src, dst = _root(root), _root(to_root)
     if isinstance(src, Local) and isinstance(dst, Cloud):
+        from openswx.session import agent_workspace, unlocked
+        within = agent_workspace()  # (an agent's move: no file inside the folder may come from outside it)
         entry = _run(src.stat, key)
         keep = not move
+        users: list = []
+        since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
         if move:
-            from openswx.session import unlocked
             with unlocked():  # (it only reads the disk, perhaps for a long while: other commands run meanwhile)
                 parts = transfer.parts_in([entry])
                 users, complete = transfer.assembly_check(parts)
@@ -268,7 +274,8 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
                                       "looked at may use these parts")
                 return out
             keep = confirm == "copy"
-        return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep)).to_dict()
+        return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep,
+                                             within=within, accepted=users, since=since)).to_dict()
     if isinstance(src, Cloud) and isinstance(dst, Local):
         entry = _run(src.stat, key)
         out = _run(lambda: transfer.copy_out([entry], to_key, on_progress=_progress, to_root=to_root)).to_dict()

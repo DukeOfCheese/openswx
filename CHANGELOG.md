@@ -28,7 +28,11 @@ formats or commands; files are migrated automatically and the change is listed h
     part (an open one stays open as the cloud part) and its local file goes to the recycle bin only once the
     server has it. If local assemblies use a part, openswx lists them and offers to copy it instead. A cloud
     part or folder dragged onto a Local folder is copied to this computer and the cloud part stays. A move that
-    stopped partway can be run again without making anything twice.
+    stopped partway can be run again without making anything twice. A part that an assembly starts using while
+    it is being moved (one saved meanwhile, or one open in openswx) keeps its local file, and the move says
+    which assembly. With an agent workspace set, an agent's folder move leaves out a link inside the folder
+    that leads to a file outside the workspace, and a `files_*` command without a workspace check is refused
+    to agents rather than let through.
   - **Sync states.** Every cloud part shows its state in the browser and the open one in the status bar: Up to
     date, N waiting, Offline, N waiting, Not on this computer, View only, Sync issue or Out of date.
   - **Sync issues** lists everything that needs you: a change the server refused, changes held on this
@@ -106,6 +110,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- With an agent workspace set, each command in an agent's `batch` is now kept inside the workspace as if it
+  had been called on its own (before, a command in a batch could read or write files outside it).
 - Opened SOLIDWORKS parts: a sketch now sits under the feature made from it in the FeatureManager and is hidden,
   as in SOLIDWORKS, also when that feature had to be read off the stored body instead of rebuilt (before, those
   sketches were separate items and all of them showed). Sketches nothing uses stay shown; the file's own

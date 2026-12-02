@@ -694,3 +694,85 @@ def test_the_lock_is_free_while_the_assembly_check_reads_the_disk(server, trash,
     t.join(20)
     assert free, "files_move held the command lock during the assembly check"
     assert not err and out[0]["ok"] == 1
+
+
+# ------------------------------------------------------------------- assemblies that start using a part mid-move
+
+
+def test_saving_an_assembly_records_it():
+    from openswx.core import assembly as asm
+
+    def check(tmp):
+        a = asm.AssemblyDocument("E")
+        a.save_copy(str(tmp / "E.oswasm"))
+        assert asm.SAVED[-1][1] == (tmp / "E.oswasm").resolve()
+        a.save(str(tmp / "F.oswasm"))
+        assert asm.SAVED[-1][1] == (tmp / "F.oswasm").resolve()
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        check(Path(d))
+
+
+def test_an_assembly_saved_during_the_assembly_check_keeps_its_part(server, trash, docs, monkeypatch):
+    """The check reads the disk with the lock free: an assembly the app saves meanwhile is looked at again, with
+    the lock held, before the part's file goes to the trash."""
+    from openswx.core import assembly as asm
+    gear = saved_part(docs / "Gear.oswprt")
+    original = transfer.assembly_check
+
+    def check_then_save(paths):
+        found = original(paths)
+        box = assembly_using(docs / "Box.oswasm", gear)  # (as the app writes one, during the check)
+        asm._note_saved(box)
+        return found
+    monkeypatch.setattr(transfer, "assembly_check", check_then_save)
+    out = move("Gear.oswprt")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "Box.oswasm" in item["reason"]
+    assert gear.exists() and len(server.created()) == 1  # (in the Cloud, and the local file kept)
+
+
+def test_an_assembly_saved_before_the_check_or_accepted_does_not_keep_the_part(server, trash, docs):
+    from openswx.core import assembly as asm
+    gear = saved_part(docs / "Gear.oswprt")
+    box = assembly_using(docs / "Box.oswasm", gear)
+    asm._note_saved(box)  # (saved before the move: the check finds it and the person chose to move anyway)
+    out = move("Gear.oswprt", confirm_assemblies="move")
+    assert out["ok"] == 1 and not gear.exists()
+
+
+def test_an_open_assembly_outside_the_local_roots_keeps_its_part(server, trash, docs, tmp_path):
+    gear = saved_part(docs / "Gear.oswprt")
+    elsewhere = assembly_using(tmp_path / "elsewhere" / "Box.oswasm", gear)  # (the check does not look there)
+    call("open_part", path=str(elsewhere))
+    for name in [n for n, d in S.APP.documents.items() if getattr(d, "kind", "part") != "assembly"]:
+        S.close_document(name)  # (only the assembly stays open: an open part is refused for its own reason)
+    out = move("Gear.oswprt")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "Box" in item["reason"] and gear.exists()
+
+
+# ------------------------------------------------------------------------- an agent's move and the workspace
+
+
+def test_an_agent_s_folder_move_leaves_out_a_link_to_a_file_outside_the_workspace(server, trash, docs,
+                                                                                   monkeypatch):
+    ws = docs / "ws"
+    saved_part(ws / "Robot" / "Arm.oswprt")
+    secret = saved_part(docs / "out" / "Secret.oswprt")
+    try:
+        (ws / "Robot" / "Secret.oswprt").symlink_to(secret)
+    except OSError:
+        pytest.skip("this system does not let the tests make links")
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
+    out = move("ws/Robot")  # (origin: agent)
+    assert state_of(out, "Arm.oswprt")["state"] == "ok"
+    item = state_of(out, "Secret.oswprt")
+    assert item["state"] == "skipped" and "agent workspace" in item["reason"]
+    assert {d["name"] for d in server.created()} == {"Arm"} and secret.exists()
+    # the user's own move is not limited by the agent workspace
+    saved_part(ws / "Two" / "Arm2.oswprt")
+    (ws / "Two" / "Secret.oswprt").symlink_to(secret)
+    out = S.call("files_move", {"root": "local", "key": "ws/Two", "to_root": "cloud", "to_key": "project:p1",
+                                "confirm_assemblies": "move"}, "ui")
+    assert state_of(out, "Secret.oswprt")["state"] == "ok"

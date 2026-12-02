@@ -374,6 +374,61 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
     return sorted(set(out)), complete
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    if os.path.normcase(str(a)) == os.path.normcase(str(b)):
+        return True
+    ka = _file_key(a)
+    return ka is not None and ka == _file_key(b)
+
+
+def used_since(part: Path, since: float, accepted=()) -> Path | None:
+    """An assembly that uses `part` and that the assembly check before the move could not have counted (command
+    lock held): one open in this session that refers to the part's file, or one this process saved at `since` or
+    later. Assemblies in `accepted` (the ones the person was shown and chose to move anyway) do not count. Its
+    path, or None."""
+    from openswx.core import assembly as asm
+    from openswx.session import APP
+    skip = {os.path.normcase(str(Path(a))) for a in accepted}
+
+    def counted(p) -> bool:
+        try:
+            return os.path.normcase(str(Path(p).resolve())) in skip
+        except OSError:
+            return False
+
+    for doc in list(APP.documents.values()):
+        if getattr(doc, "kind", "part") != "assembly":
+            continue
+        base = Path(doc.path).parent if getattr(doc, "path", None) else None
+        for c in doc._all_components():
+            f = getattr(c, "file", None)
+            if not isinstance(f, str) or not f:
+                continue
+            q = Path(f)
+            if not q.is_absolute():
+                if base is None:
+                    continue
+                q = base / q
+            try:
+                q = q.resolve()
+            except OSError:
+                continue
+            if _same_file(q, part):
+                where = Path(doc.path) if getattr(doc, "path", None) else Path(doc.name)
+                if not (getattr(doc, "path", None) and counted(doc.path)):
+                    return where
+    for t, saved in list(asm.SAVED):
+        if t < since or counted(saved):
+            continue
+        try:
+            refs = asm.referenced_files(saved)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            continue
+        if any(_same_file(r, part) for r in refs):
+            return saved
+    return None
+
+
 def parts_in(entries: list[Entry]) -> list[Path]:
     """The .oswprt files the Local entries are or hold (resolved), for the assembly check."""
     out = []
@@ -391,13 +446,18 @@ def parts_in(entries: list[Entry]) -> list[Path]:
 
 
 def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
-            keep_local: bool = False) -> TransferResult:
+            keep_local: bool = False, within: Path | None = None, accepted=(),
+            since: float | None = None) -> TransferResult:
     """Move Local parts and folders (entries of a Local root) into a Cloud project or folder (its key): each part
     becomes a cloud document there and its local file goes to the trash once the server has it (keep_local:
     the file stays, and an open part stays the local one). Folders go with their structure, made first; what is
     not an openswx part is skipped. on_progress(fraction, message) is called between files. Returns the result
-    per file and folder; a target that cannot be used (offline, a viewer's project, not a folder) raises."""
+    per file and folder; a target that cannot be used (offline, a viewer's project, not a folder) raises.
+    within: an agent's move, confined to that folder: a file in a moved folder that leads outside it (a link) is
+    skipped. since / accepted: when the assembly check began and the assemblies it found that the person chose to
+    move anyway; a part that an assembly not counted then uses (see used_since) keeps its local file."""
     from openswx.files import cloud as cloud_mod
+    guard = None if since is None else (lambda part: used_since(part, since, accepted))
     cloud = cloud_mod.root()
     kind, ident = cloud_mod._parse(cloud_folder_key)
     if kind not in ("project", "folder"):
@@ -431,6 +491,9 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
                 fr = f.resolve()
                 if fr != root._real and not fr.is_relative_to(root._real):
                     result.add(f.name, f, "skipped", "a link to a file outside the Local root")
+                    continue
+                if within is not None and not fr.is_relative_to(within):
+                    result.add(f.name, f, "skipped", "a link to a file outside the agent workspace")
                     continue
                 files.append((fr, f, str(f.parent)))
             emptied += [real, *subs]
@@ -469,7 +532,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
             result.add(real.name, real, "failed", "its folder could not be made in the Cloud")
             continue
         fid = None if where.startswith("project:") else where.split(":", 1)[1]
-        _move_part(result, server, real, link, project, fid, where, keep_local)
+        _move_part(result, server, real, link, project, fid, where, keep_local, guard)
     if not keep_local:  # (folders left empty go to the trash too, the deepest first)
         for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
             try:
@@ -495,7 +558,7 @@ def _cloud_folder(cloud, server: str, folder: Path, parent_key: str, pid: str) -
 
 
 def _move_part(result: TransferResult, server: str, real: Path, link: Path, project: dict, fid: str | None,
-               target: str, keep_local: bool) -> None:
+               target: str, keep_local: bool, guard=None) -> None:
     """One part into the Cloud (see the module's description); its outcome is added to `result`."""
     from openswx.session import APP
     src = str(real)
@@ -526,7 +589,7 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
                     if not keep_local and _open_part(real) is not None:
                         raise DocumentError("it is in the Cloud already, and still open here as a local file: "
                                             "close it and move it again to finish")
-                _finish(result, server, rec, real, link, keep_local, sha=sha)
+                _finish(result, server, rec, real, link, keep_local, sha=sha, guard=guard)
                 return
             if doc_id:  # (gone from the server since: the move starts again)
                 rec.update(state="dropped", error=None)
@@ -569,7 +632,7 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
                 content, sink = _cc().part_content(doc) if doc is not None else _file_content(real)
             before(content)
             created(_cc().create_document(project["id"], real.stem, content, sink, fid, server))
-        _finish(result, server, rec, real, link, keep_local, sha=sha, switched=switched)
+        _finish(result, server, rec, real, link, keep_local, sha=sha, switched=switched, guard=guard)
     except (DocumentError, OSError, ValueError) as exc:
         reason = str(exc)
         if rec is not None:
@@ -587,11 +650,13 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
 
 
 def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Path, keep_local: bool, *,
-            sha: str, switched=None) -> None:
+            sha: str, switched=None, guard=None) -> None:
     """The server has the document: the local file goes to the trash (a move), Recent forgets it, and the record
     is done. The command lock was let go while the part was sent, so the file is looked at again first, with the
     lock held: it goes to the trash only when the open part it was became the cloud part (`switched`), or when it
-    is still what was sent (the same bytes) and nothing has it open. Otherwise it stays, and the move fails."""
+    is still what was sent (the same bytes) and nothing has it open. Otherwise it stays, and the move fails.
+    guard(real), when given, names an assembly that started using the part since the move was checked: the file
+    stays then too (the assembly would show it missing)."""
     from openswx.session import APP
     from openswx.system import recent
     if not keep_local:
@@ -605,6 +670,10 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
                     raise DocumentError(f"it changed while it was being moved (opened or saved meanwhile), so the "
                                         f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
                                         f"was when the move began")
+            user = guard(real) if guard is not None else None
+            if user is not None:
+                raise DocumentError(f"the assembly {user.name} started using it while it was being moved, so the "
+                                    f"local file was kept; the cloud part {rec.get('name')!r} holds it as well")
             try:
                 trash(link)
             except FileNotFoundError:

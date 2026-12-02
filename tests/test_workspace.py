@@ -131,3 +131,16 @@ def test_a_batch_of_an_agent_stays_in_the_workspace(tmp_path, monkeypatch):
     assert not (tmp_path / "out.oswprt").exists()
     S.call("batch", {"commands": [{"name": "save_part", "args": {"path": "in.oswprt"}}]})
     assert (ws / "in.oswprt").exists()
+
+
+def test_every_file_tree_command_has_a_workspace_check(tree):
+    files = sorted(n for n in S.COMMANDS if n.startswith("files_"))
+    assert files and all(n in S.WORKSPACE_CHECKS for n in files), [n for n in files if n not in S.WORKSPACE_CHECKS]
+    assert S.call("files_roots", {})["roots"]  # (it names no place: allowed)
+
+
+def test_a_file_tree_command_without_a_check_is_refused_to_an_agent(tree, monkeypatch):
+    monkeypatch.delitem(S.WORKSPACE_CHECKS, "files_list")
+    with pytest.raises(S.CommandError, match="not available to agents"):
+        S.call("files_list", {"root": "local", "key": "ws"})
+    assert S.call("files_list", {"root": "local", "key": "ws"}, "ui")["entries"]  # (the user is not limited)
