@@ -26,6 +26,12 @@
 .cx-item:hover {
   background: var(--hover);
 }
+.cx-item.off {
+  opacity: 0.45;
+}
+.cx-item.off:hover {
+  background: none;
+}
 .cx-sep {
   height: 1px;
   background: var(--chrome-2);

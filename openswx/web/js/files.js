@@ -440,7 +440,10 @@ const MIXIN = {
     if (x) {
       items.push([KIND_ICON[x.kind] || "open", "Open", () => this.fbOpenEntry(x)]);
       if (can(x, "rename")) items.push(["rename", "Rename (F2)", () => this.fbRename(x)]);
-      if (can(x, "move") && (!isCloud(x) || /^(doc|folder):/.test(x.key))) items.push(["folder", "Move to…", () => this.fbMoveTo(x)]);
+      if (can(x, "move") && (!isCloud(x) || /^(doc|folder):/.test(x.key))) {
+        const why = this.fbMoveTop(x) ? null : "Open its project in Home first: Move to… lists that project's folders";
+        items.push(["folder", "Move to…", () => this.fbMoveTo(x), why]);
+      }
       if (can(x, "delete")) items.push(["trash", "Delete (Del)", () => this.fbDelete(x)]);
       const local = fb.roots.find((r) => r.root === "local"), cloud = fb.roots.find((r) => isCloud(r) && r.sync?.signed_in);
       if (!isCloud(x) && cloud && can(x, "move") && (x.kind === "folder" || /\.oswprt$/i.test(x.name))) items.push("-", ["cloud", "Move to Cloud…", () => this.fbPickTarget(x)]);
@@ -510,13 +513,23 @@ const MIXIN = {
     if (!isCloud(x)) body = `<p>Move <b>${esc(x.name)}</b>${x.kind === "folder" ? " and everything in it" : ""} to the recycle bin (Trash)? It can be put back from there.</p>`;
     else if (x.kind === "folder") {
       const fb = this.fbState();
-      if (fb.counting) return; // (Del again while it counts: still the one confirmation)
-      fb.counting = true;
+      if (fb.counting) { this.toast(`Still counting what is in <b>${esc(fb.counting)}</b>…`); return; } // (one count at a time)
+      fb.counting = x.name;
       const b = $("#home .fb-banner"), was = b && !b.classList.contains("hidden") ? [b.className.replace(/^fb-banner\s*/, ""), b.innerHTML] : null;
-      const say = (k) => this.fbBanner("info", `Counting what is in <b>${esc(x.name)}</b>…${k ? ` ${k} folder${k === 1 ? "" : "s"} looked at` : ""}`);
+      // (mine: what the counting banner shows now. Once something else has written the banner, that stands: the
+      // count no longer writes it, and what was there before is not put back)
+      let mine = null;
+      const say = (k) => {
+        if (mine !== null && (!b?.isConnected || b.innerHTML !== mine)) return;
+        this.fbBanner("info", `Counting what is in <b>${esc(x.name)}</b>…${k ? ` ${k} folder${k === 1 ? "" : "s"} looked at` : ""}`);
+        mine = b?.innerHTML;
+      };
       say(0);
       let n;
-      try { n = await this.fbCountParts(x, say); } finally { fb.counting = false; if (was) this.fbBanner(...was); else this.fbBanner(null); }
+      try { n = await this.fbCountParts(x, say); } finally {
+        fb.counting = false;
+        if (b?.isConnected && !b.classList.contains("hidden") && b.innerHTML === mine) { if (was) this.fbBanner(...was); else this.fbBanner(null); }
+      }
       const parts = n.partial ? `at least ${n.parts} part${n.parts === 1 ? "" : "s"}` : `${n.parts} part${n.parts === 1 ? "" : "s"}`;
       body = `<p>Delete the folder <b>${esc(x.name)}</b> and everything in it: <b>${parts}</b>${n.folders ? ` in ${n.folders + 1} folders` : ""}?</p>
         <p class="cl-warn">They are removed for everyone in the project, and cannot be got back from here.</p>`;
@@ -648,20 +661,29 @@ const MIXIN = {
 
   // Move to… from the menu: into another folder of the same root (a cloud part or folder: of its project), as
   // dragging it there does
-  async fbMoveTo(x) {
+  // where Move to… looks for folders: the item's root, or a cloud item's project (in the trail: reached from Recent
+  // or the Sync issues, it is not known, and the menu item is disabled)
+  fbMoveTop(x) {
     const fb = this.fbState();
-    const top = isCloud(x) ? fb.trail.find((e) => (e.key || "").startsWith("project:")) : fb.roots.find((r) => r.root === x.root);
-    if (!top) return;
+    return isCloud(x) ? fb.trail.find((e) => (e.key || "").startsWith("project:")) : fb.roots.find((r) => r.root === x.root);
+  },
+
+  async fbMoveTo(x) {
+    const fb = this.fbState(), top = this.fbMoveTop(x);
+    if (!top) return this.toast(`Open the project of ${x.name} in Home first to move it to another folder`, "err"); // (err: escaped)
     const from = fb.parent.get(idOf(x)) || idOf(fb.trail[fb.trail.length - 1]);
-    const places = (await this.fbFolders(top, x)).filter(([f]) => idOf(f) !== from && this.fbDropAction(x, f));
+    const found = await this.fbFolders(top, x);
+    const places = found.filter(([f]) => idOf(f) !== from && this.fbDropAction(x, f));
     if (!places.length) return this.toast(`There is no other folder to move ${esc(x.name)} into`, "err");
-    this.modal("Move to", `<div class="field"><label>Move <b>${esc(x.name)}</b> into</label><select id="fb-into">${places.map(([, label], i) => `<option value="${i}">${esc(label)}</option>`).join("")}</select></div>`, async () => {
+    const cut = found.partial ? `<p class="pm-msg">Only the first ${places.length} folders are listed: there are more. To move it deeper, open the folder above the one you want and drag it there.</p>` : "";
+    this.modal("Move to", `<div class="field"><label>Move <b>${esc(x.name)}</b> into</label><select id="fb-into">${places.map(([, label], i) => `<option value="${i}">${esc(label)}</option>`).join("")}</select></div>${cut}`, async () => {
       await this.fbMove(x, places[+$("#fb-into").value][0]);
     }, "folder");
   },
 
   // the folders under `top`, itself first, as [entry, "top › a › b"]: listed LIST_AT_ONCE at a time, at most
-  // MAX_COUNT_LISTS; `skip` and what is inside it are left out (a folder never goes into itself)
+  // MAX_COUNT_LISTS (past that, the list has `partial` set); `skip` and what is inside it are left out (a folder
+  // never goes into itself)
   async fbFolders(top, skip) {
     const fb = this.fbState(), out = [[top, top.name]], queue = [[top, top.name]];
     let lists = 0;
@@ -680,6 +702,7 @@ const MIXIN = {
         }
       });
     }
+    out.partial = queue.length > 0;
     return out;
   },
 

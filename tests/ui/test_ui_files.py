@@ -228,6 +228,55 @@ def test_move_to_from_the_menu_moves_into_another_folder_of_the_root(local):
     page.wait_for_function("document.querySelector('#home .fb-row.selected')?.innerText.includes('Brackets')")
 
 
+def test_move_to_says_when_the_folder_list_was_cut_short_and_is_disabled_where_it_cannot_work(local):
+    page, docs = local["page"], local["docs"]
+    (docs / "Shelf").mkdir(exist_ok=True)
+    page.evaluate("window.app.fbDrawView()")
+    page.wait_for_selector(row("Shelf"))
+    page.evaluate("""() => { const app = window.app, real = app.fbFolders;  // (as past MAX_COUNT_LISTS listings)
+        app.fbFolders = async function (...a) { const out = await real.apply(this, a); out.partial = true; return out; }; }""")
+    try:
+        page.click(row("Shelf"), button="right")
+        page.click("#ctxmenu .cx-item:has-text('Move to…')")
+        page.wait_for_function("T.open() && document.querySelector('#fb-into')")
+        assert "there are more" in page.evaluate("T.text()")
+        page.keyboard.press("Escape")
+        page.wait_for_function("!T.open()")
+    finally:
+        page.evaluate("delete window.app.fbFolders")
+    # a cloud part reached outside its project (Recent, Sync issues): no project's folders to list
+    page.evaluate("""() => window.app.fbMenu({clientX: 200, clientY: 200}, {root: 'cloud', key: 'doc:d1', kind: 'part',
+        name: 'Remote', path: [], can: ['open', 'move']})""")
+    item = page.locator("#ctxmenu .cx-item:has-text('Move to…')")
+    assert "off" in item.get_attribute("class") and "project" in item.get_attribute("title")
+    item.click()  # (does nothing: no dialog)
+    page.wait_for_timeout(300)
+    assert not page.evaluate("T.open()")
+    page.evaluate("document.querySelector('#ctxmenu').classList.add('hidden')")
+
+
+def test_a_second_del_while_counting_says_so_and_a_newer_banner_is_not_written_over(local):
+    page = local["page"]
+    page.evaluate("""() => { const app = window.app;
+        app.fbBanner('info', 'Old news');  // (what the banner said when Del was pressed)
+        app.api = (url, body) => body?.name === 'files_list' && body.args.root === 'cloud'
+          ? new Promise((r) => setTimeout(() => r({ok: true, result: {entries: []}}), 600)) : app._realApi(url, body);
+        window.__del = app.fbDelete({root: 'cloud', key: 'folder:f1', kind: 'folder', name: 'Big', path: [], can: ['delete']}); }""")
+    try:
+        page.wait_for_function("document.querySelector('#home .fb-banner').innerText.includes('Counting what is in Big')")
+        page.evaluate("window.app.fbDelete({root: 'cloud', key: 'folder:f2', kind: 'folder', name: 'Other', path: [], can: ['delete']})")
+        page.wait_for_function("[...document.querySelectorAll('#toasts .toast')].some((t) => t.innerText.includes('Still counting what is in Big'))")
+        page.evaluate("window.app.fbBanner('warn', 'Newer news')")  # (a listing refresh meanwhile)
+        page.wait_for_function("T.open()")
+        assert "Big" in page.evaluate("T.text()") and "Other" not in page.evaluate("T.text()")
+        assert "Old news" not in page.evaluate("document.querySelector('#home .fb-banner').innerText")  # (not put back)
+    finally:
+        page.evaluate("T.real(); window.app.fbBanner(null)")
+        if page.evaluate("T.open()"):
+            page.keyboard.press("Escape")
+            page.wait_for_function("!T.open()")
+
+
 def test_del_deletes_after_a_confirmation_and_leaves_the_model_alone(local):
     page, docs = local["page"], local["docs"]
     page.evaluate("() => { window.app.cl.delSel = window.app.deleteSelection; window.app.deleteSelection = () => { window.__delSel = true; }; }")

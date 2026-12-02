@@ -711,11 +711,14 @@ const MIXIN = {
     await this.run("set_sketch_visibility", { sketch: name, hidden: !(f && f.hidden) });
   },
 
+  // items: [icon, label, action] or "-"; a fourth element, the reason it cannot be used now, shows it disabled
   ctxMenu(e, items) {
     const m = $("#ctxmenu"); m.innerHTML = "";
     for (const it of items) {
       if (it === "-") { m.append(el("div", "cx-sep")); continue; }
-      const r = el("div", "cx-item", `${icon(it[0])}<span>${it[1]}</span>`); r.onclick = () => { m.classList.add("hidden"); it[2](); }; m.append(r);
+      const r = el("div", `cx-item${it[3] ? " off" : ""}`, `${icon(it[0])}<span>${it[1]}</span>`);
+      if (it[3]) { r.title = it[3]; r.setAttribute("aria-disabled", "true"); } else r.onclick = () => { m.classList.add("hidden"); it[2](); };
+      m.append(r);
     }
     m.style.left = `${Math.min(e.clientX, innerWidth - 220)}px`; m.style.top = `${Math.min(e.clientY, innerHeight - 30 * items.length)}px`;
     m.classList.remove("hidden");
