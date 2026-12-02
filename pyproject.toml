@@ -30,6 +30,7 @@ dependencies = [
   "fastapi",
   "uvicorn[standard]",
   "mcp>=2.3",
+  "send2trash",  # deleting a local file from the file browser sends it to the recycle bin (openswx/files/local.py)
   "ezdxf",  # DXF import / export (imported directly; build123d depends on it too)
   # (cryptography, through mcp -> pyjwt: from 49 on it has macOS wheels for Apple silicon only; built from source
   # on an Intel Mac it links Homebrew's OpenSSL, which clashes with Python's in the desktop app)

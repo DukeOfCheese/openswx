@@ -4,11 +4,19 @@ Kept in `<home>/collab/docs/<server host>/<document id>/` (home: OPENSWX_HOME, e
 
     snapshot.bin   the engine's `save()` state; replaced whole (temporary file, fsync, rename)
     queue.bin      the records of local changes made since the snapshot, each `>II` length, CRC32, bytes
-    meta.json      name, project id, project name, role, client id, format version
+    meta.json      name, project id, project name, role, client id, format version, and `held_reason` while
+                   the server's refusal of an imported body holds the part's changes (doc.py on_held; it lasts
+                   until they are given up, across restarts)
     blobs/<sha>    the bytes of each large string (blobs.py) the part's records, snapshot and document refer
-                   to; each written and fsynced before the record that refers to it is appended
+                   to; each written and fsynced before the record that refers to it is appended. Files nothing
+                   refers to any more (the snapshot, the queue or a Sync issue's saved versions) are removed when
+                   the snapshot is written (doc.py `_collect_blobs`), and with the rest when the store is removed
 
-and, per server, `<host>/listings.json`: the last organisations, projects and documents the Cloud tab saw.
+and, per server, `<host>/listings.json`: the last organisations, projects, folders and documents the Cloud
+listings and the file browser saw (`{kind: {key: {"user", "time", "data"}}}`; the browser adds "folders", keyed by
+project id, and "contents", keyed `project:<id>` / `folder:<id>`, its data `{"project_id", "folders": every
+folder of the project, "documents": those directly inside}`). A document the server says is gone leaves every listing and its store
+(`forget_document`).
 
 Order that makes a crash at any point safe (the engine README's "Contract for the app"):
   * `append` writes a record and fsyncs before the command returns to the user;
@@ -18,6 +26,9 @@ A crash in the middle of an append leaves a torn last record: `load` drops it (a
 failed append (disk full, I/O error) cuts its own partial record off before raising, so later appends never
 follow garbage. An invalid record with more bytes after it is not a tear but damage: the queue is copied to
 `queue.bin.corrupt-<time>`, cut at the damage, and `load` raises StoreCorrupt carrying what was kept.
+
+`peek` reads a closed part's store for its sync state (how many changes wait, under which client id) without
+the lock and without changing a file.
 
 One process at a time: a part's store holds an OS lock (`<host>/.<doc id>.lock`, released by the OS when the
 process dies); a second DocStore for it raises StoreInUse.
@@ -30,6 +41,7 @@ it; there `os.replace` is the best available, and a leftover `.tmp` is never rea
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -39,15 +51,18 @@ import time
 import uuid
 import zlib
 from pathlib import Path
+from typing import NamedTuple
 
 from openswx.collab import ids
+
+log = logging.getLogger(__name__)
 
 FORMAT = 1
 _HEAD = struct.Struct(">II")  # (length, crc32 of the payload)
 MAX_RECORD = 64 * 1024 * 1024  # (a length above this is garbage, not a record)
 _DOC_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
-_META_KEYS = ("name", "project_id", "project_name", "role", "client_id")
+_META_KEYS = ("name", "project_id", "project_name", "role", "client_id", "held_reason")
 
 
 def _fsync_dir(p: Path) -> None:
@@ -124,6 +139,28 @@ class StoreCorrupt(RuntimeError):
 
 def _write(fh, data: bytes) -> None:
     fh.write(data)
+
+
+def _parse(data: bytes) -> tuple[list[bytes], int, bool]:
+    """The whole records at the start of a queue file: (records, where they end, damaged: an invalid record with
+    more bytes after it, as opposed to a torn last one)."""
+    records: list[bytes] = []
+    at = 0
+    while at < len(data):
+        if at + _HEAD.size > len(data):
+            break  # a torn header
+        n, crc = _HEAD.unpack_from(data, at)
+        end = at + _HEAD.size + n
+        if n == 0 or n > MAX_RECORD:
+            return records, at, len(data) - at > _HEAD.size
+        if end > len(data):
+            break  # a torn payload
+        payload = data[at + _HEAD.size: end]
+        if zlib.crc32(payload) != crc:
+            return records, at, end < len(data)
+        records.append(payload)
+        at = end
+    return records, at, False
 
 
 class DocStore:
@@ -227,25 +264,7 @@ class DocStore:
                 data = self._queue.read_bytes()
             except FileNotFoundError:
                 data = b""
-            records: list[bytes] = []
-            at = 0
-            damaged = False  # (an invalid record with more after it)
-            while at < len(data):
-                if at + _HEAD.size > len(data):
-                    break  # a torn header
-                n, crc = _HEAD.unpack_from(data, at)
-                end = at + _HEAD.size + n
-                if n == 0 or n > MAX_RECORD:
-                    damaged = len(data) - at > _HEAD.size
-                    break
-                if end > len(data):
-                    break  # a torn payload
-                payload = data[at + _HEAD.size: end]
-                if zlib.crc32(payload) != crc:
-                    damaged = end < len(data)
-                    break
-                records.append(payload)
-                at = end
+            records, at, damaged = _parse(data)
             if at < len(data):
                 copy = None
                 if damaged:
@@ -265,7 +284,8 @@ class DocStore:
         return m if isinstance(m, dict) else None
 
     def write_meta(self, **fields) -> dict:
-        """Merge `fields` (name, project_id, project_name, role, client_id) into meta.json; returns it."""
+        """Merge `fields` (name, project_id, project_name, role, client_id, held_reason) into meta.json; returns it. A
+        field given as None is taken out."""
         bad = set(fields) - set(_META_KEYS)
         if bad:
             raise ValueError(f"unknown meta fields: {sorted(bad)}")
@@ -273,6 +293,8 @@ class DocStore:
             self.dir.mkdir(parents=True, exist_ok=True)
             meta = self.read_meta() or {}
             meta.update(fields)
+            for k in [k for k, v in meta.items() if v is None]:
+                del meta[k]
             meta["format"] = FORMAT
             _write_atomic(self.dir / "meta.json", json.dumps(meta).encode("utf-8"))
             return meta
@@ -308,12 +330,96 @@ def kept_documents(host: str) -> set[str]:
         return set()
 
 
+class Peek(NamedTuple):
+    """What a closed part's store holds (`peek`): how many changes wait for the server, the client id they were
+    made under, `error` when the store cannot be read as it is (damaged, unreadable, or saved by a newer
+    openswx): opening the part says more; and `held`, the reason when the server's refusal of an imported body
+    holds its changes (meta.json's held_reason)."""
+
+    pending: int
+    client_id: str | None
+    error: str | None = None
+    held: str | None = None
+
+
+_PEEKS: dict[str, tuple[tuple, Peek]] = {}  # (a store's folder -> (its files' size and time, what they held))
+_PEEK_MU = threading.Lock()
+
+
+def _sig(p: Path) -> tuple | None:
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def peek(host: str, doc_id: str) -> Peek | None:
+    """What the store of a part that is not open holds, without opening the part; None when nothing was saved
+    for it here (never opened on this computer). ValueError for an id or server that cannot be a store's.
+
+    It never takes the store's lock and never changes its files (a torn last record is left for the next open
+    to cut), so it neither waits for nor gets in the way of a window that has the part open, here or in another
+    openswx: the format is safe to read at any moment (the snapshot is replaced whole; the queue only grows, or
+    is emptied once a newer snapshot is on disk), so at worst this reads a moment late. The engine state is
+    loaded (not the part: nothing is rebuilt) only when the files changed since the last peek."""
+    d = _server_folder(host) / _safe_doc_id(doc_id)
+    snap_p, queue_p, meta_p = d / "snapshot.bin", d / "queue.bin", d / "meta.json"
+    try:
+        sig = (_sig(snap_p), _sig(queue_p), _sig(meta_p))
+    except OSError:
+        return Peek(0, None, "the saved state of this part could not be read")
+    if sig[0] is None:
+        return None
+    key = str(d)
+    with _PEEK_MU:
+        hit = _PEEKS.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    try:
+        snap = snap_p.read_bytes()
+        try:
+            data = queue_p.read_bytes()
+        except FileNotFoundError:
+            data = b""
+    except FileNotFoundError:  # (removed meanwhile)
+        return None
+    except OSError:
+        return Peek(0, None, "the saved state of this part could not be read")
+    records, _at, damaged = _parse(data)
+    held = None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and isinstance(meta.get("held_reason"), str):
+            held = meta["held_reason"]
+    except (OSError, ValueError):
+        pass
+    from openswx_collab_core import Engine, StateVersionError
+    try:
+        eng = Engine.load(snap, records)
+        got = Peek(eng.pending_count, eng.client_id,
+                   "the saved changes of this part were damaged" if damaged else None, held)
+    except StateVersionError:
+        got = Peek(0, None, "this part was saved on this computer by a newer openswx")
+    except (RuntimeError, ValueError, RecursionError):
+        got = Peek(0, None, "the saved state of this part could not be read")
+    with _PEEK_MU:
+        _PEEKS[key] = (sig, got)
+    return got
+
+
 _LISTING_MU = threading.Lock()
 
 
+def _write_listings(host: str, d: dict) -> None:
+    folder = _server_folder(host)
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_atomic(folder / "listings.json", json.dumps(d).encode("utf-8"))
+
+
 def save_listing(host: str, kind: str, key: str, data) -> None:
-    """Remember `data` as the `kind` listing (organisations, projects, documents) under `key` (an
-    organisation or project id, or "" for the top)."""
+    """Remember `data` as the `kind` listing (organisations, projects, documents, a folder's contents) under
+    `key` (an organisation or project id, a browser key, or "" for the top)."""
     if not isinstance(kind, str) or not isinstance(key, str):
         raise ValueError("kind and key are text")
     with _LISTING_MU:
@@ -321,6 +427,73 @@ def save_listing(host: str, kind: str, key: str, data) -> None:
         if not isinstance(d.get(kind), dict):
             d[kind] = {}
         d[kind][key] = data
-        folder = _server_folder(host)
-        folder.mkdir(parents=True, exist_ok=True)
-        _write_atomic(folder / "listings.json", json.dumps(d).encode("utf-8"))
+        _write_listings(host, d)
+
+
+def drop_listing(host: str, kind: str, key: str) -> None:
+    """Forget one saved listing (a folder that was deleted)."""
+    with _LISTING_MU:
+        d = cached_listing(host)
+        if isinstance(d.get(kind), dict) and key in d[kind]:
+            del d[kind][key]
+            _write_listings(host, d)
+
+
+def _without(data, doc_id: str):
+    """A saved listing's data without the document doc_id (a list of documents, or contents with them)."""
+    if isinstance(data, list):
+        return [x for x in data if not (isinstance(x, dict) and x.get("id") == doc_id)]
+    if isinstance(data, dict) and isinstance(data.get("documents"), list):
+        return {**data, "documents": _without(data["documents"], doc_id)}
+    return data
+
+
+class Forgotten(NamedTuple):
+    """What `forget_document` did. outcome: REMOVED (store and saved rows gone; `copy` is the kept copy of the
+    changes never sent, if there were any), OPEN (the part is open here: its store stays with it, and so do its
+    rows) or UNKEPT (its changes never sent could not be read or copied: the store and its rows stay)."""
+
+    outcome: str
+    copy: Path | None = None
+
+
+REMOVED, OPEN, UNKEPT = "removed", "open", "unkept"
+
+
+def forget_document(host: str, doc_id: str) -> Forgotten:
+    """The server says the document is gone (deleted, or no longer this account's to see): remove its store and
+    take it out of every saved listing. Changes in the store never sent are kept first as a copy in Sync copies
+    (copies.keep_unsent), and its Sync issues go (issues.forget; copy files stay). When the part is open here, or what waits in its store cannot be read or kept, nothing
+    is removed (unsent work is never deleted without a copy, and the part stays listed so it can be opened)."""
+    try:
+        st = DocStore(host, doc_id)
+    except StoreInUse:
+        return Forgotten(OPEN)
+    try:
+        from openswx.collab import copies
+        try:
+            copy = copies.keep_unsent(st)
+        except Exception:  # noqa: BLE001 - unreadable, newer, damaged, or the copy not written: keep the store
+            log.warning("the store of %s holds work that could not be kept as a copy: left as it is", doc_id,
+                        exc_info=True)
+            return Forgotten(UNKEPT)
+        st.remove()
+    finally:
+        st.close()
+    from openswx.collab import issues
+    try:
+        issues.forget(host, doc_id)  # (its Sync issues go with it; copy files stay)
+    except OSError:
+        log.warning("could not remove the Sync issues of %s", doc_id, exc_info=True)
+    with _LISTING_MU:
+        d = cached_listing(host)
+        changed = False
+        for kind in ("documents", "contents"):
+            for key, kept in (d.get(kind) or {}).items():
+                if isinstance(kept, dict) and "data" in kept:
+                    new = _without(kept["data"], doc_id)
+                    if new != kept["data"]:
+                        kept["data"], changed = new, True
+        if changed:
+            _write_listings(host, d)
+    return Forgotten(REMOVED, copy)

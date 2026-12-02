@@ -15,7 +15,7 @@ const MIXIN = {
       ...Object.fromEntries(Object.entries(views).map(([id, v]) => [id, () => this.vp.setView(v)])),
       ...Object.fromEntries(Object.entries(filters).map(([id, f]) => [id, () => { if (this.sk.active) return false; this.toggleFilter(f); }])),
       normal_to: () => this.normalTo(), undo: () => this.undoRedo("undo"), redo: () => this.undoRedo("redo"),
-      rebuild: () => this.run("rebuild"), force_rebuild: () => this.run("rebuild"), save: () => this.save(), new_part: () => this.newPart(),
+      rebuild: () => this.editBlocked() || this.run("rebuild"), force_rebuild: () => this.editBlocked() || this.run("rebuild"), save: () => this.save(), new_part: () => this.newPart(),
       open: () => this.openFile(), previous_view: () => this.vp.previousView(), next_document: () => this.nextDocument(),
       close: () => this.closeDocTab(),
       filter_toolbar: () => this.huFilter?.click(), shortcut_bar: () => this.shortcutBar(), zoom_fit: () => this.vp.zoomFit(),
@@ -37,6 +37,11 @@ const MIXIN = {
       if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
       if (!$("#modal").classList.contains("hidden")) return;
       if (this.homeOpen && e.key === "Escape") return this.homeHide();
+      if (this.homeOpen) { // (Home is over the editor: only the shortcuts, never Delete, Enter or the arrows on the model)
+        const action = this.keyMap.get(comboOf(e));
+        if (action && this.keyActions[action]) { e.preventDefault(); this.keyActions[action](); }
+        return;
+      }
       const k = e.key.toLowerCase(), C = e.ctrlKey || e.metaKey;
       // keys with a fixed meaning that depends on what is going on: these come before the customisable ones
       if (e.key === "Escape") {

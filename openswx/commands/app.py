@@ -88,8 +88,16 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
     results = []
     try:
         for i, c in enumerate(commands):
+            refusal = S.view_only_refusal(c["name"])  # (each command as if called alone: view-only mode's gate)
+            if refusal is not None:
+                raise DocumentError(f"command {i + 1} ({c['name']}) failed: {refusal}"
+                                    + ("; nothing was changed" if atomic else f"; the {i} before it were kept"))
             try:
-                results.append(S.COMMANDS[c["name"]]["fn"](**(c.get("args") or {})))
+                args = c.get("args") or {}
+                args = dict(args) if isinstance(args, dict) else args  # (not a dict: the call says so, below)
+                if isinstance(args, dict) and getattr(S._TL, "origin", "agent") == "agent":  # (an agent's workspace)
+                    S._check_workspace(c["name"], args)
+                results.append(S.COMMANDS[c["name"]]["fn"](**args))
             except (S.CommandError, TypeError) as exc:
                 raise DocumentError(f"command {i + 1} ({c['name']}) failed: {exc}"
                                     + ("; nothing was changed" if atomic else f"; the {i} before it were kept")) from exc

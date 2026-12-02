@@ -656,6 +656,8 @@ class Network:
         if blobs is None:
             return frame
         seen = frame_refs(frame)
+        if seen and hasattr(blobs, "touch"):  # (here already: not collected before the client has the frame)
+            blobs.touch(seen)
         if not seen or not await asyncio.to_thread(blobs.missing, seen):
             return frame
         from openswx_collab_core import decode_server

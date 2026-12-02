@@ -28,6 +28,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote
@@ -39,6 +40,7 @@ BLOB_MIN = 16384  # strings at least this long travel as blobs (the 0.1.x client
 CACHE_BYTES = 256 * 2**20  # blob bytes kept in memory per part (the files hold the rest)
 MISSING_BATCH = 2000  # hashes per `blobs/missing` call (the server's limit)
 MAX_BLOB = 256 * 2**20  # a download is never read past this (the server's default max_blob_bytes)
+GC_GRACE = 600.0  # seconds a blob written here is kept although nothing refers to it yet (`collect`)
 MAX_MISMATCHES = 3  # downloads of one blob in a row whose bytes do not match its hash before it is refused for good
 _SHA = re.compile(r"[0-9a-f]{64}")
 # A reference in a MessagePack frame: the 5-character key "$blob" followed by a 64-character string (str8, str16 or
@@ -163,6 +165,7 @@ class Blobs:
         # id(string) -> (the string, its sha): a string seen before is not hashed again. The string itself is held,
         # so its id is not reused while the entry lives; a whole-document pass drops the strings it did not see.
         self._ids: dict[int, tuple[str, str]] = {}
+        self._put_at: dict[str, float] = {}  # (sha -> monotonic time it was last put here: `collect` leaves it)
 
     # ------------------------------------------------------------------------------------------- the bytes
 
@@ -202,6 +205,8 @@ class Blobs:
         failure is raised, except for a part without a store, which then keeps the bytes in memory."""
         data = bytes(data)
         p = self._path(sha)
+        with self._mu:
+            self._put_at[sha] = time.monotonic()
         if not p.is_file():
             tmp = p.with_name(f".{sha}.{uuid.uuid4().hex[:8]}.tmp")
             try:
@@ -259,6 +264,48 @@ class Blobs:
         except (OSError, ValueError):
             pass
 
+    def touch(self, shas) -> None:
+        """`collect` leaves these for GC_GRACE seconds from now (a rolled-back change's blobs, about to go into a
+        kept copy or a Sync issue's saved versions)."""
+        now = time.monotonic()
+        with self._mu:
+            for sha in shas:
+                self._put_at[sha] = now
+
+    def collect(self, keep: set[str]) -> int:
+        """Remove the blob files (and what memory holds of them) whose hash is not in `keep`, except those put here
+        in the last GC_GRACE seconds: a change or a frame about to refer to them (a local change's blobs are put
+        before its record is appended; a frame's are fetched before the client sees it). A temporary folder is left
+        alone. How many files went."""
+        if self.temporary:
+            return 0
+        now = time.monotonic()
+        try:
+            names = [q.name for q in self.folder.iterdir()]
+        except (FileNotFoundError, NotADirectoryError):
+            return 0
+        gone = 0
+        for name in names:
+            if not _SHA.fullmatch(name) or name in keep:
+                continue
+            with self._mu:
+                at = self._put_at.get(name)
+                if at is not None and now - at < GC_GRACE:
+                    continue
+                old = self._lru.pop(name, None)
+                if old is not None:
+                    self._lru_bytes -= len(old)
+                self._put_at.pop(name, None)
+                self._ids = {k: v for k, v in self._ids.items() if v[1] != name}
+            try:
+                (self.folder / name).unlink()
+                gone += 1
+            except FileNotFoundError:
+                pass
+            except OSError:
+                log.warning("could not remove the blob file %s...", name[:12])
+        return gone
+
     # ------------------------------------------------------------------------------------------ documents
 
     def externalize(self, obj: Any, full: bool = False) -> Any:
@@ -279,11 +326,15 @@ class Blobs:
                 return obj
             with self._mu:
                 hit = self._ids.get(id(obj))
+                if hit is not None and hit[0] is obj:  # (about to be referred to: `collect` leaves it)
+                    self._put_at[hit[1]] = time.monotonic()
             if hit is not None and hit[0] is obj:
                 sha = hit[1]
             else:
                 data = obj.encode("utf-8")
                 sha = sha_of(data)
+                with self._mu:  # (before `has`: a file found here is not collected before the record refers to it)
+                    self._put_at[sha] = time.monotonic()
                 if not self.has(sha):
                     self.put(sha, data)
                 with self._mu:

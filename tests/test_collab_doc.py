@@ -86,10 +86,14 @@ def peer(client_id, name):
     return {"client_id": client_id, "user_id": client_id.split(".")[0], "name": name, "colour": "#3366ff"}
 
 
-def welcome(seq, content=None, changes=None, read_only=False):
-    m = {"t": "welcome", "seq": seq, "project_id": "p1", "role": "viewer" if read_only else "editor",
+def welcome(seq, content=None, changes=None, read_only=False, role=None, reason=None, format_version=None):
+    m = {"t": "welcome", "seq": seq, "project_id": "p1", "role": role or ("viewer" if read_only else "editor"),
          "read_only": read_only, "you": peer(me(), "Me"), "peers": [peer(OTHER, "Ada")], "locks": [],
          "broken": {}}
+    if reason is not None:
+        m["read_only_reason"] = reason
+    if format_version is not None:
+        m["format_version"] = format_version
     if content is not None:
         m["content"] = content
     if changes is not None:
@@ -1049,3 +1053,330 @@ def test_the_status_says_one_change_not_one_changes(net):
     assert c.status()["summary"] == "Offline: 1 change waiting"
     S.edit_feature("Boss-Extrude1", {"depth": 31})
     assert c.status()["summary"] == "Offline: 2 changes waiting"
+
+
+# ------------------------------------------------------------------------- sync state, keyed by document id
+
+
+def _ss():
+    from openswx.collab import syncstate
+    return syncstate
+
+
+def _failed_move(doc_id):
+    """A move into the Cloud that made doc_id and then failed (the local file not yet trashed)."""
+    from openswx.files import transfer
+    transfer._put(SERVER, {"id": f"t-{doc_id}", "kind": "move", "source": "C:/parts/Block.oswprt", "target": "project:p1",
+                           "doc_id": doc_id, "state": "created", "error": "could not trash it", "user": transfer._me(),
+                           "started": time.time()})
+
+
+def test_an_open_part_is_up_to_date_then_waiting_then_offline_waiting(net):
+    doc = block_part()
+    c = share(net, doc)
+    assert c.status()["sync_state"] == "Up to date"
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    assert c.status()["sync_state"] == "1 waiting"
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 26})
+    assert c.status()["sync_state"] == "Offline, 2 waiting"
+    assert _ss().file_state(SERVER, "doc1")["state"] == "Offline, 2 waiting"  # (open here: the client's own)
+
+
+def test_an_open_part_the_server_lets_you_only_look_at_is_view_only(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    net.connect("doc1", welcome(0, changes=[], read_only=True))
+    settle(c)
+    assert c.status()["sync_state"] == "View only" and c.status()["sync_issues"] == 0
+
+
+def test_changes_held_while_read_only_are_a_sync_issue(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 40})
+    net.connect("doc1", welcome(0, changes=[], read_only=True))
+    settle(c)
+    st = c.status()
+    assert st["sync_state"] == "Sync issue" and st["sync_issues"] == 1
+
+
+def test_a_move_that_failed_after_making_the_part_is_a_sync_issue(net):
+    doc = block_part()
+    c = share(net, doc)
+    _failed_move("doc2")  # (another part's: not this one's issue)
+    assert c.status()["sync_state"] == "Up to date"
+    _failed_move("doc1")
+    assert c.status()["sync_state"] == "Sync issue" and c.status()["sync_issues"] == 1
+
+
+def test_a_diverged_part_that_cannot_reload_is_out_of_date(net, monkeypatch):
+    _doc, c, _real = _diverge(net, monkeypatch)
+    assert c.status()["sync_state"] == "Out of date" and c.status()["out_of_date"] is True
+    assert _ss().file_state(SERVER, "doc1")["state"] == "Out of date"
+
+
+def test_a_part_never_opened_here_is_not_on_this_computer():
+    assert _ss().file_state(SERVER, "doc9") == {"state": "Not on this computer", "pending": 0, "issues": 0,
+                                                "here": False, "open": False}
+    assert _ss().file_state(SERVER, "doc9", role="viewer")["state"] == "Not on this computer"
+
+
+def test_a_closed_part_s_state_comes_from_its_store_without_opening_it(net):
+    _offline_edit_then_close(net)
+    ss = _ss()
+    assert ss.file_state(SERVER, "doc1") == {"state": "1 waiting", "pending": 1, "issues": 0, "here": True,
+                                             "open": False}
+    assert ss.file_state(SERVER, "doc1", online=False)["state"] == "Offline, 1 waiting"
+    assert ss.file_state(SERVER, "doc1", role="viewer")["state"] == "View only"
+    assert "doc1" not in D.CLIENTS and not S.APP.documents
+    DocStore(HOST, "doc1").close()  # (the store's lock is free again)
+
+
+def test_a_closed_part_with_nothing_waiting_is_up_to_date():
+    doc = block_part()
+    c = share(FakeNet(), doc)
+    c.close()
+    assert _ss().file_state(SERVER, "doc1")["state"] == "Up to date"
+
+
+def test_a_closed_part_open_in_another_window_is_read_without_its_lock(net):
+    _offline_edit_then_close(net)
+    other = DocStore(HOST, "doc1")  # (another openswx window owns it)
+    try:
+        assert _ss().file_state(SERVER, "doc1")["state"] == "1 waiting"
+    finally:
+        other.close()
+
+
+def test_a_closed_part_s_issues_held_queue_failed_move_unreadable_store(net):
+    _offline_edit_then_close(net)
+    ss = _ss()
+    ids.set_user("u9", SERVER)  # (another account's queue: held)
+    assert ss.file_state(SERVER, "doc1") | {"pending": None} == {"state": "Sync issue", "pending": None,
+                                                                 "issues": 1, "here": True, "open": False}
+    assert ss.issue_count(SERVER, "doc1") == 1
+    ids.set_user("u1", SERVER)
+    assert ss.file_state(SERVER, "doc1")["state"] == "1 waiting"
+    _failed_move("doc1")
+    assert ss.file_state(SERVER, "doc1")["state"] == "Sync issue"
+
+
+def test_a_closed_part_whose_store_cannot_be_read_is_a_sync_issue(net):
+    _offline_edit_then_close(net)
+    (ids.folder() / "docs" / HOST / "doc1" / "snapshot.bin").write_bytes(b"not an engine state")
+    assert _ss().file_state(SERVER, "doc1")["state"] == "Sync issue"
+
+
+def test_a_closed_part_s_state_follows_its_store(net):
+    """Read again once the store changes (the cache never serves an old state)."""
+    _offline_edit_then_close(net)
+    ss = _ss()
+    assert ss.file_state(SERVER, "doc1")["pending"] == 1
+    doc, c = _reopen(FakeNet())
+    S.edit_feature("Boss-Extrude1", {"depth": 34})
+    c.close()
+    assert ss.file_state(SERVER, "doc1")["pending"] == 2
+
+
+def test_hostile_document_ids_give_no_state_and_never_raise():
+    for bad in ("../x", "", "con", "a" * 300, None):
+        assert _ss().file_state(SERVER, bad)["state"] == "Not on this computer"
+
+
+def test_two_open_parts_with_the_same_name_keep_separate_status(net):
+    doc1 = block_part()
+    share(net, doc1)
+    doc2 = block_part()
+    D.DocClient.open(SERVER, "doc2", META, network=net, doc=doc2, content=D.plain(doc2.to_dict()), seq=0)
+    c2 = D.client_for(doc2)
+    net.connect("doc2", welcome(0, changes=[]))
+    settle(c2)
+    net.drop("doc2")
+    S.edit_feature("Boss-Extrude1", {"depth": 25})  # (in doc2, the active one)
+    by_id = {d["document_id"]: d for d in D.status()["documents"]}
+    assert by_id["doc1"]["cloud_name"] == by_id["doc2"]["cloud_name"] == "Block"
+    assert by_id["doc1"]["sync_state"] == "Up to date" and by_id["doc2"]["sync_state"] == "Offline, 1 waiting"
+    assert S.get_model()["cloud_document_id"] == "doc2"
+    S.activate_document(next(k for k, v in S.APP.documents.items() if v is doc1))
+    assert S.get_model()["cloud_document_id"] == "doc1"
+
+
+def test_a_local_part_has_no_cloud_document_id():
+    block_part()
+    assert "cloud_document_id" not in S.get_model()
+
+
+def test_can_undo_follows_the_engine_when_the_inverse_no_longer_applies(net):
+    doc = three_features()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude2")["id"]
+    S.edit_feature("Boss-Extrude2", {"depth": 9})
+    c.on_frame(accepted(net.changes("doc1")[-1]["change_id"], 1))
+    settle(c)
+    assert c.status()["can_undo"]
+    c.on_frame(remote(2, [{"op": "remove", "list": ["features"], "id": fid}]))  # (Ada deleted what it edited)
+    settle(c)
+    assert not c.status()["can_undo"] and not c.engine.can_undo
+    with pytest.raises(S.CommandError, match="nothing"):
+        S.undo()
+    assert not c.status()["can_undo"]
+
+
+# ------------------------------------------------------------------------------------------- view-only mode
+
+VIEWER = "You can view this part. Ask a project owner for edit access."
+NEWER = "Made with a newer openswx: update to edit."
+HELD = "Changes held from another account: Sync issues"
+
+
+def _refused(c, message):
+    """Every kind of edit is refused before it runs, with `message`; nothing is sent or changed."""
+    sent = len(net_changes(c))
+    for name, args in [("edit_feature", {"name": "Boss-Extrude1", "params": {"depth": 9}}),
+                       ("create_sketch", {"plane": "Front"}), ("undo", {}), ("redo", {}),
+                       ("set_material", {"name": "Brass"})]:
+        with pytest.raises(S.CommandError) as exc:
+            S.call(name, args)
+        assert message in str(exc.value), (name, str(exc.value))
+    assert feature(c.doc, "Boss-Extrude1")["params"]["depth"] == 10
+    assert len(net_changes(c)) == sent and c.status()["pending"] == 0
+
+
+def net_changes(c):
+    return [m for m in c.network.sent.get(c.doc_id, []) if m["t"] == "change"] if c.network is not None else []
+
+
+def test_a_viewer_s_part_is_view_only_and_edits_refuse_before_they_run(net):
+    doc = block_part()
+    c = share(net, doc)
+    assert c.status()["view_only"] is None
+    net.connect("doc1", welcome(0, changes=[], read_only=True, reason="you have view access to this project"))
+    settle(c)
+    st = c.status()
+    assert st["view_only"] == {"reason": "viewer", "message": VIEWER}
+    assert S.get_model()["view_only"] == {"reason": "viewer", "message": VIEWER}
+    assert st["sync_state"] == "View only"
+    _refused(c, VIEWER)
+    assert S.get_mass_properties()["volume"] > 0  # (looking still works)
+    S.rollback(to_feature="Sketch1")  # (what you look at: never sent)
+    S.rollback()
+    assert net.changes("doc1") == []
+
+
+def test_the_server_s_read_only_reason_is_the_view_only_message(net):
+    doc = block_part()
+    c = share(net, doc)
+    why = "this file uses openswx file format 1 and this app uses 2; it is moved to format 2 before this app edits it"
+    net.connect("doc1", welcome(0, changes=[], read_only=True, role="editor", reason=why, format_version=1))
+    settle(c)
+    vo = c.status()["view_only"]
+    assert vo["reason"] == "read_only" and why in vo["message"]
+    _refused(c, why)
+
+
+def test_a_cloud_part_of_a_newer_format_is_view_only(net):
+    doc = block_part()
+    c = share(net, doc)
+    why = "this file uses openswx file format 9 and this app uses 2; update openswx to edit it"
+    net.connect("doc1", welcome(0, changes=[], read_only=True, role="editor", reason=why, format_version=9))
+    settle(c)
+    assert c.status()["view_only"] == {"reason": "newer_format", "message": NEWER}
+    _refused(c, NEWER)
+
+
+def test_a_cloud_part_whose_content_is_a_newer_format_opens_view_only(net):
+    src = block_part()
+    content = wire({**D.plain(src.to_dict()), "version": 9, "from_the_future": {"keep": 1}})
+    S.APP.documents.clear()
+    net.on_attach = lambda client: threading.Timer(0.05, lambda: net.connect(client.doc_id, welcome(
+        3, content=content, read_only=True, role="editor", format_version=9,
+        reason="this file uses openswx file format 9 and this app uses 2; update openswx to edit it"))).start()
+    doc = D.DocClient.open(SERVER, "doc2", META, network=net, timeout=5)
+    S.APP.documents["Block"] = doc
+    S.APP.active = "Block"
+    c = D.client_for(doc)
+    assert [f["name"] for f in doc.features] == ["Sketch1", "Boss-Extrude1"]
+    assert c.status()["view_only"] == {"reason": "newer_format", "message": NEWER}
+    assert doc.to_dict()["version"] == 9 and doc.to_dict()["from_the_future"] == {"keep": 1}
+    _refused(c, NEWER)
+    copy = S.save_part(str(ids.folder() / "copy.oswprt"))  # (Save a copy still works: the server's content as it is)
+    out = json.loads(open(copy["saved"], encoding="utf-8").read())
+    assert out["version"] == 9 and out["from_the_future"] == {"keep": 1}
+
+
+def _newer_cloud_part(net):
+    """A cloud part of format 9 open here; its Boss-Extrude1 says suppressed: 0 (this version reads it as False)."""
+    src = block_part()
+    d = D.plain(src.to_dict())
+    d["features"][1]["suppressed"] = 0
+    content = wire({**d, "version": 9, "from_the_future": {"keep": 1}})
+    S.APP.documents.clear()
+    net.on_attach = lambda client: threading.Timer(0.05, lambda: net.connect(client.doc_id, welcome(
+        3, content=content, read_only=True, role="editor", format_version=9,
+        reason="this file uses openswx file format 9 and this app uses 2; update openswx to edit it"))).start()
+    doc = D.DocClient.open(SERVER, "doc2", META, network=net, timeout=5)
+    S.APP.documents["Block"] = doc
+    S.APP.active = "Block"
+    return doc, D.client_for(doc)
+
+
+def _still_view_only_when_local(doc):
+    assert D.client_for(doc) is None
+    assert S.get_model()["view_only"] == {"reason": "newer_format", "message": NEWER}
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.edit_feature("Boss-Extrude1", {"depth": 9})
+    copy = S.save_part(str(ids.folder() / "local-copy.oswprt"))
+    out = json.loads(open(copy["saved"], encoding="utf-8").read())
+    assert out["version"] == 9 and type(out["features"][1]["suppressed"]) is int and out["from_the_future"] == {"keep": 1}
+    with pytest.raises(S.CommandError, match="update to edit"):
+        S.save_part()
+
+
+def test_a_newer_cloud_part_stays_view_only_when_it_stops_syncing(net):
+    doc, _c = _newer_cloud_part(net)
+    S.collab_disable()
+    _still_view_only_when_local(doc)
+
+
+def test_a_newer_cloud_part_stays_view_only_after_signing_out(net, monkeypatch):
+    from openswx.collab import auth
+    doc, _c = _newer_cloud_part(net)
+    monkeypatch.setattr(auth, "forget", lambda: (None, SERVER))
+    monkeypatch.setattr(auth, "logout", lambda url, tok: None)
+    S.collab_sign_out()
+    _still_view_only_when_local(doc)
+
+
+def test_held_changes_from_another_account_make_the_part_view_only(net):
+    _offline_edit_then_close(net)
+    ids.set_user("u9", SERVER)
+    doc, c = _reopen(FakeNet())
+    assert c.status()["view_only"] == {"reason": "held", "message": HELD}
+    with pytest.raises(S.CommandError) as exc:
+        S.edit_feature("Boss-Extrude1", {"depth": 7})
+    assert HELD in str(exc.value) and "collab_discard_held" in str(exc.value)  # (agents: what to do about it)
+    assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 33
+    S.collab_discard_held()  # (allowed: it is how the hold ends)
+    assert c.status()["view_only"] is None
+
+
+def test_a_viewer_s_part_opened_offline_is_view_only_from_its_saved_role(net):
+    _offline_edit_then_close(net)
+    doc = D.DocClient.open(SERVER, "doc1", {**META, "role": "viewer"}, network=FakeNet(), timeout=1)
+    S.APP.documents["Block"] = doc
+    S.APP.active = "Block"
+    c = D.client_for(doc)
+    assert c.status()["view_only"] == {"reason": "viewer", "message": VIEWER}
+    with pytest.raises(S.CommandError, match="Ask a project owner"):
+        S.edit_feature("Boss-Extrude1", {"depth": 7})
+
+
+def test_an_editor_s_part_is_not_view_only(net):
+    doc = block_part()
+    c = share(net, doc)
+    assert c.status()["view_only"] is None and S.get_model()["view_only"] is None
+    S.edit_feature("Boss-Extrude1", {"depth": 9})
+    assert len(net.changes("doc1")) == 1

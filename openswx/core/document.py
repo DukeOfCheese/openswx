@@ -19,7 +19,13 @@ from openswx.core.sketch import Sketch, SketchError, dim_name
 from openswx.system import snapshots  # noqa: E402
 
 FORMAT = "openswx-part"
-VERSION = 2  # (migrate.CURRENT[FORMAT]; see migrate.py before changing it)
+VERSION = 2  # (the shipped part format; migrate.CURRENT[FORMAT] is the one in use: see migrate.py before changing it)
+
+
+def part_version() -> int:
+    """The part format this openswx reads and writes (migrate.CURRENT: VERSION, unless a test set another)."""
+    from openswx.exchange import migrate
+    return migrate.CURRENT[FORMAT]
 _KNOWN_KEYS = {"format", "version", "name", "units", "material", "appearance", "properties", "drawing", "study", "features",
                "rollback", "counters", "next_id", "variables", "configurations", "active_config", "folders",
                "design_table", "named_views", "pmi", "render", "tolerances", "journal", "requirements", "blocks", "display_states", "display_state"}
@@ -236,7 +242,7 @@ class PartDocument:
 
     def to_dict(self) -> dict:
         return {
-            "format": FORMAT, "version": VERSION, "name": self.name, "units": self.units,
+            "format": FORMAT, "version": part_version(), "name": self.name, "units": self.units,
             "material": self.material, "appearance": self.appearance, "properties": self.properties, "drawing": self.drawing,
             "study": self.study, "features": self.features, "rollback": self.rollback,
             "counters": self.counters, "next_id": self.next_id,
@@ -295,13 +301,19 @@ class PartDocument:
                 raise DocumentError(f"counter {name!r} must be an integer, not {type(n).__name__}")
 
     def load_dict(self, d: dict) -> None:
+        """`d` (a file's dictionary) shown in this document. A newer version than this program reads is refused,
+        unless the document was opened view-only for it (`newer_format`, set by open_part and the cloud part): then
+        it is read as it is and keeps its version, written back by to_dict."""
         from openswx.exchange import migrate
-        try:
-            d = migrate.migrate(copy.deepcopy(d), FORMAT)  # (a copy: never share feature lists between documents)
+        newer = getattr(self, "newer_format", None)
+        try:  # (a copy: never share feature lists between documents)
+            d = migrate.migrate(copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
         except migrate.FormatError as exc:
             raise DocumentError(str(exc)) from exc
         self._validate(d)
         self._extra = migrate.extras(d, _KNOWN_KEYS)
+        if newer and migrate.newer(d, FORMAT):
+            self._extra["version"] = d["version"]
         self.name = d.get("name", self.name)
         self.material = d.get("material", self.material)
         for key in ("units", "appearance", "properties", "drawing", "study", "features", "rollback", "counters",
@@ -334,9 +346,15 @@ class PartDocument:
         return str(p)
 
     @classmethod
-    def open(cls, path: str) -> "PartDocument":
+    def open(cls, path: str, newer_ok: bool = False) -> "PartDocument":
+        """The part in file `path`. newer_ok: a file of a newer format opens as it is (`newer_format` says its
+        version), for open_part to show it view-only; otherwise it is refused."""
+        from openswx.exchange import migrate
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
         doc = cls(Path(path).stem)
-        doc.load_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        if newer_ok:
+            doc.newer_format = migrate.newer(data, FORMAT)
+        doc.load_dict(data)
         doc.path = str(path)
         doc.dirty = False
         return doc

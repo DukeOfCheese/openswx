@@ -1,7 +1,8 @@
 // Live collaboration in the UI (cloud documents shared through an openswx-collab server). Mixed into the App
 // class by installCollab():
-//   * Home's Cloud tab: sign in, the organisations and projects, their parts (who is in each now), new cloud
-//     parts, and the team (members, roles, invitations, who can open a project); New Part's Local / Cloud choice;
+//   * on Home (the file browser, files.js, lists the Cloud like any root): signing in, the account, joining with an
+//     invitation, new organisations and projects, and the team (members, roles, invitations, who can open a
+//     project); New Part's Local / Cloud choice; the Open Cloud Part dialog;
 //   * the Collaborate menu, for the open document: move it to the cloud, stop sharing, history and versions,
 //     follow someone;
 //   * the People pane in the Task Pane (its tab shows only for a cloud document, with how many are in it): the
@@ -14,7 +15,6 @@
 //     conflict toasts, and the list of changes refused after a reconnect.
 //   * the connection's summary ("Offline: 3 changes waiting", "Read only: 2 changes held"), held changes and
 //     the action that gives them up, and the notices of the cloud part (kept copies, with Open);
-//   * offline, Home's Cloud tab shows the lists last seen on this computer, and parts kept here open.
 // The state comes from the event stream: its first event carries everything, the later ones only the fields that
 // changed (GET /api/collab gives all of it, after a command of this page).
 
@@ -25,7 +25,6 @@ import { icon } from "./icons.js";
 const $ = (s) => document.querySelector(s);
 const PRESENCE_MS = 50; // presence out: ~20 a second at most
 const IDLE_MS = 120000; // the People pane: someone whose pointer, view, tool and draft have not changed for this long is idle
-const HOME_REFRESH_MS = 10000; // Home's Cloud tab: who is in each part, asked for again this often while it is up
 const GLIDE_MS = 90; // a pointer eases toward where its owner's pointer now is (time constant)
 const ARROW_SVG = '<svg width="18" height="22" viewBox="0 0 18 22"><path d="M2 2 L2 18 L6.5 14 L9.5 20.5 L12.5 19.2 L9.6 12.8 L15.5 12.5 Z" fill="var(--c)" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>';
 // readable text on a person's colour: dark on light colours
@@ -105,10 +104,11 @@ const MIXIN = {
     this.refreshCollab();
   },
 
-  // the collaboration state of the active document (null: it is not a cloud document)
+  // the collaboration state of the active document, by its cloud document id (null: it is not a cloud document);
+  // never by name: two open parts may have the same one
   collabDoc() {
-    const name = this.model?.name;
-    return (name && this.cl?.all.find((d) => d.document === name)) || null;
+    const id = this.model?.cloud_document_id;
+    return (id && this.cl?.byId.get(id)) || null;
   },
 
   async refreshCollab() {
@@ -147,11 +147,13 @@ const MIXIN = {
     if (!this.cl) return;
     const d = this.collabDoc();
     this.collabRenderPeople(d);
-    if (this.model) this.renderQuickAccessState();
+    this.collabRenderSync(d);
+    if (this.model) { this.renderViewOnly(); this.renderQuickAccessState(); }
     const sig = d ? JSON.stringify([d.locks, d.broken, (d.peers || []).map((p) => [p.client_id, p.colour])]) : "";
     if (sig !== this.cl.treeSig) { this.cl.treeSig = sig; if (this.model) this.renderTree(); }
     this.collabConflicts(d);
     this.collabNotices();
+    this.fbLive?.(); // (Home's list: an open part's sync state as it is now)
     if (d) this.collabNames().then((names) => this.collabDrawPeers(this.collabDoc(), names)).catch(() => {});
     else this.collabDrawPeers(null, null);
     if (this.cl.follow) {
@@ -174,6 +176,34 @@ const MIXIN = {
     });
     cl.namesP = { version: v, p };
     return p;
+  },
+
+  // ---------------------------------------------------------------- the status bar: the open part's sync state
+  // (sync_state: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue", "Out of date")
+  collabRenderSync(d) {
+    const b = $("#sb-sync");
+    if (!b) return;
+    const words = d?.sync_state || "";
+    b.classList.toggle("hidden", !words);
+    if (!words) { b.textContent = ""; b.onclick = null; return; }
+    const issue = words === "Sync issue";
+    b.className = issue ? "issue" : words === "Out of date" ? "stale" : d.pending > 0 ? "waiting" : "";
+    b.textContent = words;
+    const tip = issue ? "Open Sync issues" : "Open the People pane";
+    const why = words === "View only" ? String(d.view_only?.message || d.read_only_reason || "") : ""; // ("View only (with the reason)")
+    b.title = why ? `${why} ${tip}` : tip; b.setAttribute("aria-label", `Sync: ${words}${why ? ` (${why})` : ""}. ${tip}`);
+    b.onclick = () => (issue ? this.collabOpenSyncIssues() : this.collabOpenPeople());
+  },
+
+  // the People pane, opened (never folded away by a second click)
+  collabOpenPeople() {
+    if (!$('.tp-tab[data-pane="people"]')?.classList.contains("active") || $("#taskpane").classList.contains("collapsed")) this.showTask("people");
+  },
+
+  // Sync issues (collab_issues): the list on Home, at the issue `id` when given (a refusal's toast)
+  collabOpenSyncIssues(id = null) {
+    if (this.cl) this.cl.issue = id;
+    this.homeShow("issues");
   },
 
   // ---------------------------------------------------------------- the People pane: state, everyone in the part, follow
@@ -227,7 +257,7 @@ const MIXIN = {
     const followed = others.find((p) => p.client_id === cl.follow);
     const html = `<div class="tp-h">${icon("people")} People</div>`
       + `<div class="pp-status"><span class="cl-state cl-${esc(st)}" title="${esc(d.error || `${d.cloud_name}: live collaboration`)}"><i></i>${esc(state)}</span>`
-      + (d.read_only ? `<span class="cl-ro" title="You can watch, not change">Read-only${d.read_only_reason ? `: ${esc(d.read_only_reason)}` : ""}</span>` : "") + `</div>`
+      + `</div>` // (view only: the banner over the part says why, ui.js renderViewOnly)
       + this.collabHeldHtml(d)
       + (followed ? `<div class="cl-following" style="--c:${colour(followed.colour)}"><span>Following <b>${esc(followed.name)}</b></span><button class="cl-stop">Stop</button></div>` : "")
       + `<div class="pp-list" role="list">${others.map((p) => `<div role="listitem">${person(p)}</div>`).join("")}<div role="listitem">${person(me)}</div></div>`
@@ -365,7 +395,7 @@ const MIXIN = {
     if (!f) return true;
     const target = f.id, held = this.cl.held[slot]; // (locked by id: the lock path is ["features", id])
     if (held && held.target === target && held.doc === d.document_id) return true;
-    if (d.read_only) { this.toast(`This cloud document is read-only for you${d.read_only_reason ? ` (${d.read_only_reason})` : ""}: ${name} cannot be changed`, "err"); return false; }
+    if (this.editBlocked()) return false; // (view only: the banner's reason)
     const r = await this.api("/api/command", { name: "collab_lock", args: { features: [target], document: d.document_id, owner: this.cl.page } })
       .catch((e) => ({ ok: false, error: String(e) }));
     if (!r.ok) { this.toast(`${name} cannot be opened for editing: ${r.error}`, "err"); return false; }
@@ -618,7 +648,7 @@ const MIXIN = {
     const drop = cl.drops[key];
     if (drop) { // offline: what the server refuses when the queued changes go in is listed once, after
       drop.refused.push(...fresh);
-      if (d.state === "online" && !d.pending) { delete cl.drops[key]; if (drop.refused.length) this.collabRefusedDialog(drop.refused); }
+      if (d.state === "online" && !d.pending) { delete cl.drops[key]; if (drop.refused.length) this.collabRefusedToast(drop.refused); }
       return;
     }
     for (const c of fresh) this.collabConflictToast(c);
@@ -633,8 +663,16 @@ const MIXIN = {
     const head = c.code === "read_only" ? "This document is read-only for you" : `Not applied${what ? `: your ${what}` : ""}`;
     const t = el("div", "toast err cl-conflict", `<b>${esc(head)}</b><div>${esc(text)}</div>`);
     if (c.copy) this.collabOpenButton(t, c.copy);
+    if (c.issue) this.collabIssueButton(t, c.issue);
     $("#toasts").append(t);
-    setTimeout(() => t.remove(), c.copy ? 20000 : 9000);
+    setTimeout(() => t.remove(), c.copy || c.issue ? 20000 : 9000);
+  },
+
+  // a refusal's toast: its entry in Sync issues (where Apply again makes the edit again on the part as it is now)
+  collabIssueButton(t, id) {
+    const b = el("button", "btn cl-open-issue", "Sync Issues"); b.title = "Open this in Sync issues: Apply again, Open or Dismiss";
+    b.onclick = () => { t.remove(); this.collabOpenSyncIssues(id); };
+    t.append(b);
   },
 
   // a kept copy's toast: Open opens the file (the part as it was with your edits)
@@ -660,9 +698,10 @@ const MIXIN = {
       for (const n of list) {
         if (!(Number(n.id) > last)) continue;
         if (["refused", "too_old"].includes(n.kind) && (d.conflicts || []).some((c) => c.text === n.text)) continue;
-        const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
+        const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged", "upgrade_failed"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
         t.dataset.kind = n.kind || "";
         if (n.copy) this.collabOpenButton(t, n.copy);
+        if (n.issue) this.collabIssueButton(t, n.issue);
         $("#toasts").append(t);
         setTimeout(() => t.remove(), n.copy ? 20000 : 9000);
       }
@@ -698,13 +737,21 @@ const MIXIN = {
     }, "cancel");
   },
 
-  collabRefusedDialog(list) {
-    const rows = list.map((c) => `<tr><td>${esc((c.commands || []).filter(Boolean).join(", ") || c.command || "change")}</td><td>${esc(c.code || "-")}</td><td>${esc(c.text || c.message)}</td></tr>`).join("");
-    this.modal("Changes not applied", `<p>While you were offline, others changed the same things. These changes of yours were not applied;
-      the model shows their version:</p><table class="dw-bom cl-refused"><tr><th>Your change</th><th>Refused</th><th>Why</th></tr>${rows}</table>`, null, "warning");
+  // back online, what the server refused of the changes made offline: one toast for them all, linking to Sync
+  // issues, where each is listed (Apply again, Open, Dismiss) like a refusal made online
+  collabRefusedToast(list) {
+    const cl = this.cl, n = list.length;
+    for (const c of list) cl.texts.set(c.text || c.message || "", Date.now());
+    const head = `${n} change${n === 1 ? "" : "s"} you made offline ${n === 1 ? "was" : "were"} not applied`;
+    const body = "Others changed the same things first. Sync issues lists them: apply yours again, or open your version.";
+    const t = el("div", "toast err cl-conflict cl-refused", `<b>${esc(head)}</b><div>${esc(body)}</div>`);
+    const ids = list.map((c) => c.issue).filter(Boolean);
+    this.collabIssueButton(t, ids.length === 1 ? ids[0] : null);
+    $("#toasts").append(t);
+    setTimeout(() => t.remove(), 20000);
   },
 
-  // (signing in, opening and creating cloud parts, and the team are on Home's Cloud tab)
+  // (signing in, opening and creating cloud parts, and the team are on Home, in the file browser's Cloud)
   collabMenu() {
     const d = this.collabDoc();
     const peers = d ? (d.peers || []).filter((p) => !p.you) : [];
@@ -744,12 +791,12 @@ const MIXIN = {
     }, "save");
   },
 
-  // Home's Cloud tab, when it is the one shown: draw it again (after signing in or out, say)
+  // Home, when it is up: the Cloud listed again (after signing in or out, say)
   collabHomeRefresh() {
-    if (this.homeOpen && this.homeTab === "cloud") this.homeRender();
+    if (this.homeOpen) this.fbCloudChanged(false);
   },
 
-  // What the tab last loaded (organisations and projects, each project's parts, each team) is kept for the server
+  // What Home last loaded of the team (and the Open dialog of each project's parts) is kept for the server
   // and account it came from: coming back to the tab draws it at once, then asks the server again behind it and
   // draws again only what changed. Signing in as someone else, or on another server, starts afresh.
   collabHomeCache(key) {
@@ -779,61 +826,13 @@ const MIXIN = {
     else if (savedAt) this.cl.homeSavedAt = savedAt;
     else savedAt = this.cl.homeSavedAt; // (another list that could not be fetched: what the saved ones said stays)
     n.classList.toggle("hidden", !error);
-    n.textContent = !error ? "" : savedAt ? `Offline: showing the lists saved on this computer (${when(savedAt)}); parts kept here open`
+    n.textContent = !error ? "" : savedAt ? `Offline: showing the lists saved on this computer (${when(savedAt)})`
       : "Offline: showing what was last loaded";
     n.title = error || "";
   },
 
-  async collabHome(panel) {
-    const head = `<h1>Cloud files</h1>`;
-    clearInterval(this.cl.homeTimer);
-    if (!this.cl.hc?.m.size) panel.innerHTML = `${head}<p class="hm-empty">Loading…</p>`;
-    const r = await this.api("/api/command", { name: "collab_status", args: {} }).catch(() => null);
-    if (!panel.isConnected) return;
-    if (!r?.ok) { panel.innerHTML = `${head}<p class="hm-empty">${esc(r?.error || "Could not read the collaboration status.")}</p>`; return; }
-    const st = r.result;
-    if (st.available === false) { panel.innerHTML = `${head}<p class="hm-empty">${esc(st.message)}</p>`; return; }
-    if (!st.signed_in) { this.cl.hc = null; return this.collabHomeSignIn(panel, st); }
-    const u = st.user || {};
-    this.collabHomeCache(`${st.server}\n${u.id || u.email || ""}`);
-    panel.innerHTML = `${head}
-      <div class="cl-acct"><span>Signed in as <b>${esc(u.name || u.email || "you")}</b> <span class="muted">${esc(u.email && u.name ? `${u.email} · ` : "")}${esc(st.server)}</span></span>
-        <span class="cl-stale hidden"></span>
-        <span class="hm-fill"></span><button class="btn" id="cl-hmeth">Sign-in Methods…</button><button class="btn" id="cl-hout">Sign Out</button></div>
-      <div class="cl-home"><p class="hm-empty">Loading…</p></div>
-      <h2>Join with an invitation</h2>
-      <div class="cl-accept"><input id="cl-code" placeholder="Invitation code or link" autocomplete="off" spellcheck="false"><button class="btn" id="cl-join">Join</button></div>`;
-    panel.querySelector("#cl-hmeth").onclick = () => this.collabMethodsDialog();
-    panel.querySelector("#cl-hout").onclick = async () => { await this.collabSignOut(); this.collabHomeRefresh(); };
-    panel.querySelector("#cl-join").onclick = async () => {
-      const code = panel.querySelector("#cl-code").value.trim();
-      if (!code) return this.toast("Paste the invitation code or link", "err");
-      const j = await this.collabCmd("collab_accept_invite", { code });
-      if (!j) return;
-      this.toast(`You joined <b>${esc(j.org?.name)}</b> as ${esc(j.role)}`);
-      this.cl.homeOrg = j.org?.id; this.cl.homeProject = null; this.collabHomeRefresh();
-    };
-    const box = panel.querySelector(".cl-home");
-    await this.collabFresh("orgs", () => this.api("/api/command", { name: "collab_projects", args: {} }),
-      (v) => { if (box.isConnected) this.collabHomeOrgs(box, v.orgs || [], u); },
-      (error, shown) => {
-        if (!box.isConnected) return;
-        if (shown) return this.collabHomeOffline(error);
-        box.innerHTML = `<p class="hm-empty">${esc(error)}</p><button class="btn" id="cl-retry">Try Again</button>`;
-        box.querySelector("#cl-retry").onclick = () => this.collabHomeRefresh();
-      });
-    // who is in each part: the shown project's list is asked for again every 10 s while the tab is up
-    clearInterval(this.cl.homeTimer);
-    this.cl.homeTimer = setInterval(() => {
-      if (!panel.isConnected || !this.homeOpen) { clearInterval(this.cl.homeTimer); return; }
-      const docs = box.querySelector(".cl-docs");
-      if (docs && this.cl.homeProject && this.cl.homeDocOpts) this.collabDocTable(docs, this.cl.homeProject, this.cl.homeDocOpts);
-    }, this.cl.homeRefreshMs || HOME_REFRESH_MS); // (tests make it shorter)
-  },
-
   collabHomeSignIn(panel, st) {
-    panel.innerHTML = `<h1>Cloud files</h1>
-      <p class="muted">Sign in to a collaboration server to open and create parts that your team edits with you, live.</p>
+    panel.innerHTML = `<p class="muted">Sign in to a collaboration server to open and create parts that your team edits with you, live.</p>
       <div class="cl-signin">
         <div class="field"><label>Server</label><input id="cl-srv" value="${esc(st.server || "")}" placeholder="https://collab.example.com"></div>
         <div id="cl-oauth" class="cl-oauth"></div>
@@ -852,44 +851,6 @@ const MIXIN = {
     let timer = null;
     $("#cl-srv").oninput = () => { clearTimeout(timer); timer = setTimeout(() => this.collabServerOptions($("#cl-srv")?.value.trim()), 400); };
     if (st.server) this.collabServerOptions(st.server);
-  },
-
-  // organisations and their projects on the left; the picked project's parts, and the team, on the right
-  collabHomeOrgs(box, orgs, me) {
-    const cl = this.cl;
-    const newOrg = `<button class="btn cl-neworg">New Organisation…</button>`;
-    if (!orgs.length) {
-      box.innerHTML = `<p class="hm-empty">Your account is not in any organisation on this server yet. Ask its owner for an invitation (and join below), or start one.</p>${newOrg}`;
-      box.querySelector(".cl-neworg").onclick = () => this.collabNewOrgDialog();
-      return;
-    }
-    const all = orgs.flatMap((o) => (o.projects || []).map((p) => ({ ...p, org: o })));
-    let proj = all.find((p) => p.id === cl.homeProject) || null;
-    let org = orgs.find((o) => o.id === (proj?.org.id || cl.homeOrg)) || orgs[0];
-    if (!proj) proj = all.find((p) => p.org.id === org.id) || null;
-    cl.homeOrg = org.id; cl.homeProject = proj?.id || null;
-    box.innerHTML = `<aside class="cl-orgs">${orgs.map((o) => `
-        <div class="cl-org${o.id === org.id ? " open" : ""}"><button class="cl-org-b" data-o="${esc(o.id)}"><b>${esc(o.name)}</b><span class="muted">${esc(o.role)}</span></button>
-        ${(o.projects || []).map((p) => `<button class="cl-proj-b${p.id === proj?.id ? " active" : ""}" data-p="${esc(p.id)}" title="${esc(p.role || "")}">${icon("folder")}<span>${esc(p.name)}</span></button>`).join("")}
-        <button class="cl-proj-b cl-newproj" data-o="${esc(o.id)}">+ New project…</button></div>`).join("")}
-        ${newOrg}</aside>
-      <div class="cl-main">
-        ${proj ? `<div class="hm-head"><h2>${esc(proj.name)}</h2><span class="muted">${esc(proj.role || "")}</span>
-          ${["owner", "editor"].includes(proj.role) ? `<button class="btn primary" id="cl-newcloud">New Cloud Part…</button>` : ""}</div>
-          <div class="cl-docs"></div>` : `<p class="hm-empty">No projects in ${esc(org.name)} that you can open yet.</p>`}
-        <div class="cl-team"></div>
-      </div>`;
-    for (const b of box.querySelectorAll(".cl-org-b")) b.onclick = () => { cl.homeOrg = b.dataset.o; cl.homeProject = null; this.collabHomeOrgs(box, orgs, me); };
-    for (const b of box.querySelectorAll(".cl-proj-b[data-p]")) b.onclick = () => { cl.homeProject = b.dataset.p; this.collabHomeOrgs(box, orgs, me); };
-    for (const b of box.querySelectorAll(".cl-newproj")) b.onclick = () => this.collabNewProjectDialog(orgs.find((o) => o.id === b.dataset.o));
-    box.querySelector(".cl-neworg").onclick = () => this.collabNewOrgDialog();
-    if (proj) {
-      box.querySelector("#cl-newcloud")?.addEventListener("click", () => this.collabNewCloudPartDialog(proj));
-      cl.homeDocOpts = { open: (id) => this.collabHomeOpen(id),
-        empty: `No parts in ${esc(proj.name)} yet.${["owner", "editor"].includes(proj.role) ? " Make one with New Cloud Part." : ""}` };
-      this.collabDocTable(box.querySelector(".cl-docs"), proj.id, cl.homeDocOpts);
-    }
-    this.collabHomeTeam(box.querySelector(".cl-team"), org, proj, me);
   },
 
   async collabHomeOpen(id) {
@@ -979,7 +940,7 @@ const MIXIN = {
         const m = members.find((x) => x.id === b.dataset.u), leaving = !!b.dataset.you;
         this.modal(leaving ? "Leave Organisation" : "Remove Member", `<p>${leaving ? `Leave <b>${esc(org.name)}</b>? You lose its projects at once.` : `Remove <b>${esc(m?.name)}</b> from <b>${esc(org.name)}</b>? They lose its projects and their open cloud parts at once; their past work stays.`}</p>`, async () => {
           if (!(await this.collabCmd("collab_remove_member", { org: org.id, user: b.dataset.u }))) throw new Error("refused");
-          if (leaving) { this.cl.homeOrg = null; this.cl.homeProject = null; this.collabHomeRefresh(); } else again();
+          if (leaving) this.fbCloudChanged(true); else again();
         }, "cancel");
       };
     }
@@ -1018,7 +979,7 @@ const MIXIN = {
       if (!name) { this.toast("Name the organisation", "err"); throw new Error("no name"); }
       const o = await this.collabCmd("collab_create_org", { name });
       if (!o) throw new Error("refused");
-      this.cl.homeOrg = o.id; this.cl.homeProject = null; this.collabHomeRefresh();
+      this.fbCloudChanged(false);
     }, "folder");
   },
 
@@ -1030,16 +991,8 @@ const MIXIN = {
       if (!name) { this.toast("Name the project", "err"); throw new Error("no name"); }
       const p = await this.collabCmd("collab_create_project", { name, org: org.id });
       if (!p) throw new Error("refused");
-      this.cl.homeOrg = org.id; this.cl.homeProject = p.id; this.collabHomeRefresh();
+      this.fbCloudChanged(false);
     }, "folder");
-  },
-
-  collabNewCloudPartDialog(proj) {
-    this.modal("New Cloud Part", `<div class="field"><label>Name</label><input id="cl-cname" value="Part" maxlength="200"></div>
-      <p class="muted">Made in <b>${esc(proj.name)}</b> on the server: everyone in the project can open it and edit it with you, whether or not you are online.</p>`, async () => {
-      await this.run("collab_new_part", { project: proj.id, name: $("#cl-cname").value.trim() || "Part" });
-      this.homeHide(); this.vp.setView("trimetric"); this.vp.zoomFit(); this.refreshCollab();
-    }, "part");
   },
 
   async collabChooseNewPart() {
@@ -1247,7 +1200,7 @@ const MIXIN = {
     const N = (v) => (Number.isFinite(Number(v)) ? Number(v) : "?"); // (numbers from the server: only numbers go in)
     const rows = (h.history || []).map((x) => `<tr><td>${N(x.seq)}</td><td>${esc(when(x.time))}</td><td>${esc(x.author?.name || "")}</td>
       <td>${esc(x.command || "")}${x.reverts ? ` <span class="muted">(undoes ${N(x.reverts)})</span>` : ""}${x.reverted_by ? ` <span class="muted">(undone by ${N(x.reverted_by)})</span>` : ""}${x.broke && Object.keys(x.broke).length ? ' <span class="cl-warn">broke features</span>' : ""}</td>
-      <td>${!x.reverted_by && !d.read_only ? `<button class="btn cl-revert" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})" title="Take back this change alone, for everyone">Undo</button>` : ""}
+      <td>${!x.reverted_by && !d.view_only ? `<button class="btn cl-revert" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})" title="Take back this change alone, for everyone">Undo</button>` : ""}
         ${N(x.seq) < h.seq ? `<button class="btn cl-restore" data-seq="${N(x.seq)}" data-label="change ${N(x.seq)} (${esc(x.command || "")} by ${esc(x.author?.name || "")})">Restore</button>` : '<span class="muted">now</span>'}</td></tr>`).join("");
     const vers = (h.versions || []).map((v) => `<tr><td><b>${esc(v.name)}</b>${v.note ? `<div class="muted">${esc(v.note)}</div>` : ""}</td><td>${N(v.seq)}</td><td>${esc(v.author?.name || "")}</td><td>${esc(when(v.created_at))}</td>
       <td><button class="btn cl-restore" data-version="${esc(v.name)}" data-label="version ${esc(v.name)}">Restore</button></td></tr>`).join("");
@@ -1282,7 +1235,6 @@ const MIXIN = {
 
 export function installCollab(App) {
   for (const [k, fn] of Object.entries(MIXIN)) App.prototype[k] = fn;
-  // Home: a Cloud tab next to Local; New Part: local or cloud
-  App.prototype.homeTabs.push({ id: "cloud", label: "Cloud", icon: "cloud", render(panel) { return this.collabHome(panel); } });
+  // New Part: local or cloud
   App.prototype.newPartChoosers.push(function () { return this.collabChooseNewPart(); });
 }

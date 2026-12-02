@@ -1,0 +1,696 @@
+"""Moving parts from Local into the Cloud and copying them out (openswx/files/transfer.py, files_move across roots,
+files_copy), against the fake collaboration server of test_files_cloud.py with document creation, content and
+blobs added. The local file of a part goes to the trash only once the server has the document; a move cut short
+(the answer lost, or openswx closed before the trash) loses no file, is listed as failed, and a retry makes no
+second cloud document."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import shutil
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("openswx_collab_core")
+httpx = pytest.importorskip("httpx")
+pytest.importorskip("msgpack")
+
+from openswx import session as S  # noqa: E402
+from openswx.collab import auth, blobs as B  # noqa: E402
+from openswx.collab import doc as D  # noqa: E402
+from openswx.core import assembly  # noqa: E402
+from openswx.files import transfer  # noqa: E402
+from test_collab_doc import SERVER, FakeNet  # noqa: E402
+from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
+from test_files_cloud import FakeServer  # noqa: E402
+
+STRIPPED = ("rollback", "active_config", "display_state", "journal", "name")
+
+
+class Server(FakeServer):
+    """FakeServer with documents created (folder_id, content kept as state 0), their content, and blobs.
+    `lose_answer`: the next document creation is made, then the connection drops before the answer.
+    `events` records "create" (a document made) in order, beside the test's "trash"."""
+
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+        self.contents: dict[str, dict] = {}
+        self.blobs: dict[str, bytes] = {}
+        self.lose_answer = False
+
+    def handler(self, request):
+        if self.down:
+            raise httpx.ConnectError("refused", request=request)
+        m, path = request.method, request.url.path
+        parts = path.strip("/").split("/")[1:]
+        if len(parts) == 3 and parts[0] == "projects" and parts[2] == "documents" and m == "POST":
+            self.requests.append((m, path, ""))
+            pid = parts[1]
+            if self.projects.get(pid, {}).get("role") not in ("owner", "editor"):
+                return httpx.Response(403, json={"detail": "your role is too low"})
+            body = json.loads(request.content)
+            fid = body.get("folder_id")
+            if fid is not None and (fid not in self.folders or self.folders[fid]["project_id"] != pid):
+                return httpx.Response(422, json={"detail": "no such folder in this project"})
+            did = self.doc(pid, body["name"], fid)
+            self.docs[did].update(seq=0, created_at=time.time(), online=[], online_count=0)
+            self.contents[did] = {k: v for k, v in body["content"].items() if k not in STRIPPED}
+            self.events.append(("create", body["name"]))
+            if self.lose_answer:
+                self.lose_answer = False
+                raise httpx.ReadError("connection reset", request=request)
+            return httpx.Response(201, json={**self.docs[did], "role": self.projects[pid]["role"]})
+        if len(parts) == 3 and parts[0] == "documents" and parts[2] == "content" and m == "GET":
+            self.requests.append((m, path, request.url.query.decode()))
+            if parts[1] not in self.docs:
+                return httpx.Response(404, json={"detail": "no such document"})
+            return httpx.Response(200, json={"document": parts[1], "seq": self.docs[parts[1]]["seq"],
+                                             "content": self.contents.get(parts[1], {"features": []})})
+        if len(parts) == 4 and parts[0] == "projects" and parts[2] == "blobs" and parts[3] == "missing":
+            return httpx.Response(200, json=[s for s in json.loads(request.content) if s not in self.blobs])
+        if len(parts) == 4 and parts[0] == "projects" and parts[2] == "blobs":
+            if m == "PUT":
+                self.blobs[parts[3]] = request.content
+                return httpx.Response(204)
+            if m == "GET":
+                self.requests.append((m, path, ""))
+                if parts[3] not in self.blobs:
+                    return httpx.Response(404, json={"detail": "no such blob"})
+                return httpx.Response(200, content=self.blobs[parts[3]])
+        return super().handler(request)
+
+    def created(self):
+        return [d for d in self.docs.values() if d["id"] in self.contents]
+
+
+@pytest.fixture
+def events():
+    return []
+
+
+@pytest.fixture
+def server(monkeypatch, events):
+    fake = Server(events)
+    mock = httpx.MockTransport(fake.handler)
+    monkeypatch.setattr(auth, "server", lambda: SERVER)
+    monkeypatch.setattr(auth, "token", lambda: "tok")
+    monkeypatch.setattr(auth, "user", lambda: {"id": "u1", "name": "Ada"})
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    return fake
+
+
+@pytest.fixture
+def trash(monkeypatch, tmp_path, events):
+    """send2trash, recorded: the item is moved into tmp/trash (so a test sees that nothing was lost)."""
+    bin_ = tmp_path / "trash"
+    bin_.mkdir()
+
+    def to_trash(p):
+        p = Path(p)
+        events.append(("trash", p.name))
+        shutil.move(str(p), str(bin_ / p.name))
+    monkeypatch.setattr(transfer, "trash", to_trash)
+    return bin_
+
+
+@pytest.fixture
+def docs(tmp_path):
+    d = tmp_path / "docs"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+@pytest.fixture
+def net():
+    n = FakeNet()
+    D.set_network(n)
+    yield n
+    D.set_network(None)
+
+
+def call(_n, /, **args):
+    return S.call(_n, args)
+
+
+def saved_part(path: Path, name: str | None = None, depth: float = 10.0) -> Path:
+    """A real part (a sketched block) saved at path and closed."""
+    S.new_part(name=name or path.stem)
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [40, 20])
+    S.extrude(sk, depth=depth)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    S.save_part(str(path))
+    S.close_document(S.APP.active)
+    return path
+
+
+def assembly_using(path: Path, part: Path) -> Path:
+    data = {"format": "openswx-assembly", "version": 1, "name": path.stem, "mate_counter": 0,
+            "components": [{"name": "Gear-1", "part": {"features": []}, "link": None, "x": [0, 0, 0, 0, 0, 0],
+                            "fixed": True, "file": str(part)}], "mates": []}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def move(key, to_key="project:p1", **kw):
+    return call("files_move", root="local", key=key, to_root="cloud", to_key=to_key, **kw)
+
+
+def state_of(result, name):
+    return next(i for i in result["items"] if i["name"] == name)
+
+
+# ------------------------------------------------------------------------------------------- moving in
+
+
+def test_moving_a_part_in_creates_it_in_the_folder_then_trashes_the_local_file(server, trash, docs, events):
+    f = server.folder("p1", "Chassis")
+    saved_part(docs / "Gear.oswprt")
+    out = move("Gear.oswprt", f"folder:{f}")
+    assert out["ok"] == 1 and out["failed"] == 0
+    [made] = server.created()
+    assert made["name"] == "Gear" and made["folder_id"] == f and made["project_id"] == "p1"
+    assert state_of(out, "Gear.oswprt")["doc_id"] == made["id"]
+    assert [e for e in server.contents[made["id"]]["features"] if e["type"] == "extrude"]
+    assert events == [("create", "Gear"), ("trash", "Gear.oswprt")]  # (the trash only after the create returned)
+    assert not (docs / "Gear.oswprt").exists() and (trash / "Gear.oswprt").exists()
+    assert transfer.failed(SERVER) == []
+
+
+def test_an_open_part_moved_in_stays_open_and_becomes_the_cloud_part(server, trash, docs, net):
+    saved_part(docs / "Gear.oswprt")
+    call("open_part", path=str(docs / "Gear.oswprt"))
+    doc = S.APP.active_doc
+    S.edit_feature("Boss-Extrude1", {"depth": 33})  # (not saved: the cloud part has it)
+    out = move("Gear.oswprt")
+    [made] = server.created()
+    assert out["ok"] == 1
+    c = D.client_for(doc)
+    assert c is not None and c.document_id == made["id"] and S.APP.active_doc is doc
+    assert not doc.path and not doc.dirty
+    ext = next(x for x in server.contents[made["id"]]["features"] if x["type"] == "extrude")
+    assert ext["params"]["depth"] == 33
+    assert (trash / "Gear.oswprt").exists()
+
+
+def test_moving_a_folder_tree_makes_folders_first_and_skips_what_is_not_a_part(server, trash, docs):
+    saved_part(docs / "Robot" / "Arm.oswprt")
+    saved_part(docs / "Robot" / "Wrist" / "Hand.oswprt")
+    assembly_using(docs / "Robot" / "Robot.oswasm", docs / "Robot" / "Arm.oswprt")
+    (docs / "Robot" / "notes.txt").write_text("hello")
+    out = move("Robot", confirm_assemblies="move")
+    posts = [p for m, p, _ in server.requests if m == "POST"]
+    first_doc = next(i for i, p in enumerate(posts) if p.endswith("/documents"))
+    assert all(p.endswith("/folders") for p in posts[:first_doc]) and len(posts[:first_doc]) == 2
+    robot = next(f for f in server.folders.values() if f["name"] == "Robot")
+    wrist = next(f for f in server.folders.values() if f["name"] == "Wrist")
+    assert robot["parent_id"] is None and wrist["parent_id"] == robot["id"]
+    by_name = {d["name"]: d for d in server.created()}
+    assert by_name["Arm"]["folder_id"] == robot["id"] and by_name["Hand"]["folder_id"] == wrist["id"]
+    assert out["ok"] == 2 and out["skipped"] == 2
+    assert state_of(out, "Robot.oswasm")["state"] == "skipped" and "assembl" in state_of(out, "Robot.oswasm")["reason"]
+    assert state_of(out, "notes.txt")["state"] == "skipped"
+    assert (docs / "Robot" / "Robot.oswasm").exists() and (docs / "Robot" / "notes.txt").exists()
+    assert not (docs / "Robot" / "Arm.oswprt").exists() and not (docs / "Robot" / "Wrist" / "Hand.oswprt").exists()
+    assert not (docs / "Robot" / "Wrist").exists()  # (emptied: to the trash; Robot keeps what was skipped)
+
+
+def test_moving_into_a_viewer_project_or_offline_moves_nothing(server, trash, docs):
+    saved_part(docs / "Gear.oswprt")
+    with pytest.raises(S.CommandError):
+        move("Gear.oswprt", "project:p3")
+    server.down = True
+    with pytest.raises(S.CommandError):
+        move("Gear.oswprt", "project:p1")
+    assert (docs / "Gear.oswprt").exists() and server.created() == []
+
+
+# --------------------------------------------------------------------------------- Review Focus 1
+
+
+def test_an_answer_lost_after_the_upload_keeps_the_file_lists_the_failure_and_a_retry_makes_no_second_part(
+        server, trash, docs, events):
+    saved_part(docs / "Gear.oswprt")
+    server.lose_answer = True
+    out = move("Gear.oswprt")
+    assert out["failed"] == 1 and len(server.created()) == 1  # (the server made it; the answer never came)
+    assert (docs / "Gear.oswprt").exists() and not (trash / "Gear.oswprt").exists()
+    [fail] = transfer.failed(SERVER)
+    assert fail["source"].endswith("Gear.oswprt") and fail["error"] and fail["kind"] == "move"
+    out = move("Gear.oswprt")
+    assert out["ok"] == 1 and len(server.created()) == 1  # (found as the part already moved: not made again)
+    assert state_of(out, "Gear.oswprt")["doc_id"] == server.created()[0]["id"]
+    assert (trash / "Gear.oswprt").exists() and transfer.failed(SERVER) == []
+    assert [e for e in events if e[0] == "create"] == [("create", "Gear")]
+
+
+class Killed(BaseException):
+    """openswx stopping dead (not an error the move could catch)."""
+
+
+def test_closed_between_the_answer_and_the_trash_a_retry_trashes_without_a_second_part(
+        server, trash, docs, monkeypatch):
+    saved_part(docs / "Gear.oswprt")
+
+    def die(p):
+        raise Killed()
+    monkeypatch.setattr(transfer, "trash", die)
+    with pytest.raises(Killed):
+        transfer.move_in([transfer.local_entry("local", "Gear.oswprt")], "project:p1")
+    assert (docs / "Gear.oswprt").exists() and len(server.created()) == 1
+    transfer._reset()  # (openswx starts again: only what is on disk is known)
+    [fail] = transfer.failed(SERVER)
+    assert fail["doc_id"] == server.created()[0]["id"] and "interrupted" in fail["error"]
+    monkeypatch.setattr(transfer, "trash", lambda p: shutil.move(str(p), str(trash / Path(p).name)))
+    out = move("Gear.oswprt")
+    assert out["ok"] == 1 and len(server.created()) == 1
+    assert server.count("POST", "/api/projects/p1/documents") == 1
+    assert (trash / "Gear.oswprt").exists() and transfer.failed(SERVER) == []
+
+
+def test_a_file_changed_after_it_reached_the_cloud_is_kept_not_trashed(server, trash, docs, monkeypatch):
+    saved_part(docs / "Gear.oswprt")
+    monkeypatch.setattr(transfer, "trash", lambda p: (_ for _ in ()).throw(Killed()))
+    with pytest.raises(Killed):
+        transfer.move_in([transfer.local_entry("local", "Gear.oswprt")], "project:p1")
+    transfer._reset()
+    saved_part(docs / "Gear.oswprt", depth=20)  # (edited and saved again before the retry)
+    monkeypatch.setattr(transfer, "trash", lambda p: pytest.fail("a changed file was trashed"))
+    out = move("Gear.oswprt")
+    assert out["failed"] == 1 and "changed" in state_of(out, "Gear.oswprt")["reason"]
+    assert (docs / "Gear.oswprt").exists() and len(server.created()) == 1
+
+
+def test_a_retry_after_the_cloud_part_was_deleted_moves_it_again(server, trash, docs, monkeypatch):
+    saved_part(docs / "Gear.oswprt")
+    monkeypatch.setattr(transfer, "trash", lambda p: (_ for _ in ()).throw(Killed()))
+    with pytest.raises(Killed):
+        transfer.move_in([transfer.local_entry("local", "Gear.oswprt")], "project:p1")
+    transfer._reset()
+    first = server.created()[0]["id"]
+    del server.docs[first]
+    monkeypatch.setattr(transfer, "trash", lambda p: shutil.move(str(p), str(trash / Path(p).name)))
+    out = move("Gear.oswprt")
+    assert out["ok"] == 1 and state_of(out, "Gear.oswprt")["doc_id"] != first
+    assert (trash / "Gear.oswprt").exists()
+
+
+# ----------------------------------------------------------------------------------- the assembly check
+
+
+def test_assemblies_using_a_part_are_found_in_the_local_roots(docs, tmp_path):
+    gear = saved_part(docs / "Gear.oswprt")
+    asm = assembly_using(docs / "Sub" / "Box.oswasm", gear)
+    rel = docs / "Sub" / "Rel.oswasm"
+    rel.write_text(json.dumps({"components": [{"name": "a", "file": "../Gear.oswprt", "part": {}}]}), "utf-8")
+    (docs / "Bad.oswasm").write_text("{not json", encoding="utf-8")
+    assembly_using(docs / "Other.oswasm", docs / "Elsewhere.oswprt")
+    assert assembly.referenced_files(asm) == [gear.resolve()]
+    assert sorted(transfer.assemblies_using([gear])) == sorted([asm.resolve(), rel.resolve()])
+    assert transfer.assemblies_using([docs / "Nobody.oswprt"]) == []
+
+
+def test_a_part_used_by_an_assembly_asks_first_then_copies_or_moves(server, trash, docs):
+    gear = saved_part(docs / "Gear.oswprt")
+    asm = assembly_using(docs / "Box.oswasm", gear)
+    out = move("Gear.oswprt")
+    assert out["needs"] == "confirm_assemblies" and out["assemblies"] == [str(asm.resolve())]
+    assert server.created() == [] and gear.exists()
+    out = move("Gear.oswprt", confirm_assemblies="copy")
+    assert out["ok"] == 1 and len(server.created()) == 1 and gear.exists()  # (copied: the assembly keeps working)
+    saved_part(docs / "Pin.oswprt")
+    assembly_using(docs / "Pins.oswasm", docs / "Pin.oswprt")
+    out = move("Pin.oswprt", confirm_assemblies="move")
+    assert out["ok"] == 1 and not (docs / "Pin.oswprt").exists() and (trash / "Pin.oswprt").exists()
+
+
+def test_files_copy_from_local_to_cloud_keeps_the_file(server, trash, docs):
+    saved_part(docs / "Gear.oswprt")
+    out = call("files_copy", root="local", key="Gear.oswprt", to_root="cloud", to_key="project:p1")
+    assert out["ok"] == 1 and len(server.created()) == 1 and (docs / "Gear.oswprt").exists()
+
+
+# ----------------------------------------------------------------------------------------- copying out
+
+
+def _cloud_part(server, name, folder=None, body_text=None):
+    """A part made on the server (as another computer would), with an imported body as a blob."""
+    did = server.doc("p1", name, folder)
+    feats = [{"id": "f1", "name": "Imported1", "type": "imported", "params": {}, "suppressed": False}]
+    if body_text is not None:
+        sha = B.sha_of(body_text.encode())
+        server.blobs[sha] = body_text.encode()
+        feats[0]["params"]["brep"] = {"$blob": sha, "len": len(body_text)}
+    server.contents[did] = {"features": feats}
+    return did
+
+
+def test_copying_a_part_out_writes_an_oswprt_with_its_blobs_restored(server, docs):
+    body = "B" * (B.BLOB_MIN + 10)
+    did = _cloud_part(server, "Wheel", body_text=body)
+    out = call("files_copy", root="cloud", key=f"doc:{did}", to_root="local")
+    assert out["ok"] == 1
+    data = json.loads((docs / "Wheel.oswprt").read_text(encoding="utf-8"))
+    assert data["features"][0]["params"]["brep"] == body and data["name"] == "Wheel"
+    assert did in server.docs  # (a copy: the cloud part stays)
+    out = call("files_copy", root="cloud", key=f"doc:{did}", to_root="local")
+    assert state_of(out, "Wheel")["path"].endswith("Wheel (2).oswprt") and (docs / "Wheel (2).oswprt").exists()
+    call("open_part", path=str(docs / "Wheel (2).oswprt"))  # (a file open_part reads)
+
+
+def test_moving_from_the_cloud_to_local_copies(server, docs):
+    did = _cloud_part(server, "Wheel")
+    out = call("files_move", root="cloud", key=f"doc:{did}", to_root="local")
+    assert out["ok"] == 1 and out["copied"] is True and did in server.docs and (docs / "Wheel.oswprt").exists()
+
+
+def test_copying_a_cloud_folder_keeps_its_structure(server, docs):
+    top = server.folder("p1", "Chassis")
+    sub = server.folder("p1", "Wheels", top)
+    _cloud_part(server, "Axle", top)
+    _cloud_part(server, "Wheel", sub)
+    server.doc("p1", "Rover", top, kind="assembly")
+    out = call("files_copy", root="cloud", key=f"folder:{top}", to_root="local")
+    assert (docs / "Chassis" / "Axle.oswprt").exists() and (docs / "Chassis" / "Wheels" / "Wheel.oswprt").exists()
+    assert out["ok"] == 2 and state_of(out, "Rover")["state"] == "skipped"
+
+
+def test_copying_out_offline_uses_what_is_kept_on_this_computer(server, docs):
+    from openswx_collab_core import Engine
+
+    from openswx.collab import ids, store
+    body = "C" * (B.BLOB_MIN + 5)
+    did = _cloud_part(server, "Wheel", body_text=body)
+    call("files_list", root="cloud", key="project:p1")  # (listed while online: the listing is saved)
+    st = store.DocStore(ids.host_of(SERVER), did)  # (opened here once: its store and blobs are kept)
+    st.snapshot(Engine("u1.testclient", server.contents[did], 3).save())
+    st.write_meta(name="Wheel", project_id="p1")
+    kept = B.Blobs(st.blob_folder)
+    kept.put(B.sha_of(body.encode()), body.encode())
+    kept.close()
+    st.close()
+    server.down = True
+    out = call("files_copy", root="cloud", key=f"doc:{did}", to_root="local")
+    assert out["ok"] == 1
+    data = json.loads((docs / "Wheel.oswprt").read_text(encoding="utf-8"))
+    assert data["features"][0]["params"]["brep"] == body
+
+
+def test_copying_out_offline_a_part_never_opened_here_fails_readably(server, docs):
+    did = _cloud_part(server, "Wheel")
+    call("files_list", root="cloud", key="project:p1")  # (listed while online: the listing is saved)
+    server.down = True
+    out = call("files_copy", root="cloud", key=f"doc:{did}", to_root="local")
+    assert out["failed"] == 1 and "not on this computer" in state_of(out, "Wheel")["reason"]
+    assert not (docs / "Wheel.oswprt").exists()
+
+
+# ------------------------------------------------------------------------------------- in the background
+
+
+def test_a_move_reports_progress_and_runs_as_a_job(server, trash, docs):
+    from openswx.system import jobs
+    saved_part(docs / "A.oswprt")
+    saved_part(docs / "B.oswprt")
+    seen = []
+    transfer.move_in([transfer.local_entry("local", "A.oswprt"), transfer.local_entry("local", "B.oswprt")],
+                     "project:p1", on_progress=lambda f, m: seen.append((f, m)))
+    assert seen[-1][0] == 1.0 and len(seen) >= 2 and all(0 <= f <= 1 for f, _ in seen)
+    saved_part(docs / "C.oswprt")
+    job = call("start_job", name="files_move",
+               args={"root": "local", "key": "C.oswprt", "to_root": "cloud", "to_key": "project:p1"})
+    done = jobs.wait(job["id"], 30)
+    assert done["state"] == "done" and done["result"]["ok"] == 1
+
+
+def test_the_lock_is_free_while_a_part_uploads(server, trash, docs, monkeypatch):
+    saved_part(docs / "Gear.oswprt")
+    inside, release = threading.Event(), threading.Event()
+    original = server.handler
+
+    def slow(request):
+        if request.method == "POST" and request.url.path.endswith("/documents"):
+            inside.set()
+            assert release.wait(10)
+        return original(request)
+    mock = httpx.MockTransport(slow)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    out, err = [], []
+
+    def run():
+        try:
+            out.append(move("Gear.oswprt"))
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+    t = threading.Thread(target=run)
+    t.start()
+    assert inside.wait(10)
+    free = S.APP.lock.acquire(timeout=2)
+    if free:
+        S.APP.lock.release()
+    release.set()
+    t.join(20)
+    assert free and not err and out[0]["ok"] == 1
+
+
+# ------------------------------------------------------------------------- changes while the part uploads
+
+
+def during_create(server, monkeypatch, action, **move_args):
+    """files_move with `action()` run (from this thread, the lock free) while the server makes the document."""
+    inside, release = threading.Event(), threading.Event()
+    original = server.handler
+
+    def slow(request):
+        if request.method == "POST" and request.url.path.endswith("/documents") and not inside.is_set():
+            inside.set()
+            assert release.wait(20)
+        return original(request)
+    mock = httpx.MockTransport(slow)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    out, err = [], []
+
+    def run():
+        try:
+            out.append(move(**move_args))
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+    t = threading.Thread(target=run)
+    t.start()
+    assert inside.wait(10)
+    try:
+        action()
+    finally:
+        release.set()
+        t.join(30)
+    assert not err, err
+    return out[0]
+
+
+def test_a_closed_file_opened_edited_and_saved_during_the_upload_is_kept(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+
+    def edit():
+        call("open_part", path=str(gear))
+        S.edit_feature("Boss-Extrude1", {"depth": 77})
+        S.save_part()
+    out = during_create(server, monkeypatch, edit, key="Gear.oswprt")
+    assert out["failed"] == 1 and "changed while it was being moved" in state_of(out, "Gear.oswprt")["reason"]
+    assert gear.exists() and not (trash / "Gear.oswprt").exists() and len(server.created()) == 1
+    assert "77" in gear.read_text(encoding="utf-8") and S.APP.active_doc.path  # (still the local part, saved)
+    [fail] = transfer.failed(SERVER)
+    assert "changed while" in fail["error"]
+
+
+def test_a_closed_file_rewritten_during_the_upload_is_kept(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    out = during_create(server, monkeypatch, lambda: saved_part(gear, depth=21), key="Gear.oswprt")
+    assert out["failed"] == 1 and gear.exists() and not (trash / "Gear.oswprt").exists()
+
+
+def test_an_open_part_closed_with_save_during_the_upload_is_kept(server, trash, docs, monkeypatch, net):
+    gear = saved_part(docs / "Gear.oswprt")
+    call("open_part", path=str(gear))
+
+    def close_with_save():
+        S.edit_feature("Boss-Extrude1", {"depth": 55})
+        S.save_part()
+        S.close_document(S.APP.active)
+    out = during_create(server, monkeypatch, close_with_save, key="Gear.oswprt")
+    assert out["failed"] == 1 and gear.exists() and "55" in gear.read_text(encoding="utf-8")
+    assert not (trash / "Gear.oswprt").exists() and len(server.created()) == 1
+
+
+def test_an_open_part_closed_without_saving_during_the_upload_still_moves(server, trash, docs, monkeypatch, net):
+    gear = saved_part(docs / "Gear.oswprt")
+    call("open_part", path=str(gear))
+    S.edit_feature("Boss-Extrude1", {"depth": 66})  # (unsaved: the cloud part has it, the file does not)
+    out = during_create(server, monkeypatch, lambda: S.close_document(S.APP.active), key="Gear.oswprt")
+    assert out["ok"] == 1 and (trash / "Gear.oswprt").exists()
+    [made] = server.created()
+    ext = next(x for x in server.contents[made["id"]]["features"] if x["type"] == "extrude")
+    assert ext["params"]["depth"] == 66
+
+
+# ---------------------------------------------------------------------- a retry into another folder
+
+
+def test_a_retry_into_another_folder_puts_the_part_there_not_twice(server, trash, docs):
+    a = server.folder("p1", "A")
+    b = server.folder("p1", "B")
+    saved_part(docs / "Gear.oswprt")
+    server.lose_answer = True
+    assert move("Gear.oswprt", f"folder:{a}")["failed"] == 1
+    out = move("Gear.oswprt", f"folder:{b}")
+    [made] = server.created()
+    assert out["ok"] == 1 and made["folder_id"] == b and state_of(out, "Gear.oswprt")["doc_id"] == made["id"]
+    assert (trash / "Gear.oswprt").exists() and transfer.failed(SERVER) == []
+
+
+def test_a_retry_into_another_project_says_where_the_part_is(server, trash, docs):
+    saved_part(docs / "Gear.oswprt")
+    server.lose_answer = True
+    assert move("Gear.oswprt", "project:p1")["failed"] == 1
+    out = move("Gear.oswprt", "project:p2")
+    assert out["failed"] == 1 and "another project" in state_of(out, "Gear.oswprt")["reason"]
+    assert (docs / "Gear.oswprt").exists() and len(server.created()) == 1
+
+
+# ---------------------------------------------------------------------- an assembly check cut short
+
+
+def test_an_assembly_check_cut_short_asks_first(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    for i in range(5):
+        (docs / f"Other{i}.oswasm").write_text(json.dumps({"components": []}), encoding="utf-8")
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLIES", 2)
+    users, complete = transfer.assembly_check([gear])
+    assert users == [] and complete is False
+    out = move("Gear.oswprt")
+    assert out["needs"] == "confirm_assemblies" and out["complete"] is False and "too many" in out["message"]
+    assert server.created() == [] and gear.exists()
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLIES", 5000)
+    monkeypatch.setattr(transfer, "MAX_SCAN", 3)
+    assert transfer.assembly_check([gear])[1] is False
+    monkeypatch.setattr(transfer, "MAX_SCAN", 200_000)
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLY_BYTES", 5)
+    assert transfer.assembly_check([gear])[1] is False  # (an assembly too large to read: not looked at)
+    assert move("Gear.oswprt", confirm_assemblies="move")["ok"] == 1
+
+
+# ------------------------------------------------------------------------------- a part of a newer format
+
+
+NEWER_REFUSAL = "made with a newer openswx"
+
+
+def newer_part(path: Path) -> Path:
+    """A saved part rewritten as a newer openswx would save it (a higher version, a field this one does not know)."""
+    from openswx.exchange import migrate
+    saved_part(path)
+    d = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**d, "version": migrate.CURRENT["openswx-part"] + 1, "from_the_future": {"k": 1}}),
+                    encoding="utf-8")
+    return path
+
+
+def test_an_open_part_of_a_newer_format_is_not_moved_into_the_cloud(server, trash, docs, net):
+    p = newer_part(docs / "Gear.oswprt")
+    before = p.read_bytes()
+    call("open_part", path=str(p))
+    doc = S.APP.active_doc
+    assert getattr(doc, "newer_format", None)
+    out = move("Gear.oswprt")
+    assert out["ok"] == 0 and out["failed"] == 1
+    assert NEWER_REFUSAL in state_of(out, "Gear.oswprt")["reason"].lower()
+    assert server.created() == [] and p.read_bytes() == before and not (trash / "Gear.oswprt").exists()
+    assert D.client_for(doc) is None and doc.path  # (still the local file, view only)
+
+
+def test_an_open_part_of_a_newer_format_is_not_copied_into_the_cloud(server, trash, docs, net):
+    p = newer_part(docs / "Gear.oswprt")
+    call("open_part", path=str(p))
+    out = call("files_copy", root="local", key="Gear.oswprt", to_root="cloud", to_key="project:p1")
+    assert out["failed"] == 1 and NEWER_REFUSAL in state_of(out, "Gear.oswprt")["reason"].lower()
+    assert server.created() == []
+
+
+def test_collab_enable_refuses_a_part_of_a_newer_format(server, trash, docs, net):
+    p = newer_part(docs / "Gear.oswprt")
+    call("open_part", path=str(p))
+    with pytest.raises(S.CommandError) as exc:
+        call("collab_enable", project="p1")
+    assert NEWER_REFUSAL in str(exc.value).lower()
+    assert server.created() == [] and D.client_for(S.APP.active_doc) is None
+
+
+def test_copying_out_an_open_cloud_part_of_a_newer_format_writes_the_server_s_content(server, docs, monkeypatch):
+    """Not this version's reading of it (defaults filled in, values coerced, labelled with the newer version)."""
+    did = _cloud_part(server, "Wheel")
+    original = {"format": "openswx-part", "version": 99, "features": [], "from_the_future": {"k": 1}}
+
+    class Doc:
+        newer_format = 99
+
+        def to_dict(self):
+            return {"format": "openswx-part", "version": 99, "features": [], "rewritten": True}
+
+    class Client:
+        closed = False
+        doc = Doc()
+        server = SERVER
+        meta = {"name": "Wheel"}
+        host = "elsewhere.test"  # (the sync state of the listing does not ask it)
+
+        def close(self):
+            pass
+
+        def _shown_here(self):
+            return True
+
+        def original_content(self):
+            return dict(original)
+    monkeypatch.setitem(D.CLIENTS, did, Client())
+    out = call("files_copy", root="cloud", key=f"doc:{did}", to_root="local")
+    assert out["ok"] == 1
+    data = json.loads((docs / "Wheel.oswprt").read_text(encoding="utf-8"))
+    assert data["from_the_future"] == {"k": 1} and "rewritten" not in data and data["version"] == 99
+
+
+def test_the_lock_is_free_while_the_assembly_check_reads_the_disk(server, trash, docs, monkeypatch):
+    """The check walks the Local roots and reads every assembly there: other commands run meanwhile."""
+    saved_part(docs / "Gear.oswprt")
+    inside, release = threading.Event(), threading.Event()
+    original = transfer.assembly_check
+
+    def slow(paths):
+        inside.set()
+        assert release.wait(10)
+        return original(paths)
+    monkeypatch.setattr(transfer, "assembly_check", slow)
+    out, err = [], []
+
+    def run():
+        try:
+            out.append(move("Gear.oswprt"))
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+    t = threading.Thread(target=run)
+    t.start()
+    assert inside.wait(10), "the move never reached the assembly check"
+    free = S.APP.lock.acquire(timeout=2)
+    if free:
+        S.APP.lock.release()
+    release.set()
+    t.join(20)
+    assert free, "files_move held the command lock during the assembly check"
+    assert not err and out[0]["ok"] == 1

@@ -34,6 +34,28 @@
   color: var(--cancel);
   font-weight: 600;
 }
+#sb-sync {
+  height: 100%;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  box-shadow: inset 1px 0 0 var(--chrome-2);
+}
+#sb-sync:hover {
+  color: var(--text);
+}
+#sb-sync.issue,
+#sb-sync.stale {
+  color: var(--cancel);
+  font-weight: 600;
+}
+#sb-sync.waiting {
+  color: var(--accent);
+}
 #sb-agent {
   color: var(--muted);
 }

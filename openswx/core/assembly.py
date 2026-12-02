@@ -105,6 +105,29 @@ class _AssemblyFrame(Component):
         super().__init__(ASSEMBLY, {}, None, [0.0] * 6, True)
 
 
+def referenced_files(path: str | Path) -> list[Path]:
+    """The files an .oswasm refers to (each component's `file`, a part or a subassembly), resolved, in the order
+    first met; read-only: the assembly is not loaded or solved. Raises OSError or ValueError for a file that
+    cannot be read as an assembly."""
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("components", []), list):
+        raise ValueError(f"{p.name} is not an openswx assembly")
+    out: list[Path] = []
+    for c in data.get("components") or []:
+        f = c.get("file") if isinstance(c, dict) else None
+        if not isinstance(f, str) or not f or "\0" in f:
+            continue
+        q = Path(f)
+        try:
+            q = (q if q.is_absolute() else p.parent / q).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if q not in out:
+            out.append(q)
+    return out
+
+
 def plane_ref(name: str) -> dict | None:
     """A component's standard reference plane by name ('Front', 'Top Plane', ...) as a local point + normal."""
     n = {"front": (0, 0, 1), "top": (0, 1, 0), "right": (1, 0, 0)}.get(name.lower().replace(" plane", "").strip())
@@ -158,14 +181,17 @@ class AssemblyDocument:
 
     def load_dict(self, d: dict) -> None:
         from openswx.exchange import migrate
+        newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         try:
-            d = migrate.migrate(copy.deepcopy(d), FORMAT)
+            d = migrate.migrate(copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
         except migrate.FormatError as exc:
             raise DocumentError(str(exc)) from exc
         self._extra = migrate.extras(d, {"format", "version", "name", "mate_counter", "components", "mates", "features",
                                          "explode", "drawing", "study", "named_views", "alternate_positions",
                                          "large_assembly_mode", "render", "electrical", "composer", "journal", "requirements",
                                          "configurations", "active_config", "display_states", "display_state"})
+        if newer and migrate.newer(d, FORMAT):
+            self._extra["version"] = d["version"]
         self._parked, self._parked_mates = [], []
         self.configurations = d.get("configurations") or {"Default": {"suppressed": [], "mate_values": {}}}
         self.active_config = d.get("active_config", "Default") if d.get("active_config") in self.configurations else "Default"
@@ -192,6 +218,15 @@ class AssemblyDocument:
         self.composer = d.get("composer", {})
         self._park()
         self.solve()
+
+    def save_copy(self, path: str) -> str:
+        """Write the assembly to `path` (.oswasm) as a copy, as it was read (each component's stored copy and file
+        reference), writing no part files: the open document keeps its name, file and state (view-only Save a copy)."""
+        p = Path(path)
+        if p.suffix.lower() != ".oswasm":
+            p = p.with_suffix(".oswasm")
+        p.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        return str(p)
 
     def save(self, path: str | None = None) -> str:
         """Write the assembly to `path` (.oswasm). Each part (or subassembly) open in the session is saved to its own

@@ -44,7 +44,9 @@ bottom, then `openswx/collab/commands_collab.py`, then calls `openswx.system.plu
 3. **Dispatch.** `session.call` checks that the command exists and that the arguments fit its signature
    (`argument_problem`), sets the thread-local origin (`ui` or `agent`), and invokes the decorated wrapper.
 4. **Wrapper.** The `@command` wrapper in `session.py`:
-   - confines file arguments to `OPENSWX_WORKSPACE` for agent calls (`FILE_ARGS`, `_check_workspace`);
+   - confines file arguments to `OPENSWX_WORKSPACE` for agent calls (`FILE_ARGS`, `_check_workspace`; the
+     file tree's root and key through `WORKSPACE_CHECKS` (`files.check_workspace`), a batch's commands one
+     by one, and files a command finds itself through `confine`);
    - takes `APP.lock` (a 30 s timeout, not a wait forever) and records the command in `APP.running`, which
      `/api/health` reports as `busy`;
    - runs collaboration hooks (`COMMAND_HOOKS`, `before` / `after`) for the outermost mutating command;
@@ -94,7 +96,7 @@ touching the real document, the undo stack or the journal.
 | `openswx/system/` | `settings.py`, `recovery.py` (autosave), `snapshots.py` (shared undo storage), `jobs.py` (background jobs), `isolated.py` (child-process file readers), `cache.py`, `plugins.py`, `applog.py`, `security`-adjacent helpers, `recent.py`, `updates.py`, `fileassoc.py`. |
 | `openswx/server/` | `web_server.py` (FastAPI app, REST, SSE), `mcp_server.py` (tools and toolsets), `mcp_bridge.py` (stdio-to-HTTP relay), `security.py` (token, origin, view-only links). |
 | `openswx/shell/` | `cli.py` (headless one-shot commands: `convert`, `render`, `massprops`, `check`, `drawing`, `script`, `diff`), `desktop.py` (pywebview window around the same server). |
-| `openswx/web/` | The UI: `index.html`, plain ES modules in `js/` (`app.js` plus mixins in `js/mixins/`, `more.js`, `mfg.js`, `home.js`, `collab.js`, `drawing.js`, `sketcher.js`, `viewport.js`, `propman.js`, `keys.js`), styles in `css/` (one file per widget group, imported by `style.css`), SVGs in `svgs/`, vendored libraries in `vendor/`. No build step. |
+| `openswx/web/` | The UI: `index.html`, plain ES modules in `js/` (`app.js` plus mixins in `js/mixins/`, `more.js`, `mfg.js`, `home.js`, `files.js`, `collab.js`, `drawing.js`, `sketcher.js`, `viewport.js`, `propman.js`, `keys.js`), styles in `css/` (one file per widget group, imported by `style.css`), SVGs in `svgs/`, vendored libraries in `vendor/`. No build step. |
 | `tools/` | `gen_command_docs.py` (generates `docs/commands.md`), conformance cases, benchmarks, SOLIDWORKS survey. |
 | `packaging/` | `entry.py`, `openswx.spec` (PyInstaller), `build.py`, `build_linux.sh`, smoke tests. |
 
@@ -190,7 +192,7 @@ Live collaboration lives in `openswx/collab/` and is optional (`openswx[collab]`
 and the server live in the separate `openswx-collab` repository (`docs/protocol.md` there is the contract).
 
 - `commands_collab.py` adds the `collab_*` commands (sign in, share, open, lock, history, revert, presence, the
-  Cloud tab's lists). Every network wait runs inside `session.unlocked()`, never holding `APP.lock`.
+  team on Home). Every network wait runs inside `session.unlocked()`, never holding `APP.lock`.
 - `doc.py` holds one `DocClient` per open cloud part around the sync **engine** (`openswx_collab_core.Engine`),
   which keeps the confirmed document, the queue of changes not yet answered, undo, and what each server answer
   means. It never touches the open `PartDocument`.
@@ -207,12 +209,16 @@ and the server live in the separate `openswx-collab` repository (`docs/protocol.
   frames are never queued across a drop (the engine resends what is pending after the next welcome).
 - `store.py`: each cloud part's snapshot and queue of changes on disk (`<home>/collab/docs/<host>/<id>/`), so a
   part opened on this computer before opens offline, even after a crash, and sends its changes when the
-  connection is back. Home's Cloud tab shows the lists last seen there.
+  connection is back. Home's file browser shows the Cloud listings last seen there (`files/cloud.py`).
 - Feature ids are made by the client (`<user id>.<client id>.<n>`, `ids.py`), so features are created offline;
   a feature name someone took meanwhile is refused (`name_taken`) and renamed to the next free one without a
   toast, and two people's items in one sketch with one label are relabelled by the side still pending.
 - `copies.py`: when changes made offline or more than 30 s earlier are rolled back, the part as it was is kept
   as `<documents>/Sync copies/<part> (your edits, <YYYY-MM-DD HH-MM>).oswprt`.
+- `issues.py`: the Sync issues list (`collab_issues`). Every rollback of a refused change is an issue kept on disk
+  (`<home>/collab/docs/<host>/issues/`) with the document right after it (the engine's `live()`) and as you had
+  it, so Apply again re-makes the edit on the part as it is now as one change the engine judges; held queues
+  (from the part's client or store), kept copies and failed moves (`files/transfer.py`) are issues too.
 - `blobs.py`: strings of 16 KB or more (imported bodies) travel as content-addressed blobs, uploaded before the
   change that names them and fetched before a frame that refers to them is applied.
 - The web server exposes `GET /api/collab` and `POST /api/collab/presence`; presence is handled without the
@@ -233,7 +239,7 @@ start page. `js/app.js` is the `App` core: it owns the command call, the SSE con
 (`refreshOnce` fetches `/api/state` and the mesh: `/api/mesh.bin`, or `/api/mesh` JSON when that fails) and
 document-recovery prompt. Mixins in `js/mixins/`
 (`ui`, `tree`, `sketch-pm`, `input`, `features`, `panels`, `files`, `settings`) and `more.js`, `mfg.js`,
-`home.js`, `collab.js` add methods to `App`; they must not reuse an `App` method name
+`home.js`, `files.js` (Home's file browser), `collab.js` add methods to `App`; they must not reuse an `App` method name
 (`tests/test_web_mixins.py`).
 `viewport.js`/`sketcher.js`/`drawing.js`/`propman.js` are the 3D viewport, sketch editor, drawing editor and
 property manager. Styles live in `web/css/`, one file per widget group imported in order by `style.css`.

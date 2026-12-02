@@ -11,6 +11,7 @@ as it does alone: nothing here but ids.py is imported until a collab_* command r
     blobs.py             long strings (imported bodies) as blobs: references, the local cache, uploads and downloads
     patch.py             applies the engine's operations to an open part in place
     copies.py            kept copies of your edits after a rollback ("Sync copies")
+    issues.py            the Sync issues list: refused changes (with Apply again), held queues, kept copies, failed moves
     backup.py            local .oswprt snapshots of every cloud document
     ids.py               new ids (<user id>.<client id>.<n>) and the installation id (stdlib only: core uses it)
     commands_collab.py   the collab_* commands

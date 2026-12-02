@@ -10,10 +10,17 @@ uploaded once and fetched once, and not again when the same body is imported a s
 connections dropped and restored 20 times while both edit. After each, both peers equal the server's document,
 with nothing pending.
 
-The tests run in order and share the server, the relays and the peers. Skipped without the server program
+Then the synced drive, in a world of its own: Ada moves a local folder into the Cloud (files_move; its parts go
+to the trash once the server has them); Bob sees it in the file browser, opens a part, and later opens it again
+offline and edits it; Ada deletes a sibling folder with the part in it and changes the feature Bob changed; Bob's
+edit, refused when he is back, is a Sync issue that Apply again puts in; and Ada, updated to a newer part format,
+upgrades the part while Bob (the old format) is offline with an edit waiting, which he keeps as an old-format copy.
+
+The tests of each world run in order and share its server, relays and peers. Skipped without the server program
 (tests/collab_server.py says where it is looked for).
 """
 
+import contextlib
 import datetime
 import json
 import random
@@ -37,8 +44,10 @@ COPY_NAME = re.compile(r"Bracket \(your edits, (\d{4}-\d{2}-\d{2} \d{2}-\d{2})\)
 pytestmark = pytest.mark.skipif(SERVER_BIN is None, reason=SKIP_REASON)
 
 
-@pytest.fixture(scope="module")
-def world():
+@contextlib.contextmanager
+def _two_peers():
+    """A fresh server, two relays and two openswx processes: Ada (who owns the organisation and the project
+    Rover) and Bob (an editor in it), each signed in through their own relay."""
     server = Server()
     server.start()
     proxies = [Proxy(server.port), Proxy(server.port)]
@@ -54,6 +63,7 @@ def world():
         a, b = w["a"], w["b"]
         a.call("collab_sign_in", server=w["pa"].url, email="ada@example.com", password=PW)
         project = a.call("collab_create_project", name="Rover")
+        w["project"] = project["id"]
         inv = http.post(f"/api/orgs/{org}/invites", headers=h, json={
             "email": "bob@example.com", "projects": [{"project_id": project["id"], "role": "editor"}]}).json()["token"]
         http.post("/api/auth/register", json={"email": "bob@example.com", "password": PW, "name": "Bob",
@@ -67,6 +77,12 @@ def world():
         for p in proxies:
             p.close()
         server.remove()
+
+
+@pytest.fixture(scope="module")
+def world():
+    with _two_peers() as w:
+        yield w
 
 
 def offline(w, who: str) -> None:
@@ -125,7 +141,7 @@ def test_killed_while_offline_it_opens_from_this_computer_and_syncs(world):
     a, st = world["a"], world["state"]
     # (the snapshot is rewritten once a part has been quiet for 2 s, not after every answer: a crash sooner brings
     # the changes answered since back as pending, resent and answered accepted again - safe, but counted here)
-    time.sleep(3)
+    wait_for(lambda: a.ask(kept=True)["kept"], timeout=60, what="Ada's part kept on this computer")
     offline(world, "a")
     a.call("edit_feature", name=st["ext"], params={"depth": 26})
     before = a.ask(digest=True)["digest"]
@@ -283,3 +299,154 @@ def test_connections_dropped_20_times_while_both_edit(world):
     assert len(status(a)["conflicts"]) == na and len(status(b)["conflicts"]) == nb
     print(f"\nflapping: 20 cuts dropped {dropped} connections; {len(variables)} variables and {sketches} sketches "
           f"made, seq {da['seq']}")
+
+
+# ---------------------------------------------------------------------- the synced drive, in order (its own world)
+FMT3 = {"OPENSWX_TEST_PART_FORMAT": "3"}  # (an openswx of part format 3: collab_peer.py)
+
+
+@pytest.fixture(scope="module")
+def drive():
+    with _two_peers() as w:
+        yield w
+
+
+def doc_status(peer, doc_id: str) -> dict | None:
+    """That cloud part's status in collab_status, or None when it is not open there."""
+    return next((d for d in peer.call("collab_status")["documents"] if d["document_id"] == doc_id), None)
+
+
+def listed(peer, key: str) -> dict[str, dict]:
+    """A Cloud folder's entries by name (files_list, as the file browser lists it)."""
+    return {e["name"]: e for e in peer.call("files_list", root="cloud", key=key)["entries"]}
+
+
+def make_part(peer, name: str, path: Path, depth: float) -> None:
+    peer.call("new_part", name=name)
+    sk = peer.call("create_sketch", plane="Top")["sketch"]
+    peer.call("sketch_rectangle", sketch=sk, corner1=[-20, -10], corner2=[20, 10])
+    peer.call("extrude", sketch=sk, depth=depth)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    peer.call("save_part", path=str(path))
+    peer.call("close_document", name=name)
+
+
+def depth_of(peer) -> float:
+    return param(peer, "Boss-Extrude1", "depth")
+
+
+def test_drive_a_local_folder_moved_into_the_cloud(drive):
+    a, st = drive["a"], drive["state"]
+    local = a.documents / "Drive"
+    make_part(a, "Hinge", local / "Chassis" / "Hinge.oswprt", 20)
+    make_part(a, "Spacer", local / "Spares" / "Spacer.oswprt", 5)
+    out = a.call("files_move", root="local", key="Drive", to_root="cloud", to_key=f"project:{drive['project']}")
+    assert out["failed"] == 0, out
+    assert sorted(i["name"] for i in out["items"] if i.get("doc_id")) == ["Hinge.oswprt", "Spacer.oswprt"]
+    # (the local files went to the trash once the server had them: the test trash, never this computer's)
+    assert not (local / "Chassis" / "Hinge.oswprt").exists() and not (local / "Spares" / "Spacer.oswprt").exists()
+    trashed = {p.name for p in (a.home / "trash").rglob("*.oswprt")}
+    assert {"Hinge.oswprt", "Spacer.oswprt"} <= trashed
+    top = listed(a, f"project:{drive['project']}")
+    assert top["Drive"]["kind"] == "folder"
+    inside = listed(a, top["Drive"]["key"])
+    assert sorted(inside) == ["Chassis", "Spares"]
+    [hinge] = listed(a, inside["Chassis"]["key"]).values()
+    assert hinge["name"] == "Hinge" and hinge["kind"] == "part" and hinge["doc_id"]
+    assert [e["name"] for e in listed(a, inside["Spares"]["key"]).values()] == ["Spacer"]
+    st.update(doc=hinge["doc_id"], hinge=hinge["key"], drive=top["Drive"]["key"], spares=inside["Spares"]["key"],
+              chassis=inside["Chassis"]["key"])
+
+
+def test_drive_bob_sees_it_and_later_opens_a_part_offline(drive):
+    b, st = drive["b"], drive["state"]
+    top = listed(b, f"project:{drive['project']}")
+    assert sorted(listed(b, top["Drive"]["key"])) == ["Chassis", "Spares"]
+    hinge = listed(b, st["chassis"])["Hinge"]
+    assert hinge["doc_id"] == st["doc"] and hinge["sync"]["state"] == "Not on this computer"
+    b.call("files_open", root="cloud", key=st["hinge"])  # (online: from now on kept on this computer)
+    wait_for(lambda: (doc_status(b, st["doc"]) or {}).get("state") == "online", what="Bob online")
+    assert depth_of(b) == 20
+    b.ask(settle=None)
+    wait_for(lambda: b.ask(kept=True)["kept"], timeout=60, what="Bob's part kept on this computer")  # (its
+    # snapshot is written once the part has been quiet for 2 s)
+    b.call("close_document", name="Hinge")
+    assert listed(b, st["chassis"])["Hinge"]["sync"]["state"] == "Up to date"
+
+    # later, offline: the part opens from this computer, and an edit waits for the server
+    drive["pb"].down()
+    b.call("files_open", root="cloud", key=st["hinge"])
+    wait_for(lambda: not doc_status(b, st["doc"])["online"], timeout=20, what="Bob offline")
+    b.call("edit_feature", name="Boss-Extrude1", params={"depth": 31})
+    s = doc_status(b, st["doc"])
+    assert s["pending"] == 1 and s["sync_state"] == "Offline, 1 waiting"
+
+
+def test_drive_ada_deletes_a_sibling_folder_with_its_part_and_edits_the_same_feature(drive):
+    a, st = drive["a"], drive["state"]
+    spacer = listed(a, st["spares"])["Spacer"]["doc_id"]
+    assert a.call("files_delete", root="cloud", key=st["spares"]) == {"deleted": st["spares"]}
+    assert sorted(listed(a, st["drive"])) == ["Chassis"]
+    gone = drive["http"].get(f"/api/documents/{spacer}/content", headers=drive["ada"])
+    assert gone.status_code == 404  # (the folder went with the part in it)
+    a.call("files_open", root="cloud", key=st["hinge"])
+    wait_for(lambda: (doc_status(a, st["doc"]) or {}).get("state") == "online", what="Ada online")
+    a.call("edit_feature", name="Boss-Extrude1", params={"depth": 27})  # (before Bob's, on the server)
+    wait_for(lambda: doc_status(a, st["doc"])["pending"] == 0, what="Ada's edit accepted")
+
+
+def test_drive_bob_back_his_clashing_edit_is_a_sync_issue_and_apply_again_goes_in(drive):
+    a, b, st = drive["a"], drive["b"], drive["state"]
+    drive["pb"].up()
+    agree(drive)
+    assert depth_of(b) == 27  # (refused and undone: Ada changed it first)
+    s = doc_status(b, st["doc"])
+    assert s["sync_state"] == "Sync issue" and s["pending"] == 0
+    [it] = [i for i in b.call("collab_issues")["issues"] if i["doc_id"] == st["doc"]]
+    assert it["kind"] == "refused" and it["who"] == ["Ada"] and "apply" in it["actions"]
+    assert listed(b, st["chassis"])["Hinge"]["sync"]["state"] == "Sync issue"
+    assert sorted(listed(b, st["drive"])) == ["Chassis"]  # (Bob's browser no longer shows the deleted folder)
+    assert a.call("collab_issues")["issues"] == []  # (Sync issues are each account's own)
+    out = b.call("collab_issue_apply", id=it["id"])
+    assert out["applied"] and out["changed"] and out["document_id"] == st["doc"]
+    agree(drive)
+    assert depth_of(a) == 31 and depth_of(b) == 31
+    assert all(i["id"] != it["id"] for i in b.call("collab_issues")["issues"])
+    assert doc_status(b, st["doc"])["sync_state"] == "Up to date"
+
+
+def test_drive_a_format_upgrade_keeps_bob_s_old_format_work_as_a_copy(drive):
+    a, b, st = drive["a"], drive["b"], drive["state"]
+    drive["pb"].down()
+    wait_for(lambda: not doc_status(b, st["doc"])["online"], timeout=20, what="Bob offline")
+    b.call("edit_feature", name="Boss-Extrude1", params={"depth": 35})
+    assert doc_status(b, st["doc"])["pending"] == 1
+    # Ada updates openswx: the same openswx folder, a newer part format
+    a.ask(settle=None)
+    wait_for(lambda: a.ask(kept=True)["kept"], timeout=60, what="Ada's part kept on this computer")
+    a.kill()
+    drive["a"] = a = Peer("ada", "1", home=a.home, env=FMT3)
+    a.call("files_open", root="cloud", key=st["hinge"])
+
+    def upgraded():
+        s = doc_status(a, st["doc"])
+        return s is not None and s["online"] and s["view_only"] is None and s["pending"] == 0 \
+            and s["read_only_reason"] is None
+    wait_for(upgraded, timeout=30, what="Ada's upgrade")
+    on = drive["http"].get(f"/api/documents/{st['doc']}/content", headers=drive["ada"]).json()["content"]
+    assert on["version"] == 3 and on["test_migrated"] == "2 -> 3"
+    assert any(n["kind"] == "upgraded" for n in doc_status(a, st["doc"])["notices"])
+    # Bob comes back on the old openswx: he can only view it now, and his waiting edit is kept as his copy
+    drive["pb"].up()
+    wait_for(lambda: doc_status(b, st["doc"])["online"] and doc_status(b, st["doc"])["pending"] == 0, timeout=30,
+             what="Bob back")
+    assert doc_status(b, st["doc"])["view_only"]["reason"] == "newer_format"
+    assert "update to edit" in b.fails("edit_feature", name="Boss-Extrude1", params={"depth": 5})
+    [kept] = [i for i in b.call("collab_issues")["issues"] if i["kind"] == "kept_copy"]
+    assert kept["doc_id"] == st["doc"] and kept["copy_exists"]
+    copy = Path(kept["copy"])
+    assert copy.parent == b.documents / "Sync copies"
+    data = json.loads(copy.read_text(encoding="utf-8"))
+    assert data["version"] == 2 and "test_migrated" not in data  # (his work in the format he made it in)
+    assert next(f for f in data["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"] == 35
+    assert depth_of(a) == 31  # (Ada's part: the server's, without Bob's edit)

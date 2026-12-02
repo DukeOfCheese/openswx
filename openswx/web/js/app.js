@@ -8,6 +8,7 @@ import { DrawingEditor } from "./drawing.js";
 import { installMore } from "./more.js";
 import { installMfg } from "./mfg.js";
 import { installHome } from "./home.js";
+import { installBrowser } from "./files.js";
 import { installCollab } from "./collab.js";
 import { installUi } from "./mixins/ui.js";
 import { installTree } from "./mixins/tree.js";
@@ -220,6 +221,7 @@ class App {
       this.openedDrawingDoc = this.model.drawing_document; this.dwg.open();
     } else if (this.model.show_drawing) this.dwg.open(); // a SOLIDWORKS drawing was opened
     if (first) requestAnimationFrame(() => { this.vp.resize(); this.vp.zoomFit(false); });
+    this.renderViewOnly();
     this.collabApply();
   }
 
@@ -259,5 +261,6 @@ App.prototype.newPartChoosers = [];
 installMore(App);
 installMfg(App);
 installHome(App);
+installBrowser(App);
 installCollab(App);
 window.app = new App();

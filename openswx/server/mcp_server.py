@@ -76,6 +76,14 @@ command fails, nothing is changed.
 Only the core tools are listed at first. list_toolsets() shows the other areas (sketch tools, more features,
 surfaces, sheet metal, weldments, assemblies, drawings, simulation, manufacturing, ...) and
 enable_toolset(name) adds an area's tools to this connection.
+
+Files: files_roots() and files_list(root, key) browse what Home's file browser shows, the documents folder (root
+'local') and, signed in to a collaboration server, the Cloud (root 'cloud': organisations, projects, folders,
+parts, each part with its sync state); files_open, files_mkdir, files_rename, files_move, files_copy and
+files_delete act on them ('document' toolset). Moving a local part into the Cloud makes it a cloud part and sends
+the local file to the recycle bin; copying a cloud part out saves an .oswprt. Problems syncing a cloud part are
+in collab_issues, with collab_issue_open, collab_issue_apply (make a refused change again) and
+collab_issue_dismiss ('collab' toolset).
 Every change appears live in the openswx window.
 """
 
@@ -100,7 +108,9 @@ TOOLSETS = {
                  ("surfaces",)),
     "sheet_metal": ("Sheet metal: flanges, hems, jogs, bends, forming tools, corner relief, flat pattern", ("sheet_metal",)),
     "weldments": ("Weldments, mold tools and the Design Library", ("weldments", "mold", "library")),
-    "document": ("Documents, history, configurations, design tables, equations, appearance, custom properties, named views",
+    "document": ("Documents and the file browser (files_roots, files_list, files_open, files_mkdir, files_rename, "
+                 "files_move, files_copy, files_delete: Local folders and the Cloud), history, configurations, "
+                 "design tables, equations, appearance, custom properties, named views",
                  ("document", "edit", "configurations", "equations", "view", "query")),
     "assembly": ("Assemblies: components, mates, patterns, exploded views, motion, interference, fasteners, routing",
                  ("assembly", "routing")),
@@ -111,12 +121,14 @@ TOOLSETS = {
     "manufacturing": ("CAM toolpaths and G-code, plastics fill analysis", ("cam", "plastics")),
     "ecosystem": ("PDM vault, rendering scenes and decals, Composer steps, eDrawings export, macro recording",
                   ("pdm", "render", "composer", "file", "tools")),
-    "collab": ("Live collaboration: sign in to an openswx-collab server, share or open cloud documents, locks, "
-               "history, named versions, presence", ("collab",)),
+    "collab": ("Live collaboration: sign in to an openswx-collab server, share or open cloud documents, the Sync "
+               "issues list (collab_issues, collab_issue_open, collab_issue_apply, collab_issue_dismiss), locks, "
+               "history, named versions, presence. Folders, and moving parts into and out of the Cloud, are the "
+               "files_* tools of the 'document' toolset", ("collab",)),
 }
 # commands that remove or overwrite something the user may not get back
 DESTRUCTIVE = {"close_document", "delete_custom_material", "discard_recovered", "delete_library_item",
-               "save_part", "export_file", "pack_and_go", "pdm_undo_check_out"}
+               "save_part", "export_file", "pack_and_go", "pdm_undo_check_out", "files_delete"}
 ALWAYS = ("batch",)  # (listed whatever the toolsets)
 
 # Some MCP clients show the model the tool list but not the server's instructions; the tools an agent meets first

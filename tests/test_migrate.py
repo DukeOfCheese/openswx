@@ -23,13 +23,15 @@ def test_golden_files_open_to_the_same_model(name):
     assert abs(S.get_model()["volume_mm3"] - GOLDEN[name]) < 1e-4
 
 
-def test_newer_and_foreign_files_are_refused(tmp_path):
+def test_newer_files_open_view_only_and_foreign_files_are_refused(tmp_path):
     d = json.loads((NATIVE / "v1_bracket.oswprt").read_text())
     newer = tmp_path / "newer.oswprt"
     newer.write_text(json.dumps({**d, "version": 999}))
+    S.open_part(str(newer))  # (view only: tests/test_viewonly.py)
+    assert S.get_model()["view_only"]["reason"] == "newer_format"
     with pytest.raises(S.CommandError, match="newer openswx"):
-        S.open_part(str(newer))
-    assert json.loads(newer.read_text())["version"] == 999  # refused, not rewritten
+        S.save_part()
+    assert json.loads(newer.read_text())["version"] == 999  # never rewritten
     wrong = tmp_path / "wrong.oswprt"
     wrong.write_text(json.dumps({**d, "format": "something-else"}))
     with pytest.raises(S.CommandError, match="not an openswx part"):

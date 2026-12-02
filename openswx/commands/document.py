@@ -70,7 +70,9 @@ def open_part(path: str, history: bool = True) -> dict:
     stored body as an imported part instead; reading the stored body or an assembly's components (component N
     of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open
     falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an
-    .oswasm whose part files are missing) the result has a "warning" saying what is missing."""
+    .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm
+    saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why):
+    edits are refused, and save_part needs a path (it saves a copy)."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(path)
@@ -84,7 +86,8 @@ def open_part(path: str, history: bool = True) -> dict:
 def _open(p: Path, history: bool) -> dict:
     ext = p.suffix.lower()
     if ext == ".oswprt":
-        doc = PartDocument.open(str(p))
+        doc = PartDocument.open(str(p), newer_ok=True)
+        doc.view_only = _local_view_only(p, doc)
         APP.documents[doc.name] = doc
         APP.active = doc.name
         return doc.summary()
@@ -125,12 +128,16 @@ def _open(p: Path, history: bool) -> dict:
     if ext == ".oswasm":
         import json as _json
         from openswx.core.assembly import AssemblyDocument
+        from openswx.exchange import migrate
         asm = AssemblyDocument(p.stem)
         asm.live_docs = APP.documents
-        asm.load_dict(_json.loads(p.read_text(encoding="utf-8")))
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        asm.newer_format = migrate.newer(data, "openswx-assembly")
+        asm.load_dict(data)
         asm.path = str(p)
         missing = asm.refresh_from_files()  # (each part from its own file, as saved since)
         asm.dirty = False
+        asm.view_only = _local_view_only(p, asm)
         APP.documents[asm.name] = asm
         APP.active = asm.name
         if missing:
@@ -247,20 +254,80 @@ def _open(p: Path, history: bool) -> dict:
     raise DocumentError(f"unsupported file type {ext}")
 
 
+def _local_view_only(p: Path, doc) -> dict | None:
+    """Why a native file just opened is view only (session.view_only), or None: a newer format than this openswx
+    reads (saving it with older rules could lose what the newer version added), or a file this user cannot write."""
+    import os
+    if getattr(doc, "newer_format", None):
+        return {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
+    if not os.access(p, os.W_OK):
+        return {"reason": "read_only_file", "message": _S.VIEW_ONLY_WORDS["read_only_file"]}
+    return None
+
+
+def _save_original(d, target: Path, content: dict | None) -> str:
+    """Save a copy of a document of a newer format: its original, never this version's reading of it (which fills in
+    defaults and coerces values by this version's rules, then would carry the newer version's marker). `content`:
+    a cloud part's content as the server had it; otherwise the file it was opened from, copied byte for byte."""
+    import shutil
+    ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
+    if target.suffix.lower() != ext:
+        target = target.with_suffix(ext)
+    if content is not None:
+        target.write_text(json.dumps(content, indent=1), encoding="utf-8")
+    elif getattr(d, "path", None) and Path(d.path).is_file():
+        shutil.copyfile(d.path, target)
+    else:
+        raise DocumentError(f"{d.name} was made with a newer openswx and its original content is not available here, "
+                            f"so no copy can be saved without changing it; update openswx")
+    return str(target)
+
+
+def _same_file(a: Path, b) -> bool:
+    import os
+    if b is None:
+        return False
+    try:
+        return a.exists() and os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 @command(category="document")
 def save_part(path: str | None = None) -> dict:
     """Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the
     extension is added when missing. Without path the document is written to the file it was opened from or last
     saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without
     path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no
-    saving: with a path, this writes a local copy of it, and it stays the cloud part. Returns {"saved": path}."""
+    saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's
+    view_only) is never saved over: without a path (or with its own) this is refused, and with another path it
+    writes a copy ("copy": true) and the open document stays the view-only one. Returns {"saved": path}."""
     d = APP.active_doc
     c = getattr(d, "_collab", None)
+    vo = getattr(d, "view_only", None) if c is None or getattr(c, "closed", True) else None
+    if vo is not None:
+        target = Path(path) if path else None
+        ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
+        if target is not None and target.suffix.lower() != ext:
+            target = target.with_suffix(ext)
+        if target is None or _same_file(target, getattr(d, "path", None)):
+            raise DocumentError(f"{d.name} is view only: {vo['message']} It is never saved over; give a path to "
+                                f"save a copy (Save As)")
+        if getattr(d, "newer_format", None):
+            saved = _save_original(d, target, getattr(d, "newer_source", None))
+        else:
+            saved = d.save_copy(str(target))
+        from openswx.system import recent
+        recent.add(saved)
+        return {"saved": saved, "copy": True}
     if c is not None and not getattr(c, "closed", True):
         if not path:
             raise DocumentError("cloud parts save automatically (every change goes to the server); give a path to "
                                 "save a local copy")
-        saved = d.save_copy(path)
+        if getattr(d, "newer_format", None):  # (the server's content as it is: see _save_original)
+            saved = _save_original(d, Path(path), c.original_content())
+        else:
+            saved = d.save_copy(path)
         from openswx.system import recent
         recent.add(saved)
         return {"saved": saved, "copy": True}
@@ -279,20 +346,23 @@ def save_part(path: str | None = None) -> dict:
 
 @command(mutates=False, category="document")
 def recent_files() -> dict:
-    """Recently opened or saved documents, newest first (at most 15): path, name, folder, kind, when, and
-    whether the file still exists. Open one with open_part."""
+    """Recently opened or saved documents, newest first (at most 15). A local file: path, name, folder, kind,
+    when (opened_at), and whether the file still exists; open it with open_part(path). A cloud part (cloud:
+    true, path: null): doc_id, name, folder (where it is in the Cloud: organisation, project, folders), server,
+    kind, when; it keeps its entry when it is renamed or moved, and opens with collab_open(doc_id)."""
     from openswx.system import recent
     return {"recent": recent.entries()}
 
 
 @command(mutates=False, category="document", mcp=False)
-def clear_recent_files(path: str | None = None) -> dict:
-    """Forget one recent file (path) or the whole list (no path). The files themselves are not touched."""
+def clear_recent_files(path: str | None = None, doc_id: str | None = None) -> dict:
+    """Forget one recent file (path), one recent cloud part (doc_id), or the whole list (neither). The files and
+    cloud parts themselves are not touched."""
     from openswx.system import recent
-    if path is None:
+    if path is None and doc_id is None:
         recent.clear()
     else:
-        recent.remove(path)
+        recent.remove(path=path, doc_id=doc_id)
     return {"recent": recent.entries()}
 
 
@@ -340,8 +410,11 @@ def activate_document(name: str) -> dict:
 
 @command(category="document")
 def close_document(name: str | None = None) -> dict:
-    """Close a document (default: the active one). Unsaved changes are discarded."""
+    """Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local
+    parts automatically" on, a local part with a file is written before it closes."""
     name = name or APP.active
+    from openswx.system import autosave
+    autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)
     APP.documents.pop(name, None)
     APP.active = next(iter(APP.documents), None)
     return _S.list_documents.__wrapped__()
@@ -423,8 +496,15 @@ def list_file_formats() -> dict:
 @command(mutates=False, category="query")
 def get_model() -> dict:
     """Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies,
-    volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates."""
+    volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part
+    (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status.
+    view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format"
+    | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them."""
     out = APP.active_doc.summary()
+    out["view_only"] = _S.view_only(APP.active_doc)
+    c = getattr(APP.active_doc, "_collab", None)
+    if c is not None and not c.closed:
+        out["cloud_document_id"] = c.doc_id
     if APP.is_throwaway(APP.active_doc):  # (the untouched part made on demand: the window may show Home over it)
         out["throwaway"] = True
     if getattr(APP.active_doc, "drawing_path", None):

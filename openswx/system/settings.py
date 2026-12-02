@@ -47,6 +47,8 @@ SETTINGS = {
                   "doc": "Open on the Home page (new, open and recent files) when openswx starts without a file"},
     "new_part_location": {"default": "local", "choices": ["local", "cloud"],
                           "doc": "Where New Part creates a part when there is a choice (the last one picked)"},
+    "local_roots": {"default": [], "doc": "Extra folders shown beside the documents folder in the file browser (a list of paths)"},
+    "autosave_local": {"default": False, "doc": "Save local parts automatically"},
     # window
     "show_document_tabs": {"default": True, "doc": "Show the document tabs over the graphics area (View > Document Tabs)"},
     "taskbar_previews": {"default": True,
@@ -80,6 +82,10 @@ def _check(key: str, value):
     if spec is None:
         raise SettingsError(f"unknown setting {key!r}; expected one of {sorted(SETTINGS)}")
     default = spec["default"]
+    if isinstance(default, list):  # local_roots: a list of folder paths
+        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() and "\0" not in v for v in value):
+            raise SettingsError(f"{key} must be a list of folder paths")
+        return [v.strip() for v in value]
     if isinstance(default, dict):  # shortcuts: action names to key combinations
         if not isinstance(value, dict):
             raise SettingsError(f"{key} must be an object of action: keys")

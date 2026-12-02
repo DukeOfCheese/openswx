@@ -107,6 +107,9 @@ def shutdown(app=None, exit: Callable[[int], object] = os._exit) -> None:
     from openswx.system import recovery
     if app is None and "openswx.session" in sys.modules:  # (not imported, as when relaying: no documents here)
         app = sys.modules["openswx.session"].APP
+    if app is not None:
+        from openswx.system import autosave
+        autosave.flush_all(app)  # (a pending local autosave: os._exit skips atexit)
     try:
         dirty = False
         if app is not None:

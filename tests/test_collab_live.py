@@ -147,6 +147,32 @@ def test_a_lock_keeps_the_other_out(world):
     agree(world)
 
 
+def test_a_refused_change_applied_again_from_sync_issues_goes_in(world):
+    """A real refusal (Ada holds the lock), a newer change of Ada's meanwhile, then Apply again: the server takes
+    Bob's edit as a new change on top, and the issue goes."""
+    a, b, st = world["a"], world["b"], world["state"]
+    assert a.call("collab_lock", features=[st["fillet"]])["granted"] == [st["fillet"]]
+    wait_for(lambda: status(b)["locks"], what="Bob sees Ada's lock")
+    n = len(status(b)["conflicts"])
+    b.call("edit_feature", name=st["fillet"], params={"radius": 2.7})  # (applied here at once, refused after)
+    c = wait_for(lambda: settled_conflict(b, n), what="Bob's edit refused")
+    assert c["code"] == "locked" and c["issue"]
+    [it] = [i for i in b.call("collab_issues")["issues"] if i["id"] == c["issue"]]
+    assert it["kind"] == "refused" and it["who"] == ["Ada"] and "apply" in it["actions"]
+    a.call("edit_feature", name=st["ext"], params={"depth": 33})  # (newer than Bob's refused edit)
+    a.call("collab_unlock", features=[st["fillet"]])
+    wait_for(lambda: not status(b)["locks"], what="the lock freed")
+    agree(world)
+    out = b.call("collab_issue_apply", id=it["id"])
+    assert out["applied"] and out["changed"]
+    agree(world)
+    for p in (a, b):
+        assert p.call("get_feature", name=st["fillet"])["params"]["radius"] == 2.7
+        assert p.call("get_feature", name=st["ext"])["params"]["depth"] == 33
+    assert status(b)["pending"] == 0 and len(status(b)["conflicts"]) == n + 1  # (accepted: no new refusal)
+    assert all(i["id"] != it["id"] for i in b.call("collab_issues")["issues"])
+
+
 def test_features_created_at_once_get_distinct_ids_and_names(world):
     a, b = world["a"], world["b"]
     a.send(call="create_sketch", args={"plane": "Front"})

@@ -122,12 +122,15 @@ def remove_tree(path: Path) -> None:
 class Peer:
     """One openswx in its own process (tests/collab_peer.py), driven over stdin / stdout."""
 
-    def __init__(self, label: str, seed: str, home: Path | None = None):
-        """`home`: an openswx folder to start in again (a restart: its sign-in and kept parts), else a new one."""
+    def __init__(self, label: str, seed: str, home: Path | None = None, env: dict | None = None):
+        """`home`: an openswx folder to start in again (a restart: its sign-in and kept parts), else a new one.
+        `env`: more environment for the process (OPENSWX_TEST_PART_FORMAT=3: an openswx of part format 3, see
+        collab_peer.py)."""
         self.home = home or Path(tempfile.mkdtemp(prefix=f"openswx-{label}-"))
         self.documents = self.home / "Documents"  # (kept copies go to <documents>/Sync copies, never the user's)
         env = dict(os.environ, PYTHONHASHSEED=seed, OPENSWX_HOME=str(self.home), OPENSWX_DOCUMENTS=str(self.documents),
-                   PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))
+                   OPENSWX_TEST_TRASH=str(self.home / "trash"),  # (never the machine's recycle bin)
+                   PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]), **(env or {}))
         self.label = label
         self.err = tempfile.TemporaryFile("w+")
         self.p = subprocess.Popen([sys.executable, str(ROOT / "tests" / "collab_peer.py")], stdin=subprocess.PIPE,

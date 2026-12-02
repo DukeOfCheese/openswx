@@ -14,12 +14,16 @@ Requests are JSON lines:
                                         (features rebuilt from cache are not counted)
 Every answer is one JSON line.
 
+OPENSWX_TEST_PART_FORMAT=3 in the environment makes this openswx one of part format 3, with a test-only 2 -> 3
+migration (migrate.use_test_format): the format upgrade tests run an old and a new openswx side by side.
+
 The digest compares documents as the server keeps them: without the keys each user keeps for themself (rollback
 bar, active configuration, name, ...), with long strings as blob references.
 """
 
 from __future__ import annotations
 
+import contextlib
 import faulthandler
 import hashlib
 import json
@@ -35,6 +39,10 @@ os.environ.setdefault("OPENSWX_ISOLATE", "off")
 
 from collab_server import fingerprint  # noqa: E402
 from openswx import session as S  # noqa: E402
+
+if os.environ.get("OPENSWX_TEST_PART_FORMAT") == "3":
+    from openswx.exchange import migrate
+    migrate.use_test_format()
 
 OUT = sys.stdout
 sys.stdout = sys.stderr  # (only answers on the real stdout)
@@ -130,6 +138,11 @@ def main() -> None:
                 while time.time() < end and (c := _client()) is not None and (c.online or c.state == "online"):
                     time.sleep(0.05)
                 out = {"state": _client().state if _client() else None}
+            elif "kept" in req:  # (the open cloud part is on disk whole: its snapshot holds every change)
+                c = _client()
+                with c.mu if c is not None else contextlib.nullcontext():
+                    out = {"kept": c is not None and c.store is not None and c._unsaved_at is None
+                           and (c.store.dir / "snapshot.bin").exists()}
             elif "dump" in req:
                 out = dump()
             elif "builds" in req:

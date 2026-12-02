@@ -1,0 +1,855 @@
+"""Moving parts from Local into the Cloud, and copying cloud parts out to Local.
+
+Local -> Cloud is a move. For each part: its content is uploaded (with its imported bodies, as collab_enable
+does), the document is created in the target folder, and only once the server has answered with the document
+does the local file go to the system trash (never deleted outright). A part open in openswx stays open and
+becomes the cloud part. A folder goes in with its structure (its folders made first, then its parts, one by
+one); what is not an openswx part (assemblies, other files) is skipped, listed, and left where it is, and so is
+the folder that still holds it. `keep_local` (Copy to Cloud instead) uploads the same way and keeps the local
+file, and an open part stays the local one.
+
+Cloud -> Local is a copy: the part's current content (the open part when it is open here, else the server's, else,
+offline, what its store on this computer holds) is written as an .oswprt with its imported bodies put back. A
+cloud folder copies with its structure. A name already taken gets " (2)", " (3)"...
+
+Every move is written down before anything is sent (`transfers.json`, beside the signed-in server's stores:
+transfer id, source file, target folder, the document's id once the server gave it, state, failure and when). The
+protocol has no idempotency key for creating a document, so a retry finds what an earlier attempt made from that
+record: with the document's id (the server answered), it checks the document still exists (GET) and goes on from
+there (the trash); without one (the answer was lost, or openswx stopped while waiting), it looks in the target
+folder for a document of the same name made by this account since the transfer began whose first state (content at
+seq 0) has the same features as the content sent (a hash of them is in the record), and adopts it; only when there
+is none is the part created again. A local file changed since its content reached the Cloud is never trashed. A
+record that did not finish (failed, or cut short by openswx stopping) is a failed move (`failed()`), an entry
+of the Sync issues list (collab/issues.py reads them from here); a retry that succeeds clears it, and so does
+dismissing it there (`drop`).
+
+Network calls go through commands_collab._server, which lets go of the command lock; the command lock is taken
+only to read an open part or switch it over.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Callable
+
+from openswx.core.document import DocumentError
+from openswx.files import Entry
+from openswx.files.local import trash
+
+log = logging.getLogger(__name__)
+
+PART = ".oswprt"
+MAX_ASSEMBLIES = 5000  # .oswasm files read by one assembly check, at most
+MAX_ASSEMBLY_BYTES = 256 * 2**20  # an .oswasm larger than this is not read by the check
+MAX_SCAN = 200_000  # folder entries looked at by one assembly check, at most
+KEEP_DONE = 200  # finished transfers remembered (the newest)
+FIND_SLACK = 600.0  # seconds: a document made up to this long before the transfer's start (clocks differ) may be it
+INTERRUPTED = "interrupted: openswx stopped before the move finished; move it again to finish it"
+
+Progress = Callable[[float, str], None]
+
+
+@dataclasses.dataclass
+class Item:
+    """One file or folder of a transfer: `state` is "ok", "skipped" or "failed" (with `reason`)."""
+
+    name: str
+    source: str  # Local: the file's path; Cloud: its key
+    state: str
+    reason: str | None = None
+    doc_id: str | None = None  # the cloud document (moved in, or copied out)
+    path: str | None = None  # the file written (copied out)
+
+
+@dataclasses.dataclass
+class TransferResult:
+    items: list[Item] = dataclasses.field(default_factory=list)
+
+    def add(self, name: str, source, state: str, reason: str | None = None, **kw) -> Item:
+        it = Item(name, str(source), state, reason, **kw)
+        self.items.append(it)
+        return it
+
+    def count(self, state: str) -> int:
+        return sum(1 for i in self.items if i.state == state)
+
+    def to_dict(self) -> dict:
+        return {"items": [dataclasses.asdict(i) for i in self.items], "ok": self.count("ok"),
+                "skipped": self.count("skipped"), "failed": self.count("failed")}
+
+
+# ------------------------------------------------------------------------------------------- the records
+
+_MU = threading.RLock()
+_ACTIVE: set[str] = set()  # transfer ids running in this process
+_BUSY: set[str] = set()  # source files being moved in this process
+
+
+def _reset() -> None:
+    """Forget what this process is doing (tests: openswx starting again)."""
+    with _MU:
+        _ACTIVE.clear()
+        _BUSY.clear()
+
+
+def _cc():
+    from openswx.collab import commands_collab
+    return commands_collab
+
+
+def _server_url(server: str | None) -> str | None:
+    if server:
+        return server
+    from openswx.collab import auth
+    return auth.server()
+
+
+def _records_file(server: str | None) -> Path | None:
+    from openswx.collab import ids, store
+    url = _server_url(server)
+    if not url:
+        return None
+    try:
+        return ids.folder() / "docs" / store._safe_host(url) / "transfers.json"
+    except ValueError:
+        return None
+
+
+def _load(server: str | None) -> list[dict]:
+    p = _records_file(server)
+    if p is None:
+        return []
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    got = d.get("transfers") if isinstance(d, dict) else None
+    return [r for r in got if isinstance(r, dict) and isinstance(r.get("id"), str)] if isinstance(got, list) else []
+
+
+def _put(server: str | None, rec: dict) -> None:
+    """Write one record (replacing the one with its id), atomically; finished ones beyond KEEP_DONE are dropped."""
+    from openswx.collab import store
+    p = _records_file(server)
+    if p is None:
+        raise DocumentError("not signed in to a collaboration server")
+    with _MU:
+        rows = [r for r in _load(server) if r.get("id") != rec["id"]]
+        rows.append({**rec, "time": time.time()})
+        done = [r for r in rows if r.get("state") == "done"]
+        drop = {id(r) for r in done[:-KEEP_DONE]}
+        rows = [r for r in rows if id(r) not in drop]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        store._write_atomic(p, json.dumps({"transfers": rows}, indent=1).encode("utf-8"))
+    from openswx.collab import issues
+    issues._bump()  # (a move failed, finished or was dropped: the Sync issues, and the states, follow)
+
+
+def _me() -> str:
+    return _cc()._me()
+
+
+def records(server: str | None = None) -> list[dict]:
+    """Every transfer written down for a server (default: the signed-in one), oldest first."""
+    return _load(server)
+
+
+def failed(server: str | None = None) -> list[dict]:
+    """The moves of the signed-in account that did not finish and are not running now: failed (`error` says why)
+    or cut short by openswx stopping (`error` says so). Each: {id, kind ("move" or "copy"), source (the local
+    file), target (the Cloud folder's key), project_id, folder_id, name, doc_id (once the server made it), state
+    ("started": not known to be in the Cloud; "created": in the Cloud, the local file not yet trashed), error,
+    started, time}. For the Sync issues list (a "move that failed")."""
+    me = _me()
+    with _MU:
+        active = set(_ACTIVE)
+    out = []
+    for r in _load(server):
+        if r.get("kind") not in ("move", "copy") or r.get("state") in ("done", "dropped") or r["id"] in active:
+            continue
+        if r.get("user") != me:
+            continue
+        out.append({**r, "error": r.get("error") or INTERRUPTED})
+    return out
+
+
+def drop(server: str | None, transfer_id: str) -> bool:
+    """Dismiss a failed move (the Sync issues list): its record is marked dropped, so it is no longer a failed
+    move and a later move of the file starts afresh. The local file and anything made in the Cloud stay as they
+    are. False when no failed move of the signed-in account has this id."""
+    rec = next((r for r in failed(server) if r["id"] == transfer_id), None)
+    if rec is None:
+        return False
+    rows = [r for r in _load(server) if r.get("id") == transfer_id]
+    if not rows:
+        return False
+    _put(server, {**rows[0], "state": "dropped"})
+    return True
+
+
+def _open_record(server: str | None, source: str) -> dict | None:
+    me = _me()
+    for r in reversed(_load(server)):
+        if (r.get("kind") in ("move", "copy") and r.get("source") == source and r.get("user") == me
+                and r.get("state") in ("started", "created")):
+            return r
+    return None
+
+
+def _folder_record(server: str | None, source: str, target: str) -> dict | None:
+    me = _me()
+    for r in reversed(_load(server)):
+        if r.get("kind") == "folder" and r.get("source") == source and r.get("target") == target \
+                and r.get("user") == me and isinstance(r.get("folder_id"), str):
+            return r
+    return None
+
+
+# ------------------------------------------------------------------------------------------- helpers
+
+
+def _local_roots() -> dict:
+    from openswx.files import local
+    return {r.id: r for r in local.local_roots()}
+
+
+def _local(root_id: str):
+    roots = _local_roots()
+    if root_id not in roots:
+        raise DocumentError(f"no Local root {root_id!r}: " + ", ".join(roots))
+    return roots[root_id]
+
+
+def local_entry(root_id: str, key: str) -> Entry:
+    """The entry of a Local file or folder (root id, key), as files_list gives it."""
+    return _local(root_id).stat(key)
+
+
+def _sha_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _features_sha(content: dict) -> str:
+    feats = content.get("features") if isinstance(content, dict) else None
+    return hashlib.sha256(json.dumps(feats or [], sort_keys=True, separators=(",", ":"),
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+def _same(a: Path, b: Path) -> bool:
+    """Whether two paths are one file: the same file on disk (whatever the case of the names, on a disk that ignores
+    it), else equal names (normcase: Windows ignores case)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def _file_key(p: Path) -> tuple | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def _open_part(path: Path):
+    """The open part whose file is `path` (command lock held), or None."""
+    from openswx.session import APP
+    for d in APP.documents.values():
+        p = getattr(d, "path", None)
+        if p and getattr(d, "kind", "part") == "part":
+            try:
+                if _same(Path(p).resolve(), path):
+                    return d
+            except OSError:
+                continue
+    return None
+
+
+def _file_content(path: Path) -> tuple[dict, dict[str, bytes]]:
+    """A closed .oswprt as a cloud document's first state (read and checked, not rebuilt)."""
+    from openswx.collab import blobs, doc as client
+    from openswx.core.document import FORMAT, PartDocument
+    from openswx.exchange import migrate
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not an openswx part")
+        data = migrate.migrate(data, FORMAT)
+    except (ValueError, migrate.FormatError) as exc:
+        raise DocumentError(f"{path.name} cannot be read as an openswx part: {exc}") from exc
+    PartDocument._validate(data)
+    sink: dict[str, bytes] = {}
+    return client.plain(blobs.externalize(data, sink)), sink
+
+
+def _walk(top: Path) -> tuple[list[Path], list[Path]]:
+    """The folders below top (parents before their children) and every file in top's tree, without following
+    links to folders and leaving hidden names out."""
+    folders, files = [], []
+    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        here = Path(dirpath)
+        folders += [here / d for d in dirnames]
+        files += [here / f for f in sorted(filenames) if not f.startswith(".")]
+    return folders, files
+
+
+# ---------------------------------------------------------------------------------------- the assembly check
+
+
+def assemblies_using(paths: list[Path]) -> list[Path]:
+    """The .oswasm files in the Local roots that refer to any of `paths`, as far as the bounded check got (see
+    assembly_check, which also says whether it looked at everything)."""
+    return assembly_check(paths)[0]
+
+
+def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
+    """The .oswasm files in the Local roots that refer to any of `paths` (the same file: by resolved path, or the
+    same file on disk): the assemblies that would show those parts as missing if they left; and whether the check
+    looked at every assembly. Bounded: Local roots only (links to folders not followed, hidden folders skipped),
+    at most MAX_ASSEMBLIES files and MAX_SCAN folder entries, none larger than MAX_ASSEMBLY_BYTES; hitting a bound
+    makes the check incomplete (an assembly not looked at may use a part). A file that cannot be read as an
+    assembly is skipped (it is not one openswx can open either)."""
+    from openswx.core.assembly import referenced_files
+    wanted, keys = set(), set()
+    for p in paths:
+        try:
+            wanted.add(os.path.normcase(str(Path(p).resolve())))
+        except OSError:
+            continue
+        k = _file_key(Path(p))
+        if k is not None:
+            keys.add(k)
+    if not wanted:
+        return [], True
+    out: list[Path] = []
+    complete = True
+    seen_files = scanned = 0
+    seen_roots: set[str] = set()
+    for root in _local_roots().values():
+        top = root.root.resolve()
+        if str(top) in seen_roots:
+            continue
+        seen_roots.add(str(top))
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            scanned += len(dirnames) + len(filenames)
+            if scanned > MAX_SCAN:
+                log.warning("assembly check stopped after %d entries", MAX_SCAN)
+                return sorted(set(out)), False
+            for f in filenames:
+                if not f.lower().endswith(".oswasm") or f.startswith("."):
+                    continue
+                seen_files += 1
+                if seen_files > MAX_ASSEMBLIES:
+                    log.warning("assembly check stopped after %d assemblies", MAX_ASSEMBLIES)
+                    return sorted(set(out)), False
+                p = Path(dirpath) / f
+                try:
+                    if p.stat().st_size > MAX_ASSEMBLY_BYTES:
+                        complete = False  # (not read: it may use a part)
+                        continue
+                    refs = referenced_files(p)
+                except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+                    continue
+                if any(os.path.normcase(str(r)) in wanted or (keys and _file_key(r) in keys) for r in refs):
+                    try:
+                        out.append(p.resolve())
+                    except OSError:
+                        continue
+    return sorted(set(out)), complete
+
+
+def parts_in(entries: list[Entry]) -> list[Path]:
+    """The .oswprt files the Local entries are or hold (resolved), for the assembly check."""
+    out = []
+    for e in entries:
+        root = _local(e.root)
+        p = root._resolve(e.key)
+        if p.is_dir():
+            out += [f.resolve() for f in _walk(p)[1] if f.suffix.lower() == PART]
+        elif p.suffix.lower() == PART:
+            out.append(p)
+    return out
+
+
+# ------------------------------------------------------------------------------------------- moving in
+
+
+def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
+            keep_local: bool = False) -> TransferResult:
+    """Move Local parts and folders (entries of a Local root) into a Cloud project or folder (its key): each part
+    becomes a cloud document there and its local file goes to the trash once the server has it (keep_local:
+    the file stays, and an open part stays the local one). Folders go with their structure, made first; what is
+    not an openswx part is skipped. on_progress(fraction, message) is called between files. Returns the result
+    per file and folder; a target that cannot be used (offline, a viewer's project, not a folder) raises."""
+    from openswx.files import cloud as cloud_mod
+    cloud = cloud_mod.root()
+    kind, ident = cloud_mod._parse(cloud_folder_key)
+    if kind not in ("project", "folder"):
+        raise ValueError("parts move into a Cloud project or folder")
+    target = cloud.stat(cloud_folder_key)
+    if "create" not in target.can:
+        raise DocumentError(f"your role in {target.name} does not allow adding parts to it")
+    pid = ident if kind == "project" else cloud._project_of_folder(ident)
+    _, project = cloud._project(pid)
+    server = cloud.host
+    # (asked of the server, not the saved listing: offline, nothing starts; a folder deleted since is refused)
+    folders = cloud._answer(cloud._request("GET", f"/api/projects/{pid}/folders", "moving into the Cloud"),
+                            "moving into the Cloud")
+    if kind == "folder" and ident not in {f.get("id") for f in folders or [] if isinstance(f, dict)}:
+        raise FileNotFoundError(f"no folder {ident} that you can see")
+    result = TransferResult()
+    # the plan: (path, link path, cloud parent key or None while its folder is not made yet, local folder parent)
+    files: list[tuple[Path, Path, str]] = []  # (resolved file, the path to trash, the local folder it is in)
+    made: dict[str, str | None] = {}  # local folder (resolved, as text) -> its cloud key (None: could not make it)
+    emptied: list[Path] = []
+    folder_jobs: list[tuple[Path, str]] = []  # (local folder, its local parent folder or "" for the target)
+    for e in entries:
+        root = _local(e.root)
+        real = root._resolve(e.key)
+        link = root._item(e.key)
+        if real.is_dir():
+            subs, inside = _walk(real)
+            folder_jobs.append((real, ""))
+            folder_jobs += [(s, str(s.parent)) for s in subs]
+            for f in inside:
+                fr = f.resolve()
+                if fr != root._real and not fr.is_relative_to(root._real):
+                    result.add(f.name, f, "skipped", "a link to a file outside the Local root")
+                    continue
+                files.append((fr, f, str(f.parent)))
+            emptied += [real, *subs]
+        else:
+            files.append((real, link, ""))
+    total = len(folder_jobs) + len(files)
+    step = 0
+
+    def progress(message: str) -> None:
+        nonlocal step
+        if on_progress is not None:
+            on_progress(min(step / total, 1.0) if total else 1.0, message)
+        step += 1
+
+    for folder, parent in folder_jobs:  # (folders first, each after its parent)
+        progress(f"Making the folder {folder.name}")
+        parent_key = cloud_folder_key if parent == "" else made.get(parent)
+        if parent_key is None:
+            made[str(folder)] = None
+            result.add(folder.name, folder, "failed", "its folder could not be made in the Cloud")
+            continue
+        try:
+            made[str(folder)] = _cloud_folder(cloud, server, folder, parent_key, pid)
+        except (DocumentError, OSError, ValueError) as exc:
+            made[str(folder)] = None
+            result.add(folder.name, folder, "failed", f"the folder could not be made in the Cloud: {exc}")
+    for real, link, parent in files:
+        progress(f"Moving {real.name}")
+        if real.suffix.lower() != PART:
+            why = ("assemblies stay on this computer for now" if real.suffix.lower() in (".oswasm", ".sldasm")
+                   else "only openswx parts (.oswprt) go into the Cloud: open it and share it to put it there")
+            result.add(real.name, real, "skipped", why)
+            continue
+        where = cloud_folder_key if parent == "" else made.get(parent)
+        if where is None:
+            result.add(real.name, real, "failed", "its folder could not be made in the Cloud")
+            continue
+        fid = None if where.startswith("project:") else where.split(":", 1)[1]
+        _move_part(result, server, real, link, project, fid, where, keep_local)
+    if not keep_local:  # (folders left empty go to the trash too, the deepest first)
+        for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
+            try:
+                if folder.is_dir() and not any(folder.iterdir()):
+                    trash(folder)
+            except OSError as exc:
+                log.info("could not trash the emptied folder %s: %s", folder, exc)
+    if on_progress is not None:
+        on_progress(1.0, "Done")
+    return result
+
+
+def _cloud_folder(cloud, server: str, folder: Path, parent_key: str, pid: str) -> str:
+    """The Cloud folder a Local folder goes into: the one an earlier move of it made (still there), else a new one."""
+    rec = _folder_record(server, str(folder), parent_key)
+    if rec is not None and rec["folder_id"] in cloud._folders(pid)[0]:
+        return f"folder:{rec['folder_id']}"
+    e = cloud.mkdir(parent_key, folder.name)
+    _put(server, {"id": uuid.uuid4().hex, "kind": "folder", "source": str(folder), "target": parent_key,
+                  "folder_id": e.key.split(":", 1)[1], "project_id": pid, "user": _me(), "state": "done",
+                  "started": time.time()})
+    return e.key
+
+
+def _move_part(result: TransferResult, server: str, real: Path, link: Path, project: dict, fid: str | None,
+               target: str, keep_local: bool) -> None:
+    """One part into the Cloud (see the module's description); its outcome is added to `result`."""
+    from openswx.session import APP
+    src = str(real)
+    with _MU:
+        if src in _BUSY:
+            result.add(real.name, real, "failed", "it is being moved already")
+            return
+        _BUSY.add(src)
+    rec: dict | None = None
+    try:
+        sha = _sha_file(real)
+        rec = _open_record(server, src)
+        if rec is not None:
+            with _MU:
+                _ACTIVE.add(rec["id"])
+            doc_id = rec.get("doc_id") or _find_made(server, rec)
+            if doc_id and _exists(doc_id):
+                if rec.get("sha") != sha:
+                    raise DocumentError(f"it changed after it was put in the Cloud as {rec.get('name')!r}, so the "
+                                        f"local file was kept: delete that cloud part to move this file again, or "
+                                        f"open both to compare")
+                rec.update(doc_id=doc_id, state="created", error=None)
+                _put(server, rec)
+                if rec.get("target") != target:  # (in the Cloud already, elsewhere: it goes where asked now)
+                    _relocate(rec, project, fid, target)
+                    _put(server, rec)
+                with APP.lock:
+                    if not keep_local and _open_part(real) is not None:
+                        raise DocumentError("it is in the Cloud already, and still open here as a local file: "
+                                            "close it and move it again to finish")
+                _finish(result, server, rec, real, link, keep_local, sha=sha)
+                return
+            if doc_id:  # (gone from the server since: the move starts again)
+                rec.update(state="dropped", error=None)
+                _put(server, rec)
+                with _MU:
+                    _ACTIVE.discard(rec["id"])
+            rec = None if doc_id else rec
+        if rec is None:
+            rec = {"id": uuid.uuid4().hex, "kind": "copy" if keep_local else "move", "source": src,
+                   "target": target, "project_id": project["id"], "folder_id": fid, "name": real.stem,
+                   "user": _me(), "state": "started", "started": time.time()}
+            with _MU:
+                _ACTIVE.add(rec["id"])
+        rec.update(target=target, project_id=project["id"], folder_id=fid, sha=sha, error=None,
+                   kind="copy" if keep_local else "move", started=time.time())
+        _put(server, rec)  # (written down before anything is sent)
+
+        def before(content: dict) -> None:
+            rec["features_sha"] = _features_sha(content)
+            _put(server, rec)
+
+        def created(info: dict) -> None:
+            rec.update(doc_id=info["id"], state="created")
+            _put(server, rec)
+
+        with APP.lock:
+            doc = _open_part(real)
+        switched = None
+        if doc is not None and not keep_local:  # (the open part becomes the cloud part)
+            _, c = _cc().share_part(doc, project, name=real.stem, folder_id=fid, before_create=before,
+                                    on_created=created)
+            with APP.lock:
+                if c is not None and any(d is doc for d in APP.documents.values()):
+                    doc.path = None  # (its file goes to the trash: it is saved by the server now)
+                    doc.dirty = False
+                    APP.version += 1
+                    switched = doc
+        else:
+            with APP.lock:
+                content, sink = _cc().part_content(doc) if doc is not None else _file_content(real)
+            before(content)
+            created(_cc().create_document(project["id"], real.stem, content, sink, fid, server))
+        _finish(result, server, rec, real, link, keep_local, sha=sha, switched=switched)
+    except (DocumentError, OSError, ValueError) as exc:
+        reason = str(exc)
+        if rec is not None:
+            rec.update(error=reason, failed_at=time.time())
+            try:
+                _put(server, rec)
+            except (OSError, DocumentError):
+                log.exception("could not write down the failed move of %s", src)
+        result.add(real.name, real, "failed", reason, doc_id=(rec or {}).get("doc_id"))
+    finally:
+        with _MU:
+            _BUSY.discard(src)
+            if rec is not None:
+                _ACTIVE.discard(rec["id"])
+
+
+def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Path, keep_local: bool, *,
+            sha: str, switched=None) -> None:
+    """The server has the document: the local file goes to the trash (a move), Recent forgets it, and the record
+    is done. The command lock was let go while the part was sent, so the file is looked at again first, with the
+    lock held: it goes to the trash only when the open part it was became the cloud part (`switched`), or when it
+    is still what was sent (the same bytes) and nothing has it open. Otherwise it stays, and the move fails."""
+    from openswx.session import APP
+    from openswx.system import recent
+    if not keep_local:
+        with APP.lock:  # (between commands: nothing opens or saves the file while it is checked and trashed)
+            if switched is None:
+                try:
+                    now = _sha_file(real)
+                except FileNotFoundError:
+                    now = sha  # (gone already: nothing to keep)
+                if now != sha or _open_part(real) is not None:
+                    raise DocumentError(f"it changed while it was being moved (opened or saved meanwhile), so the "
+                                        f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
+                                        f"was when the move began")
+            try:
+                trash(link)
+            except FileNotFoundError:
+                pass  # (already gone: what the move wanted)
+            except OSError as exc:
+                raise DocumentError(f"it is in the Cloud, but the local file could not be put in the trash: {exc}") \
+                    from exc
+        recent.remove(path=str(real))
+    rec.update(state="done", error=None)
+    _put(server, rec)
+    result.add(real.name, real, "ok", doc_id=rec["doc_id"])
+
+
+def _relocate(rec: dict, project: dict, fid: str | None, target: str) -> None:
+    """A part an earlier move put in another Cloud folder: moved to the one asked for now (same project), or, in
+    another project, a DocumentError saying where it is (documents move only inside their project)."""
+    if rec.get("project_id") != project["id"]:
+        raise DocumentError(f"it is in the Cloud already, as {rec.get('name')!r} in another project (from an earlier "
+                            f"move that did not finish): move it there to finish, or delete that cloud part first")
+    cc = _cc()
+    with cc._server() as s:
+        cc._ok(s.patch(f"/api/documents/{rec['doc_id']}", json={"folder_id": fid}), "moving the cloud part")
+    rec.update(target=target, folder_id=fid)
+
+
+def _exists(doc_id: str) -> bool:
+    """Whether the server still has a document (False for a 404; network trouble raises)."""
+    cc = _cc()
+    with cc._server() as s:
+        r = s.get(f"/api/documents/{doc_id}")
+    if r.status_code == 404:
+        return False
+    cc._ok(r, "looking up the document")
+    return True
+
+
+def _find_made(server: str, rec: dict) -> str | None:
+    """A document an earlier attempt made whose answer never came: in the record's folder, the record's name,
+    made by this account since the transfer began, not claimed by another record, and with the features of the
+    content sent (its first state). None when there is none, or the content sent is not known."""
+    want = rec.get("features_sha")
+    if not want:
+        return None
+    cc = _cc()
+    me = _me()
+    claimed = {r.get("doc_id") for r in _load(server) if r.get("id") != rec["id"]}
+    started = float(rec.get("started") or 0) - FIND_SLACK
+    with cc._server() as s:
+        rows = cc._ok(s.get(f"/api/projects/{rec['project_id']}/documents",
+                            params={"folder": rec.get("folder_id") or "root"}), "looking for the part in the Cloud")
+        for d in rows or []:
+            if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d["id"] in claimed:
+                continue
+            made_at = d.get("created_at")
+            if d.get("name") != rec.get("name") or str(d.get("created_by")) != me:
+                continue
+            if not isinstance(made_at, (int, float)) or made_at < started:
+                continue
+            got = s.get(f"/api/documents/{d['id']}/content", params={"seq": 0})
+            if got.status_code >= 300:
+                continue
+            body = got.json()
+            if isinstance(body, dict) and _features_sha(body.get("content") or {}) == want:
+                return d["id"]
+    return None
+
+
+# ------------------------------------------------------------------------------------------- copying out
+
+
+def copy_out(entries: list[Entry], local_folder_key: str | None, *, on_progress: Progress | None = None,
+             to_root: str = "local") -> TransferResult:
+    """Copy Cloud parts and folders (entries of the Cloud root) into a Local folder (its key in to_root): each part
+    is written as an .oswprt with its imported bodies, from the open part when it is open here, else from the
+    server, else (offline) from what is kept on this computer. Folders copy with their structure; assemblies are
+    skipped. Name clashes get " (2)". on_progress(fraction, message) is called between files."""
+    from openswx.files import cloud as cloud_mod
+    local = _local(to_root)
+    dest = local._resolve(local_folder_key)
+    if not dest.is_dir():
+        raise NotADirectoryError(local_folder_key or local.root.name)
+    cloud = cloud_mod.root()
+    cloud._need()
+    result = TransferResult()
+    jobs: list[tuple[Entry, Path]] = []
+
+    def plan(e: Entry, into: Path) -> None:
+        if e.kind == "folder":
+            kind, _ = cloud_mod._parse(e.key)
+            if kind not in ("project", "folder"):
+                result.add(e.name, e.key, "skipped", "organisations are not copied: copy a project or a folder")
+                return
+            try:
+                children = cloud.list(e.key)
+                here = _new_folder(into, e.name)
+            except (DocumentError, OSError, ValueError) as exc:
+                result.add(e.name, e.key, "failed", str(exc))
+                return
+            for c in children:
+                plan(c, here)
+        else:
+            jobs.append((e, into))
+
+    for e in entries:
+        plan(e, dest)
+    for i, (e, into) in enumerate(jobs):
+        if on_progress is not None:
+            on_progress(i / len(jobs), f"Copying {e.name}")
+        if e.kind != "part" or not e.doc_id:
+            result.add(e.name, e.key, "skipped", "assemblies are not copied out yet")
+            continue
+        try:
+            data = _cloud_content(cloud, e.doc_id)
+            path = _write_part(into, e.name, data)
+        except (DocumentError, OSError, ValueError, LookupError) as exc:
+            result.add(e.name, e.key, "failed", str(exc), doc_id=e.doc_id)
+            continue
+        result.add(e.name, e.key, "ok", doc_id=e.doc_id, path=str(path))
+    if on_progress is not None:
+        on_progress(1.0, "Done")
+    return result
+
+
+def _new_folder(parent: Path, name: str) -> Path:
+    from openswx.collab.copies import _safe
+    from openswx.files.local import _unique
+    p = _unique(parent, _safe(name))
+    p.mkdir()
+    return p
+
+
+def _write_part(folder: Path, name: str, data: dict) -> Path:
+    from openswx.collab.copies import _safe
+    from openswx.files.local import _unique
+    path = _unique(folder, _safe(name) + PART)
+    from openswx.core.document import FORMAT, part_version
+    body = {k: v for k, v in data.items() if not (isinstance(k, str) and k.startswith("~"))}
+    if "format" not in body:  # (a content without its header: the part as this openswx writes it)
+        body["format"], body["version"] = FORMAT, part_version()
+    body["name"] = path.stem
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "x", encoding="utf-8") as fh:
+            json.dump(body, fh, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.lexists(path):  # (taken meanwhile: the next free name)
+            path = _unique(folder, path.name)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return path
+
+
+def _cloud_content(cloud, doc_id: str) -> dict:
+    """A cloud part's current content with its imported bodies in place: the open part's (open here), else the
+    server's, else (the server cannot be reached) the store's on this computer."""
+    from openswx.files.cloud import OfflineError, _clients
+    from openswx.session import APP
+    c = _clients().get(doc_id)
+    if c is not None and not c.closed and c.doc is not None:
+        with APP.lock:
+            if c._shown_here():  # (a newer format: the server's content as it is, never this version's reading)
+                return c.original_content() if getattr(c.doc, "newer_format", None) else c.doc.to_dict()
+    try:
+        info = cloud._doc(doc_id, "copying the part")
+        r = cloud._request("GET", f"/api/documents/{doc_id}/content", "copying the part")
+        got = cloud._answer(r, "copying the part", doc_id)
+    except OfflineError:
+        return _stored_content(cloud, doc_id)
+    content = got.get("content") if isinstance(got, dict) else None
+    if not isinstance(content, dict):
+        raise DocumentError("copying the part: the server's answer is not a part")
+    return _with_blobs(cloud, doc_id, str(info.get("project_id") or ""), content)
+
+
+def _store_blobs(cloud, doc_id: str):
+    from openswx.collab import blobs as B, ids, store
+    try:
+        folder = ids.folder() / "docs" / store._safe_host(cloud.host or "") / store._safe_doc_id(doc_id) / "blobs"
+    except ValueError:
+        return None
+    return B.Blobs(folder) if folder.is_dir() else None
+
+
+def _with_blobs(cloud, doc_id: str, project_id: str, content: dict) -> dict:
+    """content with every blob reference replaced by its string: from the part's store here, else downloaded."""
+    from openswx.collab import blobs as B
+    shas = B.refs(content)
+    if not shas:
+        return content
+    kept = _store_blobs(cloud, doc_id)
+    held = B.Blobs(None)
+    try:
+        for sha in sorted(shas):
+            data = kept.get(sha) if kept is not None else None
+            if data is None:
+                data = _download(cloud, project_id, sha)
+            held.put(sha, data)
+        return held.internalize(content)
+    finally:
+        held.close()
+        if kept is not None:
+            kept.close()
+
+
+def _download(cloud, project_id: str, sha: str) -> bytes:
+    from openswx.collab import blobs as B
+    r = cloud._request("GET", f"/api/projects/{project_id}/blobs/{sha}", "downloading an imported body")
+    if r.status_code >= 300:
+        cloud._answer(r, "downloading an imported body")
+    data = r.content
+    if len(data) > B.MAX_BLOB or B.sha_of(data) != sha:
+        raise DocumentError("downloading an imported body: the server sent bytes that do not match it")
+    return data
+
+
+def _stored_content(cloud, doc_id: str) -> dict:
+    """Offline: the part as its store on this computer has it (with changes not yet sent)."""
+    from openswx_collab_core import Engine
+
+    from openswx.collab import blobs as B, store
+    host = cloud._host_dir()
+    if doc_id not in store.kept_documents(host):
+        raise DocumentError("the collaboration server cannot be reached, and this part is not on this computer "
+                            "(it was never opened here): it can be copied once the server is back")
+    try:
+        st = store.DocStore(host, doc_id)
+    except store.StoreInUse as exc:
+        raise DocumentError("this part is open in another openswx window: copy it from there") from exc
+    try:
+        loaded = st.load()
+        if loaded is None:
+            raise DocumentError("this part is not on this computer yet; it can be copied once the server is back")
+        live = Engine.load(*loaded).live()
+        b = B.Blobs(st.blob_folder)
+        try:
+            return b.internalize(live)
+        except B.MissingBlob as exc:
+            raise DocumentError("an imported body of this part is not on this computer; it can be copied once the "
+                                "server is back") from exc
+        finally:
+            b.close()
+    except store.StoreCorrupt as exc:
+        raise DocumentError(f"what is kept of this part on this computer is damaged ({exc})") from exc
+    finally:
+        st.close()

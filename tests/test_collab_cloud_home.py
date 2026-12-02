@@ -133,27 +133,110 @@ def test_with_the_server_gone_kept_parts_open_and_nothing_new_is_made(world):
     assert [d["kept"] for d in online_docs if d["name"] == "Wheel"] == [True]
     before = b.call("list_documents")["documents"]
     world["server"].stop()
-    # the Cloud tab's lists: the ones last seen on this computer, said to be so
-    orgs = b.call("collab_projects")
-    assert orgs["offline"] is True and orgs["saved_at"] and [o["name"] for o in orgs["orgs"]] == ["Robotics"]
-    docs = b.call("collab_documents", project="Rover")
-    assert docs["offline"] is True and {d["name"] for d in docs["documents"]} == {d["name"] for d in online_docs}
-    assert docs["project"]["id"] == s["project"]
-    # nothing new is made, and a part never opened here does not open
-    err = b.fails("collab_new_part", project="Rover", name="Hub")
-    assert "made only while connected" in err
-    assert "opens offline only once it has been opened on this computer" in b.fails(
-        "collab_open", document_id="0123456789abcdef0123456789abcdef")
-    assert b.call("list_documents")["documents"] == before  # (nothing left behind)
-    assert "not a valid document id" in b.fails("collab_open", document_id="../x")
-    # the kept part opens offline, and an edit waits for the server
-    opened = b.call("collab_open", document_id=s["wheel"])
-    assert opened["name"] == "Wheel"
-    assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]
-    b.call("edit_feature", name="Boss-Extrude1", params={"depth": 20})
-    st = b.call("collab_status")["documents"][0]
-    assert st["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", st["summary"])
+    try:
+        # the Cloud tab's lists: the ones last seen on this computer, said to be so
+        orgs = b.call("collab_projects")
+        assert orgs["offline"] is True and orgs["saved_at"] and [o["name"] for o in orgs["orgs"]] == ["Robotics"]
+        docs = b.call("collab_documents", project="Rover")
+        assert docs["offline"] is True and {d["name"] for d in docs["documents"]} == {d["name"] for d in online_docs}
+        assert docs["project"]["id"] == s["project"]
+        # nothing new is made, and a part never opened here does not open
+        err = b.fails("collab_new_part", project="Rover", name="Hub")
+        assert "made only while connected" in err
+        assert "opens offline only once it has been opened on this computer" in b.fails(
+            "collab_open", document_id="0123456789abcdef0123456789abcdef")
+        assert b.call("list_documents")["documents"] == before  # (nothing left behind)
+        assert "not a valid document id" in b.fails("collab_open", document_id="../x")
+        # the kept part opens offline, and an edit waits for the server
+        opened = b.call("collab_open", document_id=s["wheel"])
+        assert opened["name"] == "Wheel"
+        assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]
+        b.call("edit_feature", name="Boss-Extrude1", params={"depth": 20})
+        st = b.call("collab_status")["documents"][0]
+        assert st["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", st["summary"])
+    finally:
+        world["server"].start()  # (even after a failure here: the later tests share this server)
     # the server is back: the change goes in
-    world["server"].start()
     d = b.ask(settle=None, timeout=90)["digest"]
     assert d["pending"] == 0 and d["seq"] == st["seq"] + 1
+
+
+def _files(peer, op, *args):
+    """The file browser's operations, as the files_* commands the page and agents call (Cloud root)."""
+    if op == "list":
+        return peer.call("files_list", root="cloud", key=args[0])["entries"]
+    if op == "mkdir":
+        return peer.call("files_mkdir", root="cloud", parent=args[0], name=args[1])
+    if op == "rename":
+        return peer.call("files_rename", root="cloud", key=args[0], name=args[1])
+    assert op == "move"
+    return peer.call("files_move", root="cloud", key=args[0], to_root="cloud", to_key=args[1])
+
+
+def test_a_part_renamed_and_moved_while_open_stays_open_and_follows(world):
+    """Review Focus 2: renamed and moved from the file browser here, then renamed by someone else, the open cloud
+    part stays open and in sync; its tab, its status and its Recent entry follow it."""
+    b, s, http = world["b"], world["state"], world["http"]
+    wheel = s["wheel"]
+    assert [r["name"] for r in b.call("recent_files")["recent"] if r.get("doc_id") == wheel] == ["Wheel"]
+    b.call("collab_open", document_id=wheel)
+    renamed = _files(b, "rename", f"doc:{wheel}", "Front wheel")
+    assert renamed["name"] == "Front wheel" and renamed["doc_id"] == wheel
+    assert b.call("list_documents")["active"] == "Front wheel"
+    st = b.call("collab_status")["documents"][0]
+    assert st["document"] == "Front wheel" and st["cloud_name"] == "Front wheel" and st["state"] != "closed"
+    chassis = _files(b, "mkdir", f"project:{s['project']}", "Chassis")
+    moved = _files(b, "move", f"doc:{wheel}", chassis["key"])
+    assert moved["path"] == ["Robotics", "Rover", "Chassis", "Front wheel"]
+    assert [e["doc_id"] for e in _files(b, "list", chassis["key"])] == [wheel]
+    assert b.call("list_documents")["active"] == "Front wheel"
+    mine = [r for r in b.call("recent_files")["recent"] if r.get("doc_id") == wheel]
+    assert len(mine) == 1 and mine[0]["name"] == "Front wheel" and mine[0]["folder"].endswith("Chassis")
+    # someone else renames it: the next listing here brings the new name to the open part
+    tok = http.post("/api/auth/login", json={"email": "ada@example.com", "password": PW}).json()["token"]
+    http.patch(f"/api/documents/{wheel}", json={"name": "Rear wheel"},
+               headers={"Authorization": f"Bearer {tok}"}).raise_for_status()
+    assert [e["name"] for e in _files(b, "list", chassis["key"])] == ["Rear wheel"]
+    assert b.call("list_documents")["active"] == "Rear wheel"
+    assert b.call("collab_status")["documents"][0]["cloud_name"] == "Rear wheel"
+    assert [r["name"] for r in b.call("recent_files")["recent"] if r.get("doc_id") == wheel] == ["Rear wheel"]
+    # still the live cloud part: an edit goes to the server
+    before = b.ask(settle=None, timeout=60)["digest"]["seq"]
+    b.call("edit_feature", name="Boss-Extrude1", params={"depth": 25})
+    d = b.ask(settle=before + 1, timeout=60)["digest"]
+    assert d["pending"] == 0 and d["seq"] == before + 1
+
+
+def test_a_part_put_in_the_cloud_with_its_answer_lost_is_not_made_twice_and_copies_out(world):
+    """Review Focus 1 against the real server: a part copied into the Cloud whose record says the server's answer
+    never came (state "started", no document id) is found there on the retry, by its first state's features (the
+    content at seq 0), and not made a second time. Then it copies out again as an .oswprt. (Copies, not moves:
+    a move would send the test's file to this computer's real recycle bin.)"""
+    import json
+
+    from openswx.collab import ids
+    b, s = world["b"], world["state"]
+    b.call("new_part", name="Bracket")
+    sk = b.call("create_sketch", plane="Top")["sketch"]
+    b.call("sketch_rectangle", sketch=sk, corner1=[0, 0], corner2=[30, 12.5])
+    b.call("extrude", sketch=sk, depth=4.25)
+    b.call("save_part", path=str(b.documents / "Bracket.oswprt"))
+    b.call("close_document", name="Bracket")
+    to = f"project:{s['project']}"
+    first = b.call("files_copy", root="local", key="Bracket.oswprt", to_root="cloud", to_key=to)
+    assert first["ok"] == 1 and (b.documents / "Bracket.oswprt").exists()
+    made = first["items"][0]["doc_id"]
+    records = b.home / "collab" / "docs" / ids.host_of(world["server"].url) / "transfers.json"
+    data = json.loads(records.read_text(encoding="utf-8"))
+    rec = next(r for r in data["transfers"] if str(r.get("source", "")).endswith("Bracket.oswprt"))
+    assert rec["doc_id"] == made and rec["state"] == "done"
+    rec.update(state="started", doc_id=None)  # (as if the answer to the create had never come)
+    records.write_text(json.dumps(data), encoding="utf-8")
+    again = b.call("files_copy", root="local", key="Bracket.oswprt", to_root="cloud", to_key=to)
+    assert again["ok"] == 1 and again["items"][0]["doc_id"] == made
+    listed = b.call("files_list", root="cloud", key=to)["entries"]
+    assert [e["doc_id"] for e in listed if e["name"] == "Bracket"] == [made]
+    out = b.call("files_copy", root="cloud", key=f"doc:{made}", to_root="local")
+    assert out["ok"] == 1 and out["items"][0]["path"].endswith("Bracket (2).oswprt")
+    b.call("open_part", path=out["items"][0]["path"])
+    assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]

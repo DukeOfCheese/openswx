@@ -13,7 +13,7 @@ import time
 from typing import Any, Literal
 
 from openswx.core.document import DocumentError
-from openswx.session import APP, command, unlocked
+from openswx.session import APP, command, confine, unlocked
 from openswx.collab import MISSING, available
 
 __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_status", "collab_projects", "collab_create_project",
@@ -21,7 +21,8 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_history", "collab_name_version", "collab_restore", "collab_presence", "collab_new_part",
            "collab_create_org", "collab_members", "collab_invite", "collab_cancel_invite", "collab_set_role",
            "collab_remove_member", "collab_accept_invite", "collab_project_members", "collab_set_project_role",
-           "collab_remove_project_member", "collab_discard_held", "collab_revert"]
+           "collab_remove_project_member", "collab_discard_held", "collab_revert", "collab_issues", "collab_issue_open",
+           "collab_issue_apply", "collab_issue_dismiss"]
 
 
 def _need():
@@ -36,7 +37,7 @@ def _need():
 def _server(url: str | None = None, unlock: bool = True):
     """An HTTP client signed in to the saved server (kept open between commands); network trouble becomes a plain
     error. unlock: other commands run while this waits for the server (the block must only talk to the server,
-    not read or change open documents; collab_enable, which sends a document, keeps the lock)."""
+    not read or change open documents: read a document under the lock first, as share_part does)."""
     import httpx
     auth, _ = _need()
     url = url or auth.server()
@@ -189,7 +190,11 @@ def collab_status() -> dict:
     connection state, sequence number (seq), role, the other people in it (peers, with their presence and
     drafts), locks (who is editing which feature), features broken by someone's change (broken: feature id ->
     {error, by_name, command}), refused changes (conflicts: who changed what first), recent changes from others,
-    and how many of your changes are still waiting for the server (pending)."""
+    how many of your changes are still waiting for the server (pending), and its sync state (sync_state, in
+    exactly these words: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue" or "Out of
+    date"; sync_issues counts what needs you), and view_only: null, or why you can only look at it ({"reason":
+    "viewer" | "read_only" | "newer_format" | "held", "message": the banner's words}; edits to it are refused
+    with them). Documents are keyed by document_id (two may share a name); "active" is the active document's id."""
     if not available():
         return {"available": False, "message": MISSING, "server": None, "user": None, "documents": []}
     auth, client = _need()
@@ -205,12 +210,29 @@ def collab_projects() -> dict:
     reached, the list last seen here is given, with offline: true and saved_at (the time it was seen)."""
     def fetch():
         with _server() as s:
-            orgs = _ok(s.get("/api/orgs"), "listing organisations")
-            for o in orgs:
-                o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
-        return orgs
+            return _fetch_orgs(s)
     orgs, offline = _listing("orgs", "", fetch)
     return {"orgs": orgs, **offline}
+
+
+def _fetch_orgs(s) -> list:
+    """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role}]}]), as the
+    collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them."""
+    orgs = _ok(s.get("/api/orgs"), "listing organisations")
+    for o in orgs:
+        o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
+    return orgs
+
+
+def _remember(document_id: str, info: dict, url: str | None) -> None:
+    """Put a cloud part in Recent, by its id (it keeps its entry when it is renamed or moved)."""
+    from openswx.files import cloud
+    from openswx.system import recent
+    try:
+        recent.add(doc_id=document_id, kind=info.get("kind") or "part", name=info.get("name"), server=url,
+                   folder=cloud.cached_place(url, info.get("project_id"), info.get("folder_id")) or None)
+    except ValueError:
+        pass  # (an id Recent cannot keep: the open still stands)
 
 
 def _host() -> str | None:
@@ -246,7 +268,7 @@ def _save_listing(kind: str, key: str, data) -> None:
 
 
 def _listing(kind: str, key: str, fetch):
-    """A Cloud tab listing: fetched from the server and saved on this computer (store.save_listing), or, when
+    """A Cloud listing (collab_orgs, collab_documents): fetched from the server and saved on this computer (store.save_listing), or, when
     the server cannot be reached, the one saved last for this account ({"offline": True, "saved_at": time}).
     Returns (data, extra fields)."""
     from openswx.collab import store
@@ -354,30 +376,108 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     change is sent to the server as you make it (offline, changes wait on disk and go when the connection is
     back); changes from others appear in the model as they come. Undo takes back only your own changes, and a
     change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud
-    document's name (default: the part's). Parts only for now. Returns the document id and status."""
+    document's name (default: the part's). Parts only for now; a part made with a newer openswx is refused (this
+    version would change it). Returns the document id and status."""
     auth, client = _need()
     doc = APP.active_doc
     if getattr(doc, "kind", "part") != "part":
         raise DocumentError("only parts can be shared for now (assemblies come later)")
     if client.client_for(doc) is not None:
         raise DocumentError(f"{doc.name} is already a cloud document")
-    url = auth.server()
-    from openswx.collab import blobs
-    with _server(unlock=False) as s:  # (the document is read and sent: nobody may change it meanwhile)
+    with _server() as s:
         p = _project(s, project)
-        sink: dict[str, bytes] = {}  # (long strings, imported bodies, travel as blobs: uploaded first)
-        content = client.plain(blobs.externalize(doc.to_dict(), sink))
+    info, c = share_part(doc, p, name=name)
+    out = {"document_id": info["id"], "name": info["name"], "project": p["name"]}
+    if c is None:
+        return {**out, "closed_meanwhile": True}
+    return {**out, **_brief(c)}
+
+
+def part_content(doc) -> tuple[dict, dict[str, bytes]]:
+    """A part as a cloud document's first state (call with the command lock held): its content with long strings
+    (imported bodies) as blob references, and those blobs (sha -> bytes)."""
+    _, client = _need()
+    from openswx.collab import blobs
+    if getattr(doc, "newer_format", None):  # (this version's reading of it would go up labelled as the newer one)
+        raise DocumentError(newer_refusal(doc))
+    sink: dict[str, bytes] = {}
+    return client.plain(blobs.externalize(doc.to_dict(), sink)), sink
+
+
+def newer_refusal(doc) -> str:
+    """Why a part of a newer format is not put in the Cloud from here."""
+    return (f"{getattr(doc, 'name', 'this part')} was made with a newer openswx: update to edit it or put it in the "
+            f"Cloud (this version would change it on the way)")
+
+
+def create_document(project_id: str, name: str, content: dict, sink: dict[str, bytes],
+                    folder_id: str | None = None, url: str | None = None) -> dict:
+    """Upload a part's blobs, then create it as a cloud document in a project (folder_id: in that folder). Talks
+    to the server only, without the command lock; never reads or changes an open document. Returns the server's
+    document row. DocumentError when the server refuses or cannot be reached (_unreachable says which)."""
+    from openswx.collab import blobs
+    body: dict[str, Any] = {"name": name, "content": content}
+    if folder_id is not None:
+        body["folder_id"] = folder_id
+    with _server(url) as s:
         try:
-            blobs.upload(s, p["id"], sink)
+            blobs.upload(s, project_id, sink)
         except blobs.TransferError as exc:
-            raise DocumentError(f"could not share {doc.name}: {exc}") from exc
-        info = _ok(s.post(f"/api/projects/{p['id']}/documents", json={"name": name or doc.name, "content": content}),
-                   "creating the cloud document")
-    meta = {**info, "project_name": p["name"]}
-    client.DocClient.open(url, info["id"], meta, network=client.network(), doc=doc, content=content,
-                          seq=int(info.get("seq") or 0), blobs=sink)
-    c = client.client_for(doc)
-    return {"document_id": info["id"], "name": info["name"], "project": p["name"], **_brief(c)}
+            raise DocumentError(f"could not upload the imported bodies of {name}: {exc}") from exc
+        info = _ok(s.post(f"/api/projects/{project_id}/documents", json=body), "creating the cloud document")
+    if not isinstance(info, dict) or not isinstance(info.get("id"), str):
+        raise DocumentError("creating the cloud document: the server's answer is not a document")
+    return info
+
+
+_SHARING: set[int] = set()  # (ids of the open parts being shared right now: one share at a time each)
+
+
+def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | None = None,
+               before_create=None, on_created=None) -> tuple[dict, Any]:
+    """Make an open part a cloud document in `project` ({id, name}; folder_id: in that folder of it), as
+    collab_enable does, keeping the command lock only while the part is read and switched over: its content is
+    taken under the lock, uploaded without it (other commands, edits of this part included, run meanwhile), and
+    the open part becomes the cloud part with the lock taken again; edits made meanwhile are diffed into its first
+    change. before_create(content): called with the content to be sent, before the upload; on_created(info):
+    called as soon as the server has made the document, before anything else that can fail. Returns (the server's document row, the part's client; None when the part was closed meanwhile: the
+    cloud document then holds the part as it was when the share began)."""
+    auth, client = _need()
+    with APP.lock:
+        if getattr(doc, "kind", "part") != "part":
+            raise DocumentError("only parts can be shared for now (assemblies come later)")
+        if client.client_for(doc) is not None:
+            raise DocumentError(f"{doc.name} is already a cloud document")
+        if id(doc) in _SHARING:
+            raise DocumentError(f"{doc.name} is being shared already")
+        if getattr(doc, "newer_format", None):  # (refused before anything is sent: see part_content)
+            raise DocumentError(newer_refusal(doc))
+        _SHARING.add(id(doc))
+    url = auth.server()
+    try:
+        with APP.lock:
+            content, sink = part_content(doc)
+        if before_create is not None:
+            before_create(content)
+        info = create_document(project["id"], name or doc.name, content, sink, folder_id, url)
+        if on_created is not None:
+            on_created(info)
+        info = {**info, "project_id": info.get("project_id") or project["id"]}
+        with APP.lock:  # (the open part switches over: between commands)
+            if not any(d is doc for d in APP.documents.values()) or client.client_for(doc) is not None:
+                _remember(info["id"], info, url)
+                return info, None
+            meta = {**info, "project_name": project.get("name")}
+            client.DocClient.open(url, info["id"], meta, network=client.network(), doc=doc, content=content,
+                                  seq=int(info.get("seq") or 0), blobs=sink)
+            c = client.client_for(doc)
+            c._feature_json = client._feature_strings(content.get("features") or [])
+            c._local("edits made while sharing")  # (made nothing meanwhile: no change)
+            APP.version += 1
+            _remember(info["id"], info, url)
+            return info, c
+    finally:
+        _SHARING.discard(id(doc))
 
 
 def _brief(c) -> dict:
@@ -448,6 +548,7 @@ def _open(document_id: str, info: dict | None = None) -> dict:
     APP.documents[key] = doc
     APP.active = key
     doc.dirty = False
+    _remember(document_id, info, url)
     return {"document_id": document_id, "name": info.get("name") or key, **_brief(client.client_for(doc))}
 
 
@@ -472,6 +573,13 @@ def collab_open(document_id: str) -> dict:
     made active. A part opened on this computer before opens offline too, from what is kept here (your changes
     wait on disk and go when the server is back); one never opened here needs the server, and otherwise nothing
     is opened. Returns its status (role, read_only and why, peers)."""
+    return open_cloud_document(document_id)
+
+
+def open_cloud_document(document_id: str) -> dict:
+    """What collab_open does, for callers that are commands themselves (files_open): a command called by a command
+    runs with the command lock held throughout, so they call this from their own context instead, where the
+    server is waited for without the lock."""
     _, client = _need()
     c = client.CLIENTS.get(document_id)
     if c is not None and not c.closed:
@@ -794,3 +902,197 @@ def collab_discard_held() -> dict:
     as it was with them is kept first as a local file in the "Sync copies" folder (copy), then the part shows
     the server's state. Returns {discarded: how many, copy: the file}."""
     return _client().discard_pending()
+
+
+# ----------------------------------------------------------------------------------------------- Sync issues
+
+
+def _issue(issue_id) -> tuple[str, dict]:
+    """(the signed-in server, the Sync issue with this id) or DocumentError."""
+    auth, _ = _need()
+    from openswx.collab import issues
+    url = auth.server()
+    if not url:
+        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+    if not isinstance(issue_id, str):
+        raise DocumentError("id: a Sync issue's id, from collab_issues")
+    try:
+        it = issues.find(url, issue_id)
+    except ValueError:
+        it = None
+    if it is None:
+        raise DocumentError(f"no Sync issue {issue_id!r}: collab_issues lists them"[:200])
+    return url, it
+
+
+def _issue_client(it: dict):
+    """The open client of the issue's part, made the active part (opened first when it is not open: from its
+    store, or from the server, the command lock let go while it is waited for), so what is done to it and its
+    undo are on the part on screen."""
+    _, client = _need()
+    doc_id = it.get("doc_id")
+    if not doc_id:
+        raise DocumentError("this issue is not about a cloud part")
+    open_cloud_document(doc_id)
+    c = client.CLIENTS.get(doc_id)
+    if c is None or c.closed:
+        raise DocumentError(f"the cloud part {it.get('part') or doc_id} could not be opened")
+    return c
+
+
+def _open_local(path) -> dict:
+    from pathlib import Path
+
+    from openswx.commands.document import _open
+    from openswx.system import recent
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    APP.drop_throwaway()
+    got = _open(p, True)
+    recent.add(p)
+    return {"opened": str(p), "path": str(p), **got}
+
+
+def _keep_yours(url: str, it: dict):
+    """A refused change that kept no copy: one is made now from your version saved with the issue (Open)."""
+    from openswx.collab import blobs as B
+    from openswx.collab import copies, ids, issues, store
+    _, client = _need()
+    host = ids.host_of(url)
+    try:
+        _base, yours = issues.versions(host, it["id"])
+    except issues.IssueError as exc:
+        raise DocumentError(str(exc)) from exc
+    c = client.CLIENTS.get(it["doc_id"])
+    if c is not None and not c.closed and c.blobs is not None:
+        doc = c.blobs.internalize(yours, strict=False)
+    else:
+        b = B.Blobs(store._server_folder(host) / store._safe_doc_id(it["doc_id"]) / "blobs")
+        try:
+            doc = b.internalize(yours, strict=False)
+        finally:
+            b.close()
+    path = copies.keep(doc, it.get("part") or "Part")
+    issues.set_copy(host, it["id"], path)
+    return path
+
+
+@command(mutates=False, category="collab")
+def collab_issues() -> dict:
+    """The Sync issues list: everything about your cloud parts that needs you, on the signed-in server, newest
+    first. Each issue: {id, kind, doc_id (the cloud part), part (its name), when (seconds since 1970; None for a
+    held queue, which is now), why (what happened, with who clashed), who (their names), copy (a kept copy in
+    the Sync copies folder, or None), copy_exists, actions (of "open", "apply", "dismiss")}. Kinds: "refused" (a
+    change of yours the server refused and openswx undid: collab_issue_apply makes it again on the part as it is
+    now), "held" (changes kept on this computer and not sent: dismissing gives them up, as collab_discard_held),
+    "kept_copy" (a copy of your edits in Sync copies, kept when the part was deleted or taken from you or held
+    changes were given up), "move_failed" (a move into the Cloud that did not finish: source, target). Returns
+    {issues, count}; signed out, none."""
+    if not available():
+        return {"issues": [], "count": 0}
+    auth, _ = _need()
+    from openswx.collab import issues
+    url = auth.server()
+    if not url:
+        return {"issues": [], "count": 0}
+    try:
+        got = issues.listing(url)
+    except ValueError:
+        got = []
+    return {"issues": got, "count": len(got)}
+
+
+@command(category="collab")
+def collab_issue_open(id: str) -> dict:
+    """Open what a Sync issue is about (id: from collab_issues): its kept copy in Sync copies when it has one (a
+    refused change without one gets one now, from your version saved with the issue), the local file of a move
+    that failed, or else the cloud part itself (as collab_open does). Returns {opened: the file or document id}
+    with what opening it returns."""
+    from pathlib import Path
+
+    from openswx.collab import copies
+    url, it = _issue(id)
+    copy = it.get("copy")
+    if copy and Path(copy).is_file():
+        confine("collab_issue_open", copy, "kept copy")  # (an agent with a workspace: only files inside it)
+        return {"issue": it["id"], **_open_local(copy)}
+    if it["kind"] == "refused" and it.get("versions"):
+        confine("collab_issue_open", copies.folder(), "Sync copies folder")  # (before the copy is written)
+        return {"issue": it["id"], **_open_local(_keep_yours(url, it))}
+    if it["kind"] == "move_failed" and it.get("source") and Path(it["source"]).is_file():
+        confine("collab_issue_open", it["source"], "file")
+        return {"issue": it["id"], **_open_local(it["source"])}
+    if it.get("doc_id"):
+        return {"issue": it["id"], "opened": it["doc_id"], **open_cloud_document(it["doc_id"])}
+    raise DocumentError("there is nothing left to open for this issue (its copy and file are gone): dismiss it")
+
+
+@command(category="collab")
+def collab_issue_apply(id: str) -> dict:
+    """Apply again a refused change of yours (a Sync issue of kind "refused"; id: from collab_issues): your edit
+    is made again on top of the cloud part as it is now (opened first if it is not open), as one new change
+    that the server judges like any other (it may be refused again) and that undo takes back in one step. When
+    what the edit changed is gone (deleted or replaced by someone since), it says so, nothing is applied and the
+    issue stays (collab_issue_open shows your version). Done, the issue goes. Returns {applied, changed (False:
+    the part had your edit already), pending, document_id}."""
+    from openswx.collab import ids, issues
+    url, it = _issue(id)
+    if it["kind"] != "refused" or not it.get("versions"):
+        raise DocumentError("only a refused change can be applied again (this issue is a "
+                            f"{it['kind'].replace('_', ' ')})")
+    host = ids.host_of(url)
+    try:
+        base, yours = issues.versions(host, it["id"])
+    except issues.IssueError as exc:
+        raise DocumentError(str(exc)) from exc
+    c = _issue_client(it)
+    out = c.apply_again(base, yours)
+    issues.remove(host, it["id"])
+    return {**out, "document_id": c.document_id, "issue": it["id"]}
+
+
+@command(category="collab")
+def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
+    """Take an issue off the Sync issues list (id: from collab_issues). A held queue is given up, as
+    collab_discard_held does (the part is opened first if it is not open; a copy is kept); a move that failed
+    is forgotten (the local file stays, and moving it again starts afresh). The kept copy in Sync copies stays
+    unless delete_copy is true (then it goes to the system trash). Returns {dismissed: id, copy_deleted, and for
+    a held queue discarded: how many changes were given up (0, with a message, when once opened the part
+    turned out to hold nothing any more)}."""
+    from openswx.collab import ids, issues
+    from openswx.files import transfer
+    if not isinstance(delete_copy, bool):
+        raise DocumentError("delete_copy: true or false")
+    url, it = _issue(id)
+    host = ids.host_of(url)
+    if delete_copy:  # (copies are only ever deleted from Sync copies: an agent with a workspace, only inside it)
+        from openswx.collab import copies
+        confine("collab_issue_dismiss", copies.folder(), "Sync copies folder")
+    out: dict[str, Any] = {"dismissed": it["id"], "copy_deleted": False}
+    copy = it.get("copy")
+    if it["kind"] == "held":
+        c = _issue_client(it)
+        with c.mu:  # (opening it may have ended the hold: a welcome that is not read only, a store read whole)
+            still = issues._held_client(c)
+        if not still:
+            out.update(discarded=0, message=f"{c.part_name()} holds nothing any more (its changes go to the server "
+                                            f"as usual): nothing was given up")
+            return out
+        got = c.discard_pending()
+        out["discarded"] = got["discarded"]
+        copy = got.get("copy")
+        if delete_copy and got.get("issue"):
+            issues.remove(host, got["issue"])  # (its copy goes too: nothing of it is left to list)
+    elif it["kind"] == "move_failed":
+        transfer.drop(url, it["id"].removeprefix("move-"))
+    else:
+        issues.remove(host, it["id"])
+    if delete_copy and copy and issues.in_copies(copy):
+        from openswx.files.local import trash
+        try:
+            trash(copy)
+            out["copy_deleted"] = True
+        except OSError as exc:
+            raise DocumentError(f"the issue was dismissed, but its copy could not be put in the trash: {exc}") from exc
+    return out

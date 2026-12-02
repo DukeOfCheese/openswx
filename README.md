@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->466 commands, 446 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->479 commands, 459 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
@@ -68,7 +68,7 @@ history keeps every change with its author. See [Work together live](#work-toget
   part with their colour, role (editor or viewer), current tool, the features they have open and whether
   they are idle; click someone to follow their view. An open sketch or feature is locked for the others, and
   undo takes back only your own changes. Edit history, named versions and restore; organisations, projects,
-  invitations and roles on Home's Cloud tab. See [Work together live](#work-together-live).
+  invitations and roles in the Cloud on Home's file browser. See [Work together live](#work-together-live).
 - **Parts**: constrained 2D and 3D sketches; extrude / revolve / sweep / loft (boss and cut, with the
   familiar end conditions), fillets and chamfers of every kind, shell, draft, rib, dome, wrap, Hole Wizard,
   threads, patterns (linear, circular, curve, sketch, table, fill), mirror, multibody tools, reference
@@ -91,9 +91,11 @@ history keeps every change with its author. See [Work together live](#work-toget
 - **Files**: native `.oswprt` / `.oswasm` / `.oswdrw` (versioned JSON). Reads SOLIDWORKS `.sldprt` / `.sldasm` /
   `.slddrw` natively (tested on files saved by SOLIDWORKS 2025; see
   [Compatibility](#how-it-differs-from-solidworks)); clean-room Parasolid reader (`.x_t`, `.x_b`) and writer (`.x_t`); STEP and
-  IGES in and out; STL, 3MF, glTF, BREP out; DXF in and out.
-- **Safety**: autosave with crash recovery, an application log, a per-user token and origin checks on the
-  local server, and an optional folder that agents are confined to.
+  IGES in and out; STL, 3MF, glTF, BREP out; DXF in and out. Home is a file browser: the documents folder
+  (and any folders added in Tools > User Settings) beside the Cloud, with folders, rename, move, delete (to the
+  recycle bin) and Recent. A file you cannot write, or one saved by a newer openswx, opens view only.
+- **Safety**: crash recovery copies, optional autosave of local parts, an application log, a per-user token and
+  origin checks on the local server, and an optional folder that agents are confined to.
 
 Geometry kernel: [OpenCASCADE](https://dev.opencascade.org/) through
 [build123d](https://github.com/gumyr/build123d) and OCP.
@@ -215,7 +217,7 @@ What an agent sees and can do:
 - **Tool hints.** Each tool carries MCP annotations (read-only, destructive) so clients can ask before
   saving over or deleting something.
 - **Limits you can set.** `--workspace DIR` (or `OPENSWX_WORKSPACE`) confines agents' file reads and writes to
-  one folder. `--share` prints a separate view-only link for people watching. The rules are in
+  one folder (the Home file browser's Local files and Sync issue files included). `--share` prints a separate view-only link for people watching. The rules are in
   [`openswx/server/security.py`](https://github.com/DukeOfCheese/openswx/blob/main/openswx/server/security.py).
 - **Your own tools.** A Python package can add commands and file formats through the `openswx.plugins` entry
   point: commands become MCP tools in the `plugins` toolset, and a format opens and exports everywhere the built-in
@@ -236,10 +238,34 @@ Several people can edit the same part at the same time. It is built into the des
    protocol 2 and names an older (0.1.x) server as too old. The server is small (it never runs a geometry
    kernel: each person's openswx applies the edits locally) and stores everything in SQLite or PostgreSQL, with
    files in a folder or an S3 bucket. The first account on a server is its admin; others join by invitation.
-2. In openswx, open **Home → Cloud** and sign in with the server's address (email and password, Google or
-   GitHub). Your organisations, projects and parts are listed there, with who is in each part right now.
-3. **New Cloud Part**, or **Collaborate → Move to Cloud** on a part you have open. Everyone in the project can
-   open it, at any time.
+2. In openswx, click **Cloud** in Home's file browser and sign in with the server's address (email and password,
+   Google or GitHub). Your organisations, projects, folders and parts are listed there beside your Local folders,
+   with each part's sync state and who is in it right now.
+3. **New Part** in a project or folder, drag a local part or a whole folder onto a cloud folder (it moves into
+   the Cloud), or **Collaborate → Move to Cloud** on a part you have open. Everyone in the project can open it,
+   at any time. A part moved in goes to the Cloud first and its local file to the recycle bin only once the
+   server has it; if local assemblies use it, openswx lists them and offers to copy it instead. Dragging a
+   cloud part or folder onto a Local folder copies it to this computer and leaves the cloud part alone.
+
+Folders in the Cloud are shared with everyone in the project: making, renaming and moving them needs the editor
+role, and deleting a cloud folder deletes everything in it, for everyone, after a confirmation that says how many
+parts go. Each cloud part shows its sync state in the browser and, when open, in the status bar: **Up to date**,
+**3 waiting**, **Offline, 3 waiting**, **Not on this computer** (never opened here, so it opens only online),
+**View only**, **Sync issue** or **Out of date**.
+
+**Sync issues**, in the browser's tree with a count, lists everything about your cloud parts that needs you: a
+change the server refused (with who changed it first), changes held on this computer, a kept copy, a move into
+the Cloud that did not finish. **Open** shows your version, **Apply again** makes your refused edit again on top
+of the part as it is now (one change, judged by the server like any other, and one Undo step), and **Dismiss**
+removes the entry (the kept copy file stays unless you ask for it to go). The list belongs to the account you are
+signed in with: someone else signing in on the same computer does not see or apply yours.
+
+A part you can only look at opens **view only**, with a banner saying why: you are a viewer in the project, the
+part was made with a newer openswx, changes are held from another account, or (for a local file) the file is read
+only on this computer. The edit tools are hidden or switched off; viewing, measuring, section views, exports and
+Save a Copy still work. When an editor with a newer openswx opens a cloud part saved in an older part format, the
+part moves to the newer format for everyone; anyone still on an older openswx then sees it view only until they
+update, and changes they had waiting on it are kept as a copy in the old format, with a Sync issue.
 
 While you work, each change reaches the others as it is made and their pointers glide over the model with a
 name bubble. The **People** pane in the Task Pane on the right (its tab shows how many are in the part) lists
@@ -263,7 +289,9 @@ email or by a code.
 
 Agents take part too. An agent connected to your openswx edits the cloud part you have open the way you do,
 so its changes reach everyone live, and the `collab` toolset gives it the same commands as the menus: open
-cloud parts, see who is in them, read the history, name versions.
+cloud parts, see who is in them, read the history, name versions, and work through Sync issues
+(`collab_issues`, `collab_issue_apply`). The file browser's operations are the `files_*` tools (`files_list`,
+`files_move`, `files_copy`, `files_delete`, ...).
 
 ## How it differs from SOLIDWORKS
 
@@ -321,8 +349,10 @@ everything else is its own. If you are coming from SOLIDWORKS, these are the dif
 
 ## Status and limitations
 
-openswx is **alpha**: usable for real parts, with rough edges. Save often (autosave keeps a recovery copy;
-`OPENSWX_AUTOSAVE` sets the interval in seconds, or `off`).
+openswx is **alpha**: usable for real parts, with rough edges. Save often (a recovery copy is kept, by default
+every minute: Tools > User Settings changes it, and `OPENSWX_AUTOSAVE` sets the interval in seconds, or `off`), or turn on **Save local parts automatically**
+in Tools > User Settings (off by default): a local part that has a file is then written a moment after each change
+and when it closes, so closing it saves it even if you choose not to. Cloud parts save every change by themselves.
 
 - **SOLIDWORKS feature history**: see the numbers above; tested on files saved by SOLIDWORKS 2025 only;
   `.sldprt` is read-only.
