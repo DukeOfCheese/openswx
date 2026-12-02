@@ -616,6 +616,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     files: list[tuple[Path, Path, str]] = []  # (resolved file, the path to trash, the local folder it is in)
     made: dict[str, str | None] = {}  # local folder (resolved, as text) -> its cloud key (None: could not make it)
     emptied: list[Path] = []
+    empty_before: set[str] = set()  # local folders (resolved, as text) that held nothing when the move began
     folder_jobs: list[tuple[Path, str]] = []  # (local folder, its local parent folder or "" for the target)
     for e in entries:
         root = _local(e.root)
@@ -635,6 +636,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
                     continue
                 files.append((fr, f, str(f.parent)))
             emptied += [real, *subs]
+            empty_before |= {str(d) for d in (real, *subs) if not any(d.iterdir())}
         else:
             files.append((real, link, ""))
     total = len(folder_jobs) + len(files)
@@ -676,6 +678,10 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
         _move_part(result, server, real, link, project, fid, where, keep_local, guard)
     if not keep_local:  # (folders left empty go to the trash too, the deepest first)
         for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
+            # (only one made in the Cloud; after a cancel, not one that was empty to begin with: what the move did
+            # not get to stays where it is)
+            if not made.get(str(folder)) or (result.cancelled and str(folder) in empty_before):
+                continue
             try:
                 if folder.is_dir() and not any(folder.iterdir()):
                     trash(folder)

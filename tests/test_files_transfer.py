@@ -946,6 +946,27 @@ def test_a_cancel_stops_between_files_and_keeps_what_was_done(server, trash, doc
     assert not (docs / "A.oswprt").exists() and (docs / "B.oswprt").exists()
 
 
+def test_a_cancelled_move_keeps_empty_folders_it_did_not_get_to_or_that_were_empty(server, trash, docs):
+    from openswx.system.jobs import Cancelled
+    saved_part(docs / "Box" / "Full" / "A.oswprt")
+    (docs / "Box" / "Empty").mkdir()
+    (docs / "Later").mkdir()
+
+    def cancel_at(word):
+        def progress(f, m):
+            if word in m:
+                raise Cancelled("cancelled")
+        return progress
+    entries = [transfer.local_entry("local", "Box"), transfer.local_entry("local", "Later")]
+    got = transfer.move_in(entries, "project:p1", on_progress=cancel_at("Later")).to_dict()
+    assert got["cancelled"] is True
+    assert (docs / "Later").is_dir()  # (never made in the Cloud: it stays)
+    assert (docs / "Box" / "Empty").is_dir()  # (made, but empty to begin with: a cancel leaves it)
+    assert (docs / "Box" / "Full" / "A.oswprt").exists()
+    got = transfer.move_in(entries, "project:p1").to_dict()  # (moved again, to the end: all of it goes)
+    assert got["ok"] == 1 and not (docs / "Box").exists() and not (docs / "Later").exists()
+
+
 def test_a_cancel_after_the_last_file_still_gives_the_result(server, trash, docs, monkeypatch):
     from openswx.system import jobs
     saved_part(docs / "Gear.oswprt")
