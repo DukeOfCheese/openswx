@@ -14,6 +14,10 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 2
+    ignore:
+      # cryptography is only constrained for Intel Macs, where 49 and later have no wheels (see pyproject.toml);
+      # raising that cap is a manual decision once an Intel macOS wheel exists again
+      - dependency-name: cryptography
     groups:
       python:
         patterns: ["*"]
