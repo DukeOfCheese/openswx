@@ -49,7 +49,7 @@ def run_macro(path: str) -> dict:
     p = Path(path)
     if not p.is_file() or p.suffix != ".py":
         raise DocumentError(f"no macro file {path!r}")
-    before = len(APP.log)
+    before = APP.logged
     outer = getattr(session._TL, "macro_depth", None)
     session._TL.macro_depth = session._TL.depth  # (the macro's own calls: view-only mode's gate, see command())
     try:
@@ -58,7 +58,7 @@ def run_macro(path: str) -> dict:
         raise DocumentError(f"the macro stopped: {exc}") from exc
     finally:
         session._TL.macro_depth = outer
-    return {"path": str(p.resolve()), "commands": len(APP.log) - before}
+    return {"path": str(p.resolve()), "commands": APP.logged - before}
 
 
 __all__ = ["macro_start", "macro_stop", "macro_status", "run_macro"

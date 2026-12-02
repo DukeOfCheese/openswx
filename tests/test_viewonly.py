@@ -196,6 +196,7 @@ def test_a_macro_s_edits_of_a_view_only_document_are_refused(newer, tmp_path):
     with pytest.raises(S.CommandError, match="update to edit"):
         S.run_macro(str(edit))
     assert S.get_feature("Boss-Extrude1")["params"]["depth"] == 6
+    S.APP.log = [{}] * 200  # (a full log, as after a long session: the count must not depend on it)
     look = tmp_path / "look.py"
     look.write_text("S.get_mass_properties()\nS.rollback(to_feature='Sketch1')\nS.rollback()\n", encoding="utf-8")
     assert S.run_macro(str(look))["commands"] >= 2  # (looking, and what view-only mode allows, still run)

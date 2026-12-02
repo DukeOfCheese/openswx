@@ -34,6 +34,7 @@ class Application:
         self.active: str | None = None
         self.version = 0
         self.log: list[dict] = []
+        self.logged = 0  # (entries ever added to the log, which keeps only the last 200)
         self.capture_requests: dict[str, dict] = {}
         self._doc_counter = 0
         self.sim_result = None  # (document revision, fea result) of the last simulation_run
@@ -104,6 +105,7 @@ class Application:
         self.log.append({"t": time.time(), "command": command, "args": _short(args), "ok": ok,
                          "message": message, "origin": origin})
         self.log = self.log[-200:]
+        self.logged += 1
 
 
 APP = Application()
