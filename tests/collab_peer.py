@@ -14,6 +14,9 @@ Requests are JSON lines:
                                         (features rebuilt from cache are not counted)
 Every answer is one JSON line.
 
+OPENSWX_TEST_PART_FORMAT=3 in the environment makes this openswx one of part format 3, with a test-only 2 -> 3
+migration (migrate.use_test_format): the format upgrade tests run an old and a new openswx side by side.
+
 The digest compares documents as the server keeps them: without the keys each user keeps for themself (rollback
 bar, active configuration, name, ...), with long strings as blob references.
 """
@@ -35,6 +38,10 @@ os.environ.setdefault("OPENSWX_ISOLATE", "off")
 
 from collab_server import fingerprint  # noqa: E402
 from openswx import session as S  # noqa: E402
+
+if os.environ.get("OPENSWX_TEST_PART_FORMAT") == "3":
+    from openswx.exchange import migrate
+    migrate.use_test_format()
 
 OUT = sys.stdout
 sys.stdout = sys.stderr  # (only answers on the real stdout)

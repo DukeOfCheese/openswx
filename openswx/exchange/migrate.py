@@ -61,6 +61,27 @@ def _part_1_to_2(d: dict) -> dict:
 STEPS: dict[tuple[str, int], Callable[[dict], dict]] = {("openswx-part", 1): _part_1_to_2}
 
 
+# ---------------------------------------------------------------------------------------------- tests only
+# Part format 3 does not exist yet; the cloud format upgrade (collab/doc.py) is tested with this one. Nothing in
+# openswx calls use_test_format or uses TEST_STEP: the tests monkeypatch CURRENT and STEPS with them, and
+# tests/collab_peer.py calls use_test_format in a process started with OPENSWX_TEST_PART_FORMAT=3.
+
+
+def _test_part_2_to_3(d: dict) -> dict:
+    """Tests only: a 2 -> 3 step that changes nothing but adds `test_migrated` (kept and written back as a key this
+    version does not know)."""
+    return {**copy.deepcopy(d), "test_migrated": "2 -> 3"}
+
+
+TEST_STEP = _test_part_2_to_3
+
+
+def use_test_format() -> None:
+    """Tests only: this process reads and writes part format 3, with TEST_STEP from 2. Never called by openswx."""
+    CURRENT["openswx-part"] = 3
+    STEPS[("openswx-part", 2)] = TEST_STEP
+
+
 class FormatError(ValueError):
     pass
 

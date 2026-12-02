@@ -740,10 +740,10 @@ def _write_part(folder: Path, name: str, data: dict) -> Path:
     from openswx.collab.copies import _safe
     from openswx.files.local import _unique
     path = _unique(folder, _safe(name) + PART)
-    from openswx.core.document import FORMAT, VERSION
+    from openswx.core.document import FORMAT, part_version
     body = {k: v for k, v in data.items() if not (isinstance(k, str) and k.startswith("~"))}
     if "format" not in body:  # (a content without its header: the part as this openswx writes it)
-        body["format"], body["version"] = FORMAT, VERSION
+        body["format"], body["version"] = FORMAT, part_version()
     body["name"] = path.stem
     tmp = path.with_name(path.name + ".tmp")
     try:

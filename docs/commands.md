@@ -108,7 +108,7 @@ Make an open document the active one (its tab in the window): the one later comm
 close_document(name: str | None = None)
 ```
 
-Close a document (default: the active one). Unsaved changes are discarded.
+Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes.
 
 ### `import_file`
 

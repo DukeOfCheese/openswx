@@ -4,9 +4,13 @@ Kept in `<home>/collab/docs/<server host>/<document id>/` (home: OPENSWX_HOME, e
 
     snapshot.bin   the engine's `save()` state; replaced whole (temporary file, fsync, rename)
     queue.bin      the records of local changes made since the snapshot, each `>II` length, CRC32, bytes
-    meta.json      name, project id, project name, role, client id, format version
+    meta.json      name, project id, project name, role, client id, format version, and `held_reason` while
+                   the server's refusal of an imported body holds the part's changes (doc.py on_held; it lasts
+                   until they are given up, across restarts)
     blobs/<sha>    the bytes of each large string (blobs.py) the part's records, snapshot and document refer
-                   to; each written and fsynced before the record that refers to it is appended
+                   to; each written and fsynced before the record that refers to it is appended. Files nothing
+                   refers to any more (the snapshot, the queue or a Sync issue's saved versions) are removed when
+                   the snapshot is written (doc.py `_collect_blobs`), and with the rest when the store is removed
 
 and, per server, `<host>/listings.json`: the last organisations, projects, folders and documents the Cloud tab
 and the file browser saw (`{kind: {key: {"user", "time", "data"}}}`; the browser adds "folders", keyed by
@@ -58,7 +62,7 @@ _HEAD = struct.Struct(">II")  # (length, crc32 of the payload)
 MAX_RECORD = 64 * 1024 * 1024  # (a length above this is garbage, not a record)
 _DOC_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
-_META_KEYS = ("name", "project_id", "project_name", "role", "client_id")
+_META_KEYS = ("name", "project_id", "project_name", "role", "client_id", "held_reason")
 
 
 def _fsync_dir(p: Path) -> None:
@@ -280,7 +284,8 @@ class DocStore:
         return m if isinstance(m, dict) else None
 
     def write_meta(self, **fields) -> dict:
-        """Merge `fields` (name, project_id, project_name, role, client_id) into meta.json; returns it."""
+        """Merge `fields` (name, project_id, project_name, role, client_id, held_reason) into meta.json; returns it. A
+        field given as None is taken out."""
         bad = set(fields) - set(_META_KEYS)
         if bad:
             raise ValueError(f"unknown meta fields: {sorted(bad)}")
@@ -288,6 +293,8 @@ class DocStore:
             self.dir.mkdir(parents=True, exist_ok=True)
             meta = self.read_meta() or {}
             meta.update(fields)
+            for k in [k for k, v in meta.items() if v is None]:
+                del meta[k]
             meta["format"] = FORMAT
             _write_atomic(self.dir / "meta.json", json.dumps(meta).encode("utf-8"))
             return meta
@@ -325,12 +332,14 @@ def kept_documents(host: str) -> set[str]:
 
 class Peek(NamedTuple):
     """What a closed part's store holds (`peek`): how many changes wait for the server, the client id they were
-    made under, and `error` when the store cannot be read as it is (damaged, unreadable, or saved by a newer
-    openswx): opening the part says more."""
+    made under, `error` when the store cannot be read as it is (damaged, unreadable, or saved by a newer
+    openswx): opening the part says more; and `held`, the reason when the server's refusal of an imported body
+    holds its changes (meta.json's held_reason)."""
 
     pending: int
     client_id: str | None
     error: str | None = None
+    held: str | None = None
 
 
 _PEEKS: dict[str, tuple[tuple, Peek]] = {}  # (a store's folder -> (its files' size and time, what they held))
@@ -355,9 +364,9 @@ def peek(host: str, doc_id: str) -> Peek | None:
     is emptied once a newer snapshot is on disk), so at worst this reads a moment late. The engine state is
     loaded (not the part: nothing is rebuilt) only when the files changed since the last peek."""
     d = _server_folder(host) / _safe_doc_id(doc_id)
-    snap_p, queue_p = d / "snapshot.bin", d / "queue.bin"
+    snap_p, queue_p, meta_p = d / "snapshot.bin", d / "queue.bin", d / "meta.json"
     try:
-        sig = (_sig(snap_p), _sig(queue_p))
+        sig = (_sig(snap_p), _sig(queue_p), _sig(meta_p))
     except OSError:
         return Peek(0, None, "the saved state of this part could not be read")
     if sig[0] is None:
@@ -378,11 +387,18 @@ def peek(host: str, doc_id: str) -> Peek | None:
     except OSError:
         return Peek(0, None, "the saved state of this part could not be read")
     records, _at, damaged = _parse(data)
+    held = None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and isinstance(meta.get("held_reason"), str):
+            held = meta["held_reason"]
+    except (OSError, ValueError):
+        pass
     from openswx_collab_core import Engine, StateVersionError
     try:
         eng = Engine.load(snap, records)
         got = Peek(eng.pending_count, eng.client_id,
-                   "the saved changes of this part were damaged" if damaged else None)
+                   "the saved changes of this part were damaged" if damaged else None, held)
     except StateVersionError:
         got = Peek(0, None, "this part was saved on this computer by a newer openswx")
     except (RuntimeError, ValueError, RecursionError):

@@ -133,28 +133,30 @@ def test_with_the_server_gone_kept_parts_open_and_nothing_new_is_made(world):
     assert [d["kept"] for d in online_docs if d["name"] == "Wheel"] == [True]
     before = b.call("list_documents")["documents"]
     world["server"].stop()
-    # the Cloud tab's lists: the ones last seen on this computer, said to be so
-    orgs = b.call("collab_projects")
-    assert orgs["offline"] is True and orgs["saved_at"] and [o["name"] for o in orgs["orgs"]] == ["Robotics"]
-    docs = b.call("collab_documents", project="Rover")
-    assert docs["offline"] is True and {d["name"] for d in docs["documents"]} == {d["name"] for d in online_docs}
-    assert docs["project"]["id"] == s["project"]
-    # nothing new is made, and a part never opened here does not open
-    err = b.fails("collab_new_part", project="Rover", name="Hub")
-    assert "made only while connected" in err
-    assert "opens offline only once it has been opened on this computer" in b.fails(
-        "collab_open", document_id="0123456789abcdef0123456789abcdef")
-    assert b.call("list_documents")["documents"] == before  # (nothing left behind)
-    assert "not a valid document id" in b.fails("collab_open", document_id="../x")
-    # the kept part opens offline, and an edit waits for the server
-    opened = b.call("collab_open", document_id=s["wheel"])
-    assert opened["name"] == "Wheel"
-    assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]
-    b.call("edit_feature", name="Boss-Extrude1", params={"depth": 20})
-    st = b.call("collab_status")["documents"][0]
-    assert st["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", st["summary"])
+    try:
+        # the Cloud tab's lists: the ones last seen on this computer, said to be so
+        orgs = b.call("collab_projects")
+        assert orgs["offline"] is True and orgs["saved_at"] and [o["name"] for o in orgs["orgs"]] == ["Robotics"]
+        docs = b.call("collab_documents", project="Rover")
+        assert docs["offline"] is True and {d["name"] for d in docs["documents"]} == {d["name"] for d in online_docs}
+        assert docs["project"]["id"] == s["project"]
+        # nothing new is made, and a part never opened here does not open
+        err = b.fails("collab_new_part", project="Rover", name="Hub")
+        assert "made only while connected" in err
+        assert "opens offline only once it has been opened on this computer" in b.fails(
+            "collab_open", document_id="0123456789abcdef0123456789abcdef")
+        assert b.call("list_documents")["documents"] == before  # (nothing left behind)
+        assert "not a valid document id" in b.fails("collab_open", document_id="../x")
+        # the kept part opens offline, and an edit waits for the server
+        opened = b.call("collab_open", document_id=s["wheel"])
+        assert opened["name"] == "Wheel"
+        assert [f["name"] for f in b.call("get_model")["features"]] == ["Sketch1", "Boss-Extrude1"]
+        b.call("edit_feature", name="Boss-Extrude1", params={"depth": 20})
+        st = b.call("collab_status")["documents"][0]
+        assert st["pending"] == 1 and re.fullmatch(r"Offline: 1 changes? waiting", st["summary"])
+    finally:
+        world["server"].start()  # (even after a failure here: the later tests share this server)
     # the server is back: the change goes in
-    world["server"].start()
     d = b.ask(settle=None, timeout=90)["digest"]
     assert d["pending"] == 0 and d["seq"] == st["seq"] + 1
 

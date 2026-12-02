@@ -19,7 +19,13 @@ from openswx.core.sketch import Sketch, SketchError, dim_name
 from openswx.system import snapshots  # noqa: E402
 
 FORMAT = "openswx-part"
-VERSION = 2  # (migrate.CURRENT[FORMAT]; see migrate.py before changing it)
+VERSION = 2  # (the shipped part format; migrate.CURRENT[FORMAT] is the one in use: see migrate.py before changing it)
+
+
+def part_version() -> int:
+    """The part format this openswx reads and writes (migrate.CURRENT: VERSION, unless a test set another)."""
+    from openswx.exchange import migrate
+    return migrate.CURRENT[FORMAT]
 _KNOWN_KEYS = {"format", "version", "name", "units", "material", "appearance", "properties", "drawing", "study", "features",
                "rollback", "counters", "next_id", "variables", "configurations", "active_config", "folders",
                "design_table", "named_views", "pmi", "render", "tolerances", "journal", "requirements", "blocks", "display_states", "display_state"}
@@ -236,7 +242,7 @@ class PartDocument:
 
     def to_dict(self) -> dict:
         return {
-            "format": FORMAT, "version": VERSION, "name": self.name, "units": self.units,
+            "format": FORMAT, "version": part_version(), "name": self.name, "units": self.units,
             "material": self.material, "appearance": self.appearance, "properties": self.properties, "drawing": self.drawing,
             "study": self.study, "features": self.features, "rollback": self.rollback,
             "counters": self.counters, "next_id": self.next_id,

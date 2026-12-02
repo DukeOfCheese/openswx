@@ -698,7 +698,7 @@ const MIXIN = {
       for (const n of list) {
         if (!(Number(n.id) > last)) continue;
         if (["refused", "too_old"].includes(n.kind) && (d.conflicts || []).some((c) => c.text === n.text)) continue;
-        const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
+        const t = el("div", `toast ${["disk", "gone", "held", "refused", "too_old", "damaged", "upgrade_failed"].includes(n.kind) ? "err " : ""}cl-notice`, `<div>${esc(n.text)}</div>`);
         t.dataset.kind = n.kind || "";
         if (n.copy) this.collabOpenButton(t, n.copy);
         if (n.issue) this.collabIssueButton(t, n.issue);

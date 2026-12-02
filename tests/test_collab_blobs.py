@@ -825,3 +825,48 @@ def test_a_project_id_is_quoted_in_blob_urls():
     h = B.Http(transport=httpx.MockTransport(server))
     asyncio.run(h.missing(SERVER, "tok", "p/../x?y", ["a" * 64]))
     assert seen == [b"/api/projects/p%2F..%2Fx%3Fy/blobs/missing"]
+
+
+# ------------------------------------------------------------------------------------- blob files left over
+
+
+def test_an_imported_body_given_up_leaves_the_store_and_one_still_used_stays(monkeypatch, tmp_path):
+    from openswx.collab import commands_collab
+    net = FakeNet()
+    doc = small_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.import_file(str(brep_file(tmp_path)))
+    body = sha(imported(doc)["params"]["brep"])
+    folder = c.store.blob_folder
+    assert (folder / body).is_file()
+    with c.mu:
+        assert c._snapshot()
+    assert (folder / body).is_file()  # (the change waiting refers to it)
+    monkeypatch.setattr(B, "GC_GRACE", 0.0)
+    res = commands_collab.collab_discard_held()  # (given up: a copy is kept, with the body in it)
+    kept = imported(json.loads(open(res["copy"], encoding="utf-8").read()))["params"]["brep"]
+    assert res["discarded"] == 1 and isinstance(kept, str) and sha(kept) == body  # (in the copy: never lost)
+    assert not any(f["type"] == "import" for f in doc.features)
+    with c.mu:
+        assert c._snapshot()
+    assert not (folder / body).exists()  # (nothing refers to it any more)
+
+
+def test_a_refused_import_s_body_stays_for_its_sync_issue(monkeypatch, tmp_path):
+    from openswx.collab import issues
+    net = FakeNet()
+    doc = small_part()
+    c = share(net, doc)
+    S.import_file(str(brep_file(tmp_path)))
+    body = sha(imported(doc)["params"]["brep"])
+    [ch] = net.changes("doc1")
+    c.on_frame(rejected(ch["change_id"], "invalid", message="no"))
+    settle(c)
+    [it] = [i for i in issues.mine(HOST) if i["kind"] == "refused"]
+    monkeypatch.setattr(B, "GC_GRACE", 0.0)
+    with c.mu:
+        assert c._snapshot()
+    assert (c.store.blob_folder / body).is_file()
+    _base, yours = issues.versions(HOST, it["id"])
+    assert sha(imported(c.blobs.internalize(yours))["params"]["brep"]) == body  # (Apply again still has it)

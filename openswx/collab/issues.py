@@ -192,6 +192,31 @@ def versions(host: str, issue_id: str) -> tuple[dict, dict]:
     return d["base"], d["yours"]
 
 
+_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def blob_refs(host: str, doc_id: str) -> set[str]:
+    """Every blob hash the saved versions of the stored issues of doc_id (any account's) may refer to: their bytes
+    are in the part's store and must stay there (doc.py `_collect_blobs`). Any 64 hex digits count, so it errs on
+    keeping. OSError when they cannot all be read."""
+    d = folder(host)
+    out: set[str] = set()
+    with _MU:
+        others = {r["id"] for r in _read_all(d) if r["doc_id"] != doc_id}
+        try:
+            docs = [p for p in d.iterdir() if p.name.endswith(".docs.json")]
+        except (FileNotFoundError, NotADirectoryError):
+            return out
+        for p in docs:
+            if p.name[:-len(".docs.json")] in others:
+                continue  # (another part's; one whose record is not written yet counts: it is written first)
+            try:
+                out.update(_HASH.findall(p.read_text(encoding="utf-8")))
+            except FileNotFoundError:
+                continue
+    return out
+
+
 def remove(host: str, issue_id: str) -> bool:
     """Take a stored issue out (its copy file stays). False when there was none."""
     if not isinstance(issue_id, str) or not _STORED_ID.fullmatch(issue_id):
@@ -270,6 +295,9 @@ def _held_peek(peeked: store.Peek | None) -> str | None:
         return peeked.error
     if not peeked.pending or not peeked.client_id:
         return None
+    if peeked.held:  # (kept across restarts: store.py meta.json)
+        n = peeked.pending
+        return f"the server refused an imported body ({peeked.held}): {n} change{'s' if n != 1 else ''} not sent"
     who = ids._signed_in()
     if who is not None and peeked.client_id.partition(".")[0] != who[0]:
         n = peeked.pending

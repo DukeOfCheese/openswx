@@ -23,6 +23,13 @@ formats or commands; files are migrated automatically and the change is listed h
   measuring, section views, exports and Save a Copy still work; agents get the same reason when an edit is
   refused (`get_model`'s `view_only`). An `.oswprt` / `.oswasm` saved by a newer openswx, which used to be refused,
   now opens this way and is never saved over.
+- **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an older
+  part format (and has no changes of theirs waiting on it), openswx updates it for everyone and a toast says so;
+  anyone still on an older openswx sees it view only ("Made with a newer openswx: update to edit."), and changes
+  they had waiting on it are given up with a kept copy and a Sync issue. A viewer never updates a part.
+- A part held because the server refused one of its imported bodies stays held after openswx restarts, until its
+  changes are given up. Imported bodies a cloud part no longer uses are removed from the copy kept on this
+  computer.
 - Live collaboration speaks protocol 2 and **needs openswx-collab server 0.2** (the Rust server); a 0.1.x server
   is named as too old, and openswx 0.5 or earlier cannot use a 0.2 server. An edit to a cloud part never waits for
   the server, and a change the server refuses is undone a moment later with a toast saying who changed it first.
