@@ -190,6 +190,91 @@ def test_f2_renames(local):
     page.evaluate("T.ok()")
     page.wait_for_selector(row("Jigs"))
     assert (docs / "Jigs").is_dir() and not (docs / "Fixtures").exists()
+    # the dialog gone, the keys are the list's again without a click (the renamed row has the focus)
+    page.wait_for_function("document.activeElement?.closest?.('#home .fb-row')?.innerText.includes('Jigs')")
+    page.keyboard.press("F2")
+    page.wait_for_function("T.open() && document.querySelector('#fb-name')?.value === 'Jigs'")
+    page.keyboard.press("Escape")  # (at once: the focus may not be in the dialog yet, and Escape still closes it)
+    page.wait_for_function("!T.open() && document.activeElement?.closest?.('#home .fb-row') !== null")
+    assert page.evaluate("window.app.homeOpen")  # (the Escape was the dialog's, not Home's)
+    page.keyboard.press("F2")
+    page.wait_for_function("T.open() && document.activeElement?.id === 'fb-name'")
+    page.evaluate("document.activeElement.blur()")  # (as after a click on the dialog's text: the focus on the page)
+    page.keyboard.press("Escape")
+    page.wait_for_function("!T.open()")
+    assert page.evaluate("window.app.homeOpen")
+
+
+def test_move_to_from_the_menu_moves_into_another_folder_of_the_root(local):
+    page, docs = local["page"], local["docs"]
+    (docs / "Moving").mkdir()
+    (docs / "Moving" / "Inner").mkdir()
+    (docs / "Target").mkdir()
+    page.evaluate("window.app.fbDrawView()")
+    page.wait_for_selector(row("Moving"))
+    page.click(row("Moving"), button="right")
+    page.click("#ctxmenu .cx-item:has-text('Move to…')")
+    page.wait_for_function("T.open() && document.querySelector('#fb-into')")
+    options = page.evaluate("[...document.querySelectorAll('#fb-into option')].map((o) => o.textContent)")
+    assert f"{docs.name} › Target" in options and f"{docs.name} › Brackets" in options
+    assert not any("Moving" in o for o in options) and docs.name not in options  # (not into itself, nor where it is)
+    page.select_option("#fb-into", label=f"{docs.name} › Target")
+    page.evaluate("T.ok()")
+    page.wait_for_function("!T.rows().includes('Moving')")
+    assert (docs / "Target" / "Moving" / "Inner").is_dir() and not (docs / "Moving").exists()
+    # the keys work again after the dialog, with no row clicked (the moved row is gone: the list has the focus)
+    page.wait_for_function("!T.open() && document.activeElement?.classList.contains('fb-body')")
+    page.keyboard.press("ArrowDown")
+    page.wait_for_function("document.querySelector('#home .fb-row.selected')?.innerText.includes('Brackets')")
+
+
+def test_move_to_says_when_the_folder_list_was_cut_short_and_is_disabled_where_it_cannot_work(local):
+    page, docs = local["page"], local["docs"]
+    (docs / "Shelf").mkdir(exist_ok=True)
+    page.evaluate("window.app.fbDrawView()")
+    page.wait_for_selector(row("Shelf"))
+    page.evaluate("""() => { const app = window.app, real = app.fbFolders;  // (as past MAX_COUNT_LISTS listings)
+        app.fbFolders = async function (...a) { const out = await real.apply(this, a); out.partial = true; return out; }; }""")
+    try:
+        page.click(row("Shelf"), button="right")
+        page.click("#ctxmenu .cx-item:has-text('Move to…')")
+        page.wait_for_function("T.open() && document.querySelector('#fb-into')")
+        assert "there are more" in page.evaluate("T.text()")
+        page.keyboard.press("Escape")
+        page.wait_for_function("!T.open()")
+    finally:
+        page.evaluate("delete window.app.fbFolders")
+    # a cloud part reached outside its project (Recent, Sync issues): no project's folders to list
+    page.evaluate("""() => window.app.fbMenu({clientX: 200, clientY: 200}, {root: 'cloud', key: 'doc:d1', kind: 'part',
+        name: 'Remote', path: [], can: ['open', 'move']})""")
+    item = page.locator("#ctxmenu .cx-item:has-text('Move to…')")
+    assert "off" in item.get_attribute("class") and "project" in item.get_attribute("title")
+    item.click()  # (does nothing: no dialog)
+    page.wait_for_timeout(300)
+    assert not page.evaluate("T.open()")
+    page.evaluate("document.querySelector('#ctxmenu').classList.add('hidden')")
+
+
+def test_a_second_del_while_counting_says_so_and_a_newer_banner_is_not_written_over(local):
+    page = local["page"]
+    page.evaluate("""() => { const app = window.app;
+        app.fbBanner('info', 'Old news');  // (what the banner said when Del was pressed)
+        app.api = (url, body) => body?.name === 'files_list' && body.args.root === 'cloud'
+          ? new Promise((r) => setTimeout(() => r({ok: true, result: {entries: []}}), 600)) : app._realApi(url, body);
+        window.__del = app.fbDelete({root: 'cloud', key: 'folder:f1', kind: 'folder', name: 'Big', path: [], can: ['delete']}); }""")
+    try:
+        page.wait_for_function("document.querySelector('#home .fb-banner').innerText.includes('Counting what is in Big')")
+        page.evaluate("window.app.fbDelete({root: 'cloud', key: 'folder:f2', kind: 'folder', name: 'Other', path: [], can: ['delete']})")
+        page.wait_for_function("[...document.querySelectorAll('#toasts .toast')].some((t) => t.innerText.includes('Still counting what is in Big'))")
+        page.evaluate("window.app.fbBanner('warn', 'Newer news')")  # (a listing refresh meanwhile)
+        page.wait_for_function("T.open()")
+        assert "Big" in page.evaluate("T.text()") and "Other" not in page.evaluate("T.text()")
+        assert "Old news" not in page.evaluate("document.querySelector('#home .fb-banner').innerText")  # (not put back)
+    finally:
+        page.evaluate("T.real(); window.app.fbBanner(null)")
+        if page.evaluate("T.open()"):
+            page.keyboard.press("Escape")
+            page.wait_for_function("!T.open()")
 
 
 def test_del_deletes_after_a_confirmation_and_leaves_the_model_alone(local):
@@ -249,8 +334,9 @@ def test_preferences_add_folder_adds_a_local_root_and_remove_takes_it_away(local
     page.wait_for_selector("#modal-box #us-root-add")
     page.click("#us-root-add")
     page.fill("#us-root-path", str(extra))  # (in a browser: typed; the desktop app picks it in a folder dialog)
-    page.click("#us-root-ok")
+    page.press("#us-root-path", "Enter")  # (Enter adds it: not the dialog's OK)
     page.wait_for_selector("#modal-box .us-root")
+    assert page.evaluate("T.open()")
     assert str(extra) in page.inner_text("#modal-box .us-roots")
     page.evaluate("T.ok()")
     page.wait_for_function("!T.open()")

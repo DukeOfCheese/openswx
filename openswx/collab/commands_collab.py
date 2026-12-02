@@ -13,7 +13,7 @@ import time
 from typing import Any, Literal
 
 from openswx.core.document import DocumentError
-from openswx.session import APP, command, confine, unlocked
+from openswx.session import APP, command, confine, newer_format, unlocked
 from openswx.collab import MISSING, available
 
 __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_status", "collab_projects", "collab_create_project",
@@ -398,7 +398,7 @@ def part_content(doc) -> tuple[dict, dict[str, bytes]]:
     (imported bodies) as blob references, and those blobs (sha -> bytes)."""
     _, client = _need()
     from openswx.collab import blobs
-    if getattr(doc, "newer_format", None):  # (this version's reading of it would go up labelled as the newer one)
+    if newer_format(doc):  # (this version's reading of it would go up labelled as the newer one)
         raise DocumentError(newer_refusal(doc))
     sink: dict[str, bytes] = {}
     return client.plain(blobs.externalize(doc.to_dict(), sink)), sink
@@ -450,7 +450,7 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
             raise DocumentError(f"{doc.name} is already a cloud document")
         if id(doc) in _SHARING:
             raise DocumentError(f"{doc.name} is being shared already")
-        if getattr(doc, "newer_format", None):  # (refused before anything is sent: see part_content)
+        if newer_format(doc):  # (refused before anything is sent: see part_content)
             raise DocumentError(newer_refusal(doc))
         _SHARING.add(id(doc))
     url = auth.server()
@@ -1047,6 +1047,8 @@ def collab_issue_apply(id: str) -> dict:
     except issues.IssueError as exc:
         raise DocumentError(str(exc)) from exc
     c = _issue_client(it)
+    if issues.get(host, it["id"]) is None:  # (opening it let go of the lock: applied or dismissed meanwhile)
+        raise DocumentError(f"the Sync issue {it['id']} was applied or dismissed meanwhile: nothing was applied")
     out = c.apply_again(base, yours)
     issues.remove(host, it["id"])
     return {**out, "document_id": c.document_id, "issue": it["id"]}
@@ -1073,19 +1075,20 @@ def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
     copy = it.get("copy")
     if it["kind"] == "held":
         c = _issue_client(it)
-        with c.mu:  # (opening it may have ended the hold: a welcome that is not read only, a store read whole)
-            still = issues._held_client(c)
-        if not still:
+        # (opening it may have ended the hold: a welcome that is not read only, a store read whole; looked at and
+        # given up in one hold of the part's lock)
+        got = c.discard_pending(only_held=True)
+        if got.get("held") is False:
             out.update(discarded=0, message=f"{c.part_name()} holds nothing any more (its changes go to the server "
                                             f"as usual): nothing was given up")
             return out
-        got = c.discard_pending()
         out["discarded"] = got["discarded"]
         copy = got.get("copy")
         if delete_copy and got.get("issue"):
             issues.remove(host, got["issue"])  # (its copy goes too: nothing of it is left to list)
     elif it["kind"] == "move_failed":
-        transfer.drop(url, it["id"].removeprefix("move-"))
+        with unlocked():  # (records on disk only, behind another openswx's records lock: other commands run meanwhile)
+            transfer.drop(url, it["id"].removeprefix("move-"))
     else:
         issues.remove(host, it["id"])
     if delete_copy and copy and issues.in_copies(copy):

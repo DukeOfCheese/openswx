@@ -290,6 +290,28 @@ def test_a_failed_move_is_an_issue_until_dismissed(net):
     assert transfer.records(SERVER)[-1]["state"] == "dropped"
 
 
+def test_dismissing_a_failed_move_waits_for_the_records_lock_without_the_command_lock(net, monkeypatch):
+    """The records lock may be another openswx's for up to LOCK_WAIT seconds: other commands run meanwhile."""
+    import threading
+    from openswx.files import transfer
+    from openswx.session import APP
+    doc = block_part()
+    share(net, doc)
+    tid = _failed_move("doc1")
+    real, free = transfer.drop, []
+
+    def drop(server, transfer_id):
+        got = []
+        t = threading.Thread(target=lambda: got.append(APP.lock.acquire(timeout=1) and (APP.lock.release() or True)))
+        t.start()
+        t.join()
+        free.append(got == [True])
+        return real(server, transfer_id)
+    monkeypatch.setattr(transfer, "drop", drop)
+    S.collab_issue_dismiss(id=f"move-{tid}")
+    assert free == [True] and listed() == []
+
+
 def test_failed_moves_are_the_signed_in_account_s(net):
     doc = block_part()
     c = share(net, doc)
@@ -357,6 +379,30 @@ def test_a_part_gone_with_unsent_edits_is_a_kept_copy_issue(net):
     assert out["opened"] == it["copy"]
 
 
+def test_a_store_that_cannot_be_removed_gets_one_copy_and_one_issue_until_it_changes(net, monkeypatch):
+    """A gone part whose store cannot be removed (a handle held on one of its files) is looked at again on every
+    listing: its unsent changes are copied, and reported, once, not once per listing."""
+    from openswx.files import cloud as cloud_mod
+    monkeypatch.setattr(store, "_KEPT", {})
+    _offline_edit_then_close(net)
+    real = DocStore.remove
+
+    def held(self):
+        raise PermissionError(13, "in use")
+    monkeypatch.setattr(DocStore, "remove", held)
+    provider = cloud_mod.root()
+    first = provider._gone("doc1")
+    assert first.outcome == store.UNKEPT and first.copy is not None and not first.again
+    for _ in range(3):
+        again = provider._gone("doc1")
+        assert again.outcome == store.UNKEPT and again.copy == first.copy and again.again
+    assert len(sync_copies()) == 1 and [i["kind"] for i in listed()] == ["kept_copy"]
+    first.copy.unlink()  # (the copy went: the next try keeps another)
+    assert not provider._gone("doc1").again and len(sync_copies()) == 1
+    monkeypatch.setattr(DocStore, "remove", real)
+    assert provider._gone("doc1").outcome == store.REMOVED and not store._KEPT
+
+
 # --------------------------------------------------------------------------------------------- hostile
 
 
@@ -394,10 +440,22 @@ def test_signed_out_there_are_no_issues():
     assert S.collab_issues() == {"issues": [], "count": 0}
 
 
-def test_the_store_keeps_at_most_so_many_issues(monkeypatch):
-    monkeypatch.setattr(issues, "MAX_STORED", 3)
-    made = [issues.add(HOST, "kept_copy", "doc1", "Block", str(i))["id"] for i in range(5)]
-    assert [i["id"] for i in issues.stored(HOST)] == made[2:]
+def test_the_store_keeps_at_most_so_many_issues_and_reads_them_once_per_step(monkeypatch):
+    """Past MAX_STORED the oldest go, down to PRUNE_STEP below it: the adds that follow read no record."""
+    from pathlib import Path
+    monkeypatch.setattr(issues, "MAX_STORED", 5)
+    monkeypatch.setattr(issues, "PRUNE_STEP", 2)
+    reads = []
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (reads.append(self), real(self, *a, **k))[1])
+    made = [issues.add(HOST, "kept_copy", "doc1", "Block", str(i))["id"] for i in range(6)]
+    assert len(reads) == 6  # (the sixth passed the cap: every record read once)
+    assert [i["id"] for i in issues.stored(HOST)] == made[3:]
+    reads.clear()
+    made += [issues.add(HOST, "kept_copy", "doc1", "Block", str(i))["id"] for i in range(6, 8)]
+    assert reads == []  # (back under the cap: nothing read)
+    made.append(issues.add(HOST, "kept_copy", "doc1", "Block", "8")["id"])
+    assert [i["id"] for i in issues.stored(HOST)] == made[6:]
 
 
 def test_a_store_in_use_does_not_hide_its_issues(net):
@@ -562,3 +620,101 @@ def test_an_agent_whose_workspace_holds_sync_copies_opens_them(net, tmp_path, mo
     [it] = listed()
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(copies.documents_folder()))
     assert S.collab_issue_open(id=it["id"])["opened"] == it["copy"]
+
+
+# ------------------------------------------------------------------------------------- deferred minors (Task 6)
+
+
+def _age(d, issue_id, seconds):
+    import os
+    p = d / f"{issue_id}.json"
+    rec = json.loads(p.read_text(encoding="utf-8"))
+    rec["when"] -= seconds
+    p.write_text(json.dumps(rec), encoding="utf-8")
+    old = time.time() - seconds
+    os.utime(p, (old, old))
+
+
+def test_issues_older_than_the_age_limit_go_when_the_next_is_recorded():
+    d = issues.folder(HOST)
+    old = issues.add(HOST, "kept_copy", "doc1", "Block", "old")["id"]
+    recent = issues.add(HOST, "kept_copy", "doc1", "Block", "recent")["id"]
+    _age(d, old, issues.MAX_AGE + 60)
+    _age(d, recent, issues.MAX_AGE - 3600)
+    new = issues.add(HOST, "kept_copy", "doc1", "Block", "new")["id"]
+    assert [i["id"] for i in issues.stored(HOST)] == [recent, new]
+
+
+def test_a_record_that_cannot_be_written_leaves_no_versions_behind(monkeypatch):
+    real = store._write_atomic
+
+    def fail_record(p, data):
+        if not p.name.endswith(".docs.json"):
+            raise OSError("disk full")
+        real(p, data)
+    monkeypatch.setattr(store, "_write_atomic", fail_record)
+    with pytest.raises(OSError):
+        issues.add(HOST, "refused", "doc1", "Block", "x", base={"features": []}, yours={"features": []})
+    assert list(issues.folder(HOST).iterdir()) == []
+
+
+def test_versions_left_without_their_record_go_once_old():
+    import os
+    d = issues.folder(HOST)
+    d.mkdir(parents=True)
+    stale, fresh = d / f"{'a' * 32}.docs.json", d / f"{'b' * 32}.docs.json"
+    for p in (stale, fresh):
+        p.write_text("{}", encoding="utf-8")
+    old = time.time() - issues.ORPHAN_AGE - 60
+    os.utime(stale, (old, old))
+    issues.add(HOST, "kept_copy", "doc1", "Block", "x")
+    assert not stale.exists() and fresh.exists()  # (a fresh one may be a record being written)
+
+
+def test_signed_out_no_issue_is_kept():
+    auth._save_config({})
+    ids._SIGNED_IN.clear()
+    rec = issues.add(HOST, "kept_copy", "doc1", "Block", "x")
+    assert rec["id"] is None and issues.stored(HOST) == []
+
+
+def test_apply_again_whose_imported_body_is_gone_says_so(net, monkeypatch):
+    from openswx.collab import blobs as B
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    [it] = listed()
+
+    def missing(*a, **k):
+        raise B.MissingBlob("ab" * 32)
+    monkeypatch.setattr(c.blobs, "internalize", missing)
+    with pytest.raises(S.CommandError, match="imported body it uses is no longer on this computer") as e:
+        S.collab_issue_apply(id=it["id"])
+    assert "someone" not in str(e.value) and [i["id"] for i in listed()] == [it["id"]]
+
+
+def test_an_issue_applied_while_its_part_was_opening_is_not_applied_twice(net, monkeypatch):
+    from openswx.collab import commands_collab as cc
+    doc = block_part()
+    c = share(net, doc)
+    refuse_depth(net, c, doc)
+    [it] = listed()
+    real = cc.open_cloud_document
+
+    def opening(doc_id):  # (the lock let go while it opens: another command applied the issue meanwhile)
+        issues.remove(HOST, it["id"])
+        return real(doc_id)
+    monkeypatch.setattr(cc, "open_cloud_document", opening)
+    sent = len(net.changes("doc1"))
+    with pytest.raises(S.CommandError, match="applied or dismissed meanwhile"):
+        S.collab_issue_apply(id=it["id"])
+    assert net.changes("doc1")[sent:] == [] and feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+
+
+def test_giving_up_only_held_changes_gives_up_nothing_once_they_are_not_held(net):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 40})  # (offline: waiting, not held)
+    got = c.discard_pending(only_held=True)
+    assert got["held"] is False and got["discarded"] == 0 and c.status()["pending"] == 1

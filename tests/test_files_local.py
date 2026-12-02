@@ -104,8 +104,8 @@ def test_move_into_subfolder_and_clash(root, loc):
     assert e.key == "sub/p (2).oswprt"
     assert (root / "sub" / "p.oswprt").read_bytes() == b"2" and (root / "sub" / "p (2).oswprt").read_bytes() == b"1"
     assert not (root / "p.oswprt").exists()
-    back = loc.move("sub/p (2).oswprt", None)
-    assert back.key == "p (2).oswprt" or back.key == "p.oswprt"
+    back = loc.move("sub/p (2).oswprt", None)  # (its name is free at the root: it keeps it)
+    assert back.key == "p (2).oswprt" and (root / "p (2).oswprt").read_bytes() == b"1"
 
 
 def test_move_refuses_into_itself_or_a_descendant(root, loc):
@@ -136,13 +136,103 @@ def test_delete_goes_to_the_trash_never_unlinks(root, loc, monkeypatch):
         loc.delete("missing.oswprt")
 
 
-@pytest.mark.parametrize("key", ["..", "../x", "a/../../x", "/etc/passwd", "C:/Windows", "C:\\Windows", "a\0b"])
+_WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="a drive or a stream on Windows; a plain name on POSIX")
+
+
+@pytest.mark.parametrize("key", ["..", "../x", "a/../../x", "/etc/passwd", "a\0b",
+                                 pytest.param("C:/Windows", marks=_WINDOWS_ONLY),
+                                 pytest.param("C:\\Windows", marks=_WINDOWS_ONLY),
+                                 pytest.param("a/b:stream", marks=_WINDOWS_ONLY)])
 def test_keys_escaping_the_root_are_refused(root, loc, key):
     (root / "a").mkdir()
     for call in (lambda: loc.list(key), lambda: loc.stat(key), lambda: loc.mkdir(key, "x"),
                  lambda: loc.rename(key, "x"), lambda: loc.move("a", key), lambda: loc.delete(key)):
         with pytest.raises(ValueError):
             call()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX names may hold a colon")
+def test_a_posix_name_with_a_colon_is_an_ordinary_key(root, loc):
+    touch(root / "a:b" / "p.oswprt")
+    assert [e.key for e in loc.list("a:b")] == ["a:b/p.oswprt"]
+    assert loc.stat("a:b/p.oswprt").kind == "part"
+    assert loc.rename("a:b/p.oswprt", "q.oswprt").key == "a:b/q.oswprt"
+
+
+@pytest.mark.parametrize("bad", ["CON", "con.oswprt", "Nul .txt", "COM1", "lpt9.step", "COM\u00b9", "aux",
+                                 "name.", "name. ", ".hidden", ".x.oswprt", "a:b", "a:stream:$DATA", "tab\there",
+                                 "a\x1fb", "?", "*.oswprt"])
+def test_names_that_do_not_work_on_every_system_are_refused(root, loc, bad):
+    touch(root / "p.oswprt")
+    with pytest.raises(ValueError):
+        loc.mkdir(None, bad)
+    with pytest.raises(ValueError):
+        loc.rename("p.oswprt", bad)
+    assert sorted(os.listdir(root)) == ["p.oswprt"]
+
+
+def test_a_rename_that_changes_nothing_is_never_refused(root, loc):
+    touch(root / ".x.oswprt", b"mine")  # (made elsewhere: the rules refuse the name for a new one)
+    assert loc.rename(".x.oswprt", ".x.oswprt").key == ".x.oswprt"
+    assert sorted(os.listdir(root)) == [".x.oswprt"] and (root / ".x.oswprt").read_bytes() == b"mine"
+
+
+@pytest.mark.parametrize("good", ["CONSOLE", "icon.oswprt", "com10", "a.b.c", "lpt", "con-rod.oswprt", "x..y"])
+def test_names_close_to_reserved_ones_are_fine(loc, good):
+    assert loc.mkdir(None, good).name == good
+
+
+def test_a_name_taken_meanwhile_is_never_written_over(root, loc, monkeypatch):
+    """Between choosing a free name and renaming into it, something else may take it: the item goes to the next
+    free name instead of replacing what is there (on POSIX a plain rename replaces a file, or an empty folder)."""
+    real_unique = local_mod._unique
+    stale = []  # (names given once as free although taken: taken between the look and the rename)
+    monkeypatch.setattr(local_mod, "_unique", lambda parent, name: parent / stale.pop() if stale
+                        else real_unique(parent, name))
+    touch(root / "a.oswprt", b"mine")
+    touch(root / "b.oswprt", b"theirs")
+    stale.append("b.oswprt")
+    e = loc.rename("a.oswprt", "b.oswprt")
+    assert e.key == "b (2).oswprt" and not (root / "a.oswprt").exists()
+    assert (root / "b.oswprt").read_bytes() == b"theirs" and (root / "b (2).oswprt").read_bytes() == b"mine"
+    touch(root / "sub" / "b (2).oswprt", b"theirs")
+    stale.append("b (2).oswprt")
+    e = loc.move("b (2).oswprt", "sub")
+    assert e.key == "sub/b (2) (2).oswprt" and (root / "sub" / "b (2).oswprt").read_bytes() == b"theirs"
+    assert (root / "sub" / "b (2) (2).oswprt").read_bytes() == b"mine"
+    (root / "d").mkdir()
+    stale.append("d")
+    assert loc.mkdir(None, "d").key == "d (2)" and (root / "d (2)").is_dir()
+    (root / "e").mkdir()
+    touch(root / "f" / "mine.oswprt", b"mine")
+    stale.append("e")
+    e = loc.rename("f", "e")  # (a folder: an empty one there would be replaced by a plain POSIX rename)
+    assert e.key == "e (2)" and (root / "e").is_dir() and os.listdir(root / "e") == []
+    assert (root / "e (2)" / "mine.oswprt").read_bytes() == b"mine"
+
+
+def _case_sensitive(folder) -> bool:
+    probe = folder / "CaseProbe"
+    probe.mkdir()
+    try:
+        return not os.path.lexists(folder / "caseprobe")
+    finally:
+        probe.rmdir()
+
+
+def test_a_hard_link_differing_only_in_case_is_another_entry(root, loc):
+    """On a case-sensitive disk "Foo" and "foo" are two entries, even as hard links to one file: renaming one to
+    the other's name is a clash (" (2)"), not a case-only rename that does nothing."""
+    if not _case_sensitive(root):
+        pytest.skip("a case-insensitive disk")
+    touch(root / "Foo.oswprt")
+    try:
+        os.link(root / "Foo.oswprt", root / "foo.oswprt")
+    except OSError:
+        pytest.skip("no hard links here")
+    e = loc.rename("Foo.oswprt", "foo.oswprt")
+    assert e.key == "foo (2).oswprt"
+    assert sorted(os.listdir(root)) == ["foo (2).oswprt", "foo.oswprt"]
 
 
 def test_symlink_out_of_the_root_is_refused_and_not_listed(tmp_path, root, loc):
@@ -221,14 +311,28 @@ def _link(root, name, target):
         pytest.skip("symlinks not permitted here")
 
 
-def test_delete_of_an_in_root_link_trashes_the_link_not_the_target(root, loc, monkeypatch):
+def test_delete_of_an_in_root_link_trashes_the_link_not_the_target(tmp_path, root, loc, monkeypatch):
     touch(root / "real" / "p.oswprt")
     _link(root, "alias", root / "real")
-    sent = []
-    monkeypatch.setattr(local_mod.send2trash, "send2trash", lambda path: sent.append(path))
+    bin_ = tmp_path / "bin"
+    monkeypatch.setenv(local_mod.TEST_TRASH_ENV, str(bin_))  # (really moved: what went is looked at after)
     loc.delete("alias")
-    assert sent == [str(loc._real / "alias")]  # the link, not <root>/real
-    assert (root / "real" / "p.oswprt").exists()
+    assert os.listdir(bin_) == ["alias"] and os.path.islink(bin_ / "alias")  # the link went, as a link
+    assert not os.path.lexists(root / "alias")
+    assert (root / "real").is_dir() and not (root / "real").is_symlink() and (root / "real" / "p.oswprt").exists()
+
+
+def test_a_broken_link_is_not_listed_and_is_answered_as_a_file_that_does_not_open(tmp_path, root, loc):
+    touch(root / "p.oswprt")
+    _link(root, "gone.oswprt", root / "p.oswprt")
+    os.remove(root / "p.oswprt")
+    assert loc.list(None) == []
+    e = loc.rename("gone.oswprt", "still gone.oswprt")
+    assert e.kind == "file" and "open" not in e.can and e.can == {"rename", "move", "delete"}
+    touch(tmp_path / "outside" / "secret.oswprt", b"12345")
+    _link(root, "out.oswprt", tmp_path / "outside" / "secret.oswprt")
+    e = loc.rename("out.oswprt", "out2.oswprt")  # (pointing out: nothing about the target is told)
+    assert e.kind == "file" and "open" not in e.can and e.size is None
 
 
 def test_rename_and_move_of_an_in_root_link_act_on_the_link(root, loc):
@@ -266,7 +370,7 @@ def test_keys_are_the_path_the_caller_used_through_a_link(root, loc):
     assert loc.rename("alias/p.oswprt", "q.oswprt").key == "alias/q.oswprt"
     touch(root / "x.oswprt")
     assert loc.move("x.oswprt", "alias").key == "alias/x.oswprt"
-    assert loc.rename("alias/x.oswprt", "alias/x.oswprt".split("/")[-1]).key == "alias/x.oswprt"
+    assert loc.rename("alias/x.oswprt", "x.oswprt").key == "alias/x.oswprt"
 
 
 def test_case_only_rename_keeps_the_name_asked_for(root, loc):
@@ -294,3 +398,14 @@ def test_the_test_trash_folder_takes_what_would_go_to_the_recycle_bin(tmp_path, 
     assert sorted(p.name for p in bin_.iterdir()) == ["Gear (2).oswprt", "Gear.oswprt", "Sub"]
     with pytest.raises(FileNotFoundError):
         local_mod.trash(tmp_path / "Missing.oswprt")
+
+
+def test_the_local_roots_default_cannot_be_changed_by_a_caller(tmp_path, monkeypatch):
+    """settings.get gives the default when the file's value is not valid: a copy, so a caller adding to the list it
+    got changes nothing for the next caller."""
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path))
+    settings.path().write_text('{"local_roots": "not a list"}', encoding="utf-8")
+    got = settings.get("local_roots")
+    assert got == []
+    got.append(str(tmp_path))
+    assert settings.get("local_roots") == [] and settings.SETTINGS["local_roots"]["default"] == []

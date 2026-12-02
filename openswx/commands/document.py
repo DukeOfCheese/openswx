@@ -131,13 +131,18 @@ def _open(p: Path, history: bool) -> dict:
         from openswx.exchange import migrate
         asm = AssemblyDocument(p.stem)
         asm.live_docs = APP.documents
-        data = _json.loads(p.read_text(encoding="utf-8"))
+        raw = p.read_bytes()
+        data = _json.loads(raw.decode("utf-8"))
         asm.newer_format = migrate.newer(data, "openswx-assembly")
+        if asm.newer_format:
+            asm.newer_source = raw  # (Save a copy writes the file as it was opened: see _save_original)
         asm.load_dict(data)
         asm.path = str(p)
         missing = asm.refresh_from_files()  # (each part from its own file, as saved since)
         asm.dirty = False
         asm.view_only = _local_view_only(p, asm)
+        if asm.view_only is None and asm.has_newer_parts():  # (its parts as they are: editing could rewrite them)
+            asm.view_only = {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
         APP.documents[asm.name] = asm
         APP.active = asm.name
         if missing:
@@ -268,12 +273,15 @@ def _local_view_only(p: Path, doc) -> dict | None:
 def _save_original(d, target: Path, content: dict | None) -> str:
     """Save a copy of a document of a newer format: its original, never this version's reading of it (which fills in
     defaults and coerces values by this version's rules, then would carry the newer version's marker). `content`:
-    a cloud part's content as the server had it; otherwise the file it was opened from, copied byte for byte."""
+    a cloud part's content as the server had it (a dict), or a local file's bytes as they were read when it was
+    opened; failing both, the file it was opened from, copied byte for byte."""
     import shutil
     ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
     if target.suffix.lower() != ext:
         target = target.with_suffix(ext)
-    if content is not None:
+    if isinstance(content, bytes):
+        target.write_bytes(content)
+    elif content is not None:
         target.write_text(json.dumps(content, indent=1), encoding="utf-8")
     elif getattr(d, "path", None) and Path(d.path).is_file():
         shutil.copyfile(d.path, target)
@@ -281,6 +289,20 @@ def _save_original(d, target: Path, content: dict | None) -> str:
         raise DocumentError(f"{d.name} was made with a newer openswx and its original content is not available here, "
                             f"so no copy can be saved without changing it; update openswx")
     return str(target)
+
+
+def _newer_source(d):
+    """What Save a copy of a view-only document of a newer format writes (see _save_original): the content kept when
+    it was opened (a local file's bytes) or when its cloud part stopped syncing (the server's content). If that could
+    not be kept then (an imported body not readable at that moment), it is tried again now."""
+    src = getattr(d, "newer_source", None)
+    c = getattr(d, "_collab", None)
+    if src is None and c is not None:
+        try:
+            src = d.newer_source = c.original_content()
+        except Exception:  # noqa: BLE001 - still not readable: _save_original says no copy can be saved
+            src = None
+    return src
 
 
 def _same_file(a: Path, b) -> bool:
@@ -313,8 +335,8 @@ def save_part(path: str | None = None) -> dict:
         if target is None or _same_file(target, getattr(d, "path", None)):
             raise DocumentError(f"{d.name} is view only: {vo['message']} It is never saved over; give a path to "
                                 f"save a copy (Save As)")
-        if getattr(d, "newer_format", None):
-            saved = _save_original(d, target, getattr(d, "newer_source", None))
+        if vo["reason"] == "newer_format" and (getattr(d, "newer_format", None) or _newer_source(d) is not None):
+            saved = _save_original(d, target, _newer_source(d))
         else:
             saved = d.save_copy(str(target))
         from openswx.system import recent
@@ -324,7 +346,7 @@ def save_part(path: str | None = None) -> dict:
         if not path:
             raise DocumentError("cloud parts save automatically (every change goes to the server); give a path to "
                                 "save a local copy")
-        if getattr(d, "newer_format", None):  # (the server's content as it is: see _save_original)
+        if _S.newer_format(d):  # (the server's content as it is: see _save_original)
             saved = _save_original(d, Path(path), c.original_content())
         else:
             saved = d.save_copy(path)

@@ -81,16 +81,23 @@ const MIXIN = {
 
   // The banner at the top of the part saying why, and the edit tools hidden (the CommandManager shows the View tools
   // only; Edit and Insert go; undo, redo and rebuild are off). An open feature panel or sketch closes when the part
-  // becomes view only (its edits could not be kept).
+  // becomes view only (its edits could not be kept). A cloud part just updated to this openswx's format (collab.js
+  // collabNotices) says so in the same place until it is closed with its x.
   renderViewOnly() {
     const vo = this.viewOnly(), bar = $("#viewonly");
     if (!bar) return;
     document.body.classList.toggle("view-only", !!vo);
     for (const name of ["Edit", "Insert"]) $(`#menubar .menu-root[data-menu="${name}"]`)?.classList.toggle("hidden", !!vo); // (nothing in them)
-    const sig = vo ? `${vo.reason}|${vo.message}` : "";
+    const up = !vo && this.cl?.upgraded && this.cl.upgraded.document_id === this.model?.cloud_document_id ? this.cl.upgraded : null;
+    const sig = vo ? `${vo.reason}|${vo.message}` : up ? `upgraded|${up.text}` : "";
     if (sig === (this.voSig || "")) return;
-    const was = !!this.voSig; this.voSig = sig;
-    if (!vo) { bar.classList.add("hidden"); bar.innerHTML = ""; delete bar.dataset.reason; }
+    const was = !!this.voOn; this.voSig = sig; this.voOn = !!vo;
+    if (up) {
+      bar.innerHTML = `${icon("check")}<span class="vo-text">${escapeHtml(String(up.text || ""))}</span>
+        <button class="vo-x" type="button" title="Close" aria-label="Close">${icon("tab_close")}</button>`;
+      bar.dataset.reason = "upgraded"; bar.classList.remove("hidden");
+      bar.querySelector(".vo-x").onclick = () => { this.cl.upgraded = null; this.renderViewOnly(); };
+    } else if (!vo) { bar.classList.add("hidden"); bar.innerHTML = ""; delete bar.dataset.reason; }
     else {
       const link = "Sync issues", msg = String(vo.message || "");
       const text = vo.reason === "held" && msg.endsWith(link)
@@ -573,13 +580,26 @@ const MIXIN = {
     const box = $("#modal-box");
     box.innerHTML = `<div class="mb-title">${icon(ic)}<span>${escapeHtml(title)}</span></div><div class="mb-body">${body}</div><div class="mb-foot"></div>`;
     const foot = box.querySelector(".mb-foot");
-    const close = () => $("#modal").classList.add("hidden");
+    const back = document.activeElement;
+    const close = () => { $("#modal").classList.add("hidden"); this.modalRefocus(back); };
     if (onOK) { const ok = el("button", "btn primary", "OK"); ok.onclick = async () => { try { await onOK(); close(); } catch { /* toast shown */ } }; foot.append(ok); }
     const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = close; foot.append(c);
     $("#modal").classList.remove("hidden");
     dragDialog(box, box.querySelector(".mb-title"), title);
     box.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter" && onOK) foot.querySelector(".primary").click(); if (e.key === "Escape") close(); };
     setTimeout(() => box.querySelector("input")?.focus());
+  },
+
+  // a dialog closed: the focus goes back where it was (or, that gone, to Home's file list), so the keys work again
+  // without a click first
+  modalRefocus(back) {
+    setTimeout(() => {
+      if (!$("#modal").classList.contains("hidden")) return; // (another dialog opened meanwhile: its focus stays)
+      const at = document.activeElement;
+      if (at && at !== document.body && !at.closest("#modal")) return; // (something took it meanwhile)
+      if (back?.isConnected && back !== document.body && back.getClientRects().length) back.focus();
+      else if (this.homeOpen) this.fbFocus?.();
+    });
   },
 
   // msg is HTML, except error messages, which are escaped (they may carry text from files or the server) unless

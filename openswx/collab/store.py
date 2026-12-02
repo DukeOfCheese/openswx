@@ -46,6 +46,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -333,17 +334,28 @@ def kept_documents(host: str) -> set[str]:
 class Peek(NamedTuple):
     """What a closed part's store holds (`peek`): how many changes wait for the server, the client id they were
     made under, `error` when the store cannot be read as it is (damaged, unreadable, or saved by a newer
-    openswx): opening the part says more; and `held`, the reason when the server's refusal of an imported body
-    holds its changes (meta.json's held_reason)."""
+    openswx): opening the part says more; `held`, the reason when the server's refusal of an imported body
+    holds its changes (meta.json's held_reason); and `role`, the user's role on the part when it was last open
+    here (meta.json's role: a viewer's waiting changes are held, as the open part's are)."""
 
     pending: int
     client_id: str | None
     error: str | None = None
     held: str | None = None
+    role: str | None = None
 
 
-_PEEKS: dict[str, tuple[tuple, Peek]] = {}  # (a store's folder -> (its files' size and time, what they held))
+# (a store's folder -> (its files' size and time, what they held)), the most recently used last; at most PEEKS_MAX,
+# and a store's entry goes with the store (forget_document)
+_PEEKS: dict[str, tuple[tuple, Peek, float | None]] = {}  # (the third: when a remembered unreadable store is read again)
+PEEKS_MAX = 2000
+UNREADABLE_AGAIN = 60.0  # seconds a store that could not be read is taken as still so (its files' times may not change)
 _PEEK_MU = threading.Lock()
+
+
+def _peek_forget(key: str) -> None:
+    with _PEEK_MU:
+        _PEEKS.pop(key, None)
 
 
 def _sig(p: Path) -> tuple | None:
@@ -362,20 +374,67 @@ def peek(host: str, doc_id: str) -> Peek | None:
     to cut), so it neither waits for nor gets in the way of a window that has the part open, here or in another
     openswx: the format is safe to read at any moment (the snapshot is replaced whole; the queue only grows, or
     is emptied once a newer snapshot is on disk), so at worst this reads a moment late. The engine state is
-    loaded (not the part: nothing is rebuilt) only when the files changed since the last peek."""
+    loaded (not the part: nothing is rebuilt) only when the files changed since the last peek. On Windows a file
+    being replaced at that moment cannot be read (a sharing violation): it is read again a few times, as
+    `_replace` does, before the store is called unreadable; elsewhere a file that cannot be read stays so, and
+    is not read again. An unreadable store is remembered as a readable one is, so it costs nothing more until
+    its files change or UNREADABLE_AGAIN seconds pass (a permission put right changes no file's time); this runs
+    once per row of a listing, with the command lock held."""
+    tries = REPLACE_TRIES if sys.platform == "win32" else 1
+    wait = REPLACE_WAIT
+    for i in range(tries):
+        try:
+            return _peek(host, doc_id, last=i == tries - 1)
+        except PermissionError:
+            time.sleep(wait)
+            wait *= 2
+    raise AssertionError("unreachable")
+
+
+_UNREADABLE = "the saved state of this part could not be read"
+
+
+def _peek(host: str, doc_id: str, last: bool = True) -> Peek | None:
+    """peek, once; PermissionError when a file cannot be read this moment and this is not the `last` try (on
+    the last, the store is called unreadable, and that is remembered under its files' signature)."""
     d = _server_folder(host) / _safe_doc_id(doc_id)
     snap_p, queue_p, meta_p = d / "snapshot.bin", d / "queue.bin", d / "meta.json"
     try:
         sig = (_sig(snap_p), _sig(queue_p), _sig(meta_p))
+    except PermissionError:
+        if not last:
+            raise
+        return Peek(0, None, _UNREADABLE)
     except OSError:
-        return Peek(0, None, "the saved state of this part could not be read")
+        return Peek(0, None, _UNREADABLE)
     if sig[0] is None:
         return None
     key = str(d)
     with _PEEK_MU:
-        hit = _PEEKS.get(key)
-    if hit is not None and hit[0] == sig:
+        hit = _PEEKS.pop(key, None)
+        if hit is not None:
+            _PEEKS[key] = hit  # (used now: the last to go)
+    if hit is not None and hit[0] == sig and (hit[2] is None or time.monotonic() < hit[2]):
         return hit[1]
+    again = None
+    try:
+        got = _peek_read(snap_p, queue_p, meta_p)
+    except PermissionError:
+        if not last:
+            raise
+        got, again = Peek(0, None, _UNREADABLE), time.monotonic() + UNREADABLE_AGAIN
+    if got is None:  # (removed meanwhile)
+        return None
+    with _PEEK_MU:
+        _PEEKS[key] = (sig, got, again)
+        while len(_PEEKS) > PEEKS_MAX:
+            del _PEEKS[next(iter(_PEEKS))]
+    return got
+
+
+def _peek_read(snap_p: Path, queue_p: Path, meta_p: Path) -> Peek | None:
+    """What a store's files hold (peek); None when the snapshot was removed meanwhile; PermissionError when a
+    file cannot be read."""
     try:
         snap = snap_p.read_bytes()
         try:
@@ -384,28 +443,31 @@ def peek(host: str, doc_id: str) -> Peek | None:
             data = b""
     except FileNotFoundError:  # (removed meanwhile)
         return None
+    except PermissionError:
+        raise
     except OSError:
-        return Peek(0, None, "the saved state of this part could not be read")
+        return Peek(0, None, _UNREADABLE)
     records, _at, damaged = _parse(data)
-    held = None
+    held = role = None
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
         if isinstance(meta, dict) and isinstance(meta.get("held_reason"), str):
             held = meta["held_reason"]
+        if isinstance(meta, dict) and isinstance(meta.get("role"), str):
+            role = meta["role"]
+    except PermissionError:
+        raise
     except (OSError, ValueError):
         pass
     from openswx_collab_core import Engine, StateVersionError
     try:
         eng = Engine.load(snap, records)
-        got = Peek(eng.pending_count, eng.client_id,
-                   "the saved changes of this part were damaged" if damaged else None, held)
+        return Peek(eng.pending_count, eng.client_id,
+                    "the saved changes of this part were damaged" if damaged else None, held, role)
     except StateVersionError:
-        got = Peek(0, None, "this part was saved on this computer by a newer openswx")
+        return Peek(0, None, "this part was saved on this computer by a newer openswx")
     except (RuntimeError, ValueError, RecursionError):
-        got = Peek(0, None, "the saved state of this part could not be read")
-    with _PEEK_MU:
-        _PEEKS[key] = (sig, got)
-    return got
+        return Peek(0, None, _UNREADABLE)
 
 
 _LISTING_MU = threading.Lock()
@@ -451,10 +513,19 @@ def _without(data, doc_id: str):
 class Forgotten(NamedTuple):
     """What `forget_document` did. outcome: REMOVED (store and saved rows gone; `copy` is the kept copy of the
     changes never sent, if there were any), OPEN (the part is open here: its store stays with it, and so do its
-    rows) or UNKEPT (its changes never sent could not be read or copied: the store and its rows stay)."""
+    rows) or UNKEPT (its changes never sent could not be read or copied, or the store could not be removed: the
+    store and its rows stay; `copy` is set when the copy was made and only the removal failed). `again`: the copy
+    is the one an earlier try made of this store as it still is (its removal failed then too): no new copy was
+    made, and nothing new is to be reported."""
 
     outcome: str
     copy: Path | None = None
+    again: bool = False
+
+
+# (a store's folder -> (its snapshot's and queue's size and time, the copy kept of it)) for stores whose removal
+# failed after their unsent changes were copied: the next try, until the store changes, keeps no second copy
+_KEPT: dict[str, tuple[tuple, Path | None]] = {}
 
 
 REMOVED, OPEN, UNKEPT = "removed", "open", "unkept"
@@ -469,17 +540,38 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
         st = DocStore(host, doc_id)
     except StoreInUse:
         return Forgotten(OPEN)
+    key = str(st.dir)
+    try:
+        sig = (_sig(st.dir / "snapshot.bin"), _sig(st.dir / "queue.bin"))
+    except OSError:
+        sig = None
     try:
         from openswx.collab import copies
+        with _PEEK_MU:
+            before = _KEPT.get(key)
+        again = sig is not None and before is not None and before[0] == sig and (before[1] is None
+                                                                                  or before[1].exists())
         try:
-            copy = copies.keep_unsent(st)
+            copy = before[1] if again else copies.keep_unsent(st)
         except Exception:  # noqa: BLE001 - unreadable, newer, damaged, or the copy not written: keep the store
             log.warning("the store of %s holds work that could not be kept as a copy: left as it is", doc_id,
                         exc_info=True)
             return Forgotten(UNKEPT)
-        st.remove()
+        try:
+            st.remove()
+        except OSError:
+            if st.dir.exists():  # (not even renamed away: the store stays, its unsent work already copied)
+                log.warning("the store of %s could not be removed: left as it is", doc_id, exc_info=True)
+                if sig is not None:
+                    with _PEEK_MU:
+                        _KEPT[key] = (sig, copy)
+                return Forgotten(UNKEPT, copy, again)
+            log.warning("the removed store of %s left files behind (cleaned up later)", doc_id, exc_info=True)
     finally:
         st.close()
+    with _PEEK_MU:
+        _KEPT.pop(key, None)
+    _peek_forget(str(st.dir))
     from openswx.collab import issues
     try:
         issues.forget(host, doc_id)  # (its Sync issues go with it; copy files stay)
@@ -495,5 +587,8 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
                     if new != kept["data"]:
                         kept["data"], changed = new, True
         if changed:
-            _write_listings(host, d)
+            try:
+                _write_listings(host, d)
+            except OSError:  # (the store is gone already: a stale row only asks the server again, and 404s)
+                log.warning("could not take %s out of the saved listings", doc_id, exc_info=True)
     return Forgotten(REMOVED, copy)

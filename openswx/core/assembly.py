@@ -19,6 +19,7 @@ from build123d import Compound, Location, Vector
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
+from openswx.core.document import FORMAT as PART_FORMAT
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
 
@@ -66,11 +67,15 @@ class Component:
                 and getattr(live_docs[self.link], "kind", "part") == ("assembly" if self.is_subassembly else "part"):
             return live_docs[self.link]  # follow the open document, like SOLIDWORKS updates assemblies
         if self._doc is None:
+            from openswx.exchange import migrate
             if self.is_subassembly:  # subassembly: a rigid group of its components
                 self._doc = AssemblyDocument(self.part.get("name", "SubAssem"))
                 self._doc.live_docs = live_docs or {}
             else:
                 self._doc = PartDocument(self.part.get("name", "Part"))
+            # a part (or subassembly) of a newer format is read as it is, not refused: the assembly holding it opens
+            # view only (has_newer_parts), and Edit Part in context shows it view only (session.view_only)
+            self._doc.newer_format = migrate.newer(self.part, FORMAT if self.is_subassembly else PART_FORMAT)
             self._doc.load_dict(self.part)
         return self._doc
 
@@ -337,6 +342,20 @@ class AssemblyDocument:
         self.__dict__.pop("_cut_cache", None)
         self.solve()
         return missing
+
+    def has_newer_parts(self) -> bool:
+        """Whether a component's part (or a part inside a subassembly) was saved by a newer openswx: open_part then
+        opens the assembly view only, as for an assembly file of a newer format."""
+        from openswx.exchange import migrate
+
+        def newer(d) -> bool:
+            if not isinstance(d, dict):
+                return False
+            if d.get("format") == FORMAT:
+                return bool(migrate.newer(d, FORMAT)) or any(newer(c.get("part")) for c in d.get("components") or []
+                                                             if isinstance(c, dict))
+            return bool(migrate.newer(d, PART_FORMAT))
+        return any(newer(c.part) for c in self._all_components())
 
     def _all_components(self) -> list:
         out = list(self.components)

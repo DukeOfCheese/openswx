@@ -309,3 +309,104 @@ def test_opening_a_file_from_the_tree_does_not_enter_its_journal(docs):
     call("close_document", name="Src")
     call("files_open", root="local", key="Gear.oswprt")
     assert not any(str(e.get("command", "")).startswith("files_") for e in S.APP.active_doc.journal or [])
+
+
+def test_opening_a_cloud_part_does_not_hold_the_lock_while_waiting_for_the_welcome(fake_server, monkeypatch):
+    """files_open -> DocClient.open, no store yet: it waits for the server's welcome (the real wait) with the
+    command lock let go."""
+    import test_collab_doc
+    from openswx.collab import doc as client_doc
+    d = fake_server.doc("p1", "Wheel")
+    net = test_collab_doc.FakeNet()
+    attached = threading.Event()
+    net.on_attach = lambda c: attached.set()  # (connected, never welcomed: the open waits)
+    monkeypatch.setattr(client_doc, "network", lambda: net)
+    err = []
+
+    def run():
+        try:
+            S.call("files_open", {"root": "cloud", "key": f"doc:{d}"})
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+    t = threading.Thread(target=run)
+    t.start()
+    assert attached.wait(10), "files_open never connected the part"
+    free = S.APP.lock.acquire(timeout=2)
+    if free:
+        S.APP.lock.release()
+    net.clients[d].closed = True  # (ends the wait: as if signed out meanwhile)
+    t.join(10)
+    assert free, "files_open held the command lock while waiting for the welcome"
+    assert err and "stopped" in str(err[0])
+
+
+def test_moving_a_link_to_an_open_file_leaves_the_open_document_alone(docs, tmp_path, monkeypatch):
+    """Renaming, moving or deleting a link changes the link only: a document open through what it points to keeps
+    its path (a relative link moved elsewhere points somewhere else, and must not drag the document there)."""
+    import os
+
+    from openswx.files import local
+    monkeypatch.setenv(local.TEST_TRASH_ENV, str(tmp_path / "bin"))
+    call("files_roots")
+    (docs / "real").mkdir()
+    (docs / "Sub").mkdir()
+    call("new_part", name="Gear")
+    call("save_part", path=str(docs / "real" / "Gear.oswprt"))
+    doc = S.APP.documents["Gear"]
+    try:
+        os.symlink("real", docs / "alias", target_is_directory=True)  # (relative)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted here")
+    call("files_move", root="local", key="alias", to_root="local", to_key="Sub")
+    assert Path(doc.path) == docs / "real" / "Gear.oswprt"
+    call("files_rename", root="local", key="Sub/alias", name="alias2")
+    assert Path(doc.path) == docs / "real" / "Gear.oswprt" and doc.name == "Gear"
+    call("files_delete", root="local", key="Sub/alias2")  # (not refused: only the link goes)
+    assert (docs / "real" / "Gear.oswprt").exists() and not os.path.lexists(docs / "Sub" / "alias2")
+
+
+def test_a_renamed_file_keeps_its_place_in_recent(docs):
+    from openswx.system import recent
+    _open_saved(docs)
+    touch(docs / "Other.oswprt")
+    recent.add(docs / "Gear.oswprt")
+    recent.add(docs / "Other.oswprt")  # (the newer)
+    call("files_rename", root="local", key="Gear.oswprt", name="Cog.oswprt")
+    assert [e["name"] for e in recent.entries() if e.get("path")] == ["Other.oswprt", "Cog.oswprt"]
+
+
+def test_files_open_refuses_an_entry_off_this_disk_that_is_no_cloud_document(monkeypatch):
+    from openswx.commands import files as F
+    from openswx.files import Entry
+
+    class Elsewhere:
+        id = "elsewhere"
+
+        def stat(self, key):
+            return Entry("elsewhere", key, "Thing", "part", ("Thing",), None, None, can=frozenset({"open"}))
+    monkeypatch.setattr(F, "_root", lambda root_id: Elsewhere())
+    assert "Thing cannot be opened" in fails("files_open", root="elsewhere", key="x")
+
+
+def test_files_open_looks_again_just_before_reading(docs, tmp_path, monkeypatch):
+    """A file swapped for a link pointing out of the root after files_open looked it up is not read."""
+    import os
+
+    from openswx.files.local import Local
+    call("files_roots")
+    touch(docs / "p.oswprt")
+    outside = touch(tmp_path / "outside" / "q.oswprt")
+    real_stat = Local.stat
+
+    def stat_then_swap(self, key):
+        e = real_stat(self, key)
+        os.remove(docs / "p.oswprt")
+        try:
+            os.symlink(outside, docs / "p.oswprt")
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not permitted here")
+        return e
+    monkeypatch.setattr(Local, "stat", stat_then_swap)
+    before = dict(S.APP.documents)
+    assert "outside the root" in fails("files_open", root="local", key="p.oswprt")
+    assert S.APP.documents == before

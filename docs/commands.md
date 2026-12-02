@@ -244,7 +244,7 @@ Rename a folder or file. A Cloud part keeps its open tab and Recent entry; a Loc
 files_move(root: str, key: str, to_root: str, to_key: str | None = None, confirm_assemblies: Literal['copy', 'move'] | None = None)
 ```
 
-Move a folder or file into the folder to_key (none is the root itself) of to_root. Within a root it is a plain move (a Cloud part moves only inside its project; a Local file open in openswx stays open and is saved to its new place) and returns the entry in its new place. Local to Cloud (to_key: a project or folder key): each openswx part (.oswprt) becomes a cloud document there, and its local file goes to the recycle bin once the server has it; a part open in openswx stays open as the cloud part. A folder goes with its structure; assemblies and other files are skipped and stay. If assemblies in the Local folders use any of the parts (or there are too many to check them all: complete false), nothing is moved and the answer is {needs: "confirm_assemblies", assemblies: [their files], parts: [...], complete}: call again with confirm_assemblies "copy" (the parts are copied to the Cloud and the local files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show them as missing). Cloud to Local copies (the cloud part stays). A move that failed partway can be run again: what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files take a while, so run it with start_job to follow its progress.
+Move a folder or file into the folder to_key (none is the root itself) of to_root. Within a root it is a plain move (a Cloud part moves only inside its project; a Local file open in openswx stays open and is saved to its new place) and returns the entry in its new place. Local to Cloud (to_key: a project or folder key): each openswx part (.oswprt) becomes a cloud document there, and its local file goes to the recycle bin once the server has it; a part open in openswx stays open as the cloud part. A folder goes with its structure; assemblies and other files are skipped and stay. If assemblies in the Local folders use any of the parts (or there are too many to check them all: complete false), nothing is moved and the answer is {needs: "confirm_assemblies", assemblies: [their files], parts: [...], complete}: call again with confirm_assemblies "copy" (the parts are copied to the Cloud and the local files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show them as missing). Cloud to Local copies (the cloud part stays). A move that failed partway can be run again: what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files take a while, so run it with start_job to follow its progress (a cancel stops it between files: the result then has cancelled: true, the files not reached listed as skipped).
 
 ### `files_copy`
 
@@ -252,7 +252,7 @@ Move a folder or file into the folder to_key (none is the root itself) of to_roo
 files_copy(root: str, key: str, to_root: str, to_key: str | None = None)
 ```
 
-Copy a folder or part between the Local roots and the Cloud, keeping the original. Cloud to Local (to_key: a Local folder key, none for the root): each cloud part is saved as an .oswprt file with its imported bodies (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)". Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the local file stays. Returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed}; run it with start_job to follow the progress of many files.
+Copy a folder or part between the Local roots and the Cloud, keeping the original. Cloud to Local (to_key: a Local folder key, none for the root): each cloud part is saved as an .oswprt file with its imported bodies (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)". Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the local file stays. Returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed}; run it with start_job to follow the progress of many files (a cancel stops it between files: cancelled: true, the rest listed as skipped).
 
 ### `files_delete`
 
@@ -3605,7 +3605,7 @@ Tools > Macro > Stop: end recording and save the macro as a Python script (.py) 
 run_macro(path: str)
 ```
 
-Tools > Macro > Run: execute a macro (.py, Python using the openswx API as `S`). Macros run with your permissions: run only ones you trust.
+Tools > Macro > Run: execute a macro (.py, Python using the openswx API as `S`). Macros run with your permissions: run only ones you trust. Each command the macro calls is checked as if called alone: an edit of a view-only document is refused (and stops the macro) with the reason.
 
 ### `start_job` *(read-only)*
 

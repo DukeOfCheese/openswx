@@ -3,12 +3,24 @@
 Keys are paths below the root with "/" separators ("" or None is the root). A key that leaves the root (`..`,
 an absolute path, a symlink pointing out) is refused with ValueError. Deleting never removes a file outright:
 it goes to the recycle bin / trash (send2trash), through `trash()`, the one way openswx trashes a file.
+
+A link inside the root that points out of it is not listed, and nothing can be read or listed through it (stat
+and list refuse it); the link itself can still be renamed, moved or deleted, as a link, never followed, so it
+can be tidied away. A link whose target is gone is not listed either; an answer about one (after a rename, say)
+calls it a file that cannot be opened.
+
+New names must work on every system, since folders are shared between people: the characters Windows refuses,
+its reserved names (CON, NUL, COM1...), a name ending in "." and a name starting with "." (which the browser
+hides) are refused everywhere.
 """
 
 from __future__ import annotations
 
+import errno
 import os
+import re
 import shutil
+import sys
 from pathlib import Path
 
 import send2trash
@@ -17,7 +29,8 @@ from openswx.files import Entry, Listing
 
 _ASSEMBLY = {".oswasm", ".sldasm"}
 _FILE = {".oswdrw", ".slddrw"}  # drawings open, but are neither parts nor assemblies
-_BAD_NAME = '/\\\0:*?"<>|'
+_BAD_NAME = '/\\\0:*?"<>|' + "".join(map(chr, range(1, 32)))
+_RESERVED = re.compile(r"(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])", re.IGNORECASE)
 
 
 def importable() -> set[str]:
@@ -45,6 +58,43 @@ def _unique(parent: Path, name: str) -> Path:
     return parent / f"{stem} ({n}){ext}"
 
 
+def _rename_new(src: Path, target: Path) -> None:
+    """Rename src to target, never over an item already there (FileExistsError then). Windows' rename never
+    replaces. On POSIX, where rename does, a file is hard-linked to its new name (which fails when the name is
+    taken) and then unlinked from the old one; a folder or a link (or a file on a disk without hard links) is
+    renamed after one more look, so an item made at target between that look and the rename can still be
+    replaced (rename replaces a file there, or an empty folder for a folder)."""
+    if sys.platform != "win32" and not src.is_symlink() and src.is_file():
+        try:
+            os.link(src, target)
+        except FileExistsError:
+            raise
+        except OSError:
+            pass  # (no hard links on this disk: FAT, some network shares)
+        else:
+            try:
+                os.unlink(src)
+            except OSError:
+                os.unlink(target)
+                raise
+            return
+    if sys.platform != "win32" and os.path.lexists(target):
+        raise FileExistsError(errno.EEXIST, "already exists", str(target))
+    os.rename(src, target)
+
+
+def _place(src: Path, parent: Path, name: str) -> Path:
+    """Move src to parent/name, or to "name (2).ext"... when that is taken (also when it is taken meanwhile)."""
+    for _ in range(100):
+        target = _unique(parent, name)
+        try:
+            _rename_new(src, target)
+            return target
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, "no free name", str(parent / name))
+
+
 # TESTS ONLY: a folder that trash() moves items into instead of the system trash. A test that runs openswx as a
 # separate process (the UI tests) cannot replace send2trash there; with this set, nothing reaches the test
 # machine's real recycle bin. Not a user setting, and not documented for users.
@@ -65,18 +115,29 @@ def trash(path) -> None:
     send2trash.send2trash(str(path))
 
 
-def _is_same(a: Path, b: Path) -> bool:
-    """Whether two paths are one file (a rename that only changes the case of a name, on a case-insensitive disk)."""
+def _is_same(wanted: Path, src: Path) -> bool:
+    """Whether `wanted` is `src` itself spelt in another case (a rename that only changes the case of a name, on
+    a case-insensitive disk). Not when the folder holds an entry of that exact name: on a case-sensitive disk
+    "foo" beside "Foo" is another entry, even when it is a hard link to the same file."""
     try:
-        return os.path.samefile(a, b) and a.parent == b.parent and a.name.lower() == b.name.lower()
+        return (wanted.parent == src.parent and wanted.name.lower() == src.name.lower()
+                and os.path.samefile(wanted, src) and wanted.name not in os.listdir(src.parent))
     except OSError:
         return False
 
 
 def _check_name(name: str) -> str:
+    """A new name, without the spaces around it; ValueError when it would not work on every system or would be
+    hidden (see the module's docstring)."""
     name = (name or "").strip()
-    if not name or name in (".", "..") or any(c in name for c in _BAD_NAME):
-        raise ValueError(f"not a usable name: {name!r}")
+    if not name or any(c in name for c in _BAD_NAME):
+        raise ValueError(f"not a usable name: {name!r} (none of / \\ : * ? \" < > | or control characters)")
+    if name.startswith("."):
+        raise ValueError(f"not a usable name: {name!r} (a name starting with \".\" is hidden)")
+    if name.endswith("."):
+        raise ValueError(f"not a usable name: {name!r} (a name ending in \".\" does not work on Windows)")
+    if _RESERVED.fullmatch(name.split(".")[0].rstrip(" ")):
+        raise ValueError(f"not a usable name: {name!r} (Windows keeps that name for a device)")
     return name
 
 
@@ -91,7 +152,7 @@ class Local:
     def _parts(self, key: str | None) -> list[str]:
         """The names of a key, or ValueError when it cannot stay inside the root."""
         k = (key or "").replace("\\", "/")
-        if k.startswith("/") or (len(k) > 1 and k[1] == ":") or "\0" in k:
+        if k.startswith("/") or "\0" in k or (sys.platform == "win32" and ":" in k):  # (Windows: a drive or a stream)
             raise ValueError(f"key outside the root: {key!r}")
         parts = [p for p in k.split("/") if p not in ("", ".")]
         if ".." in parts:
@@ -119,16 +180,21 @@ class Local:
         return parent / parts[-1]
 
     @staticmethod
-    def _join(key: str | None, name: str, parts: list[str]) -> str:
+    def _join(name: str, parts: list[str]) -> str:
         return "/".join([*parts, name])
 
     def _entry(self, real: Path, key: str) -> Entry:
         """The entry of an existing path, keyed by the (unresolved) key the caller used."""
+        path = tuple(key.split("/")) if key else ()
         try:
             st = real.stat()
-        except OSError:  # a link whose target is gone
+            astray = real.is_symlink() and not real.resolve().is_relative_to(self._real)
+        except OSError:
+            astray = True
+        if astray:  # a link whose target is gone, or out of the root: the link itself, which does not open
             st = real.lstat()
-        path = tuple(key.split("/")) if key else ()
+            return Entry(self.id, key, path[-1], "file", path, None, st.st_mtime,
+                         can=frozenset({"rename", "move", "delete"}))
         if real.is_dir():
             can = {"open", "mkdir", "create"} | ({"rename", "move", "delete"} if key else set())
             return Entry(self.id, key, path[-1] if path else self.root.name, "folder", path, None, st.st_mtime,
@@ -179,20 +245,31 @@ class Local:
         parent = self._resolve(parent_key)
         if not parent.is_dir():
             raise NotADirectoryError(parent_key)
-        target = _unique(parent, _check_name(name))
-        target.mkdir()
-        return self._entry(target, self._join(parent_key, target.name, parts))
+        name = _check_name(name)
+        for _ in range(100):
+            target = _unique(parent, name)
+            try:
+                target.mkdir()
+                break
+            except FileExistsError:  # (made meanwhile: the next free name)
+                continue
+        else:
+            raise FileExistsError(errno.EEXIST, "no free name", str(parent / name))
+        return self._entry(target, self._join(target.name, parts))
 
     def rename(self, key: str, name: str) -> Entry:
         src = self._item(key)
         parts = self._parts(key)[:-1]
+        if name == src.name:  # (nothing changes: never refused, even for a name the rules would not give now)
+            return self._entry(src, self._join(src.name, parts))
         name = _check_name(name)
         wanted = src.parent / name
-        if name != src.name and os.path.lexists(wanted) and not _is_same(wanted, src):
-            wanted = _unique(src.parent, name)
-        if wanted.name != src.name or wanted.parent != src.parent:  # (Path equality ignores case on Windows)
-            src.rename(wanted)
-        return self._entry(wanted, self._join(key, wanted.name, parts))
+        if name != src.name:
+            if _is_same(wanted, src):
+                src.rename(wanted)  # (only the case changes: the same file)
+            else:
+                wanted = _place(src, src.parent, name)
+        return self._entry(wanted, self._join(wanted.name, parts))
 
     def move(self, key: str, new_parent_key: str | None) -> Entry:
         src = self._item(key)
@@ -203,10 +280,9 @@ class Local:
             raise ValueError("a folder cannot be moved into itself")
         dparts = self._parts(new_parent_key)
         if dest == src.parent:
-            return self._entry(src, self._join(key, src.name, dparts))
-        target = _unique(dest, src.name)
-        src.rename(target)
-        return self._entry(target, self._join(key, target.name, dparts))
+            return self._entry(src, self._join(src.name, dparts))
+        target = _place(src, dest, src.name)
+        return self._entry(target, self._join(target.name, dparts))
 
     def delete(self, key: str) -> None:
         trash(self._item(key))

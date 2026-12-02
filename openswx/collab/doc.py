@@ -688,6 +688,8 @@ class DocClient:
         """engine.receive (call with mu held): the snapshot after a rollback, state from the welcome and other
         messages, and the frames to send. Returns the outcome for _after_receive."""
         pre = None
+        # (the engine handles each frame on its own, nothing is buffered for later, and a frame that moves the format
+        # sets the key "version", which MessagePack holds as plain text: a frame without those bytes cannot)
         if self._old_live is None and not self._newer() and b"version" in frame:
             try:  # (it may bring a newer format: our waiting work as it is now, before it is rebased onto that)
                 if self.engine.has_pending:
@@ -1386,7 +1388,10 @@ class DocClient:
         `state` was written: the queue is empty then). What refers to a blob: the engine's state (the confirmed
         and live documents, the changes waiting, the undo history) and the saved versions of the part's Sync
         issues. Any 64 hex digits in them count, which errs on keeping; so do blobs written here moments ago
-        (blobs.GC_GRACE: a change or a frame about to refer to them). Never raises: a file left is only space."""
+        (blobs.GC_GRACE: a change or a frame about to refer to them). Never raises: a file left is only space.
+        The scan relies on engine.save() holding the hashes as plain text (uncompressed MessagePack): were it ever
+        compressed, every blob would look unreferenced, and test_collab_upgrade's
+        test_blob_files_nothing_refers_to_are_removed_when_the_snapshot_is_written fails."""
         if self.blobs is None or self.store is None:
             return
         try:
@@ -1472,11 +1477,16 @@ class DocClient:
         return {**self.doc.summary(), "undone" if which == "undo" else "redone": True,
                 "pending": self.engine.pending_count}
 
-    def discard_pending(self, why: str | None = None) -> dict:
+    def discard_pending(self, why: str | None = None, *, only_held: bool = False) -> dict:
         """Give up every change waiting for the server (held while read-only, or never answered): the snapshot
         first, then a kept copy of the part with them, then the part as the server has it (APP.lock held). `why`:
-        what the notice and the Sync issue say happened (else "N held changes given up")."""
+        what the notice and the Sync issue say happened (else "N held changes given up"). only_held: only when
+        they are held (the Sync issues list's Dismiss), looked at in the same hold of `mu` that gives them up, so
+        a welcome that ends the hold in between cannot have changes given up that would have been sent; else
+        nothing is done and the answer has held: False."""
         with self.mu:
+            if only_held and issues._held_client(self) is None:
+                return {"discarded": 0, "copy": None, "issue": None, "held": False}
             res = self.engine.discard_pending()
             if res is None:
                 if self.held_reason is not None:
@@ -1540,8 +1550,15 @@ class DocClient:
         if ops:
             self._prime()
             try:
-                first = patch.apply_ops(doc, self.blobs.internalize(ops))
-            except (patch.PatchError, B.MissingBlob) as exc:
+                ops = self.blobs.internalize(ops)
+            except B.MissingBlob as exc:
+                log.info("Apply again on %s lacks an imported body: %s", self.doc_id, exc)
+                raise DocumentError("your edit cannot be applied again: an imported body it uses is no longer on "
+                                    "this computer. Nothing was applied; the issue stays, and Open shows your "
+                                    "version as far as it can") from exc
+            try:
+                first = patch.apply_ops(doc, ops)
+            except patch.PatchError as exc:
                 log.info("Apply again on %s does not fit: %s", self.doc_id, exc)
                 raise DocumentError(f"your edit cannot be applied again: what it changed is no longer in {doc.name} "
                                     f"as it was (someone deleted or replaced it since). Nothing was applied; the "
@@ -1623,6 +1640,9 @@ class DocClient:
         t = m.get("t")
         if t == "welcome":
             self.role = m.get("role")
+            if isinstance(self.role, str) and self.meta.get("role") != self.role:  # (the closed part's state: peek)
+                self.meta["role"] = self.role
+                self._write_meta()
             self.read_only_reason = m.get("read_only_reason")
             self.format_version = m.get("format_version")
             self.you = m.get("you") or {}
@@ -1804,7 +1824,8 @@ class DocClient:
 
     def original_content(self) -> dict:
         """The part as the server confirmed it, in file form (blobs back in): what Save a copy of a part of a newer
-        format writes, never this version's reading of it."""
+        format writes, never this version's reading of it. Its "name" is the part's name here (as every copy saved
+        from openswx has it): a key every format version reads alike, so nothing of the newer version is lost."""
         with self.mu:
             confirmed = self.engine.confirmed()
         return {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
@@ -1904,14 +1925,17 @@ class DocClient:
     def close(self) -> None:
         """Stop syncing. The open part stays, as a local copy; the store keeps what waits for the server. A part of a
         newer format stays view only as that local copy (session.view_only), keeping the content as the server had
-        it for Save a copy (this version's reading of it is never written under the newer version)."""
+        it for Save a copy (this version's reading of it is never written under the newer version). That content is a
+        full copy of the part, held in memory while the part stays open: the server may be out of reach by the time
+        a copy is saved. If it cannot be read now (an imported body not readable), Save a copy tries again then."""
         if self.closed:
             return
         doc = self.doc
-        if doc is not None and getattr(doc, "_collab", None) is self and getattr(doc, "newer_format", None):
+        newer = self._newer() or getattr(doc, "newer_format", None)
+        if doc is not None and getattr(doc, "_collab", None) is self and newer:
             try:
                 doc.newer_source = self.original_content()
-            except Exception:  # noqa: BLE001 - a blob not on disk: Save a copy is refused instead of guessing
+            except Exception:  # noqa: BLE001 - not readable now: Save a copy tries again, else refuses (never guesses)
                 log.exception("could not keep the content of %s", self.doc_id)
                 doc.newer_source = None
             doc.view_only = {"reason": "newer_format", "message": S.VIEW_ONLY_WORDS["newer_format"]}

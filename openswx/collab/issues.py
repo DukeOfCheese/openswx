@@ -22,19 +22,30 @@ Where they live:
   engine's `live()`) and as you had it (yours: the event's `before`), both in the engine's form (blob references,
   their bytes in the part's store), written before the record so that a record never lacks them.
 * `held` is read from what holds the changes (the open part's client, else its store, `store.peek`): id
-  `held-<document id>`. It goes when the changes are sent or given up.
+  `held-<document id>`. It goes when the changes are sent or given up. A closed part's queue counts as held for
+  the same reasons as an open one's (a viewer's: the role saved when it was last open here), so the part's state
+  is the same open or closed.
+* `refused` and `kept_copy` stay (and so does the part's "Sync issue") until the user acts on them:
+  Dismiss (a refused one, Apply again too); each holds something of yours the server does not have. Only age
+  takes them otherwise: one older than MAX_AGE (90 days) goes when an issue is next recorded, and the oldest go
+  beyond MAX_STORED (500) per server, whoever's they are (a kept copy's file stays in Sync copies). A record
+  without an account (from before records had one) is nobody's: never shown, it goes only that way.
 * `move_failed` is read from the transfer records (`transfer.failed`, transfers.json): id `move-<transfer id>`.
   Dismissing one marks its record dropped.
 
 Every write is atomic (a temporary file, then replaced, with the store's retry on Windows) and bumps
 `doc.REVISION`, so screens showing a sync state follow. Issues of a document go when it is deleted or access to
-it is lost (`forget`, from store.forget_document and an open part's "gone"); copy files stay.
+it is lost (`forget`, from store.forget_document and an open part's "gone"); copy files stay. Only the signed-in
+account's go then: the server's answer says nothing of another account on this computer (it may still have the
+part), so that account's issues of it stay until it dismisses them or they age out; Apply again on one whose
+part is gone says that its imported bodies, or the part, are no longer there.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -50,6 +61,9 @@ REFUSED, HELD, KEPT_COPY, MOVE_FAILED = "refused", "held", "kept_copy", "move_fa
 KINDS = (REFUSED, HELD, KEPT_COPY, MOVE_FAILED)
 STORED = (REFUSED, KEPT_COPY)
 MAX_STORED = 500  # records kept per server, at most (the oldest go first)
+PRUNE_STEP = 50  # records removed below MAX_STORED at once when it is passed, so the next adds read nothing
+MAX_AGE = 90 * 86400.0  # seconds: a stored issue older than this goes (dismissed or not)
+ORPHAN_AGE = 3600.0  # seconds: saved versions without their record go once older than this
 WHY_MAX = 1000  # characters of an issue's text
 _STORED_ID = re.compile(r"[0-9a-f]{32}")
 _MOVE_ID = re.compile(r"move-([0-9a-f]{32})")
@@ -89,8 +103,14 @@ def _host(server: str) -> str:
 def add(host: str, kind: str, doc_id: str, part: str, why: str, *, who=(), copy=None, base: dict | None = None,
         yours: dict | None = None) -> dict:
     """Record an issue of `kind` ("refused" or "kept_copy") for the cloud part doc_id on `host` and return it.
-    For "refused", base and yours (engine documents) are written first. Raises OSError when it cannot be
-    written (the caller logs it: an issue never stops what made it)."""
+    For "refused", base and yours (engine documents) are written first; when the record then cannot be written,
+    they are removed again. Raises OSError when it cannot be written (the caller logs it: an issue never stops
+    what made it). With no account signed in nothing is written (no one could see the issue) and the record
+    returned has id None.
+
+    It runs where the issue arises: a refusal's under the command lock, with the rollback (doc.py `_refused`),
+    like the kept copy written there. That is two small files and the pruning (`_prune`), which looks at the
+    names and times of the files and reads only those that may go."""
     if kind not in STORED:
         raise ValueError(f"not a kind of issue kept on disk: {kind!r}")
     store._safe_doc_id(doc_id)
@@ -98,18 +118,67 @@ def add(host: str, kind: str, doc_id: str, part: str, why: str, *, who=(), copy=
     rec = {"id": uuid.uuid4().hex, "kind": kind, "doc_id": doc_id, "part": str(part or "Part")[:200],
            "when": time.time(), "why": str(why or "")[:WHY_MAX], "who": [str(w)[:200] for w in who][:20],
            "copy": str(copy) if copy else None, "user": _me()}
+    if rec["user"] is None:
+        log.info("no account signed in: the Sync issue of %s is not kept", doc_id)
+        return {**rec, "id": None}
     with _MU:
         d.mkdir(parents=True, exist_ok=True)
         if kind == REFUSED:
             rec["versions"] = True
             store._write_atomic(d / f"{rec['id']}.docs.json",
                                 json.dumps({"base": base, "yours": yours}, separators=(",", ":")).encode("utf-8"))
-        store._write_atomic(d / f"{rec['id']}.json", json.dumps(rec, indent=1).encode("utf-8"))
-        old = sorted(_read_all(d), key=lambda r: r["when"])
-        for r in old[:-MAX_STORED]:
-            _unlink(d, r["id"])
+        try:
+            store._write_atomic(d / f"{rec['id']}.json", json.dumps(rec, indent=1).encode("utf-8"))
+        except BaseException:
+            _unlink(d, rec["id"])  # (no versions left behind without their record)
+            raise
+        _prune(d)
     _bump()
     return rec
+
+
+def _prune(d: Path) -> None:
+    """Old issues go (_MU held): any older than MAX_AGE, then the oldest beyond MAX_STORED; and versions left without
+    their record (a crash between the two writes) once older than ORPHAN_AGE. Only the records that may go are
+    read: those whose file is older than MAX_AGE (a record's file is never older than its `when`), or every
+    record when there are more than MAX_STORED; then it goes down to PRUNE_STEP below MAX_STORED, so the records
+    are read once per PRUNE_STEP adds at the cap, not on every add."""
+    now = time.time()
+    try:
+        entries = list(os.scandir(d))
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    recs, docs = {}, {}
+    for e in entries:
+        if e.name.endswith(".docs.json"):
+            docs[e.name[:-len(".docs.json")]] = e
+        elif e.name.endswith(".json"):
+            recs[e.name[:-len(".json")]] = e
+
+    def age(e) -> float:
+        try:
+            return now - e.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    for i, e in docs.items():
+        if i not in recs and age(e) > ORPHAN_AGE:
+            _unlink(d, i)
+    many = len(recs) > MAX_STORED
+    look = [e for e in recs.values() if many or age(e) > MAX_AGE]
+    got = []
+    for e in look:
+        try:
+            r = json.loads(Path(e.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if _valid(r) and e.name == f"{r['id']}.json":
+            got.append(r)
+    got.sort(key=lambda r: r["when"])
+    old = [r for r in got if now - r["when"] > MAX_AGE]
+    keep = [r for r in got if now - r["when"] <= MAX_AGE]
+    for r in old + (keep[:max(0, len(keep) - max(1, MAX_STORED - PRUNE_STEP))] if many else []):
+        _unlink(d, r["id"])
 
 
 def _unlink(d: Path, issue_id: str) -> None:
@@ -302,6 +371,9 @@ def _held_peek(peeked: store.Peek | None) -> str | None:
     if who is not None and peeked.client_id.partition(".")[0] != who[0]:
         n = peeked.pending
         return f"{n} change{'s' if n != 1 else ''} saved on this computer by another account, not sent"
+    if peeked.role == "viewer":  # (as an open part's read only queue: the role it had when last open here)
+        n = peeked.pending
+        return f"you can only look at this part now: {n} change{'s' if n != 1 else ''} not sent"
     return None
 
 

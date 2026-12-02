@@ -333,3 +333,170 @@ def test_two_writes_of_one_file_do_not_share_a_temp_name(tmp_path):
     assert a != b and a.exists() and b.exists()
     a.unlink()
     b.unlink()
+
+
+def test_dirty_stays_after_a_change_that_did_not_move_the_version(tmp_path, monkeypatch):
+    """A change made to the part without a command (so app.version did not move) between the snapshot and the
+    replace: the file lacks it, so the part stays unsaved."""
+    _on()
+    p = _saved_block(tmp_path)
+    real = autosave._write
+    seen = []
+
+    def write(path, data):
+        if not seen:
+            seen.append(1)
+            monkeypatch.setattr(autosave, "DEBOUNCE", 30)
+            APP.active_doc.set_material("Brass", None, None)  # (straight on the document: no bump)
+        return real(path, data)
+
+    monkeypatch.setattr(autosave, "_write", write)
+    S.set_material("Bronze")
+    assert autosave.wait_idle(5)
+    assert seen and "Brass" not in p.read_text() and S.get_model()["dirty"]
+
+
+def test_a_temp_file_is_removed_when_a_check_raises(tmp_path, monkeypatch):
+    _on()
+    _saved_block(tmp_path)
+    monkeypatch.setattr(autosave, "DEBOUNCE", 30)
+    S.set_material("Brass")
+    real = autosave.eligible
+    calls = {"n": 0}
+
+    def eligible(doc):
+        calls["n"] += 1
+        if calls["n"] == 3:  # (flush, the snapshot, then the check before the replace)
+            raise RuntimeError("boom")
+        return real(doc)
+
+    monkeypatch.setattr(autosave, "eligible", eligible)
+    autosave.flush(APP, APP.active_doc)
+    assert calls["n"] == 3 and not list(tmp_path.glob("*.tmp"))
+
+
+def test_an_orphaned_temp_file_is_swept_once_old(tmp_path, monkeypatch):
+    _on()
+    p = _saved_block(tmp_path)
+    old = tmp_path / f"{p.name}.123.456.789.tmp"
+    new = tmp_path / f"{p.name}.123.456.790.tmp"
+    other = tmp_path / f"{p.name}.notours.tmp"
+    for f in (old, new, other):
+        f.write_bytes(b"{}")
+    hour_ago = time.time() - autosave.STALE_TEMP - 60
+    os.utime(old, (hour_ago, hour_ago))
+    os.utime(other, (hour_ago, hour_ago))
+    S.set_material("Brass")
+    assert autosave.wait_idle(5) and _same_as_document(p)
+    assert not old.exists() and new.exists() and other.exists()  # (only ours, and only old ones)
+
+
+def test_flush_all_waits_for_a_held_lock_once_not_per_part(tmp_path, monkeypatch):
+    _on()
+    p1 = _saved_block(tmp_path, "one")
+    S.set_material("Brass")
+    p2 = _saved_block(tmp_path, "two")
+    S.set_material("Brass")
+    autosave.cancel_all()
+    for d in APP.documents.values():
+        d.dirty = True
+    before = (p1.read_bytes(), p2.read_bytes())
+    monkeypatch.setattr(autosave, "EXIT_WAIT", 0.3)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with APP.lock:
+            holding.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    holding.wait(5)
+    t0 = time.monotonic()
+    try:
+        autosave.flush_all()
+        took = time.monotonic() - t0
+    finally:
+        release.set()
+        t.join()
+    assert took < 1.0  # (one EXIT_WAIT in all, not one per part)
+    # (the lock was never free: neither part was written, and both still show they are unsaved)
+    assert (p1.read_bytes(), p2.read_bytes()) == before
+    assert all(d.dirty for d in APP.documents.values())
+
+
+def test_a_part_changed_by_a_command_that_ends_on_another_is_written(tmp_path, monkeypatch):
+    """Every part a command leaves unsaved is scheduled, not only the active one."""
+    _on()
+    p = _saved_block(tmp_path, "first")
+    first = APP.active
+    monkeypatch.setattr(autosave, "DEBOUNCE", 30)
+    S.set_material("Brass")
+    autosave.cancel_all()  # (as if that change had not been scheduled: only the active part was, before)
+    _saved_block(tmp_path, "second")
+    assert APP.active != first and APP.documents[first].dirty
+    monkeypatch.setattr(autosave, "DEBOUNCE", 0.05)
+    S.set_material("Bronze")  # (on the second part)
+    assert autosave.wait_idle(5)
+    assert "Brass" in p.read_text() and not APP.documents[first].dirty
+
+
+def test_cancel_all_stops_the_thread_and_the_next_change_starts_another(tmp_path):
+    """Between tests (conftest) nothing of autosave runs on: a write, or its read of the settings, behind the next
+    test's back made that test's reset of settings.json fail on Windows (the file was open)."""
+    _on()
+    p = _saved_block(tmp_path)
+    S.set_material("Brass")
+    t = autosave._state["thread"]
+    assert t is not None and t.is_alive()
+    assert autosave.cancel_all(5)
+    assert not t.is_alive() and autosave.pending() == 0
+    S.set_material("Bronze")
+    assert autosave._state["thread"] is not t and autosave.wait_idle(5)
+    assert "Bronze" in p.read_text()
+
+
+@pytest.mark.parametrize("meanwhile", ["later", "schedule"])
+def test_cancel_all_holds_against_a_write_put_off_or_a_schedule_while_it_stops(tmp_path, monkeypatch, meanwhile):
+    """A write under way that finds a command running ("later") is not put back once stopping, and a change
+    scheduled while cancel_all stops the thread is dropped with the rest: cancel_all ends at once, nothing pending."""
+    _on()
+    p = _saved_block(tmp_path)
+    doc = APP.active_doc
+    inside, go = threading.Event(), threading.Event()
+
+    def save(app, d, force=False, deadline=None):
+        inside.set()
+        go.wait(5)
+        return "later"
+    monkeypatch.setattr(autosave, "_save", save)
+    S.set_material("Brass")
+    assert inside.wait(5)
+    got = []
+    t = threading.Thread(target=lambda: got.append(autosave.cancel_all(5)))
+    t.start()
+    deadline = time.monotonic() + 5
+    while not autosave._state["cancelling"] and time.monotonic() < deadline:
+        time.sleep(0.005)
+    if meanwhile == "schedule":
+        doc.dirty = True
+        autosave.schedule(APP, doc)
+    t0 = time.monotonic()
+    go.set()
+    t.join(10)
+    assert got == [True] and time.monotonic() - t0 < 2 and autosave.pending() == 0
+    assert autosave._state["thread"] is None or not autosave._state["thread"].is_alive()
+    assert p.exists()
+
+
+def test_a_command_reads_the_setting_only_when_a_part_qualifies(tmp_path, monkeypatch):
+    """schedule_changed runs after every command on whatever thread ran it: with no unsaved local part that has a
+    file, it does not open settings.json."""
+    _on()
+    reads = []
+    real = settings.get
+    monkeypatch.setattr(settings, "get", lambda key: (reads.append(key), real(key))[1])
+    S.new_part()
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 10])  # (unsaved, but no file: nothing to write)
+    assert "autosave_local" not in reads

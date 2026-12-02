@@ -284,11 +284,11 @@ class Blobs:
             names = [q.name for q in self.folder.iterdir()]
         except (FileNotFoundError, NotADirectoryError):
             return 0
-        gone = 0
-        for name in names:
-            if not _SHA.fullmatch(name) or name in keep:
-                continue
-            with self._mu:
+        doomed: set[str] = set()
+        with self._mu:  # (what memory holds of them first, in one pass: the strings known by id are filtered once)
+            for name in names:
+                if not _SHA.fullmatch(name) or name in keep:
+                    continue
                 at = self._put_at.get(name)
                 if at is not None and now - at < GC_GRACE:
                     continue
@@ -296,7 +296,14 @@ class Blobs:
                 if old is not None:
                     self._lru_bytes -= len(old)
                 self._put_at.pop(name, None)
-                self._ids = {k: v for k, v in self._ids.items() if v[1] != name}
+                doomed.add(name)
+            if doomed:
+                self._ids = {k: v for k, v in self._ids.items() if v[1] not in doomed}
+        gone = 0
+        for name in sorted(doomed):
+            with self._mu:
+                if name in self._put_at:  # (put again since it was chosen: about to be referred to)
+                    continue
             try:
                 (self.folder / name).unlink()
                 gone += 1

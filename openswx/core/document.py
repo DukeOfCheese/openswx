@@ -348,12 +348,16 @@ class PartDocument:
     @classmethod
     def open(cls, path: str, newer_ok: bool = False) -> "PartDocument":
         """The part in file `path`. newer_ok: a file of a newer format opens as it is (`newer_format` says its
-        version), for open_part to show it view-only; otherwise it is refused."""
+        version), for open_part to show it view-only, and `newer_source` keeps the file's bytes as they were read
+        (what Save a copy writes, even if the file changes on disk meanwhile); otherwise it is refused."""
         from openswx.exchange import migrate
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = Path(path).read_bytes()
+        data = json.loads(raw.decode("utf-8"))
         doc = cls(Path(path).stem)
         if newer_ok:
             doc.newer_format = migrate.newer(data, FORMAT)
+            if doc.newer_format:
+                doc.newer_source = raw
         doc.load_dict(data)
         doc.path = str(path)
         doc.dirty = False

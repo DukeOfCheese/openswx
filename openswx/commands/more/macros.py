@@ -42,18 +42,23 @@ def macro_stop(path: str | None = None) -> dict:
 @command(mutates=False, category="tools", mcp=False)
 def run_macro(path: str) -> dict:
     """Tools > Macro > Run: execute a macro (.py, Python using the openswx API as `S`). Macros run with your
-    permissions: run only ones you trust."""
+    permissions: run only ones you trust. Each command the macro calls is checked as if called alone: an edit of a
+    view-only document is refused (and stops the macro) with the reason."""
     import runpy
     from openswx import session
     p = Path(path)
     if not p.is_file() or p.suffix != ".py":
         raise DocumentError(f"no macro file {path!r}")
-    before = len(APP.log)
+    before = APP.logged
+    outer = getattr(session._TL, "macro_depth", None)
+    session._TL.macro_depth = session._TL.depth  # (the macro's own calls: view-only mode's gate, see command())
     try:
         runpy.run_path(str(p), init_globals={"S": session}, run_name="__main__")
     except session.CommandError as exc:
         raise DocumentError(f"the macro stopped: {exc}") from exc
-    return {"path": str(p.resolve()), "commands": len(APP.log) - before}
+    finally:
+        session._TL.macro_depth = outer
+    return {"path": str(p.resolve()), "commands": APP.logged - before}
 
 
 __all__ = ["macro_start", "macro_stop", "macro_status", "run_macro"

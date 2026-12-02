@@ -34,6 +34,7 @@ class Application:
         self.active: str | None = None
         self.version = 0
         self.log: list[dict] = []
+        self.logged = 0  # (entries ever added to the log, which keeps only the last 200)
         self.capture_requests: dict[str, dict] = {}
         self._doc_counter = 0
         self.sim_result = None  # (document revision, fea result) of the last simulation_run
@@ -104,6 +105,7 @@ class Application:
         self.log.append({"t": time.time(), "command": command, "args": _short(args), "ok": ok,
                          "message": message, "origin": origin})
         self.log = self.log[-200:]
+        self.logged += 1
 
 
 APP = Application()
@@ -209,7 +211,20 @@ def view_only(doc) -> dict | None:
     c = getattr(doc, "_collab", None)
     if c is not None and getattr(c, "closed", True) is False:
         return c.view_only()
-    return getattr(doc, "view_only", None)
+    vo = getattr(doc, "view_only", None)
+    if vo is None and getattr(doc, "newer_format", None):  # (a component's part shown by Edit Part in context)
+        return {"reason": "newer_format", "message": VIEW_ONLY_WORDS["newer_format"]}
+    return vo
+
+
+def newer_format(doc) -> bool:
+    """Whether `doc` is view only for a newer format: its content's own version says so, or (a cloud part) the
+    welcome's format_version does. Save a copy and putting a part in the Cloud then use its original content, never
+    this version's reading of it."""
+    if getattr(doc, "newer_format", None):
+        return True
+    vo = view_only(doc)
+    return vo is not None and vo.get("reason") == "newer_format"
 
 
 def view_only_refusal(name: str) -> str | None:
@@ -269,7 +284,8 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             _TL.depth = depth + 1
             hooked = None  # [(hook, token)] while the hooks wait for this command's outcome
             try:
-                if mutates and outer is None and not getattr(_TL, "preview", False):
+                gated = outer is None or depth == getattr(_TL, "macro_depth", None)  # (a macro's own calls too)
+                if mutates and gated and not getattr(_TL, "preview", False):
                     refusal = view_only_refusal(fn.__name__)  # (before anything runs: nothing to undo or send)
                     if refusal is not None:
                         raise DocumentError(refusal)
@@ -323,7 +339,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                     from openswx.system import recovery
                     recovery.start(APP)  # (autosave thread: started by the first change, see recovery.py)
                     from openswx.system import autosave
-                    autosave.schedule(APP, APP.documents.get(APP.active))  # (local autosave, off by default)
+                    autosave.schedule_changed(APP)  # (local autosave, off by default)
             return result
         COMMANDS[fn.__name__] = {"fn": wrapper, "mutates": mutates, "category": category, "mcp": mcp,
                                  "doc": inspect.getdoc(fn) or ""}

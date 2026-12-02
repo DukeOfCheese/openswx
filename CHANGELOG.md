@@ -46,19 +46,57 @@ formats or commands; files are migrated automatically and the change is listed h
     computer), and the edit tools are hidden or switched off instead of edits being undone afterwards. Viewing,
     measuring, section views, exports and Save a Copy still work; agents get the same reason when an edit is
     refused (`get_model`'s `view_only`). An `.oswprt` / `.oswasm` saved by a newer openswx, which used to be
-    refused, now opens this way and is never saved over.
+    refused, now opens this way and is never saved over. So does an assembly holding a part saved by a newer
+    openswx (it failed to open before), and Save a Copy of a newer file writes it as it was when opened, even if
+    the file changed on disk since. A macro's edits of a view-only document are refused like any other.
   - **Save local parts automatically** (Tools > User Settings, `autosave_local`, off by default): a local part
-    that has a file is written a moment after each change and when it closes. Off, saving is as before.
+    that has a file is written a moment after each change and when it closes. Off, saving is as before. On, the
+    question when closing such a part says that it is written either way (when the setting cannot be read at
+    that moment, it says both cases rather than that the changes are lost); every part a command changed is
+    written, not only the active one; a temp file left by a write that was cut short (openswx killed) goes once
+    it is an hour old; quitting from the tray no longer waits for a command that never ends.
+  - Local names that would not work on every system are refused when making or renaming a folder or file:
+    the characters Windows refuses, its device names (CON, NUL, COM1...), a name ending in "." and a name
+    starting with "." (the browser hides those). A rename or move no longer writes over a file that takes
+    the chosen name at the same moment; renaming or moving a link leaves a document open through it where it is;
+    a renamed file keeps its place in Recent.
+  - A cloud part open here whose folder is deleted stays listed (as gone, to be opened) in the place above,
+    online and offline; a part the server says is gone stays marked so offline too. A viewer's part with
+    changes of yours waiting shows Sync issue whether it is open or not. A cloud rename always reaches the
+    open part's tab, and Recent follows a part only on its own server.
+  - The browser's context menu has **Move to…** (into another folder of the same root, or of the same cloud
+    project), as dragging does. After a dialog closes, the list keeps the keyboard (F2, Del, arrows) without a
+    click first; deleting a cloud folder says that it is counting what is in it (Del again says it is still
+    counting, and does not ask twice); Move to… is shown disabled for a cloud part or folder reached outside its
+    project (from Recent or Sync issues), and says when its list of folders was cut short;
+    Enter in User Settings' folder path adds the folder instead of closing the dialog.
+  - Moves and copies between Local and the Cloud: a cancelled move or copy stops between files and still says
+    what it did (`cancelled: true`, the rest listed as skipped), even when the cancel comes after the last file,
+    and leaves local folders it did not get to, or that were empty to begin with, where they are;
+    an open part moved in keeps its local file when that file was rewritten or opened again meanwhile; a part
+    copied out never writes over a file that takes its name at the same moment. The move records
+    (transfers.json) are locked against a second openswx process (on Windows a lock file still being deleted is
+    waited for, and one that cannot be removed after the write no longer fails it), a damaged one is set aside as
+    `transfers.json.corrupt-<time>` instead of being written over, and a retry of a move into a folder still
+    finds the Cloud folder an earlier attempt made after many other moves. An open part moved in goes with its
+    unsaved edits, and closing it with "Don't save" while it is being sent leaves them in the cloud part.
+  - Sync issues: a refused change or kept copy older than 90 days goes by itself when the next issue is
+    recorded (beyond 500 per server the oldest go, as before); none is recorded while signed out. Apply again
+    no longer blames someone else when it is your imported body that is missing, and does nothing when the
+    issue was applied or dismissed while its part was opening; Dismiss of held changes gives up nothing when,
+    once the part is open, they are no longer held. A deleted part whose copy on this computer cannot be
+    removed (a file in it held open) is kept as one copy with one Sync issue, not one more on every refresh.
   - **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an
-    older part format (with no changes of theirs waiting on it), openswx updates it for everyone and a toast
-    says so; anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as
+    older part format (with no changes of theirs waiting on it), openswx updates it for everyone and the
+    banner over the part says so (until closed with its x); anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as
     a copy in the old format, with a Sync issue. A viewer never updates a part.
   - A part held because the server refused one of its imported bodies stays held after openswx restarts, until
     its changes are given up. Imported bodies a cloud part no longer uses are removed from the copy kept on
     this computer.
   - Behaviour that changes: a local file you cannot write opens view only, including a file whose POSIX mode is
     read only (0444) for you; with autosave on, closing a local part writes it, even when you choose "Don't
-    save"; Sync issues belong to the account signed in, so another account on the same computer neither sees
+    save", and every unsaved local part that has a file is written a moment after the next change to any part,
+    including one left unsaved before autosave was turned on; Sync issues belong to the account signed in, so another account on the same computer neither sees
     nor applies yours. Home's separate Local and Cloud tabs are gone. This needs openswx-collab server 0.2 with
     folder delete and format upgrade (as for 2a, openswx is not released until `openswx-collab-core` and that
     server are published).
@@ -110,6 +148,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Escape closes a dialog even when the focus is not in it yet (pressed at once, as after F2 in Home's file
+  browser) or went to the page after a click on the dialog's text.
 - With an agent workspace set, each command in an agent's `batch` is now kept inside the workspace as if it
   had been called on its own (before, a command in a batch could read or write files outside it).
 - Opened SOLIDWORKS parts: a sketch now sits under the feature made from it in the FeatureManager and is hidden,

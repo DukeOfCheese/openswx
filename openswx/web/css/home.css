@@ -396,7 +396,8 @@
 .fb-issues .fb-issue.selected {
   background: var(--accent-soft);
 }
-.fb-row:focus {
+.fb-row:focus,
+.fb-body:focus {
   outline: none;
 }
 .fb-row:focus-visible {

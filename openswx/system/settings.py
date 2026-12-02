@@ -7,6 +7,7 @@ OPENSWX_SHOW_HOME for show_home), so a launch can still be configured from outsi
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -126,7 +127,7 @@ def get(key: str):
     try:
         return _check(key, v)
     except SettingsError:
-        return SETTINGS[key]["default"]
+        return copy.deepcopy(SETTINGS[key]["default"])  # (a copy: a caller changing it never changes the default)
 
 
 def all_settings() -> dict:

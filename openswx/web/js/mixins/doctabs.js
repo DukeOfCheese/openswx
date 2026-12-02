@@ -148,17 +148,31 @@ const MIXIN = {
     const doc = (this.docs?.documents || []).find((d) => d.name === name);
     const cloud = this.cl?.all?.some((c) => c.document === name); // (a cloud part: the server keeps every change already)
     if (doc?.dirty && !cloud) {
-      const answer = await this.askSaveChanges(name);
+      // (with "Save local parts automatically" on, closing a local part that has a file writes it either way. The
+      // server is asked (an agent may have changed it), for a moment only: a long command holds its lock. With no
+      // answer the settings this window last saw say, and without those the prompt says both cases.)
+      let autosaved = false;
+      if (doc.kind === "part" && doc.path) {
+        const s = await Promise.race([this.api("/api/command", { name: "get_settings", args: {} }).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 1500))]);
+        if (s?.ok) this.userSettings = { ...(this.userSettings || {}), ...s.result.settings };
+        autosaved = s?.ok || this.userSettings ? !!this.userSettings.autosave_local : null;
+      }
+      const answer = await this.askSaveChanges(name, autosaved);
       if (answer === "cancel") return;
       if (answer === "save") return this.saveThenClose(name);
     }
     await this.run("close_document", { name }).then(() => this.vp.zoomFit()).catch(() => {});
   },
 
-  askSaveChanges(name) {
+  // autosaved: whether "Save local parts automatically" is on (null: not known)
+  askSaveChanges(name, autosaved = false) {
     return new Promise((resolve) => {
+      const after = autosaved ? "Save local parts automatically is on: closing it writes the changes to its file even if you don't save."
+        : autosaved === null ? "If you don't save, your changes are lost, unless Save local parts automatically is on: then closing it writes them to its file."
+        : "If you don't save, your changes are lost.";
       this.modal("Unsaved changes", `<p>Save the changes to <b>${escapeHtml(name.replace(/ > /g, " › "))}</b> before closing it?</p>
-        <p class="pm-msg">If you don't save, your changes are lost.</p>`, null, "save");
+        <p class="pm-msg">${after}</p>`, null, "save");
       const box = $("#modal-box"), foot = box.querySelector(".mb-foot");
       const done = (a) => { $("#modal").classList.add("hidden"); resolve(a); };
       const save = el("button", "btn primary", "Save"); save.onclick = () => done("save");

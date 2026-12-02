@@ -21,7 +21,7 @@ from openswx.files import Entry, Provider  # noqa: E402
 from openswx.files import cloud as cloud_mod  # noqa: E402
 from openswx.files.cloud import Cloud, OfflineError, SignedOut  # noqa: E402
 from openswx.system import recent  # noqa: E402
-from test_collab_doc import SERVER, FakeNet, block_part, share  # noqa: E402
+from test_collab_doc import SERVER, FakeNet, block_part, settle, share, welcome  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home for every test here too)
 
 HOST = ids.host_of(SERVER)
@@ -34,6 +34,7 @@ class FakeServer:
 
     def __init__(self):
         self.down = False
+        self.fail: dict[str, int] = {}  # (path -> the status every request to it gets)
         self.requests: list[tuple[str, str, str]] = []
         self._ids = (f"{n:032x}" for n in itertools.count(1))
         self.orgs = {"o1": {"id": "o1", "name": "Robotics", "role": "owner"},
@@ -65,6 +66,8 @@ class FakeServer:
             raise httpx.ConnectError("refused", request=request)
         m, path, q = request.method, request.url.path, request.url.params
         self.requests.append((m, path, request.url.query.decode()))
+        if path in self.fail:
+            return httpx.Response(self.fail[path], json={"detail": "failed"})
         body = json.loads(request.content) if request.content else {}
         parts = path.strip("/").split("/")[1:]  # (without "api")
         no = httpx.Response(404, json={"detail": "not found"})
@@ -582,3 +585,156 @@ def test_folders_and_the_root_carry_no_sync_state(server, cloud):
     server.folder("p1", "Chassis")
     (row,) = cloud.list("project:p1")
     assert row.kind == "folder" and row.sync is None
+
+
+# ------------------------------------------------------------------------------------------ minor follow-ups
+
+
+def test_an_open_part_s_tab_follows_even_when_its_store_already_has_the_name(server, cloud):
+    """The tab is compared, not only the store's name: a rename seen while the tab could not be renamed is
+    finished at the next listing."""
+    doc = block_part()
+    c = share(FakeNet(), doc)
+    server.doc("p1", "Big block", doc_id="doc1")
+    c.meta["name"] = "Big block"  # (the name taken already, the tab not renamed yet)
+    cloud.list("project:p1")
+    assert S.APP.active == "Big block" and S.APP.documents["Big block"] is doc
+
+
+def test_renaming_the_tab_waits_for_the_command_lock_only_so_long(server, cloud, monkeypatch):
+    import threading
+    doc = block_part()
+    share(FakeNet(), doc)
+    server.doc("p1", "Big block", doc_id="doc1")
+    held, done = threading.Event(), threading.Event()
+
+    def busy():  # (a long command elsewhere)
+        with S.APP.lock:
+            held.set()
+            done.wait(10)
+    t = threading.Thread(target=busy)
+    t.start()
+    held.wait(10)
+    monkeypatch.setattr(cloud_mod, "LOCK_WAIT", 0.05)
+    try:
+        cloud.list("project:p1")  # (returns: the tab keeps its name for now)
+        assert "Big block" not in S.APP.documents and doc in S.APP.documents.values()
+    finally:
+        done.set()
+        t.join()
+    cloud.list("project:p1")
+    assert S.APP.active == "Big block" and S.APP.documents["Big block"] is doc
+
+
+def test_recent_follows_and_forgets_only_the_part_on_this_server(server, cloud):
+    w = server.doc("p1", "Wheel")
+    recent.add(doc_id=w, kind="part", name="Theirs", server="https://elsewhere.example")
+    cloud.rename(f"doc:{w}", "Front wheel")
+    assert [e["name"] for e in recent.entries()] == ["Theirs"]
+    cloud.delete(f"doc:{w}")
+    assert [e["name"] for e in recent.entries()] == ["Theirs"]
+    assert recent.remove(doc_id=w, server=SERVER) and recent.remove(doc_id=w) == []
+
+
+def test_a_document_that_left_a_listing_and_cannot_be_looked_up_is_logged_and_kept(server, cloud, caplog):
+    kept_store("doc9")
+    server.doc("p1", "Kept", doc_id="doc9")
+    cloud.list("project:p1")
+    server.docs["doc9"]["project_id"] = "p2"
+    server.fail["/api/documents/doc9"] = 500
+    with caplog.at_level("WARNING", logger="openswx.files.cloud"):
+        assert names(cloud.list("project:p1")) == []
+    assert "answered 500" in caplog.text and (ids.folder() / "docs" / HOST / "doc9").exists()
+
+
+def test_a_gone_row_stays_gone_offline(server, cloud):
+    folder, _ = closed_with_edits(server)
+    cloud.list("project:p1")
+    (folder / "snapshot.bin").write_bytes(b"not an engine state")
+    del server.docs["doc1"]
+    cloud.list("project:p1")
+    server.down = True
+    (row,) = cloud.list("project:p1")
+    assert row.doc_id == "doc1" and row.sync == {"gone": True} and row.can == frozenset({"open"})
+
+
+def test_a_part_open_here_in_a_deleted_folder_is_listed_in_the_place_above(server, cloud):
+    share(FakeNet(), block_part())
+    f = server.folder("p1", "Chassis")
+    server.doc("p1", "Block", folder=f, doc_id="doc1")
+    cloud.list("project:p1")
+    cloud.list(f"folder:{f}")
+    cloud.delete(f"folder:{f}")
+    for down in (False, True):
+        server.down = down
+        listed = cloud.list("project:p1")
+        assert [(e.doc_id, e.sync) for e in listed] == [("doc1", {"gone": True})]
+
+
+@pytest.mark.parametrize("parent_listed", ["now", "never"])
+def test_a_part_that_had_to_stay_is_listed_above_when_that_place_was_never_listed_here(server, cloud, monkeypatch,
+                                                                                       parent_listed):
+    """The folder was reached without listing the project here (a link, Recent): the place above is listed when the
+    folder is deleted, or, if that fails, saved with only the part that had to stay; it is reachable in Home."""
+    share(FakeNet(), block_part())
+    f = server.folder("p1", "Chassis")
+    server.doc("p1", "Block", folder=f, doc_id="doc1")
+    server.doc("p1", "Other", doc_id="doc2")
+    cloud.list(f"folder:{f}")
+    real, blocked = cloud._contents, [parent_listed == "never"]
+
+    def contents(kind, ident):
+        if blocked[0]:
+            raise OSError("offline")
+        return real(kind, ident)
+    monkeypatch.setattr(cloud, "_contents", contents)
+    cloud.delete(f"folder:{f}")
+    blocked[0] = False
+    server.down = True
+    listed = {e.doc_id: e.sync for e in cloud.list("project:p1")}
+    assert listed["doc1"] == {"gone": True}
+    assert ("doc2" in listed) == (parent_listed == "now")  # (only what the server said is listed offline)
+    server.down = False
+    listed = {e.doc_id: e.sync for e in cloud.list("project:p1")}
+    assert listed["doc1"] == {"gone": True} and "doc2" in listed
+
+
+def test_a_listing_that_cannot_be_saved_after_the_store_went_still_reports_the_copy(server, cloud, monkeypatch):
+    folder, sync_copies = closed_with_edits(server)
+    cloud.list("project:p1")
+    del server.docs["doc1"]
+
+    def refused(host, d):
+        raise PermissionError(13, "denied")
+    monkeypatch.setattr(store, "_write_listings", refused)
+    with pytest.raises(FileNotFoundError, match="never sent were kept"):
+        cloud.stat("doc:doc1")
+    assert not folder.exists() and copied_depth(sync_copies) == 25
+    assert [i["kind"] for i in issues.stored(HOST)] == ["kept_copy"]
+
+
+def test_a_folder_s_project_comes_from_the_listings_saved_here(server, cloud):
+    f = server.folder("p2", "Arm parts")
+    cloud.stat(f"folder:{f}")  # (never seen: the projects are looked through)
+    server.requests.clear()
+    again = Cloud(SERVER, {"id": "u1", "name": "Ada"})  # (another command: nothing in memory)
+    assert again.stat(f"folder:{f}").name == "Arm parts"
+    assert [p for _, p, _ in server.requests] == ["/api/projects/p2/folders"]
+
+
+def test_a_viewer_s_waiting_changes_are_a_sync_issue_open_or_closed(server, cloud):
+    net = FakeNet()
+    c = share(net, block_part())
+    server.doc("p3", "Block", doc_id="doc1")  # (Notes: the user is a viewer there now)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    net.connect("doc1", welcome(1, changes=[], read_only=True))
+    settle(c)
+    (row,) = cloud.list("project:p3")
+    assert row.sync["state"] == "Sync issue" and row.sync["open"] is True
+    c.close()
+    S.APP.documents.clear()
+    S.APP.active = None
+    (row,) = cloud.list("project:p3")
+    assert row.sync["state"] == "Sync issue" and row.sync["open"] is False
+    assert [i["id"] for i in issues.listing(SERVER)] == ["held-doc1"]

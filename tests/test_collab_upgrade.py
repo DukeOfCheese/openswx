@@ -310,6 +310,31 @@ def test_an_old_client_connected_during_the_upgrade_keeps_its_old_format_work_wh
     assert len(issues.mine(HOST)) == 1
 
 
+def test_several_changes_in_flight_refused_after_the_upgrade_make_one_kept_copy_and_no_refused_issue():
+    net = FakeNet()
+    doc = block_part()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude1")["id"]
+    params = migrated_params(D.plain(feature(doc, "Boss-Extrude1")["params"]))
+    S.edit_feature("Boss-Extrude1", {"depth": 33})
+    S.edit_feature("Boss-Extrude1", {"depth": 34})
+    S.call("set_material", {"name": "Brass"})
+    sent = net.changes("doc1")
+    assert len(sent) == 3
+    c.on_frame(remote(1, [{"op": "set", "path": ["version"], "value": 3},
+                          {"op": "set", "path": ["test_migrated"], "value": "2 -> 3"},
+                          {"op": "set", "path": ["features", fid, "params"], "value": params}], command="upgrade"))
+    c.on_frame(rejected(sent[0]["change_id"], "read_only", message="the part was upgraded"))
+    settle(c)
+    for m in sent[1:]:  # (the others' refusals come later, one frame each, after the work was given up)
+        c.on_frame(rejected(m["change_id"], "read_only", message="the part was upgraded"))
+        settle(c)
+    st = c.status()
+    assert st["pending"] == 0 and st["view_only"]["reason"] == "newer_format"
+    assert [i["kind"] for i in issues.mine(HOST)] == [issues.KEPT_COPY]
+    assert [n["kind"] for n in st["notices"]] == ["discarded"]
+
+
 # --------------------------------------------------------------------------------------- the upload hold
 
 
@@ -420,6 +445,27 @@ def test_blob_files_nothing_refers_to_are_removed_when_the_snapshot_is_written(m
     left = {p.name for p in folder.iterdir()}
     assert for_issue not in left and fresh not in left
     assert in_doc in left  # (undo can bring the note back: the engine's history still refers to it)
+
+
+def test_collecting_many_files_forgets_only_their_strings_and_keeps_one_put_again(tmp_path, monkeypatch):
+    blobs = B.Blobs(tmp_path / "blobs")
+    texts = [c * 20_000 for c in "ABCDEF"]
+    blobs.externalize({"t": texts}, full=True)  # (each long string put and known by id)
+    shas = [_sha(t) for t in texts]
+    monkeypatch.setattr(B, "GC_GRACE", 0.0)
+    real = Path.unlink
+    first, put_again = sorted(shas[:5])[:2]  # (the files go in hash order)
+
+    def unlink(self, *a, **k):  # (a put of one of them while the others go)
+        if self.name == first:
+            blobs.put(put_again, texts[shas.index(put_again)].encode())
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert blobs.collect({shas[5]}) == 4
+    left = {p.name for p in (tmp_path / "blobs").iterdir()}
+    assert left == {shas[5], put_again}
+    assert {sha for _, sha in blobs._ids.values()} == {shas[5]}
 
 
 def test_blob_files_go_with_a_removed_store():
