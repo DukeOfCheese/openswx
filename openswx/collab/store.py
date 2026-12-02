@@ -347,8 +347,9 @@ class Peek(NamedTuple):
 
 # (a store's folder -> (its files' size and time, what they held)), the most recently used last; at most PEEKS_MAX,
 # and a store's entry goes with the store (forget_document)
-_PEEKS: dict[str, tuple[tuple, Peek]] = {}
+_PEEKS: dict[str, tuple[tuple, Peek, float | None]] = {}  # (the third: when a remembered unreadable store is read again)
 PEEKS_MAX = 2000
+UNREADABLE_AGAIN = 60.0  # seconds a store that could not be read is taken as still so (its files' times may not change)
 _PEEK_MU = threading.Lock()
 
 
@@ -377,7 +378,8 @@ def peek(host: str, doc_id: str) -> Peek | None:
     being replaced at that moment cannot be read (a sharing violation): it is read again a few times, as
     `_replace` does, before the store is called unreadable; elsewhere a file that cannot be read stays so, and
     is not read again. An unreadable store is remembered as a readable one is, so it costs nothing more until
-    its files change (this runs once per row of a listing, with the command lock held)."""
+    its files change or UNREADABLE_AGAIN seconds pass (a permission put right changes no file's time); this runs
+    once per row of a listing, with the command lock held."""
     tries = REPLACE_TRIES if sys.platform == "win32" else 1
     wait = REPLACE_WAIT
     for i in range(tries):
@@ -412,18 +414,19 @@ def _peek(host: str, doc_id: str, last: bool = True) -> Peek | None:
         hit = _PEEKS.pop(key, None)
         if hit is not None:
             _PEEKS[key] = hit  # (used now: the last to go)
-    if hit is not None and hit[0] == sig:
+    if hit is not None and hit[0] == sig and (hit[2] is None or time.monotonic() < hit[2]):
         return hit[1]
+    again = None
     try:
         got = _peek_read(snap_p, queue_p, meta_p)
     except PermissionError:
         if not last:
             raise
-        got = Peek(0, None, _UNREADABLE)
+        got, again = Peek(0, None, _UNREADABLE), time.monotonic() + UNREADABLE_AGAIN
     if got is None:  # (removed meanwhile)
         return None
     with _PEEK_MU:
-        _PEEKS[key] = (sig, got)
+        _PEEKS[key] = (sig, got, again)
         while len(_PEEKS) > PEEKS_MAX:
             del _PEEKS[next(iter(_PEEKS))]
     return got

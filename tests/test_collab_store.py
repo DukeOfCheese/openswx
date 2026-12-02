@@ -402,6 +402,11 @@ def test_a_store_that_cannot_be_read_is_read_once_until_it_changes(home, opened,
     for _ in range(3):
         assert store.peek("h", "d1") == first
     assert len(reads) == tries and len(slept) == tries - 1  # (remembered: no read, no wait)
+    [(key, (sig, got, again))] = store._PEEKS.items()
+    assert again is not None
+    store._PEEKS[key] = (sig, got, 0.0)  # (UNREADABLE_AGAIN later: a permission put right changes no file time)
+    store.peek("h", "d1")
+    assert len(reads) == 2 * tries
     monkeypatch.setattr(Path, "read_bytes", real)
     s = opened()
     s.snapshot(_engine_state(1))  # (the files changed: read again)
