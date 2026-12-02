@@ -22,7 +22,12 @@ Where they live:
   engine's `live()`) and as you had it (yours: the event's `before`), both in the engine's form (blob references,
   their bytes in the part's store), written before the record so that a record never lacks them.
 * `held` is read from what holds the changes (the open part's client, else its store, `store.peek`): id
-  `held-<document id>`. It goes when the changes are sent or given up.
+  `held-<document id>`. It goes when the changes are sent or given up. A closed part's queue counts as held for
+  the same reasons as an open one's (a viewer's: the role saved when it was last open here), so the part's state
+  is the same open or closed.
+* `refused` and `kept_copy` stay (and so does the part's "Sync issue") until the user acts on them:
+  Dismiss (a refused one, Apply again too); they do not go by themselves: each holds something of yours the
+  server does not have.
 * `move_failed` is read from the transfer records (`transfer.failed`, transfers.json): id `move-<transfer id>`.
   Dismissing one marks its record dropped.
 
@@ -302,6 +307,9 @@ def _held_peek(peeked: store.Peek | None) -> str | None:
     if who is not None and peeked.client_id.partition(".")[0] != who[0]:
         n = peeked.pending
         return f"{n} change{'s' if n != 1 else ''} saved on this computer by another account, not sent"
+    if peeked.role == "viewer":  # (as an open part's read only queue: the role it had when last open here)
+        n = peeked.pending
+        return f"you can only look at this part now: {n} change{'s' if n != 1 else ''} not sent"
     return None
 
 

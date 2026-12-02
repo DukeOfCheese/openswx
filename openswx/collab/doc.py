@@ -1623,6 +1623,9 @@ class DocClient:
         t = m.get("t")
         if t == "welcome":
             self.role = m.get("role")
+            if isinstance(self.role, str) and self.meta.get("role") != self.role:  # (the closed part's state: peek)
+                self.meta["role"] = self.role
+                self._write_meta()
             self.read_only_reason = m.get("read_only_reason")
             self.format_version = m.get("format_version")
             self.you = m.get("you") or {}

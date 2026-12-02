@@ -12,6 +12,8 @@ The states (exact words):
 
 The first that applies wins, in this order: Out of date, Sync issue, Not on this computer, View only, then
 the waiting ones, then Up to date.
+A viewer's part with changes of yours waiting is a Sync issue, open or closed: those changes are held
+(issues.py), so View only is a part with nothing of yours waiting.
 
 An open part's state is its client's (`DocClient.status()["sync_state"]`). A part that is not open is read from
 its store (`store.peek`: no lock taken, nothing opened or rebuilt), so a listing never waits for, or gets in

@@ -54,6 +54,10 @@ formats or commands; files are migrated automatically and the change is listed h
     starting with "." (the browser hides those). A rename or move no longer writes over a file that takes
     the chosen name at the same moment; renaming or moving a link leaves a document open through it where it is;
     a renamed file keeps its place in Recent.
+  - A cloud part open here whose folder is deleted stays listed (as gone, to be opened) in the place above,
+    online and offline; a part the server says is gone stays marked so offline too. A viewer's part with
+    changes of yours waiting shows Sync issue whether it is open or not. A cloud rename always reaches the
+    open part's tab, and Recent follows a part only on its own server.
   - **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an
     older part format (with no changes of theirs waiting on it), openswx updates it for everyone and a toast
     says so; anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as

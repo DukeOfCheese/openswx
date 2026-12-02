@@ -330,3 +330,45 @@ def test_a_snapshot_rename_refused_for_good_is_raised(home, opened, monkeypatch)
         s.snapshot(b"new")
     monkeypatch.undo()
     assert s.load() == (b"old", [])
+
+
+def _engine_state(n: int = 0) -> bytes:
+    from openswx_collab_core import Engine
+    return Engine("u1.testclient", {"features": [], "n": n}, 3).save()
+
+
+def test_peeks_are_bounded_and_go_with_their_store(home, opened, monkeypatch):
+    monkeypatch.setattr(store, "_PEEKS", {})
+    monkeypatch.setattr(store, "PEEKS_MAX", 2)
+    for doc in ("a", "b", "c"):
+        s = opened(doc=doc)
+        s.snapshot(_engine_state())
+        s.close()
+        assert store.peek("h", doc).pending == 0
+    assert len(store._PEEKS) == 2 and not any(k.endswith("a") for k in store._PEEKS)  # (the oldest went)
+    assert store.forget_document("h", "c").outcome == store.REMOVED
+    assert len(store._PEEKS) == 1
+
+
+def test_a_snapshot_replaced_while_it_is_peeked_at_goes_through(home, opened):
+    """Windows: os.replace over a snapshot another thread is reading fails for a moment (a sharing violation);
+    the store's retry takes it, and a peek meanwhile reads the old state or the new, never an error."""
+    import threading
+    s = opened()
+    s.snapshot(_engine_state())
+    stop, seen = threading.Event(), []
+
+    def peeking():
+        while not stop.is_set():
+            store._PEEKS.clear()  # (read the files every time)
+            seen.append(store.peek("h", "d1"))
+    t = threading.Thread(target=peeking)
+    t.start()
+    try:
+        for n in range(40):
+            s.snapshot(_engine_state(n))
+    finally:
+        stop.set()
+        t.join()
+    bad = [p for p in seen if p is None or p.error is not None]
+    assert seen and not bad, (len(seen), bad[:3])

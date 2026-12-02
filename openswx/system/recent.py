@@ -65,6 +65,13 @@ def _same(e: dict, file_key: str | None, doc_id: str | None) -> bool:
     return "doc_id" not in e and _key(e["path"]) == file_key
 
 
+def _on(e: dict, server: str | None) -> bool:
+    """Is the cloud entry e on `server` (None: any; an entry that names no server is taken to be on every one)?"""
+    if server is None or not isinstance(e.get("server"), str):
+        return True
+    return e["server"].rstrip("/") == server.rstrip("/")
+
+
 def _uploaded(p: Path) -> bool:
     """A copy the web UI's upload wrote to a temporary folder: not a file the user can open again."""
     try:
@@ -108,13 +115,14 @@ def add(path: str | os.PathLike | None = None, doc_id: str | None = None, kind: 
         _write(entries)
 
 
-def follow(doc_id: str, *, name: str | None = None, folder: str | None = None) -> None:
-    """A cloud part was renamed or moved: its entry (if any) shows the new name and folder, where it was."""
+def follow(doc_id: str, *, name: str | None = None, folder: str | None = None, server: str | None = None) -> None:
+    """A cloud part was renamed or moved: its entry (if any) shows the new name and folder, where it was.
+    server: only the entry of the part on that server (ids are each server's own)."""
     with _MU:
         entries = _read()
         hit = False
         for e in entries:
-            if e.get("doc_id") == doc_id:
+            if e.get("doc_id") == doc_id and _on(e, server):
                 if _text(name) and e.get("name") != _text(name):
                     e["name"], hit = _text(name), True
                 if folder is not None and e.get("folder") != (_text(folder) or ""):
@@ -150,11 +158,12 @@ def relocate(old: str | os.PathLike, new: str | os.PathLike) -> None:
         _write(kept)
 
 
-def remove(path: str | None = None, doc_id: str | None = None) -> list[dict]:
-    """Forget a local file (path) or a cloud part (doc_id); returns the list left (as `entries` gives it)."""
+def remove(path: str | None = None, doc_id: str | None = None, server: str | None = None) -> list[dict]:
+    """Forget a local file (path) or a cloud part (doc_id; with `server`, only the part on that server); returns
+    the list left (as `entries` gives it)."""
     with _MU:
         k = _key(path) if path is not None else None
-        kept = [e for e in _read() if not ((doc_id is not None and _same(e, None, doc_id))
+        kept = [e for e in _read() if not ((doc_id is not None and _same(e, None, doc_id) and _on(e, server))
                                            or (k is not None and _same(e, k, None)))]
         _write(kept)
     return entries()
