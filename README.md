@@ -217,7 +217,7 @@ What an agent sees and can do:
 - **Tool hints.** Each tool carries MCP annotations (read-only, destructive) so clients can ask before
   saving over or deleting something.
 - **Limits you can set.** `--workspace DIR` (or `OPENSWX_WORKSPACE`) confines agents' file reads and writes to
-  one folder. `--share` prints a separate view-only link for people watching. The rules are in
+  one folder (the Home file browser's Local files and Sync issue files included). `--share` prints a separate view-only link for people watching. The rules are in
   [`openswx/server/security.py`](https://github.com/DukeOfCheese/openswx/blob/main/openswx/server/security.py).
 - **Your own tools.** A Python package can add commands and file formats through the `openswx.plugins` entry
   point: commands become MCP tools in the `plugins` toolset, and a format opens and exports everywhere the built-in
@@ -349,8 +349,8 @@ everything else is its own. If you are coming from SOLIDWORKS, these are the dif
 
 ## Status and limitations
 
-openswx is **alpha**: usable for real parts, with rough edges. Save often (a recovery copy is kept every
-minute; `OPENSWX_AUTOSAVE` sets the interval in seconds, or `off`), or turn on **Save local parts automatically**
+openswx is **alpha**: usable for real parts, with rough edges. Save often (a recovery copy is kept, by default
+every minute: Tools > User Settings changes it, and `OPENSWX_AUTOSAVE` sets the interval in seconds, or `off`), or turn on **Save local parts automatically**
 in Tools > User Settings (off by default): a local part that has a file is then written a moment after each change
 and when it closes, so closing it saves it even if you choose not to. Cloud parts save every change by themselves.
 
