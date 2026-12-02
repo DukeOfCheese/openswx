@@ -50,7 +50,10 @@ formats or commands; files are migrated automatically and the change is listed h
     openswx (it failed to open before), and Save a Copy of a newer file writes it as it was when opened, even if
     the file changed on disk since. A macro's edits of a view-only document are refused like any other.
   - **Save local parts automatically** (Tools > User Settings, `autosave_local`, off by default): a local part
-    that has a file is written a moment after each change and when it closes. Off, saving is as before.
+    that has a file is written a moment after each change and when it closes. Off, saving is as before. On, the
+    question when closing such a part says that it is written either way; every part a command changed is
+    written, not only the active one; a temp file left by a write that was cut short (openswx killed) goes once
+    it is an hour old; quitting from the tray no longer waits for a command that never ends.
   - Local names that would not work on every system are refused when making or renaming a folder or file:
     the characters Windows refuses, its device names (CON, NUL, COM1...), a name ending in "." and a name
     starting with "." (the browser hides those). A rename or move no longer writes over a file that takes
@@ -78,8 +81,8 @@ formats or commands; files are migrated automatically and the change is listed h
     issue was applied or dismissed while its part was opening; Dismiss of held changes gives up nothing when,
     once the part is open, they are no longer held.
   - **Cloud parts move to a newer part format by themselves.** When an editor opens a cloud part saved in an
-    older part format (with no changes of theirs waiting on it), openswx updates it for everyone and a toast
-    says so; anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as
+    older part format (with no changes of theirs waiting on it), openswx updates it for everyone and the
+    banner over the part says so (until closed with its x); anyone still on an older openswx sees it view only, and changes they had waiting on it are kept as
     a copy in the old format, with a Sync issue. A viewer never updates a part.
   - A part held because the server refused one of its imported bodies stays held after openswx restarts, until
     its changes are given up. Imported bodies a cloud part no longer uses are removed from the copy kept on
@@ -138,6 +141,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Escape closes a dialog even when the focus is not in it yet (pressed at once, as after F2 in Home's file
+  browser) or went to the page after a click on the dialog's text.
 - With an agent workspace set, each command in an agent's `batch` is now kept inside the workspace as if it
   had been called on its own (before, a command in a batch could read or write files outside it).
 - Opened SOLIDWORKS parts: a sketch now sits under the feature made from it in the FeatureManager and is hidden,

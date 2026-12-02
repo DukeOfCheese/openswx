@@ -32,6 +32,15 @@ const MIXIN = {
       if (this.keyMap.get(comboOf(e)) !== "save" || !$("#modal").classList.contains("hidden")) return;
       e.preventDefault(); e.stopPropagation(); this.save();
     }, true);
+    // Escape closes an open dialog wherever the focus is: a dialog handles its keys on its box, which hears nothing
+    // while the focus is still where it was when the dialog opened (it moves to the box a moment later) or went to
+    // the page (a click on the dialog's text). Each dialog's own Escape runs (Cancel, or its own answer).
+    document.addEventListener("keydown", (e) => {
+      const box = $("#modal-box");
+      if (e.key !== "Escape" || $("#modal").classList.contains("hidden") || !box || box.contains(e.target)) return;
+      e.preventDefault(); e.stopPropagation();
+      box.onkeydown?.(e);
+    }, true);
     document.addEventListener("keydown", (e) => {
       if (this.menuKey(e)) return; // (an open menu takes the arrows, Enter and Escape)
       if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;

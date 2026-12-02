@@ -194,8 +194,15 @@ def test_f2_renames(local):
     page.wait_for_function("document.activeElement?.closest?.('#home .fb-row')?.innerText.includes('Jigs')")
     page.keyboard.press("F2")
     page.wait_for_function("T.open() && document.querySelector('#fb-name')?.value === 'Jigs'")
-    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.keyboard.press("Escape")  # (at once: the focus may not be in the dialog yet, and Escape still closes it)
     page.wait_for_function("!T.open() && document.activeElement?.closest?.('#home .fb-row') !== null")
+    assert page.evaluate("window.app.homeOpen")  # (the Escape was the dialog's, not Home's)
+    page.keyboard.press("F2")
+    page.wait_for_function("T.open() && document.activeElement?.id === 'fb-name'")
+    page.evaluate("document.activeElement.blur()")  # (as after a click on the dialog's text: the focus on the page)
+    page.keyboard.press("Escape")
+    page.wait_for_function("!T.open()")
+    assert page.evaluate("window.app.homeOpen")
 
 
 def test_move_to_from_the_menu_moves_into_another_folder_of_the_root(local):
