@@ -46,6 +46,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -374,29 +375,36 @@ def peek(host: str, doc_id: str) -> Peek | None:
     is emptied once a newer snapshot is on disk), so at worst this reads a moment late. The engine state is
     loaded (not the part: nothing is rebuilt) only when the files changed since the last peek. On Windows a file
     being replaced at that moment cannot be read (a sharing violation): it is read again a few times, as
-    `_replace` does, before the store is called unreadable."""
+    `_replace` does, before the store is called unreadable; elsewhere a file that cannot be read stays so, and
+    is not read again. An unreadable store is remembered as a readable one is, so it costs nothing more until
+    its files change (this runs once per row of a listing, with the command lock held)."""
+    tries = REPLACE_TRIES if sys.platform == "win32" else 1
     wait = REPLACE_WAIT
-    for i in range(REPLACE_TRIES):
+    for i in range(tries):
         try:
-            return _peek(host, doc_id)
+            return _peek(host, doc_id, last=i == tries - 1)
         except PermissionError:
-            if i == REPLACE_TRIES - 1:
-                return Peek(0, None, "the saved state of this part could not be read")
             time.sleep(wait)
             wait *= 2
     raise AssertionError("unreachable")
 
 
-def _peek(host: str, doc_id: str) -> Peek | None:
-    """peek, once; PermissionError when a file cannot be read this moment."""
+_UNREADABLE = "the saved state of this part could not be read"
+
+
+def _peek(host: str, doc_id: str, last: bool = True) -> Peek | None:
+    """peek, once; PermissionError when a file cannot be read this moment and this is not the `last` try (on
+    the last, the store is called unreadable, and that is remembered under its files' signature)."""
     d = _server_folder(host) / _safe_doc_id(doc_id)
     snap_p, queue_p, meta_p = d / "snapshot.bin", d / "queue.bin", d / "meta.json"
     try:
         sig = (_sig(snap_p), _sig(queue_p), _sig(meta_p))
     except PermissionError:
-        raise
+        if not last:
+            raise
+        return Peek(0, None, _UNREADABLE)
     except OSError:
-        return Peek(0, None, "the saved state of this part could not be read")
+        return Peek(0, None, _UNREADABLE)
     if sig[0] is None:
         return None
     key = str(d)
@@ -406,6 +414,24 @@ def _peek(host: str, doc_id: str) -> Peek | None:
             _PEEKS[key] = hit  # (used now: the last to go)
     if hit is not None and hit[0] == sig:
         return hit[1]
+    try:
+        got = _peek_read(snap_p, queue_p, meta_p)
+    except PermissionError:
+        if not last:
+            raise
+        got = Peek(0, None, _UNREADABLE)
+    if got is None:  # (removed meanwhile)
+        return None
+    with _PEEK_MU:
+        _PEEKS[key] = (sig, got)
+        while len(_PEEKS) > PEEKS_MAX:
+            del _PEEKS[next(iter(_PEEKS))]
+    return got
+
+
+def _peek_read(snap_p: Path, queue_p: Path, meta_p: Path) -> Peek | None:
+    """What a store's files hold (peek); None when the snapshot was removed meanwhile; PermissionError when a
+    file cannot be read."""
     try:
         snap = snap_p.read_bytes()
         try:
@@ -417,7 +443,7 @@ def _peek(host: str, doc_id: str) -> Peek | None:
     except PermissionError:
         raise
     except OSError:
-        return Peek(0, None, "the saved state of this part could not be read")
+        return Peek(0, None, _UNREADABLE)
     records, _at, damaged = _parse(data)
     held = role = None
     try:
@@ -433,17 +459,12 @@ def _peek(host: str, doc_id: str) -> Peek | None:
     from openswx_collab_core import Engine, StateVersionError
     try:
         eng = Engine.load(snap, records)
-        got = Peek(eng.pending_count, eng.client_id,
-                   "the saved changes of this part were damaged" if damaged else None, held, role)
+        return Peek(eng.pending_count, eng.client_id,
+                    "the saved changes of this part were damaged" if damaged else None, held, role)
     except StateVersionError:
-        got = Peek(0, None, "this part was saved on this computer by a newer openswx")
+        return Peek(0, None, "this part was saved on this computer by a newer openswx")
     except (RuntimeError, ValueError, RecursionError):
-        got = Peek(0, None, "the saved state of this part could not be read")
-    with _PEEK_MU:
-        _PEEKS[key] = (sig, got)
-        while len(_PEEKS) > PEEKS_MAX:
-            del _PEEKS[next(iter(_PEEKS))]
-    return got
+        return Peek(0, None, _UNREADABLE)
 
 
 _LISTING_MU = threading.Lock()

@@ -372,3 +372,38 @@ def test_a_snapshot_replaced_while_it_is_peeked_at_goes_through(home, opened):
         t.join()
     bad = [p for p in seen if p is None or p.error is not None]
     assert seen and not bad, (len(seen), bad[:3])
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_a_store_that_cannot_be_read_is_read_once_until_it_changes(home, opened, monkeypatch, platform):
+    """peek runs once per row of a listing with the command lock held: a sharing violation is waited out only
+    on Windows, and a store that stays unreadable is remembered, so later peeks neither read nor wait."""
+    from pathlib import Path
+    monkeypatch.setattr(store, "_PEEKS", {})
+    monkeypatch.setattr(store.sys, "platform", platform)
+    slept = []
+    monkeypatch.setattr(store.time, "sleep", slept.append)
+    s = opened()
+    s.snapshot(_engine_state())
+    s.close()
+    reads = []
+    real = Path.read_bytes
+
+    def refused(self):
+        if self.name == "snapshot.bin":
+            reads.append(self)
+            raise PermissionError(13, "denied")
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", refused)
+    first = store.peek("h", "d1")
+    assert first.error is not None
+    tries = store.REPLACE_TRIES if platform == "win32" else 1
+    assert len(reads) == tries and len(slept) == tries - 1
+    for _ in range(3):
+        assert store.peek("h", "d1") == first
+    assert len(reads) == tries and len(slept) == tries - 1  # (remembered: no read, no wait)
+    monkeypatch.setattr(Path, "read_bytes", real)
+    s = opened()
+    s.snapshot(_engine_state(1))  # (the files changed: read again)
+    s.close()
+    assert store.peek("h", "d1").error is None
