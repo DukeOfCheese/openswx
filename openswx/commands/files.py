@@ -95,6 +95,50 @@ def _follow_local(found: list[tuple], old: Path, new: Path) -> None:
     APP.version += 1
 
 
+# The Local places each command reads or changes, as (root argument, key argument, changed): with an agent
+# workspace set, an agent's request may name only places inside it (a changed item strictly inside: renaming or
+# moving the workspace itself would take it out). Cloud entries are not on this disk and are not limited.
+_PLACES = {
+    "files_list": (("root", "key", False),),
+    "files_mkdir": (("root", "parent", False),),
+    "files_rename": (("root", "key", True),),
+    "files_move": (("root", "key", True), ("to_root", "to_key", False)),
+    "files_copy": (("root", "key", False), ("to_root", "to_key", False)),
+    "files_delete": (("root", "key", True),),
+    "files_open": (("root", "key", False),),
+    "files_reveal": (("root", "key", False),),
+}
+
+
+def check_workspace(name: str, ws: Path, arguments) -> None:
+    """session._check_workspace for the files_* commands (an agent's request, a workspace set): every Local entry
+    the command reads or changes (its source, and the folder it writes into) must resolve inside the workspace
+    `ws` (links followed, so none leads out of it); CommandError otherwise. A root or key the command itself
+    would refuse is left to it, except a key that would leave its root."""
+    from openswx.files.local import Local
+    from openswx.session import CommandError
+    for root_arg, key_arg, changed in _PLACES.get(name, ()):
+        root_id, key = arguments.get(root_arg), arguments.get(key_arg)
+        if not isinstance(root_id, str):
+            continue
+        try:
+            prov = _root(root_id)
+        except DocumentError:
+            continue  # (no such root: the command says so)
+        if not isinstance(prov, Local):
+            continue
+        try:
+            if key is not None and not isinstance(key, str):
+                raise ValueError(key)
+            p = prov._real.joinpath(*prov._parts(key)).resolve()
+        except (OSError, ValueError):
+            p = None
+        if p is None or not (ws in p.parents or (p == ws and not changed)):
+            where = "/".join([prov.root.name, *(str(key).replace(chr(92), "/").split("/") if key else [])])
+            raise CommandError(f"{name}: {where!r} ({root_id}) is outside the agent workspace {str(ws)!r}; agents "
+                               f"may only read and change files there")
+
+
 def _run(fn, *args):
     """A provider call (the Cloud lets go of the command lock itself while it waits for the server, and takes it
     only to rename an open part); a disk error becomes a readable one."""

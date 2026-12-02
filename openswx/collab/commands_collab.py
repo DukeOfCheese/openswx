@@ -13,7 +13,7 @@ import time
 from typing import Any, Literal
 
 from openswx.core.document import DocumentError
-from openswx.session import APP, command, unlocked
+from openswx.session import APP, command, confine, unlocked
 from openswx.collab import MISSING, available
 
 __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_status", "collab_projects", "collab_create_project",
@@ -1010,13 +1010,18 @@ def collab_issue_open(id: str) -> dict:
     that failed, or else the cloud part itself (as collab_open does). Returns {opened: the file or document id}
     with what opening it returns."""
     from pathlib import Path
+
+    from openswx.collab import copies
     url, it = _issue(id)
     copy = it.get("copy")
     if copy and Path(copy).is_file():
+        confine("collab_issue_open", copy, "kept copy")  # (an agent with a workspace: only files inside it)
         return {"issue": it["id"], **_open_local(copy)}
     if it["kind"] == "refused" and it.get("versions"):
+        confine("collab_issue_open", copies.folder(), "Sync copies folder")  # (before the copy is written)
         return {"issue": it["id"], **_open_local(_keep_yours(url, it))}
     if it["kind"] == "move_failed" and it.get("source") and Path(it["source"]).is_file():
+        confine("collab_issue_open", it["source"], "file")
         return {"issue": it["id"], **_open_local(it["source"])}
     if it.get("doc_id"):
         return {"issue": it["id"], "opened": it["doc_id"], **open_cloud_document(it["doc_id"])}
@@ -1061,6 +1066,9 @@ def collab_issue_dismiss(id: str, delete_copy: bool = False) -> dict:
         raise DocumentError("delete_copy: true or false")
     url, it = _issue(id)
     host = ids.host_of(url)
+    if delete_copy:  # (copies are only ever deleted from Sync copies: an agent with a workspace, only inside it)
+        from openswx.collab import copies
+        confine("collab_issue_dismiss", copies.folder(), "Sync copies folder")
     out: dict[str, Any] = {"dismissed": it["id"], "copy_deleted": False}
     copy = it.get("copy")
     if it["kind"] == "held":

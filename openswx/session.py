@@ -356,6 +356,10 @@ def _check_workspace(name: str, arguments) -> None:
     ws = workspace()
     if ws is None:
         return
+    if name.startswith("files_"):  # (they name a root and a key, not a path: see files.check_workspace)
+        from openswx.commands.files import check_workspace
+        check_workspace(name, ws, arguments)
+        return
     for arg in FILE_ARGS.get(name, ()):
         v = arguments.get(arg)
         if not isinstance(v, str) or not v:
@@ -368,6 +372,21 @@ def _check_workspace(name: str, arguments) -> None:
             raise CommandError(f"{name}: {v!r} is outside the agent workspace {str(ws)!r}; agents may only read and "
                                f"write files there (relative paths are taken from it)")
         arguments[arg] = str(target)
+
+
+def confine(name: str, path, what: str = "file") -> None:
+    """Inside a command, for a local file it is about to open or change that no argument names (a Sync issue's
+    copy, say): with a workspace set and the request an agent's, refuse it when it is outside the workspace."""
+    ws = workspace()
+    if ws is None or getattr(_TL, "origin", "agent") != "agent":
+        return
+    try:
+        target = Path(path).resolve()
+    except (OSError, TypeError, ValueError):
+        target = None
+    if target is None or (target != ws and ws not in target.parents):
+        raise CommandError(f"{name}: the {what} {str(path)!r} is outside the agent workspace {str(ws)!r}; agents "
+                           f"may only read and write files there")
 
 
 # Commands that are about files and the session, not about what the document is: never part of its script.

@@ -493,3 +493,72 @@ def test_apply_again_makes_the_part_active_first(net):
     assert S.APP.doc is doc and feature(doc, "Boss-Extrude1")["params"]["depth"] == 25
     S.undo()  # (on the part on screen)
     assert feature(doc, "Boss-Extrude1")["params"]["depth"] == 12
+
+
+# ------------------------------------------------------------------------------------- the agent workspace
+
+
+def _ws(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
+    return ws
+
+
+def test_an_agent_with_a_workspace_opens_no_issue_file_outside_it(net, tmp_path, monkeypatch):
+    precious = tmp_path / "precious.oswprt"
+    precious.write_text(json.dumps({"format": "openswx-part", "version": 2, "name": "precious", "features": []}))
+    kept = issues.add(HOST, "kept_copy", "doc1", "Block", "x", copy=precious)
+    from openswx.files import transfer
+    tid = "0" * 31 + "2"
+    transfer._put(SERVER, {"id": tid, "kind": "move", "source": str(precious), "target": "project:p1",
+                           "doc_id": None, "name": "precious", "state": "started", "error": "lost",
+                           "user": transfer._me(), "started": time.time()})
+    _ws(tmp_path, monkeypatch)
+    opened = list(S.APP.documents)
+    for issue_id in (kept["id"], f"move-{tid}"):
+        with pytest.raises(S.CommandError, match="outside the agent workspace"):
+            S.collab_issue_open(id=issue_id)
+    assert list(S.APP.documents) == opened
+    out = S.call("collab_issue_open", {"id": kept["id"]}, "ui")  # (the user's own actions are not limited)
+    assert out["opened"] == str(precious)
+
+
+def test_an_agent_with_a_workspace_writes_no_kept_copy_outside_it(net, tmp_path, monkeypatch):
+    doc = three_features()
+    c = share(net, doc)
+    fid = feature(doc, "Boss-Extrude2")["id"]
+    S.edit_feature("Boss-Extrude2", {"depth": 9})
+    c.on_frame(rejected(net.changes("doc1")[-1]["change_id"], "stale", conflict(fid)))
+    settle(c)
+    [it] = listed()
+    _ws(tmp_path, monkeypatch)  # (Sync copies is in the documents folder, outside it)
+    with pytest.raises(S.CommandError, match="outside the agent workspace"):
+        S.collab_issue_open(id=it["id"])
+    assert sync_copies() == [] and S.APP.doc is doc
+
+
+def test_an_agent_with_a_workspace_deletes_no_copy_outside_it(net, tmp_path, monkeypatch):
+    import send2trash
+    monkeypatch.setattr(send2trash, "send2trash", lambda p: pytest.fail(f"would trash {p}"))
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 44})
+    c.on_state("gone", "not_found")
+    [it] = listed()
+    _ws(tmp_path, monkeypatch)
+    with pytest.raises(S.CommandError, match="outside the agent workspace"):
+        S.collab_issue_dismiss(id=it["id"], delete_copy=True)
+    assert [i["id"] for i in listed()] == [it["id"]] and len(sync_copies()) == 1
+
+
+def test_an_agent_whose_workspace_holds_sync_copies_opens_them(net, tmp_path, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    net.drop("doc1")
+    S.edit_feature("Boss-Extrude1", {"depth": 44})
+    c.on_state("gone", "not_found")
+    [it] = listed()
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(copies.documents_folder()))
+    assert S.collab_issue_open(id=it["id"])["opened"] == it["copy"]
