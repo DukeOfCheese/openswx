@@ -183,6 +183,7 @@ def collab_sign_out() -> dict:
         c.close()
     tok, url = auth.forget()  # (with the clients closed, under the command lock: nothing opens in between)
     _PINS.clear()  # (what was fetched for that account)
+    _NAMES.clear()
     with unlocked():  # (ending the session on the server: other commands run meanwhile)
         auth.logout(url, tok)
     return {"signed_out": tok is not None, "stopped": stopped}
@@ -657,8 +658,35 @@ def collab_new_assembly(project: str, name: str = "Assem1", folder: str | None =
 # sign-out.
 _PINS: dict[tuple[str, str, str | None], int] = {}
 MAX_PINS = 1024
+# (server host, document) -> the document's name, as last read from the server. A state's content has no name (the
+# server keeps it on the document's row), so a component inserted inside a batch or offline is named from here, the
+# open document or what is kept on this computer. At most MAX_PINS; cleared at sign-out.
+_NAMES: dict[tuple[str, str], str] = {}
 _NO_CACHE = "this part is not on this computer yet: collab_fetch_state first"
 _NESTED = "inside another command (a batch): from what is on this computer only"
+
+
+def _remember_name(host: str, doc: str, name) -> None:
+    if not isinstance(name, str) or not name:
+        return
+    key = (host, doc)
+    _NAMES.pop(key, None)
+    _NAMES[key] = name[:200]
+    while len(_NAMES) > MAX_PINS:
+        _NAMES.pop(next(iter(_NAMES)))
+
+
+def _name_here(url: str, doc: str, state: dict) -> str | None:
+    """A document's name without asking the server: the state's own (a document made before names left the content),
+    the open document's, the one last read from the server, or its store's. None when none is known."""
+    from openswx.collab import ids
+    _, client = _need()
+    for name in (state.get("name"), (getattr(client.CLIENTS.get(doc), "meta", None) or {}).get("name"),
+                 _NAMES.get((ids.host_of(url), doc))):
+        if isinstance(name, str) and name:
+            return name
+    meta = _stored_meta(url, doc) or {}
+    return meta.get("name") if isinstance(meta.get("name"), str) and meta.get("name") else None
 
 
 def _pin(host: str, doc: str, version: str | None, seq: int) -> None:
@@ -764,9 +792,20 @@ def _fetch_online(url: str, cache, doc: str, seq: int | None, version: str | Non
         raise DocumentError(f"that document is not available to you at seq {seq} (deleted, no access, or no such "
                             f"state)")
     state = res.states[(doc, seq)]
-    name = state.get("name") if isinstance(state.get("name"), str) and state.get("name") else None
+    name = (row or {}).get("name") if isinstance((row or {}).get("name"), str) else None
+    name = name or _name_here(url, doc, state)
+    if name is None:  # (the content has no name: the document's row has it)
+        try:
+            with _server(url, unlock=False) as s:
+                r = s.get(f"/api/documents/{doc}")
+                got = _ok(r, "reading the cloud document") if r.status_code != 404 else None
+            name = got.get("name") if isinstance(got, dict) and isinstance(got.get("name"), str) else None
+        except DocumentError:
+            name = None  # (named after its id this time)
+    from openswx.collab import ids
+    _remember_name(ids.host_of(url), doc, name)
     return {"document_id": doc, "seq": seq, "version": version, "kind": res.kinds.get(doc, "part"),
-            "name": name or (row or {}).get("name") or doc, "content": state, "contains": res.contains}
+            "name": name or doc, "content": state, "contains": res.contains}
 
 
 def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None, free: bool) -> dict:
@@ -809,7 +848,7 @@ def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None,
     if state is None:
         raise DocumentError(words)
     kind = "assembly" if isinstance(state.get("components"), list) else "part"
-    name = state.get("name") if isinstance(state.get("name"), str) and state.get("name") else doc
+    name = _name_here(url, doc, state) or doc
     return {"document_id": doc, "seq": seq, "version": version, "kind": kind, "name": name, "content": state,
             "contains": _contains(cache, doc, seq) if kind == "assembly" else set()}
 

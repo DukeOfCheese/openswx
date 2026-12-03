@@ -577,3 +577,24 @@ def test_the_busy_count_never_sticks_when_the_hook_fails(world, monkeypatch, whe
     assert c.pump(wait=5) is False  # (nothing in flight: applied at once)
     settle(c)
     assert asm.component("Bracket-2").fixed is True
+
+
+def test_a_component_is_named_after_its_document_when_the_state_has_no_name(world):
+    """The server keeps a document's name on its row, not in its content (`name` is a per-user key): the component is
+    named after the document, online, from an open part, inside a batch and offline."""
+    for key in list(world.fake.states):
+        world.fake.states[key].pop("name", None)
+    _, asm, _ = open_rig(world)
+    assert S.insert_component(document_id=BRACKET)["component"] == "Bracket-3"  # (from the document's row)
+    assert S.insert_component(document_id=BRACKET, seq=2)["component"] == "Bracket-4"  # (an explicit seq)
+    S.collab_fetch_state(document_id=BASE, seq=3)
+    out = S.batch([{"name": "insert_component", "args": {"document_id": BASE, "seq": 3}}])
+    assert out["results"][0]["component"] == "Base-2"  # (inside a batch: the name fetched before)
+    world.net.on_attach = lambda client: world.net.connect(client.doc_id, welcome(3, content=wire(
+        world.fake.states[(BASE, 3)])))
+    S.collab_open(document_id=BASE)
+    S.activate_document(name="Rig")
+    assert S.insert_component(document_id=BASE)["component"] == "Base-3"  # (the open part's name)
+    world.fake.down = True
+    assert S.insert_component(document_id=BRACKET, seq=5)["component"] == "Bracket-5"  # (offline)
+    assert [x.name for x in asm.components][-5:] == ["Bracket-3", "Bracket-4", "Base-2", "Base-3", "Bracket-5"]
