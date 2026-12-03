@@ -650,7 +650,8 @@ class Network:
 
     async def _incoming(self, conn: _Conn, frame: bytes) -> bytes | None:
         """Before a frame reaches the client: fetch the blobs it refers to that are not here, and (a cloud assembly)
-        the states it pins that are not here. None: the socket went meanwhile."""
+        the states its changes pin that are not here (never for a welcome's whole content: that goes to the client at
+        once, which resolves its tree itself, with progress). None: the socket went meanwhile."""
         frame = await self._incoming_blobs(conn, frame)
         prefetch = getattr(conn.client, "prefetch_states", None)
         if frame is None or prefetch is None or b"ref" not in frame:
@@ -660,6 +661,8 @@ class Network:
             m = await asyncio.to_thread(decode_server, frame)
         except ValueError:
             return frame  # (the client logs a frame that is not a server message)
+        if m.get("t") == "welcome" and not m.get("changes"):
+            return frame  # (its content: the client resolves the tree off the lock, with progress)
 
         async def fetch():
             await asyncio.to_thread(prefetch, m)

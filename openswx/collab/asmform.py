@@ -71,11 +71,12 @@ def _ref_field(op) -> tuple[str, int, object] | None:
     return path[1], 0 if path[3] == "document" else 1, op.get("value")
 
 
-def field_pins(obj, current: Callable[[str], Ref | None]) -> list[Ref]:
+def field_pins(obj, current: Callable[[str], Ref | None], after: dict | None = None) -> list[Ref]:
     """The pins a frame sets field by field (an update or a replace sets `ref/seq`, and `ref/document` when the
     document changes): for each list of `ops` in `obj`, in order, every component whose `ref` fields it sets, with the
     fields it does not set taken from earlier ops or from `current(component id)` (the pin as it is). Valid refs only,
-    first met first, without repeats, at most MAX_STATES."""
+    first met first, without repeats, at most MAX_STATES. `after` (when given) gets, for each component whose `ref`
+    the frame sets (whole or by field), its pin once the frame is applied: (document, seq), either possibly invalid."""
     pins: dict[str, list] = {}
     out: dict[Ref, None] = {}
     stack = [obj]
@@ -86,6 +87,10 @@ def field_pins(obj, current: Callable[[str], Ref | None]) -> list[Ref]:
             if isinstance(ops, list):
                 touched: dict[str, None] = {}
                 for op in ops:
+                    whole = _whole_ref(op)
+                    if whole is not None and (whole[0] in pins or len(pins) < MAX_STATES):
+                        pins[whole[0]] = list(whole[1])  # (a whole pin: its fields for the ops after it)
+                        continue
                     hit = _ref_field(op)
                     if hit is None or (hit[0] not in pins and len(pins) >= MAX_STATES):
                         continue
@@ -101,7 +106,21 @@ def field_pins(obj, current: Callable[[str], Ref | None]) -> list[Ref]:
             stack.extend(reversed(list(node.values())))
         elif isinstance(node, list):
             stack.extend(reversed(node))
+    if after is not None:
+        after.update({cid: (p[0], p[1]) for cid, p in pins.items()})
     return list(out)[:MAX_STATES]
+
+
+def _whole_ref(op) -> tuple[str, tuple] | None:
+    """(component id, (document, seq)) of an op setting a top-level component's whole `ref`, else None."""
+    if not isinstance(op, dict) or op.get("op") != "set":
+        return None
+    path = op.get("path")
+    if not (isinstance(path, list) and len(path) == 3 and path[0] == "components" and isinstance(path[1], str)
+            and path[2] == "ref"):
+        return None
+    v = op.get("value")
+    return path[1], (v.get("document"), v.get("seq")) if isinstance(v, dict) else (None, None)
 
 
 def placeholder_part() -> dict:
@@ -130,6 +149,8 @@ def fill(content: dict, state: Callable[[str, int], dict | None], why: Callable[
         if not isinstance(c, dict):
             return c
         c = dict(c)
+        if "part" in c:  # (a peer's `part`: never shown, written back as it came)
+            c["~part"] = c["part"]
         key = valid_ref(c.get("ref"))
         if key is None or (key not in asked and len(asked) >= MAX_STATES):
             c["part"], c["~placeholder"] = placeholder_part(), "no_access"

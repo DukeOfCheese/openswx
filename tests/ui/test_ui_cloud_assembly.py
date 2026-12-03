@@ -329,6 +329,17 @@ def test_update_all_asks_first_when_mates_would_fail(page, show):
     assert calls(page, "collab_update") == [{"components": ["Mount-1", "Mount-2"], "target": "latest"}]
 
 
+def test_a_mate_openswx_cannot_use_shows_failing_without_edits(page, show):
+    show([comp("Plate-1", cloud("d1"), fixed=True)], None)
+    page.evaluate("""() => { window.app.model.mates = [{id: 'm9', name: 'm9', type: null, error: true, malformed: true}];
+        window.app.renderTree(); }""")
+    row = page.locator("#tree .t-row.error:has-text('m9')")
+    assert row.count() == 1 and "cannot use" in row.locator(".badge").get_attribute("title")
+    row.click(button="right")
+    for item in ("Edit Feature", "Flip Alignment", "Edit Value"):
+        assert not page.locator(f"#ctxmenu .cx-item:has-text('{item}')").is_visible()
+
+
 # ------------------------------------------------------------------------------------------------ insert from the Cloud
 
 
@@ -354,6 +365,22 @@ def test_insert_component_lists_the_cloud_and_refuses_a_local_file(page, show):
     page.wait_for_function("window.CALLS.some((c) => c.name === 'insert_component')")
     assert calls(page, "collab_fetch_state") == [{"document_id": "p1", "seq": 4}]
     assert calls(page, "insert_component") == [{"document_id": "p1", "seq": 4, "position": [0, 0, 0]}]
+
+
+def test_replace_component_offers_the_cloud_list(page, show):
+    show([comp("Plate-1", cloud("d1"), fixed=True)], None)
+    page.evaluate("(d) => { window.STUB.collab_insertable = d; window.STUB.collab_fetch_state = {document_id: 'p1', seq: 4}; "
+                  "window.STUB.replace_component = {replaced: ['Plate-1']}; }", DOCS)
+    page.click("#tree .t-row[data-component='Plate-1']", button="right")
+    page.click("#ctxmenu .cx-item:has-text('Replace Component')")
+    page.wait_for_selector(".ai-doc[data-id='p1']")
+    assert page.query_selector("#rcs") is None and page.query_selector("#comppos") is None
+    assert "Replace Plate-1 from the Cloud" in page.inner_text("#modal")
+    page.check("#rca")
+    page.click(".ai-doc[data-id='p1']")
+    page.wait_for_function("window.CALLS.some((c) => c.name === 'replace_component')")
+    assert calls(page, "collab_fetch_state") == [{"document_id": "p1", "seq": 4}]
+    assert calls(page, "replace_component") == [{"name": "Plate-1", "document_id": "p1", "seq": 4, "all_instances": True}]
 
 
 def test_insert_component_offline_says_only_this_computers_parts_are_listed(page, show):

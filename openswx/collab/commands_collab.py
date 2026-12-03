@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import threading
 import time
 from typing import Any, Literal
 
@@ -129,7 +130,8 @@ def collab_server_info(server: str) -> dict:
 
 PROTOCOL = 2  # the collaboration protocol this openswx speaks (docs/protocol.md of openswx-collab)
 KINDS = ("part", "assembly")  # the kinds of cloud document openswx opens
-ASSEMBLY_REFUSAL = "an assembly goes to the Cloud with its parts: use files_move or files_copy"
+ASSEMBLY_REFUSAL = ("Moving a local assembly to the Cloud is not available yet: make a new assembly in the Cloud "
+                    "and insert cloud parts.")
 
 
 def _auth_call(fn, *args, **kw):
@@ -182,8 +184,9 @@ def collab_sign_out() -> dict:
     for c in list(client.CLIENTS.values()):
         c.close()
     tok, url = auth.forget()  # (with the clients closed, under the command lock: nothing opens in between)
-    _PINS.clear()  # (what was fetched for that account)
-    _NAMES.clear()
+    with _MEMO_MU:
+        _PINS.clear()  # (what was fetched for that account)
+        _NAMES.clear()
     with unlocked():  # (ending the session on the server: other commands run meanwhile)
         auth.logout(url, tok)
     return {"signed_out": tok is not None, "stopped": stopped}
@@ -382,9 +385,9 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     change is sent to the server as you make it (offline, changes wait on disk and go when the connection is
     back); changes from others appear in the model as they come. Undo takes back only your own changes, and a
     change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud
-    document's name (default: the part's). Parts only: an assembly goes to the Cloud with its parts (files_move or
-    files_copy), and collab_new_assembly makes one there; a part made with a newer openswx is refused (this
-    version would change it). Returns the document id and status."""
+    document's name (default: the part's). Parts only. Moving a local assembly to the Cloud is not available yet:
+    make a new assembly in the Cloud and insert cloud parts (collab_new_assembly makes one there). A part made with
+    a newer openswx is refused (this version would change it). Returns the document id and status."""
     auth, client = _need()
     doc = APP.active_doc
     _only_parts(doc)
@@ -461,7 +464,8 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
     the open part becomes the cloud part with the lock taken again; edits made meanwhile are diffed into its first
     change. before_create(content): called with the content to be sent, before the upload; on_created(info):
     called as soon as the server has made the document, before anything else that can fail. Returns (the server's document row, the part's client; None when the part was closed meanwhile: the
-    cloud document then holds the part as it was when the share began)."""
+    cloud document then holds the part as it was when the share began). An assembly is refused: Moving a local
+    assembly to the Cloud is not available yet: make a new assembly in the Cloud and insert cloud parts."""
     auth, client = _need()
     with APP.lock:
         _only_parts(doc)
@@ -662,6 +666,7 @@ MAX_PINS = 1024
 # server keeps it on the document's row), so a component inserted inside a batch or offline is named from here, the
 # open document or what is kept on this computer. At most MAX_PINS; cleared at sign-out.
 _NAMES: dict[tuple[str, str], str] = {}
+_MEMO_MU = threading.Lock()  # (_PINS and _NAMES: written with the command lock let go too)
 _NO_CACHE = "this part is not on this computer yet: collab_fetch_state first"
 _NESTED = "inside another command (a batch): from what is on this computer only"
 
@@ -670,10 +675,11 @@ def _remember_name(host: str, doc: str, name) -> None:
     if not isinstance(name, str) or not name:
         return
     key = (host, doc)
-    _NAMES.pop(key, None)
-    _NAMES[key] = name[:200]
-    while len(_NAMES) > MAX_PINS:
-        _NAMES.pop(next(iter(_NAMES)))
+    with _MEMO_MU:
+        _NAMES.pop(key, None)
+        _NAMES[key] = name[:200]
+        while len(_NAMES) > MAX_PINS:
+            _NAMES.pop(next(iter(_NAMES)))
 
 
 def _name_here(url: str, doc: str, state: dict) -> str | None:
@@ -681,8 +687,9 @@ def _name_here(url: str, doc: str, state: dict) -> str | None:
     the open document's, the one last read from the server, or its store's. None when none is known."""
     from openswx.collab import ids
     _, client = _need()
-    for name in (state.get("name"), (getattr(client.CLIENTS.get(doc), "meta", None) or {}).get("name"),
-                 _NAMES.get((ids.host_of(url), doc))):
+    with _MEMO_MU:
+        known = _NAMES.get((ids.host_of(url), doc))
+    for name in (state.get("name"), (getattr(client.CLIENTS.get(doc), "meta", None) or {}).get("name"), known):
         if isinstance(name, str) and name:
             return name
     meta = _stored_meta(url, doc) or {}
@@ -691,10 +698,11 @@ def _name_here(url: str, doc: str, state: dict) -> str | None:
 
 def _pin(host: str, doc: str, version: str | None, seq: int) -> None:
     key = (host, doc, version)
-    _PINS.pop(key, None)
-    _PINS[key] = seq
-    while len(_PINS) > MAX_PINS:
-        _PINS.pop(next(iter(_PINS)))
+    with _MEMO_MU:
+        _PINS.pop(key, None)
+        _PINS[key] = seq
+        while len(_PINS) > MAX_PINS:
+            _PINS.pop(next(iter(_PINS)))
 
 
 def _can_let_go() -> bool:
@@ -726,7 +734,7 @@ def _cache_for(url: str):
     c = client.client_for(APP.documents.get(APP.active)) if APP.active else None
     if c is not None and c.KIND == "assembly" and c.server == url.rstrip("/"):
         return c.cache
-    return ST.StateCache(ids.host_of(url))
+    return ST.cache_for(ids.host_of(url))
 
 
 def _contains(cache, doc: str, seq: int) -> set[str] | None:
@@ -820,12 +828,14 @@ def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None,
     host = ids.host_of(url)
     stored = None
     if seq is None and version is not None:
-        seq = _PINS.get((host, doc, version))
+        with _MEMO_MU:
+            seq = _PINS.get((host, doc, version))
     elif seq is None:
         open_c = client.CLIENTS.get(doc)
         seq = open_c.seq if open_c is not None and not open_c.closed else None
         if seq is None:
-            known = [_PINS.get((host, doc, None))]
+            with _MEMO_MU:
+                known = [_PINS.get((host, doc, None))]
             if free:  # (offline: the confirmed state kept here too; the newer of it and the remembered latest wins)
                 stored = ST.from_store(host, doc)
                 known.append(stored[0] if stored is not None else None)

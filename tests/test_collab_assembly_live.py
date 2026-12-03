@@ -208,8 +208,11 @@ def test_bob_moves_a_component_and_ada_shows_it_as_given(world):
     assert da["seq"] == before["seq"] + 1
     assert comps(da)["Sub-1"][1][3:] == pytest.approx([150, 0, 40], abs=1e-6)
     assert comps(da)["Bracket-1"] == comps(before)["Bracket-1"] and comps(da)["Base-1"] == comps(before)["Base-1"]
-    time.sleep(1.5)  # (Ada shows Bob's change as it came: nothing solved, so nothing of hers goes back)
-    assert server_doc(world, st["docs"]["Rig"])["seq"] == da["seq"]
+    # (Ada shows Bob's change as it came: nothing solved, so nothing of hers goes back. A change of Bob's after it is
+    # the marker: once both have it, the server holds exactly his two changes, and Ada has nothing waiting to go.)
+    b.call("save_display_state", name="Marker", hidden=[])
+    da2, _ = agree(world)
+    assert da2["seq"] == da["seq"] + 1 == server_doc(world, st["docs"]["Rig"])["seq"]
     assert status(a, st["docs"]["Rig"])["pending"] == 0
 
 
@@ -315,8 +318,9 @@ def test_a_viewer_opens_it_view_only_with_the_banner_and_no_review(world):
     assert s["view_only"]["reason"] == "viewer" and "assembly" in s["view_only"]["message"]
     banner = wait_for(lambda: show(c, "Rig").get("cloud_updates"), what="Cyd's banner")
     assert banner == {"text": "1 part has newer changes", "as_of": None, "review": False}
-    assert "view" in c.fails("collab_update")
-    assert "view" in c.fails("move_component", name="Sub-1", position=[0, 0, 0]).lower()
+    words = "You can view this assembly. Ask a project owner for edit access."
+    assert words in c.fails("collab_update")
+    assert words in c.fails("move_component", name="Sub-1", position=[0, 0, 0])
 
 
 def test_bob_started_again_offline_opens_it_from_this_computer_and_edits(world):

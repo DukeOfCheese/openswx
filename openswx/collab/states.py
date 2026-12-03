@@ -48,12 +48,28 @@ def _lock_for(root: Path) -> threading.RLock:
         return _LOCKS.setdefault(str(root), threading.RLock())
 
 
+_CACHES: dict[str, "StateCache"] = {}  # (cache folder -> the one StateCache of it in this process: `cache_for`)
+
+
+def cache_for(host: str) -> "StateCache":
+    """The state cache of `host`: one instance (one index in memory) per cache folder in this process, so that one
+    user's save never drops what another wrote, nor the times states were last used."""
+    root = str(ids.folder() / "docs" / _safe_host(host) / "states")
+    with _LOCKS_MU:
+        got = _CACHES.get(root)
+    if got is None:
+        made = StateCache(host)
+        with _LOCKS_MU:
+            got = _CACHES.setdefault(root, made)
+    return got
+
+
 def _valid(doc, seq) -> bool:
     return asmform.valid_ref({"document": doc, "seq": seq}) is not None
 
 
 class StateCache:
-    """The states of one server kept on this computer."""
+    """The states of one server kept on this computer (the app uses one per server: `cache_for`)."""
 
     def __init__(self, host: str):
         self.host = _safe_host(host)

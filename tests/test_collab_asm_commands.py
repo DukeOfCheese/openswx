@@ -205,6 +205,22 @@ def test_insert_a_cloud_part_pinned_to_its_latest_state(world):
         S.insert_component(document_id=ASM)
 
 
+def test_placing_a_cloud_component_previews_it_from_the_state_cache(world):
+    """While a cloud component follows the pointer, its preview comes from the state cache (no network: a preview
+    never lets go of the lock); the open assembly is untouched and nothing is sent."""
+    out, asm, c = open_rig(world)
+    fetches = len(fetched(world))
+    sent = len(world.net.changes(ASM))
+    got = S.preview("insert_component", {"document_id": BRACKET, "seq": 5, "position": [0, 60, 0]})
+    assert got["ok"], got
+    assert any(str(f["id"]).startswith("Bracket-3/") for f in got["faces"])
+    assert len(fetched(world)) == fetches and len(world.net.changes(ASM)) == sent
+    assert [x.name for x in asm.components] == ["Base-1", "Bracket-1", "Bracket-2"] and S.APP.asm is asm
+    assert D.client_for(asm) is c and c.status()["pending"] == 0
+    missing = S.preview("insert_component", {"document_id": "1" * 32, "seq": 1, "position": [0, 60, 0]})
+    assert not missing["ok"] and "not on this computer" in missing["error"]
+
+
 def test_insert_of_an_open_cloud_part_by_name_pins_its_confirmed_state(world):
     _, asm, _ = open_rig(world)
     world.net.on_attach = lambda client: world.net.connect(client.doc_id, welcome(3, content=wire(part_states()[(
@@ -290,7 +306,8 @@ def test_replace_with_a_cloud_part_all_instances(world):
 
 def test_enable_on_an_assembly_says_where_to_go(world):
     S.new_assembly("Local")
-    msg = "an assembly goes to the Cloud with its parts: use files_move or files_copy"
+    msg = ("Moving a local assembly to the Cloud is not available yet: make a new assembly in the Cloud and insert "
+           "cloud parts.")
     with pytest.raises(FAILS) as got:
         S.collab_enable(project="Rover")
     assert str(got.value) == msg
@@ -424,6 +441,18 @@ def test_pins_are_forgotten_at_sign_out_and_bounded(world, monkeypatch):
     monkeypatch.setattr(auth, "logout", lambda url, tok: None)
     S.collab_sign_out()
     assert cc._PINS == {}
+
+
+def test_the_remembered_pins_and_names_have_a_lock_of_their_own():
+    """They are written with the command lock let go (a fetch online): a writer waits for whoever holds their lock."""
+    import threading
+    done = threading.Event()
+    with cc._MEMO_MU:
+        t = threading.Thread(target=lambda: (cc._remember_name("h", "1" * 32, "Bolt"), cc._pin("h", "1" * 32, None, 3),
+                                             done.set()), daemon=True)
+        t.start()
+        assert not done.wait(0.2)
+    assert done.wait(5) and cc._NAMES[("h", "1" * 32)] == "Bolt" and cc._PINS[("h", "1" * 32, None)] == 3
 
 
 def test_insertable_inside_a_batch_answers_from_this_computer(world):

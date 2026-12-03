@@ -291,7 +291,7 @@ changes. **Review** shows what each would change (who changed it, and which mate
 re-pins the components for everyone as one change, which Undo takes back. **Insert Component** offers the
 organisation's parts and assemblies; the parts an assembly uses are kept on this computer (Tools > User Settings,
 "Space for parts of cloud assemblies"), and one that is not here yet, or that you cannot open, is shown as a
-placeholder. A local file goes into a cloud assembly once it is moved to the Cloud.
+placeholder. A local part goes into a cloud assembly once it is moved to the Cloud.
 
 Roles decide who can do what: an organisation has owners, admins and members, and each project gives people
 the role of owner, editor or viewer (a viewer follows along but cannot change the part). Invitations go by
@@ -301,8 +301,8 @@ Agents take part too. An agent connected to your openswx edits the cloud part yo
 so its changes reach everyone live, and the `collab` toolset gives it the same commands as the menus: open
 cloud parts and assemblies, see who is in them, read the history, name versions, make cloud assemblies and
 take their parts' newer changes (`collab_new_assembly`, `insert_component(document_id=...)`, `collab_updates`,
-`collab_update`), and work through Sync issues (`collab_issues`, `collab_issue_apply`). The file browser's operations are the `files_*` tools (`files_list`,
-`files_move`, `files_copy`, `files_delete`, ...).
+`collab_update`), and work through Sync issues (`collab_issues`, `collab_issue_apply`). The file browser's
+operations are the `files_*` tools (`files_list`, `files_move`, `files_copy`, `files_delete`, ...).
 
 ## How it differs from SOLIDWORKS
 

@@ -145,6 +145,31 @@ def test_a_viewer_sees_the_banner_without_review(w):
     assert asm.summary()["cloud_updates"] == {"text": "1 part has newer changes", "as_of": None, "review": False}
 
 
+def test_a_newer_part_two_levels_down_refuses_update_and_review_and_the_banner_has_no_review(w):
+    """View only for any reason, not only for a viewer: here a part of a newer format inside a subassembly."""
+    from openswx.exchange import migrate
+    sub, leaf = "5" * 32, "6" * 32
+    w.fake.doc("p1", "Sub", kind="assembly", doc_id=sub)
+    w.fake.doc("p1", "Leaf", doc_id=leaf)
+    newer = part_states()[(BASE, 3)]
+    newer["version"] = migrate.CURRENT["openswx-part"] + 1
+    w.fake.states[(leaf, 1)] = newer
+    w.fake.states[(sub, 1)] = assembly_of((leaf, 1))
+    rig = w.fake.states[(ASM, 4)]
+    rig["components"].append({"id": "t.sub", "name": "Sub-1", "x": [0.0, 0.0, 0.0, 0.0, 50.0, 0.0], "fixed": False,
+                              "ref": {"document": sub, "seq": 1}})
+    _, asm, c = opened(w)
+    assert c.view_only()["reason"] == "newer_parts" and c.role == "editor"
+    bracket_moved_on(w, asm)
+    checked(c)
+    assert asm.summary()["cloud_updates"] == {"text": "1 part has newer changes", "as_of": None, "review": False}
+    words = S.VIEW_ONLY_WORDS["newer_parts"]
+    for call in (lambda: S.collab_update(components=["Bracket-1"]), S.collab_updates):
+        with pytest.raises(FAILS, match=words):
+            call()
+    assert w.net.changes(ASM) == [] and asm.component("Bracket-1").ref["seq"] == 5
+
+
 def test_offline_shows_the_last_check_as_of_its_time(w):
     _, asm, c = opened(w)
     bracket_moved_on(w, asm)

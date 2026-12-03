@@ -1135,3 +1135,271 @@ def test_close_stops_the_refetch_thread_and_it_touches_nothing_after(net, fetch)
     threading.Timer(0.2, gate.set).start()  # (the fetch finishes after the close began)
     c.close()
     assert not t.is_alive() and c._fresh is None and not c._reload_due and not c._refetching
+
+
+# --------------------------------------------------------------- frames through the real network (welcome, catch-up)
+
+
+def _through_network(client, frame, conns=None):
+    """What the real network does with a frame before the client has it (`Network._incoming`), on an open socket;
+    then the frame to the client. `conns` gets the connection (a test stops its retries with `conn.stopped`)."""
+    import asyncio
+    from openswx.collab import net as N
+    conn = N._Conn(client)
+    conn.live, conn.ws = True, object()
+    if conns is not None:
+        conns.append(conn)
+    network = N.Network(first_delay=0.05, max_delay=0.1)
+    got = asyncio.run(network._incoming(conn, frame))
+    if got is not None:
+        client.on_frame(got)
+
+
+def open_via_network(net, cont, timeout, conns):
+    """Open with the welcome delivered through the real network's `_incoming`, on another thread (the socket's)."""
+    def deliver(client):
+        client.hello("tok3n", "openswx-test")
+        net.up.add(client.doc_id)
+        frame = welcome(4, content=wire(cont))
+        threading.Thread(target=_through_network, args=(client, frame, conns), daemon=True).start()
+
+    net.on_attach = deliver
+    doc = D.DocClient.open(SERVER, ASM, META, network=net, timeout=timeout)
+    S.APP.documents[doc.name] = doc
+    S.APP.active = doc.name
+    c = D.client_for(doc)
+    settle(c)
+    return doc, c
+
+
+def _wrapper(doc, seq, name):
+    """An assembly state with one component, `name`, pinned to (doc, seq)."""
+    c = content()
+    comp = {**c["components"][0], "name": name, "ref": {"document": doc, "seq": seq}}
+    return {**c, "name": name, "components": [comp], "mates": []}
+
+
+def test_a_cold_open_of_a_deep_tree_is_not_held_by_the_welcome_timeout_and_shows_progress(net, fetch, monkeypatch):
+    """The welcome goes to the client at once; the tree (four levels, each fetch slow) is resolved by the open, off
+    the lock, with `loading` set at every fetch, however long it takes past the welcome's timeout."""
+    d1, d2, d3 = "1" * 32, "2" * 32, "3" * 32
+    fetch.states.update({(d1, 1): content(), (d2, 1): _wrapper(d1, 1, "Rig-1"), (d3, 1): _wrapper(d2, 1, "Mid-1")})
+    real = fetch.__call__
+    fetch_slow = lambda doc, seq: (time.sleep(0.4), real(doc, seq))[1]  # noqa: E731
+    monkeypatch.setattr(A, "fetch_for", lambda server, cache: fetch_slow)
+    conns: list = []
+    try:
+        doc, c = open_via_network(net, _wrapper(d3, 1, "Top-1"), timeout=1.0, conns=conns)
+    finally:
+        for conn in conns:
+            conn.stopped = True
+    assert len(fetch.calls) == 5 and not any(fetch.locked)
+    assert all(x is not None and x["total"] >= 1 for x in fetch.loading)
+    assert doc.component("Top-1").placeholder is None and doc.summary()["bodies"] == 3
+    assert c.status()["loading"] is None
+
+
+def test_a_state_the_server_answers_5xx_for_opens_as_a_placeholder(net, monkeypatch):
+    """The real HTTP fetch: Bracket's state answers 503 (Base's is fine). The assembly opens; Bracket-1 and Bracket-2
+    are "not_here" placeholders, never an open that fails."""
+    import httpx
+    states = part_states()
+
+    def handler(request):
+        doc = request.url.path.split("/")[3]
+        seq = int(request.url.params["seq"])
+        if doc == BRACKET:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"content": states[(doc, seq)], "seq": seq})
+
+    client = httpx.Client(base_url="http://collab.test", transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(A, "fetch_for", lambda server, cache: R.http_fetch(server, cache, client=client))
+    conns: list = []
+    try:
+        doc, c = open_via_network(net, content(), timeout=2.0, conns=conns)
+    finally:
+        for conn in conns:
+            conn.stopped = True
+        for x in list(D.CLIENTS.values()):
+            x.close()
+    assert doc.component("Base-1").placeholder is None
+    assert doc.component("Bracket-1").placeholder == doc.component("Bracket-2").placeholder == "not_here"
+
+
+def test_a_reconnect_reads_no_cached_state_on_the_network_thread(net, fetch, monkeypatch):
+    """A reconnect's welcome is not looked into; a change re-pinning to a state already here asks the cache whether
+    it has it (`has`), never reads it."""
+    doc, c = open_asm(net)
+    reads: list = []
+    real = ST.StateCache.get
+    monkeypatch.setattr(ST.StateCache, "get", lambda self, d, s: reads.append((d, s)) or real(self, d, s))
+    net.drop(ASM)
+    asked = len(fetch.calls)
+    c.hello("tok3n", "openswx-test")
+    net.up.add(ASM)
+    _through_network(c, welcome(4, content=wire(content())))
+    assert reads == [] and fetch.calls[asked:] == []
+    settle(c)
+    reads.clear()
+    _through_network(c, repin_frame(5, cid(doc, "Bracket-1"), BASE, 3))
+    assert reads == [] and fetch.calls[asked:] == []
+    settle(c)
+    assert doc.component("Bracket-1").state_key == (BASE, 3)
+
+
+def test_a_repin_by_field_behind_a_replace_not_shown_yet_fetches_the_replaced_document(net, fetch):
+    """A replace (`ref/document` + `ref/seq`) and an update right after it (`ref/seq` alone) both pass the network
+    before the applier has shown the first: the second is fetched for the replaced document, never the old one."""
+    fetch.states[(NEW, 2)] = _box_state("Wider", 9)
+    fetch.states[(NEW, 3)] = _box_state("Widest", 10)
+    doc, c = open_asm(net)
+    b1 = cid(doc, "Bracket-1")
+    from openswx_collab_core import decode_server
+    first = remote(5, [{"op": "set", "path": ["components", b1, "ref", "document"], "value": NEW},
+                       {"op": "set", "path": ["components", b1, "ref", "seq"], "value": 2}])
+    second = remote(6, [{"op": "set", "path": ["components", b1, "ref", "seq"], "value": 3}])
+    asked = len(fetch.calls)
+    c.prefetch_states(decode_server(first))
+    c.prefetch_states(decode_server(second))  # (the first is not applied yet)
+    assert fetch.calls[asked:] == [(NEW, 2), (NEW, 3)]
+    c.on_frame(first)
+    c.on_frame(second)
+    settle(c)
+    assert doc.component("Bracket-1").state_key == (NEW, 3) and doc.component("Bracket-1").placeholder is None
+    c.on_frame(repin_frame(7, b1, BRACKET, 5))  # (shown without passing the prefetch)
+    settle(c)
+    third = remote(8, [{"op": "set", "path": ["components", b1, "ref", "seq"], "value": 9}])
+    asked = len(fetch.calls)
+    c.prefetch_states(decode_server(third))  # (the remembered pin is shown by now: the component's own is used)
+    assert fetch.calls[asked:] == [(BRACKET, 9)]
+
+
+# ----------------------------------------------------------------------- what peers write, kept and never used
+
+
+def _component_ops(change, comp_id):
+    return [op for op in change["ops"] if (op.get("path") or op.get("list") or [None, None])[:2] == ["components", comp_id]]
+
+
+def test_a_peer_s_link_and_envelope_false_are_kept_and_the_link_is_never_followed(net, fetch):
+    """The reviewer's probe: a peer writes `link`, `file`, `part`, `envelope: false`, `speedpak: false` and
+    `derived: null` on Bracket-1. A local command elsewhere sends none of them back (no unset), and the link never
+    makes the component show (or solve against) a local open document of that name."""
+    doc, c = open_asm(net)
+    auto_accept(net, start=6)
+    b1 = cid(doc, "Bracket-1")
+    volume = doc.summary()["volume_mm3"]
+    peer = {"link": "Nope", "file": "C:/peer/bracket.oswprt", "part": {"name": "Theirs"}, "envelope": False,
+            "speedpak": False, "derived": None}
+    local = PartDocument("Nope")  # (a local open part of that name: another body altogether)
+    local.load_dict(_box_state("Nope", 40))
+    S.APP.documents[doc.name] = doc
+    S.APP.documents["Nope"] = local
+    S.APP.active = doc.name
+    c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, k], "value": v} for k, v in peer.items()]))
+    settle(c)
+    got = doc.component("Bracket-1")
+    assert got.link is None and got.file is None and got.part["name"] == "Bracket"
+    assert S.APP.active_doc is doc and doc.live_docs.get("Nope") is local and got.doc(doc.live_docs) is not local
+    assert doc.summary()["volume_mm3"] == pytest.approx(volume)
+    n = len(net.changes(ASM))
+    S.save_display_state("Few", ["Bracket-2"])  # (an unrelated local command)
+    S.move_component("Bracket-2", position=[20, 31, 0])  # (one that solves)
+    for change in net.changes(ASM)[n:]:
+        assert _component_ops(change, b1) == []
+    with c.mu:
+        live = {x["id"]: x for x in c.engine.live()["components"]}[b1]
+    assert {k: live.get(k, "absent") for k in peer} == peer
+    assert doc.summary()["volume_mm3"] == pytest.approx(volume)
+
+
+def test_a_local_change_to_a_kept_field_writes_its_own_value(net, fetch):
+    doc, c = open_asm(net)
+    auto_accept(net, start=6)
+    b1 = cid(doc, "Bracket-1")
+    c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, "fixed"], "value": 0}]))
+    settle(c)
+    n = len(net.changes(ASM))
+    S.fix_component("Bracket-1", fixed=True)
+    assert ("components", b1, "fixed") in {p for ch in net.changes(ASM)[n:] for p in paths(ch)}
+
+
+def _mate_id(doc, name):
+    return next(m["id"] for m in doc._all_mates() if m["name"] == name)
+
+
+HOSTILE = {
+    "component name not text": lambda d: [{"op": "set", "path": ["components", cid(d, "Bracket-1"), "name"],
+                                           "value": 5}],
+    "mate without a name": lambda d: [{"op": "unset", "path": ["mates", _mate_id(d, "Coincident1"), "name"]}],
+    "unknown mate type": lambda d: [{"op": "set", "path": ["mates", _mate_id(d, "Coincident1"), "type"],
+                                     "value": "teleport"}],
+    "derived not a map": lambda d: [{"op": "set", "path": ["components", cid(d, "Bracket-1"), "derived"],
+                                     "value": 7}],
+    "configurations not a map": lambda d: [{"op": "set", "path": ["configurations"], "value": [1, "two"]}],
+}
+
+
+@pytest.mark.parametrize("shape", sorted(HOSTILE))
+def test_a_shape_the_server_accepts_keeps_the_assembly_editable(net, fetch, shape):
+    """A peer writes a shape openswx cannot use: the assembly is not Out of date, `summary()` works, a local edit on
+    another component goes and writes none of it back, the value stays as given, and reopening works."""
+    doc, c = open_asm(net)
+    auto_accept(net, start=6)
+    b1 = cid(doc, "Bracket-1")
+    ops = HOSTILE[shape](doc)
+    target = tuple(ops[0]["path"][:2])
+    c.on_frame(remote(5, ops))
+    settle(c)
+    with c.mu:
+        given = copy.deepcopy(c.engine.live())
+    assert c.status()["sync_state"] != "Out of date" and not c.diverged
+    s = doc.summary()
+    if shape.startswith("mate") or shape.startswith("unknown mate"):
+        bad = [m for m in s["mates"] if m.get("malformed")]
+        assert len(bad) == 1 and bad[0]["error"] and bad[0]["name"] in doc.status["failing"]
+    if shape == "component name not text":
+        assert doc.component(b1).id == b1 and {m["name"] for m in s["components"]} == {"Base-1", b1, "Bracket-2"}
+    n = len(net.changes(ASM))
+    S.move_component("Bracket-2", position=[20, 31, 0])
+    settle(c)
+    sent = net.changes(ASM)[n:]
+    assert sent and c.status()["pending"] == 0
+    for change in sent:
+        for p in paths(change):
+            assert p[:len(target)] != target or (target[0] == "components" and p[2:3] == ("x",)), p
+    with c.mu:
+        live = c.engine.live()
+    assert _at(live, target) == _at(given, target)
+    c.close()
+    S.APP.documents.clear()
+    again = D.DocClient.open(SERVER, ASM, META, network=FakeNet(), timeout=5)
+    S.APP.documents[again.name] = again
+    S.APP.active = again.name
+    assert again.summary()["kind"] == "assembly" and D.client_for(again).status()["sync_state"] != "Out of date"
+    S.move_component("Bracket-2", position=[20, 32, 0])
+    assert D.client_for(again).status()["pending"] == 1
+
+
+def _at(d, path):
+    """The item at ("components" | "mates", id) or the top-level key."""
+    if len(path) == 1:
+        return d.get(path[0])
+    return next((x for x in d[path[0]] if isinstance(x, dict) and x.get("id") == path[1]), None)
+
+
+def test_one_state_cache_per_host_so_no_save_drops_what_another_wrote(net, fetch):
+    """The assembly's cache and the one a command takes when no cloud assembly is active are one object: a read's
+    last-used time, then another's save, keeps both on disk."""
+    import json
+    from openswx.collab import commands_collab as cc
+    doc, c = open_asm(net)
+    S.APP.active = None
+    other = cc._cache_for(SERVER)
+    assert other is c.cache is ST.cache_for(HOST)
+    time.sleep(0.01)
+    assert c.cache.get(BASE, 3) is not None  # (a read: its last-used time, written with the next save)
+    used = c.cache._load()[f"{BASE}/3"]["used"]
+    other.put(NEW, 1, PartDocument("New").to_dict(), {})
+    on_disk = json.loads((c.cache.root / "index.json").read_text(encoding="utf-8"))
+    assert on_disk[f"{BASE}/3"]["used"] == used and f"{NEW}/1" in on_disk

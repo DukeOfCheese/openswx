@@ -561,8 +561,9 @@ def preview_refusal(name: str, args) -> str | None:
         return "a preview needs a command name and its arguments"
     if not (feature_command(name) or (name in PREVIEW_EXTRA and name in COMMANDS)):
         return f"{name!r} cannot be previewed (only commands that make or change a feature can)"
-    if name == "insert_component" and args.get("source") not in APP.documents:
-        return "a component preview takes an open document, not a file"
+    cloud_doc = isinstance(args.get("document_id"), str) and args.get("source") is None  # (from the state cache)
+    if name == "insert_component" and args.get("source") not in APP.documents and not cloud_doc:
+        return "a component preview takes an open document or a cloud document, not a file"
     if name == "redefine_feature" and not feature_command(str(args.get("command_name"))):
         return f"{args.get('command_name')!r} cannot be previewed (only commands that make or change a feature can)"
     return None
@@ -584,16 +585,33 @@ def preview(name: str, args: dict | None = None, wait: bool = True) -> dict:
         APP.lock.release()
 
 
+class _PreviewCloud:
+    """What the preview copy of a cloud assembly keeps of its collaboration client: enough for a cloud component to
+    be inserted into the copy from the state cache (its document, server and cache; the lock is never let go in a
+    preview, so nothing is fetched), and nothing that syncs (the copy is not a cloud document to the collaboration
+    commands: `collab.doc.client_for` gives None for it)."""
+
+    closed = False
+
+    def __init__(self, client):
+        self.doc_id, self.server, self.cache = client.doc_id, client.server, client.cache
+
+
 def _preview_locked(name: str, args: dict) -> dict:
     with APP.lock:
         key = APP.active
         real = APP.active_doc
         clone = type(real)(real.name)
+        docs = None
         if getattr(real, "kind", "part") == "assembly":
             clone.live_docs = APP.documents
+            if getattr(real, "cloud", False):  # (states never change: their documents are shared, not made again)
+                clone._collab = _PreviewCloud(real._collab)
+                docs = {c.state_key: c._doc for c in real._all_components()
+                        if c.state_key is not None and not c.placeholder and c._doc is not None}
         if "_rb_cache" in real.__dict__:  # (the rebuild picks up at the feature being previewed, not from scratch;
             clone.__dict__["_rb_cache"] = real.__dict__["_rb_cache"]  # entries are keyed by content, copied on read)
-        clone.load_dict(real.to_dict())
+        clone.load_dict(real.to_dict(), **({"docs": docs} if docs is not None else {}))
         APP.documents[key] = clone
         _TL.preview = True
         try:

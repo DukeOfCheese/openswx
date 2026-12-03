@@ -100,6 +100,13 @@ def _cut(cont: dict, budget: int, memo: dict, placeholder: dict) -> tuple[dict, 
     return {**cont, "components": out}, used
 
 
+def _last_seq(msg: dict):
+    """The highest `seq` of the changes in `msg` (a welcome's catch-up), or None."""
+    seqs = [c.get("seq") for c in msg.get("changes") or [] if isinstance(c, dict)]
+    seqs = [x for x in seqs if isinstance(x, int) and not isinstance(x, bool)]
+    return max(seqs) if seqs else None
+
+
 def _item_strings(d: dict) -> dict[tuple[str, str], str]:
     """Each component, mate and assembly feature as JSON, by (list, id)."""
     out = {}
@@ -121,7 +128,7 @@ class AsmClient(D.DocClient):
 
     def __init__(self, server: str, doc_id: str, meta: dict, network=None):
         super().__init__(server, doc_id, meta, network)
-        self.cache = ST.StateCache(self.host)
+        self.cache = ST.cache_for(self.host)
         self.resolved: R.Resolved | None = None  # (the last resolve; its `states`: those of the tree as shown)
         self.loading: dict | None = None  # {"done", "total"} while the tree is resolved
         self.tree: list[list] | None = None  # every [document, seq] of the tree shown (kept in the cache)
@@ -136,6 +143,9 @@ class AsmClient(D.DocClient):
         self._refetching = False  # a thread is fetching the states a reconnect found missing
         self.references: dict | None = None  # the last update check: {"time", "rows"} (updates.py)
         self._pins: frozenset | None = None  # (component id, pin) as last shown or recorded (`_pins_moved`)
+        # (network thread) component id -> (seq of the frame, (document, seq)): the pin a frame fetched for sets,
+        # used for the field-by-field pins of the frames after it until the engine has applied it
+        self._net_pins: dict[str, tuple[int, tuple]] = {}
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -174,11 +184,10 @@ class AsmClient(D.DocClient):
     def _resolve(self, refs: list, adopt: bool = True) -> R.Resolved | None:
         """Resolve the tree under `refs` into the cache (never under the command lock: resolve refuses). A resolve
         that adds more than resolve.TRIM_AFTER trims the cache to the setting, keeping kept_states and this tree.
-        `adopt=False`: the result is returned, not made the shown one, and neither `loading` nor the tree is written (a
-        thread other than the applier's: the applier shows and records it)."""
-        if adopt:
-            self.loading = {"done": 0, "total": len(refs)}
-            D.changed()
+        `adopt=False`: the result is returned, not made the shown one, and the tree is not written (a thread other
+        than the applier's: the applier shows and records it). `loading` shows the progress either way."""
+        self.loading = {"done": 0, "total": len(refs)}
+        D.changed()
 
         def progress(done: int, total: int) -> None:
             self.loading = {"done": done, "total": total}
@@ -194,15 +203,13 @@ class AsmClient(D.DocClient):
                         raise ST.Offline("the assembly was closed")
                     return inner(doc, seq)
 
-            res = R.resolve(refs, self.cache, fetch, keep_deleted=frozenset(self.deleted),
-                            on_progress=progress if adopt else None)
+            res = R.resolve(refs, self.cache, fetch, keep_deleted=frozenset(self.deleted), on_progress=progress)
         except Exception:  # noqa: BLE001 - what the cache has is shown; the rest are placeholders
             log.exception("could not resolve the parts of %s", self.doc_id)
             res = None
         finally:
-            if adopt:
-                self.loading = None
-                D.changed()
+            self.loading = None
+            D.changed()
         if res is not None and adopt:
             self.resolved = res
             self._set_tree([list(k) for k in res.states] + [list(k) for k in res.missing])
@@ -285,27 +292,49 @@ class AsmClient(D.DocClient):
     # ------------------------------------------------------------------------------- states a frame pins
 
     def prefetch_states(self, msg: dict) -> None:
-        """Network thread, never under `APP.lock`, before a server message reaches the applier: fetch the states its
-        refs pin, whole or field by field (and what they pin), that are not in the cache, so the applier shows them
-        from the cache. A 404 is remembered (a "no_access" placeholder, not an error); an unreachable server raises
-        `TransferError(final=False)` (the network tries again and tells the user it is downloading)."""
+        """Network thread, never under `APP.lock`, before a server message reaches the applier: fetch the states that
+        its changes pin, whole or field by field (and what they pin), that are not in the cache, so the applier shows
+        them from the cache. Only changes are looked at (a `change`, and the catch-up `changes` of a welcome): a
+        welcome's whole `content` goes to the applier at once, and the open or reconnect resolves its tree off the
+        lock, with progress (`_ready`, `_refetch`). A 404 is remembered (a "no_access" placeholder, not an error); an
+        unreachable server raises `TransferError(final=False)` (the network tries again and tells the user it is
+        downloading)."""
         from openswx.collab.blobs import TransferError
+        kind = msg.get("t") if isinstance(msg, dict) else None
+        if kind == "welcome":
+            changes = msg.get("changes")
+            if not isinstance(changes, list) or not changes:
+                return
+            msg = {"changes": changes}
+        elif kind not in ("change", None):
+            return
         now: dict[str, asmform.Ref] | None = None
+        live_seq = 0
 
-        def current(cid: str) -> asmform.Ref | None:  # (the pin a component has before this frame)
-            nonlocal now
+        def current(cid: str):  # (the pin a component has before this frame)
+            nonlocal now, live_seq
             if now is None:
                 with self.mu:
                     live = self.engine.live() if self.engine is not None else {}
+                    live_seq = self.engine.seq if self.engine is not None else 0
                 comps = live.get("components") if isinstance(live, dict) else None
                 now = {}
                 for c in comps if isinstance(comps, list) else ():
-                    r = asmform.valid_ref(c.get("ref")) if isinstance(c, dict) else None
-                    if r is not None and isinstance(c.get("id"), str):
-                        now[c["id"]] = r
+                    if isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("ref"), dict):
+                        now[c["id"]] = (c["ref"].get("document"), c["ref"].get("seq"))
+            seen = self._net_pins.get(cid)
+            if seen is not None and seen[0] > live_seq:  # (set by a frame fetched for but not shown yet)
+                return seen[1]
             return now.get(cid)
-        found = dict.fromkeys([*asmform.refs_in(msg), *asmform.field_pins(msg, current)])
-        refs = [r for r in list(found)[:asmform.MAX_STATES] if self.cache.get(*r) is None]
+
+        after: dict = {}
+        found = dict.fromkeys([*asmform.refs_in(msg), *asmform.field_pins(msg, current, after)])
+        frame_seq = msg.get("seq") if kind == "change" else _last_seq(msg)
+        if isinstance(frame_seq, int) and not isinstance(frame_seq, bool):
+            for cid, pin in after.items():
+                if cid in self._net_pins or len(self._net_pins) < asmform.MAX_STATES:
+                    self._net_pins[cid] = (frame_seq, pin)
+        refs = [r for r in list(found)[:asmform.MAX_STATES] if not self.cache.has(*r)]
         if not refs:
             return
         fetch = fetch_for(self.server, self.cache)
@@ -380,7 +409,7 @@ class AsmClient(D.DocClient):
         """`doc.load_dict(filled, solve=False)`, giving each component pinned to a state shown before the document
         made for it then (a part: its state never changes; a subassembly: when its filled content is the same), so
         a load builds only the states it did not show yet (load_dict's `docs`: updates.reusable_docs)."""
-        doc.load_dict(filled, solve=False, docs=updates.reusable_docs(doc, filled))
+        doc.load_dict(filled, solve=False, docs=updates.reusable_docs(doc, filled), cloud=True)
 
     def _patch(self, ops: list[dict]) -> bool:
         """A remote change, an undo or a rollback: show `live()` whole, as given (never solved). No rebuild."""

@@ -397,7 +397,15 @@ def marks(client) -> dict[str, str]:
 
 
 def _viewer(client) -> bool:
-    return client.role == "viewer" or bool(client.read_only) or client.foreign
+    """Whether the assembly is view only, for any reason (a viewer, read only, held, a newer format or a newer part
+    anywhere in its tree): no Review, no update."""
+    return client.view_only() is not None
+
+
+def _refuse_view_only(client, what: str) -> None:
+    vo = client.view_only()
+    if vo is not None:
+        raise DocumentError(f"{what}: this assembly is view only. {vo['message']}")
 
 
 def banner(client) -> dict | None:
@@ -569,7 +577,7 @@ def _would_fail(client, asm, cont: dict, doc_id: str, comps: set[str], pins: set
         return known.get((d, s)) or client.cache.get(d, s)
     filled = asmdoc.bound_expansion(asmform.fill(scratch, state, lambda d, s: "not_here"))
     trial = AssemblyDocument(asm.name)
-    trial.load_dict(filled, solve=True, docs=reusable_docs(asm, filled))  # (documents of immutable states only)
+    trial.load_dict(filled, solve=True, docs=reusable_docs(asm, filled), cloud=True)  # (documents of immutable states only)
     failing = set(trial.status.get("failing", []))
     return [m["name"] for m in trial.mates if isinstance(m, dict) and m.get("name") in failing
             and _mate_names(m) & comps]
@@ -590,6 +598,7 @@ def review(components: list[str] | None = None) -> dict:
     """collab_updates (the command lock held, as a command). Remote frames wait while it lets go of the lock (the
     client's `busy`), so the assembly it read before (`cont`) is still the one shown when it is tried."""
     client, asm = _active()
+    _refuse_view_only(client, "collab_updates")
     if not _can_let_go():
         raise DocumentError("collab_updates asks the collaboration server, so it cannot run inside a batch or another "
                             "command: call it on its own")
@@ -694,8 +703,7 @@ def update(components: list[str] | None = None, target="latest") -> dict:
     client, asm = _active()
     if not client.online:
         raise DocumentError(OFFLINE_UPDATE)
-    if _viewer(client):
-        raise DocumentError("you can only view this assembly: ask a project owner for edit access")
+    _refuse_view_only(client, "collab_update")
     if not _can_let_go():
         raise DocumentError("collab_update fetches the newer states from the collaboration server, so it cannot run "
                             "inside a batch or another command: call it on its own")

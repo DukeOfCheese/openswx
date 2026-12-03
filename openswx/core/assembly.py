@@ -77,6 +77,37 @@ def valid_ref(r) -> bool:
 
 # a component's keys that openswx reads; others are kept in `raw` and written back as they came
 _COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
+# in the cloud form, these come as they were given and go back the same while nothing local changed them
+_GIVEN_KEYS = (("fixed", False), ("envelope", False), ("speedpak", False), ("derived", None))
+_ABSENT = object()  # (a kept field that was not there: written back absent)
+
+
+def _same_value(key: str, given, now) -> bool:
+    """Whether `given` (as it came) and `now` (openswx's value) mean the same for a component's `key`."""
+    if key == "derived":
+        return given == now if isinstance(given, dict) or given is None else False
+    return bool(given) == bool(now)
+
+
+def usable_mate(m) -> bool:
+    """Whether openswx can show and solve mate `m`: a map with a name, a known type and its two entities, each naming
+    a component. Any other mate is kept as it came, shown failing, and never solved."""
+    if not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] or m.get("type") not in MATES:
+        return False
+    return all(isinstance(m.get(k), dict) and isinstance(m[k].get("component"), str) for k in ("a", "b"))
+
+
+def _usable_config(v) -> bool:
+    """Whether a configuration can be used: a map, its `suppressed` (when there) a list of names, its `mate_values`
+    (when there) a map."""
+    if not isinstance(v, dict):
+        return False
+    sup = v.get("suppressed", [])
+    return isinstance(sup, list) and all(isinstance(n, str) for n in sup) and isinstance(v.get("mate_values", {}), dict)
+
+
+def _json(v) -> str:
+    return json.dumps(v, sort_keys=True, default=str)
 
 
 class Component:
@@ -88,6 +119,11 @@ class Component:
         self.placeholder: str | None = None  # "no_access" / "not_here": its state cannot be had (shown as a marker)
         self.deleted = False  # its document is deleted (shown from the state cache, marked)
         self.raw: dict = {}  # fields that came in a shape openswx cannot show: written back unchanged
+        # the cloud form only: a peer's fields openswx does not use there (link, file, part) and a name or `derived`
+        # openswx cannot show, written back as they came (a name or `derived` only while no local command set one)
+        self.kept: dict = {}
+        self.given: dict | None = None  # the cloud form: fixed / envelope / speedpak / derived as they came
+        self.shown_name: str | None = None  # the name shown for a component whose own name cannot be shown
         self.envelope = False  # an envelope: shown, but not in mass properties, the BOM or interference
         self.speedpak = False  # SpeedPak: shown simplified (small holes and fillets removed)
         self.x = np.array(x, float)  # rotation vector (rad) + translation (mm)
@@ -141,7 +177,7 @@ class Component:
             # view only (has_newer_parts), and Edit Part in context shows it view only (session.view_only)
             self._doc.newer_format = migrate.newer(part, FORMAT if self.is_subassembly else PART_FORMAT)
             if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
-                self._doc.load_dict(part, solve=False)
+                self._doc.load_dict(part, solve=False, cloud=True)  # (a cloud state: its links are never followed)
             else:
                 self._doc.load_dict(part)
         return self._doc
@@ -266,6 +302,21 @@ class AssemblyDocument:
             out = {"id": c.id, "name": c.name, **({"ref": ref} if ref is not None else {}), "x": c.x.tolist(),
                    "fixed": c.fixed, **extra,
                    **({"speedpak": True} if c.speedpak else {})}
+            if c.given is not None:  # (what came, while it still means what openswx has: `envelope: false` stays)
+                for key, default in _GIVEN_KEYS:
+                    now = getattr(c, key)
+                    if key in c.given:
+                        if _same_value(key, c.given[key], now):
+                            out[key] = c.given[key]
+                    elif _same_value(key, default, now):
+                        out.pop(key, None)
+            for key, v in c.kept.items():
+                if key == "name" and c.name != c.shown_name or key == "derived" and c.derived is not None:
+                    continue  # (a local command named it or placed it by a pattern: its own value from now on)
+                if v is _ABSENT:
+                    out.pop(key, None)
+                else:
+                    out[key] = v
         else:
             out = {"name": c.name, "part": c.part, "link": c.link, "x": c.x.tolist(), "fixed": c.fixed, **extra,
                    **({"file": c.file} if c.file else {}), **({"speedpak": True} if c.speedpak else {}),
@@ -280,8 +331,8 @@ class AssemblyDocument:
         refs = {c.name: c.ref for c in comps if not c.derived}
         return {"format": FORMAT, "version": 1, "name": self.name, "mate_counter": self.mate_counter,
                 "components": [self._component_dict(c, cloud, refs) for c in comps],
-                "mates": self._all_mates(base=True), "features": self.features,
-                "configurations": self.configurations, "active_config": self.active_config,
+                "mates": self._written_mates(), "features": self.features,
+                "configurations": self._written_configurations(), "active_config": self.active_config,
                 "display_states": self.display_states, "display_state": self.display_state, "explode": self.explode, "drawing": self.drawing, "study": self.study,
                 "named_views": getattr(self, "named_views", {}),
                 "alternate_positions": getattr(self, "alternate_positions", {}),
@@ -293,6 +344,38 @@ class AssemblyDocument:
                    if getattr(self, "active_alternate_position", None) is not None else {}),
                 **getattr(self, "_extra", {})}  # (keys of the file this version does not use: written back)
 
+    def _written_mates(self) -> list:
+        """The mates as saved, with the mates openswx cannot use back where they came."""
+        out = self._all_mates(base=True)
+        for i, m in sorted(getattr(self, "_bad_mates", []), key=lambda e: e[0]):
+            out.insert(min(i, len(out)), m)
+        return out
+
+    def _written_configurations(self):
+        """The configurations as saved: those openswx cannot use (or the whole value, when it is not a map) as they
+        came, unless a local command set one in their place."""
+        raw = getattr(self, "_raw_configs", None)
+        if raw is not None and _json(self.configurations) == raw[1]:
+            return raw[0]
+        bad = getattr(self, "_bad_configs", {})
+        if not bad:
+            return self.configurations
+        made = getattr(self, "_made_configs", {})
+        out = dict(self.configurations)
+        for k, v in bad.items():
+            if k not in out or (k in made and _json(out[k]) == made[k]):
+                out[k] = v
+        return out
+
+    @staticmethod
+    def bad_mate_name(i: int, m) -> str:
+        """The name shown for a mate openswx cannot use (its own when it has one, else its id)."""
+        if isinstance(m, dict):
+            for k in ("name", "id"):
+                if isinstance(m.get(k), str) and m[k]:
+                    return m[k]
+        return f"(mate {i + 1})"
+
     def _ensure_ids(self) -> None:
         """Give every component, mate and assembly feature an id where it has none (files from before ids)."""
         for c in self._all_components():
@@ -302,17 +385,35 @@ class AssemblyDocument:
             if isinstance(item, dict) and (not isinstance(item.get("id"), str) or not item["id"]):
                 item["id"] = new_id()
 
-    def _component_from(self, cd: dict) -> Component:
-        if not isinstance(cd, dict) or not isinstance(cd.get("name"), str) or not cd["name"]:
+    def _component_from(self, cd: dict, cloud: bool = False) -> Component:
+        """A component from its saved form. The cloud form (`cloud`): a peer's `link`, `file` and `part` are never
+        used (kept and written back as they came); a name that is not text shows the component's id instead, and a
+        `derived` that is not a map is not used, each written back as it came (the file form refuses both)."""
+        if not isinstance(cd, dict):
+            raise DocumentError("a component of this assembly is not a map")
+        name, der, cid = cd.get("name"), cd.get("derived"), cd.get("id")
+        named = isinstance(name, str) and bool(name)
+        der_ok = der is None or isinstance(der, dict)
+        if not named and not cloud:
             raise DocumentError("a component of this assembly has no name")
-        if cd.get("derived") is not None and not isinstance(cd["derived"], dict):
-            raise DocumentError(f"component {cd['name']!r}: `derived` is not a map")
+        if not der_ok and not cloud:
+            raise DocumentError(f"component {name!r}: `derived` is not a map")
+        shown = name if named else (cid if isinstance(cid, str) and cid else "Component")
         pose = _pose_of(cd.get("x"))
-        cid = cd.get("id")
-        c = Component(cd["name"], cd.get("part") if isinstance(cd.get("part"), dict) else {}, cd.get("link"),
-                      pose if pose is not None else [0.0] * 6, cd.get("fixed", False), cd.get("derived"),
-                      id=cid if isinstance(cid, str) and cid else None)
-        c.envelope, c.speedpak, c.file = bool(cd.get("envelope")), bool(cd.get("speedpak")), cd.get("file")
+        c = Component(shown, cd.get("part") if isinstance(cd.get("part"), dict) else {},
+                      None if cloud else cd.get("link"), pose if pose is not None else [0.0] * 6,
+                      cd.get("fixed", False), der if der_ok else None, id=cid if isinstance(cid, str) and cid else None)
+        c.envelope, c.speedpak = bool(cd.get("envelope")), bool(cd.get("speedpak"))
+        c.file = None if cloud else cd.get("file")
+        if cloud:
+            c.given = {k: cd[k] for k, _ in _GIVEN_KEYS if k in cd and (k != "derived" or der_ok)}
+            c.kept = {k: cd[k] for k in ("link", "file") if k in cd}
+            if "~part" in cd:  # (a peer's `part`: asmform.fill put the pinned state in its place)
+                c.kept["part"] = cd["~part"]
+            if not named:
+                c.kept["name"], c.shown_name = cd.get("name", _ABSENT), shown
+            if not der_ok:
+                c.kept["derived"] = der
         c.ref = cd["ref"] if valid_ref(cd.get("ref")) else None
         ph = cd.get("~placeholder")  # (put there by asmform.fill; never written)
         c.placeholder = ph if ph in ("no_access", "not_here") else None
@@ -324,11 +425,14 @@ class AssemblyDocument:
             c.raw["ref"] = cd["ref"]
         return c
 
-    def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None) -> None:
+    def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None, cloud: bool = False) -> None:
         """Read the assembly from its file or cloud form. solve=False: positions stay as given (a cloud assembly
         shows what the change that wrote them solved) and the mate status is evaluated at them. docs: documents
         already made for pinned states, by (document, seq), that the components pinned to them use instead of
-        loading their state again (`share_state_docs`)."""
+        loading their state again (`share_state_docs`). cloud: the cloud form, as peers wrote it (`_component_from`).
+        Either form: a mate openswx cannot use (`usable_mate`) and a configuration that is not a map of the right
+        shape (or configurations that are not a map) are kept as they came and written back unchanged; such a mate
+        shows failing and is never solved."""
         from openswx.exchange import migrate
         newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         try:
@@ -343,7 +447,7 @@ class AssemblyDocument:
         if newer and migrate.newer(d, FORMAT):
             self._extra["version"] = d["version"]
         self._parked, self._parked_mates = [], []
-        self.configurations = d.get("configurations") or {"Default": {"suppressed": [], "mate_values": {}}}
+        self._read_configurations(d.get("configurations"))
         self.active_config = d.get("active_config", "Default") if d.get("active_config") in self.configurations else "Default"
         self.display_states = d.get("display_states", {})
         self.display_state = d.get("display_state") if d.get("display_state") in self.display_states else None
@@ -351,12 +455,15 @@ class AssemblyDocument:
         self.journal = d.get("journal")
         self.name = d.get("name", self.name)
         self.mate_counter = d.get("mate_counter", len(d.get("mates", [])))
-        self.components = [self._component_from(cd) for cd in d.get("components", [])]
+        self.components = [self._component_from(cd, cloud) for cd in d.get("components", [])]
         self.alternate_positions = d.get("alternate_positions", {})
         aap = d.get("active_alternate_position")
         self.active_alternate_position = aap if isinstance(aap, str) else None
         self.large_assembly_mode = bool(d.get("large_assembly_mode", False))
-        self.mates = d.get("mates", [])
+        mates = d.get("mates", [])
+        mates = mates if isinstance(mates, list) else []
+        self._bad_mates = [(i, m) for i, m in enumerate(mates) if not usable_mate(m)]
+        self.mates = [m for m in mates if usable_mate(m)]
         self.features = d.get("features", [])
         self.explode = d.get("explode", {"steps": [], "active": False})
         self.drawing = d.get("drawing", {})
@@ -373,6 +480,22 @@ class AssemblyDocument:
             self.solve()
         else:
             self.evaluate()
+
+    def _read_configurations(self, cfgs) -> None:
+        """self.configurations from the saved value: the configurations that can be used (`_usable_config`); the
+        others (or the whole value, when it is not a map) are kept to be written back (`_written_configurations`)."""
+        default = {"Default": {"suppressed": [], "mate_values": {}}}
+        self._raw_configs, self._bad_configs, self._made_configs = None, {}, {}
+        if cfgs is not None and not isinstance(cfgs, dict):
+            self.configurations = default
+            self._raw_configs = (cfgs, _json(default))
+            return
+        good = {k: v for k, v in (cfgs or {}).items() if _usable_config(v)}
+        self._bad_configs = {k: v for k, v in (cfgs or {}).items() if not _usable_config(v)}
+        if "Default" not in good and "Default" in self._bad_configs:
+            good["Default"] = default["Default"]
+            self._made_configs["Default"] = _json(default["Default"])
+        self.configurations = good or default
 
     def _unshare(self, changed: list) -> None:
         """Components whose part was just changed stop sharing a document; the others that shared one of theirs
@@ -1208,6 +1331,7 @@ class AssemblyDocument:
             m.pop("_pending", None)
         failing = sorted({owners[i] for i, r in enumerate(res) if abs(r) > 1e-6 and owners[i] != "(held)"})
         failing += [m["name"] for m, ea, eb, _x in ents if ea is None]
+        failing += [self.bad_mate_name(i, m) for i, m in getattr(self, "_bad_mates", [])]  # (never solved)
         return {"failing": failing, "dof": dof,
                 "state": "over_defined" if failing else ("fully_defined" if not any(dof.values()) else "under_defined")}
 
@@ -1330,7 +1454,10 @@ class AssemblyDocument:
                 "alternate_positions": {k: None for k in getattr(self, "alternate_positions", {})},
                 "active_alternate_position": getattr(self, "active_alternate_position", None),
                 "large_assembly_mode": getattr(self, "large_assembly_mode", False),
-                "mates": [{**m, "error": m["name"] in self.status.get("failing", [])} for m in self.mates],
+                "mates": [{**m, "error": m["name"] in self.status.get("failing", [])} for m in self.mates]
+                + [{"id": m.get("id") if isinstance(m, dict) else None, "name": self.bad_mate_name(i, m),
+                    "type": m.get("type") if isinstance(m, dict) and isinstance(m.get("type"), str) else None,
+                    "error": True, "malformed": True} for i, m in getattr(self, "_bad_mates", [])],
                 "state": self.status.get("state"), "volume_mm3": round(mp["volume"], 6), "bodies": mp["bodies"],
                 "errors": {m: "mate not satisfied" for m in self.status.get("failing", [])},
                 "features": [], "material": {"name": None, "density": 1000.0}, "units": "mm", "rollback": None,

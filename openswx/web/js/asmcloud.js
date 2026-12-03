@@ -176,9 +176,10 @@ const MIXIN = {
       <ul>${would.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`, go, "refresh");
   },
 
-  // ---------------------------------------------------------------- Insert Component from the Cloud
-  async asmCloudInsertDialog() {
-    this.modal("Insert Component from the Cloud", "<p>Loading the Cloud…</p>", null, "insert_comp");
+  // ---------------------------------------------------------------- Insert (or Replace) Component from the Cloud
+  // replace: the name of the component Replace Component swaps (the chosen document's state, in the same place)
+  async asmCloudInsertDialog({ replace } = {}) {
+    this.modal(replace ? `Replace ${esc(replace)} from the Cloud` : "Insert Component from the Cloud", "<p>Loading the Cloud…</p>", null, "insert_comp");
     const body = $("#modal-box .mb-body");
     let res;
     try { res = await this.asmCommand("collab_insertable", {}); }
@@ -191,7 +192,8 @@ const MIXIN = {
         <span>${esc(d.name)}</span><span class="ai-path">${esc(d.path || d.project)}${d.kept ? " · on this computer" : ""}</span></button>`).join("")
         || "<i>No parts or assemblies to insert</i>"}</div>${failed}
       <p class="ai-local muted">${esc(LOCAL_REFUSAL)}</p>
-      <div class="field"><label>Position X, Y, Z (mm): blank to click where it goes</label><input id="comppos" value=""></div>`;
+      ${replace ? `<label class="pm-check"><input id="rca" type="checkbox"> All instances</label>`
+        : `<div class="field"><label>Position X, Y, Z (mm): blank to click where it goes</label><input id="comppos" value=""></div>`}`;
     $("#ai-filter").oninput = (e) => {
       const q = e.target.value.trim().toLowerCase();
       body.querySelectorAll(".ai-doc").forEach((b) => b.classList.toggle("hidden", !!q && !`${b.dataset.name} ${b.textContent}`.toLowerCase().includes(q)));
@@ -199,11 +201,14 @@ const MIXIN = {
     body.querySelectorAll(".ai-doc").forEach((b) => {
       const d = docs.find((x) => x.id === b.dataset.id);
       b.onclick = async () => {
-        const pos = $("#comppos").value;
+        const pos = replace ? "" : $("#comppos").value;
+        const all = replace ? $("#rca").checked : false;
         let got;
         try { got = await this.asmCommand("collab_fetch_state", { document_id: d.id, ...(d.seq != null ? { seq: d.seq } : {}) }); }
         catch { return; }
         $("#modal").classList.add("hidden");
+        const seq = got.seq ?? d.seq;
+        if (replace) return this.run("replace_component", { name: replace, document_id: d.id, ...(seq != null ? { seq } : {}), all_instances: all });
         this.startPlacing({ document_id: d.id, ...((got.seq ?? d.seq) != null ? { seq: got.seq ?? d.seq } : {}), name: d.name }, pos);
       };
     });

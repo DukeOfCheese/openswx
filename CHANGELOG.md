@@ -36,8 +36,9 @@ formats or commands; files are migrated automatically and the change is listed h
     new component to the latest state (agents: `collab_insertable`, `insert_component(document_id=..., seq=...,
     version=...)`, `replace_component(..., document_id=...)`, `collab_fetch_state` to use one inside a batch).
     Agents make a new cloud assembly with `collab_new_assembly`, and read another document's history with
-    `collab_history(document_id=..., after=..., before=...)`. A local file cannot go into a cloud assembly (move
-    it to the Cloud first), nor a cloud part into a local one.
+    `collab_history(document_id=..., after=..., before=...)`. A local part cannot go into a cloud assembly (move
+    it to the Cloud first), nor a cloud part into a local one. Moving a local assembly to the Cloud is not
+    available yet: make a new assembly in the Cloud and insert cloud parts.
 - View > Document Tabs shows or hides the tab strip over the 3D view; hidden, the view takes the space back. The
   choice is kept in User Settings (`show_document_tabs`), and the Window menu and Ctrl+Tab still switch documents.
 - Windows desktop app: hovering the app's taskbar button shows one preview per open document, as SOLIDWORKS and
@@ -45,6 +46,9 @@ formats or commands; files are migrated automatically and the change is listed h
   `taskbar_previews` turns this off.
 
 ### Changed
+
+- `collab_history` is refused inside a batch, for parts too (it asks the collaboration server, which a command
+  inside a batch cannot wait for): call it on its own.
 
 - **The synced drive: Home is a file browser.** Local files and cloud parts sit side by side in one browser:
   the documents folder (and folders added in Tools > User Settings, `local_roots`) as Local roots, and the

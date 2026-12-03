@@ -120,7 +120,8 @@ const MIXIN = {
           ...(c.subassembly && c.cloud?.document ? [["assembly", "Open Subassembly", () => this.run("collab_open", { document_id: c.cloud.document }).then(() => { this.vp.zoomFit(); this.refreshCollab(); })]] : []),
           ...(c.link ? [["edit", "Open Part", () => this.run("activate_document", { name: c.link }).then(() => this.vp.zoomFit())]] : []),
           [c.fixed ? "eye" : "options", c.fixed ? "Float" : "Fix", () => this.run("fix_component", { name: c.name, fixed: !c.fixed })],
-          ...(!c.derived ? [["insert_comp", "Replace Component...", () => this.modal(`Replace ${c.name}`, `<div class="field"><label>With (an open part's name or a file path)</label><input id="rcs" value=""></div>
+          ...(!c.derived && this.asmIsCloud() ? [["insert_comp", "Replace Component...", () => this.asmCloudInsertDialog({ replace: c.name })]] : []),
+          ...(!c.derived && !this.asmIsCloud() ? [["insert_comp", "Replace Component...", () => this.modal(`Replace ${c.name}`, `<div class="field"><label>With (an open part's name or a file path)</label><input id="rcs" value=""></div>
             <label class="pm-check"><input id="rca" type="checkbox"> All instances</label>`, () => this.run("replace_component", { name: c.name, source: $("#rcs").value.trim(), all_instances: $("#rca").checked }), "insert_comp")]] : []),
           ["circular_pattern", "Rotate Component...", () => this.rotateComponentDialog(c.name)],
           ["eye", this.hiddenComps.has(c.name) ? "Show Component" : "Hide Component", () => this.toggleComponents([c.name])],
@@ -130,6 +131,10 @@ const MIXIN = {
     }
     row("mate", "Mates", 0.6);
     for (const mt of m.mates) {
+      if (mt.malformed) { // (kept as it came, shown failing, never solved: nothing to edit)
+        row("mate", mt.name, 1.4, { cls: "error", error: "This mate came in a shape openswx cannot use: it is kept as it is and not solved" });
+        continue;
+      }
       row("mate", `${mt.name} (${mt.a.component}, ${mt.b.component})`, 1.4, { cls: mt.error ? "error" : "", error: mt.error ? "Mate not satisfied" : null,
         dbl: () => this.editMate(mt),
         ctx: (e) => this.ctxMenu(e, [["edit", "Edit Feature", () => this.editMate(mt)],
