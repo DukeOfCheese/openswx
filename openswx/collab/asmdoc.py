@@ -129,6 +129,8 @@ class AsmClient(D.DocClient):
         self.newer_parts = False  # a part shown (anywhere in the tree) was made with a newer openswx
         self.gone: dict[tuple, str] = {}  # (document, seq) the server said 404 for while a frame was fetched for
         self._fresh: R.Resolved | None = None  # a resolve made off the lock, adopted by the next `_show`
+        self._refetch_mu = threading.Lock()
+        self._refetch_again = False  # a welcome came while a refetch ran: run it once more afterwards
         self._refetching = False  # a thread is fetching the states a reconnect found missing
 
     # ------------------------------------------------------------------------------------------- opening
@@ -166,9 +168,11 @@ class AsmClient(D.DocClient):
     def _resolve(self, refs: list, adopt: bool = True) -> R.Resolved | None:
         """Resolve the tree under `refs` into the cache (never under the command lock: resolve refuses). A resolve
         that adds more than resolve.TRIM_AFTER trims the cache to the setting, keeping kept_states and this tree.
-        `adopt=False`: the result is returned, not made the shown one (a thread other than the applier's)."""
-        self.loading = {"done": 0, "total": len(refs)}
-        D.changed()
+        `adopt=False`: the result is returned, not made the shown one, and neither `loading` nor the tree is written (a
+        thread other than the applier's: the applier shows and records it)."""
+        if adopt:
+            self.loading = {"done": 0, "total": len(refs)}
+            D.changed()
 
         def progress(done: int, total: int) -> None:
             self.loading = {"done": done, "total": total}
@@ -176,16 +180,16 @@ class AsmClient(D.DocClient):
 
         try:
             res = R.resolve(refs, self.cache, fetch_for(self.server, self.cache), keep_deleted=frozenset(self.deleted),
-                            on_progress=progress)
+                            on_progress=progress if adopt else None)
         except Exception:  # noqa: BLE001 - what the cache has is shown; the rest are placeholders
             log.exception("could not resolve the parts of %s", self.doc_id)
             res = None
         finally:
-            self.loading = None
-            D.changed()
-        if res is not None:
             if adopt:
-                self.resolved = res
+                self.loading = None
+                D.changed()
+        if res is not None and adopt:
+            self.resolved = res
             self._set_tree([list(k) for k in res.states] + [list(k) for k in res.missing])
         return res
 
@@ -273,35 +277,53 @@ class AsmClient(D.DocClient):
         refs = [r for r in asmform.refs_in(msg) if self.cache.get(*r) is None]
         if not refs:
             return
-        res = R.resolve(refs, self.cache, fetch_for(self.server, self.cache), keep_deleted=frozenset(self.deleted))
+        fetch = fetch_for(self.server, self.cache)
+        sure: set = set()  # (what the server answered 404 for: the nesting and count cut-offs are not 404s)
+
+        def watched(doc: str, seq: int):
+            try:
+                return fetch(doc, seq)
+            except ST.Gone:
+                sure.add((doc, seq))
+                raise
+
+        res = R.resolve(refs, self.cache, watched, keep_deleted=frozenset(self.deleted))
         for key, why in res.missing.items():
-            if why == "no_access" and len(self.gone) < asmform.MAX_STATES:
+            if why == "no_access" and key in sure and len(self.gone) < asmform.MAX_STATES:
                 self.gone[key] = why
         if any(why == "not_here" for why in res.missing.values()):
             raise TransferError("could not download a part this assembly uses")
 
     def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
         result = super()._after_receive(out)
-        if self.not_here and not self._refetching and any(ev.get("kind") == "welcome" for ev in out["events"]):
-            self._refetching = True  # (the connection is back: fetch what was missing, then show it)
-            threading.Thread(target=self._refetch, name="openswx-collab-states", daemon=True).start()
+        if self.not_here and any(ev.get("kind") == "welcome" for ev in out["events"]):
+            with self._refetch_mu:
+                if self._refetching:
+                    self._refetch_again = True  # (the connection is back again: once more afterwards)
+                else:
+                    self._refetching = True  # (the connection is back: fetch what was missing, then show it)
+                    threading.Thread(target=self._refetch, name="openswx-collab-states", daemon=True).start()
         return result
 
     def _refetch(self) -> None:
-        """Off the command lock: resolve the tree of `live()` again, fetching what is still missing, and have the
-        applier show it when a state that was "not here" came."""
-        try:
-            with self.mu:
-                live = self.engine.live()
-            res = self._resolve(asmform.refs_of(live), adopt=False)
-            if res is not None and any(k in res.states for k in list(self.not_here)):
-                self._fresh = res
-                self._reload_due = True
-                D.APPLIER.poke()
-        except Exception:  # noqa: BLE001 - the placeholders stay; the next reconnect tries again
-            log.exception("could not fetch the missing parts of %s", self.doc_id)
-        finally:
-            self._refetching = False
+        """Off the command lock: resolve the tree of `live()` again, fetching what is still missing, and hand the
+        result to the applier (nothing shown or recorded from here) when a state that was "not here" came."""
+        while True:
+            try:
+                with self.mu:
+                    live = self.engine.live()
+                res = self._resolve(asmform.refs_of(live), adopt=False)
+                if res is not None and any(k in res.states for k in list(self.not_here)):
+                    self._fresh = res
+                    self._reload_due = True
+                    D.APPLIER.poke()
+            except Exception:  # noqa: BLE001 - the placeholders stay; the next reconnect tries again
+                log.exception("could not fetch the missing parts of %s", self.doc_id)
+            with self._refetch_mu:
+                if not (self._refetch_again and self.not_here and not self.closed):
+                    self._refetch_again = self._refetching = False
+                    return
+                self._refetch_again = False
 
     @staticmethod
     def _load(doc: AssemblyDocument, filled: dict) -> None:

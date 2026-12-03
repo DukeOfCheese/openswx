@@ -813,3 +813,22 @@ def test_part_frames_are_not_decoded_for_refs(server, make_net, monkeypatch):
     server.send(0, repin(1))
     wait_for(lambda: len(c.frames) == 2, what="the frame")
     assert calls == []
+
+
+def test_a_later_frame_never_overtakes_a_frame_held_for_a_retried_fetch(server, make_net):
+    from openswx.collab.blobs import TransferError
+    net = make_net()
+    c = AsmFake(server.url)
+    c.fail = [TransferError("no network")] * 3
+    net.attach(c)
+    connected(server, 0, c)
+    server.send(0, welcome(0))
+    wait_for(lambda: c.welcomed, what="the welcome")
+    later = msgpack.packb({"t": "change", "seq": 2, "client_id": "u2.zyxwvuts99", "author": "u2",
+                           "author_name": "Ada", "change_id": "o2", "command": "Edit", "ops": []})
+    server.send(0, repin(1))
+    server.send(0, later)  # (already queued while frame 1 waits for its fetch)
+    wait_for(lambda: ("frame", 2) in c.log, what="the later frame")
+    assert c.log.count(("fetch", 1)) == 4
+    assert c.log.index(("frame", 1)) < c.log.index(("frame", 2))
+    assert c.log.index(("frame", 1)) > max(i for i, e in enumerate(c.log) if e == ("fetch", 1))

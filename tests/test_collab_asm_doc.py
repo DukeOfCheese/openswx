@@ -8,6 +8,7 @@ one (openswx-collab-core); frames are applied by `settle` (what the applier thre
 import contextlib
 import copy
 import functools
+import threading
 import time
 
 import pytest
@@ -988,7 +989,7 @@ def _box_state(name, size):
     return out
 
 
-def test_a_remote_repin_to_a_state_that_404s_is_a_placeholder(net, fetch):
+def test_a_remote_repin_to_a_state_that_404s_is_a_placeholder(net, fetch, monkeypatch):
     doc, c = open_asm(net)
     auto_accept(net)
     b1 = cid(doc, "Bracket-1")
@@ -1002,8 +1003,9 @@ def test_a_remote_repin_to_a_state_that_404s_is_a_placeholder(net, fetch):
     assert c.not_here == set()
     n = len(net.changes(ASM))
     S.move_component("Bracket-1", position=[20, 10, 0])
-    rename = S.command()(lambda old, new: setattr(S.APP.asm.component(old), "name", new))  # (no rename command yet)
-    S.COMMANDS.pop("<lambda>", None)
+    with monkeypatch.context() as m:  # (no rename command yet: a throwaway one, gone however the test ends)
+        m.setattr(S, "COMMANDS", dict(S.COMMANDS))
+        rename = S.command()(lambda old, new: setattr(S.APP.asm.component(old), "name", new))
     rename("Bracket-1", "Arm")
     S.delete_component("Arm")
     sent = net.changes(ASM)[n:]
@@ -1055,3 +1057,42 @@ def test_a_reconnect_fetches_the_states_that_were_not_here_without_reopening(net
     assert c.sync_status()["sync_state"] == "Up to date" and not any(fetch.locked)
     assert sorted(set(fetch.calls[asked:])) == [(BASE, 3), (BRACKET, 5)]
     assert net.changes(ASM) == [] and c.status()["pending"] == 0
+
+
+def test_only_real_404s_are_remembered_not_the_cut_offs(net, fetch, monkeypatch):
+    """`resolve` reports "no_access" for a state past the count limit without asking the server: that depends on the
+    tree it was met in, so it is not kept for the process (only what the server answered 404 for is)."""
+    a, b, cut, gone = "1" * 32, "2" * 32, "3" * 32, "4" * 32
+    fetch.states[(a, 1)] = fetch.states[(b, 1)] = PartDocument("P").to_dict()
+    doc, c = open_asm(net)
+    monkeypatch.setattr(A.asmform, "MAX_STATES", 2)
+    monkeypatch.setattr(A.asmform, "refs_in", lambda msg: [(a, 1), (b, 1), (cut, 1)])
+    asked = len(fetch.calls)
+    c.prefetch_states({})
+    assert (cut, 1) not in [k for k in fetch.calls[asked:]] and c.gone == {}
+    monkeypatch.setattr(A.asmform, "refs_in", lambda msg: [(gone, 1)])
+    c.prefetch_states({})  # (a real 404)
+    assert c.gone == {(gone, 1): "no_access"}
+
+
+def test_a_welcome_during_a_refetch_runs_it_once_more(net, fetch):
+    doc, c = open_asm(net)
+    c.not_here = {(BASE, 3)}
+    calls, gate = [], threading.Event()
+
+    def slow(refs, adopt=True):
+        calls.append(adopt)
+        gate.wait(5)
+
+    c._resolve = slow
+    c._after_receive({"events": [{"kind": "welcome"}], "apply": [], "other": None, "send": []})
+    deadline = time.monotonic() + 5
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    c._after_receive({"events": [{"kind": "welcome"}], "apply": [], "other": None, "send": []})
+    assert c._refetch_again and calls == [False]
+    gate.set()
+    deadline = time.monotonic() + 5
+    while (c._refetching or len(calls) < 2) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls == [False, False] and not c._refetching and not c.loading
