@@ -617,9 +617,6 @@ def review(components: list[str] | None = None) -> dict:
         out = []
         for e in entries:
             f = found[e["document"]]
-            comps = set(e["components"]) | {cd.get("name") for cd in cont.get("components") or []
-                                            if isinstance(cd, dict) and asmform.valid_ref(cd.get("ref"))
-                                            in pins[e["document"]]}
             failing = {}
             for t in f["targets"]:
                 key = (e["document"], t["seq"])
@@ -628,9 +625,12 @@ def review(components: list[str] | None = None) -> dict:
                 if key not in f["res"].states:
                     t["error"] = "this state could not be had (no access, deleted, or the server could not be reached)"
                     continue
+                moving = set(_moving(pins[e["document"]], t["seq"]))  # (exactly what collab_update would move)
+                comps = {cd.get("name") for cd in cont.get("components") or []
+                         if isinstance(cd, dict) and asmform.valid_ref(cd.get("ref")) in moving}
                 try:
-                    failing[str(t["seq"])] = _would_fail(client, asm, cont, e["document"], comps, pins[e["document"]],
-                                                         t["seq"], f["res"].states)
+                    failing[str(t["seq"])] = _would_fail(client, asm, cont, e["document"], comps, moving, t["seq"],
+                                                         f["res"].states)
                 except Exception as exc:  # noqa: BLE001 - said on the target, never dropped silently
                     log.exception("could not try %s at seq %s", e["name"], t["seq"])
                     t["error"] = f"could not be tried: {type(exc).__name__}: {exc}"[:300]
@@ -674,6 +674,11 @@ def _target_seq(e: dict, target) -> int:
     return target
 
 
+def _moving(pins, seq: int) -> list[tuple]:
+    """The pins (document, seq) an update to `seq` moves: those older than it (an update never moves one back)."""
+    return sorted(p for p in pins if p[1] < seq)
+
+
 def _groups(asm, e: dict, chosen: set | None) -> list[tuple]:
     """The pins (document, seq) of `e`'s document held by the chosen components (all of `e`'s when None)."""
     names = set(e["components"]) if chosen is None else set(e["components"]) & chosen
@@ -705,7 +710,7 @@ def update(components: list[str] | None = None, target="latest") -> dict:
         for e in entries:
             seq = _target_seq(e, target)
             groups = _groups(asm, e, chosen)
-            older = [g for g in groups if g[1] < seq]
+            older = _moving(groups, seq)
             if not older:
                 what = "its latest named version" if target == "version" else f"seq {seq}"
                 pinned = ", ".join(str(g[1]) for g in groups)

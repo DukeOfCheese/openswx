@@ -580,3 +580,21 @@ def test_a_pattern_instance_shows_its_seed_pin_and_marker(w):
     cloud = {x["name"]: x["cloud"] for x in asm.summary()["components"]}
     assert cloud[inst.name]["document"] == BRACKET and cloud[inst.name]["seq"] == 5
     assert cloud[inst.name]["update"] == "edits"
+
+
+def test_review_tries_exactly_the_pins_an_update_would_move(w, monkeypatch):
+    _, asm, c = opened(w)
+    _two_pins(w, asm, c)  # (pins 5 and 8; Rev B at 6, head 9)
+    tried = {}
+    real = updates._would_fail
+
+    def spy(client, asm_, cont, doc_id, comps, pins, seq, known):
+        tried[seq] = (set(pins), set(comps))
+        return real(client, asm_, cont, doc_id, comps, pins, seq, known)
+    monkeypatch.setattr(updates, "_would_fail", spy)
+    [d] = S.collab_updates()["documents"]
+    assert [t["seq"] for t in d["targets"]] == [9, 6]
+    assert tried[6] == ({(BRACKET, 5)}, {"Bracket-1", "Bracket-2"})  # (the seq-8 group stays for Rev B)
+    assert tried[9] == ({(BRACKET, 5), (BRACKET, 8)}, {"Bracket-1", "Bracket-2", "Bracket-3"})
+    S.collab_update(target="version")
+    assert _seqs(asm) == [6, 6, 8]  # (what the review tried)
