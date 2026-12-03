@@ -118,7 +118,9 @@ def net():
 def fetch(monkeypatch):
     f = Fetch(part_states())
     monkeypatch.setattr(A, "fetch_for", lambda server, cache: f)
-    return f
+    yield f
+    for c in list(D.CLIENTS.values()):  # (before the fake fetch goes: a thread of a client never outlives its test)
+        c.close()
 
 
 @contextlib.contextmanager
@@ -1096,3 +1098,22 @@ def test_a_welcome_during_a_refetch_runs_it_once_more(net, fetch):
     while (c._refetching or len(calls) < 2) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert calls == [False, False] and not c._refetching and not c.loading
+
+
+def test_close_stops_the_refetch_thread_and_it_touches_nothing_after(net, fetch):
+    doc, c = open_asm(net)
+    c.not_here = {(BASE, 3)}
+    gate, entered = threading.Event(), threading.Event()
+
+    def slow(refs, adopt=True):
+        entered.set()
+        gate.wait(5)
+        return R.Resolved(states={(BASE, 3): {}})
+
+    c._resolve = slow
+    c._after_receive({"events": [{"kind": "welcome"}], "apply": [], "other": None, "send": []})
+    assert entered.wait(5)
+    t = c._refetch_thread
+    threading.Timer(0.2, gate.set).start()  # (the fetch finishes after the close began)
+    c.close()
+    assert not t.is_alive() and c._fresh is None and not c._reload_due and not c._refetching

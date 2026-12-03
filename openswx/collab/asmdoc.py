@@ -131,6 +131,7 @@ class AsmClient(D.DocClient):
         self._fresh: R.Resolved | None = None  # a resolve made off the lock, adopted by the next `_show`
         self._refetch_mu = threading.Lock()
         self._refetch_again = False  # a welcome came while a refetch ran: run it once more afterwards
+        self._refetch_thread: threading.Thread | None = None
         self._refetching = False  # a thread is fetching the states a reconnect found missing
 
     # ------------------------------------------------------------------------------------------- opening
@@ -179,7 +180,16 @@ class AsmClient(D.DocClient):
             D.changed()
 
         try:
-            res = R.resolve(refs, self.cache, fetch_for(self.server, self.cache), keep_deleted=frozenset(self.deleted),
+            fetch = fetch_for(self.server, self.cache)
+            if not adopt:
+                inner = fetch
+
+                def fetch(doc: str, seq: int):  # (a thread of ours that is not the applier's stops at close)
+                    if self.closed:
+                        raise ST.Offline("the assembly was closed")
+                    return inner(doc, seq)
+
+            res = R.resolve(refs, self.cache, fetch, keep_deleted=frozenset(self.deleted),
                             on_progress=progress if adopt else None)
         except Exception:  # noqa: BLE001 - what the cache has is shown; the rest are placeholders
             log.exception("could not resolve the parts of %s", self.doc_id)
@@ -296,23 +306,27 @@ class AsmClient(D.DocClient):
 
     def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
         result = super()._after_receive(out)
-        if self.not_here and any(ev.get("kind") == "welcome" for ev in out["events"]):
+        if self.not_here and not self.closed and any(ev.get("kind") == "welcome" for ev in out["events"]):
             with self._refetch_mu:
                 if self._refetching:
                     self._refetch_again = True  # (the connection is back again: once more afterwards)
                 else:
                     self._refetching = True  # (the connection is back: fetch what was missing, then show it)
-                    threading.Thread(target=self._refetch, name="openswx-collab-states", daemon=True).start()
+                    self._refetch_thread = threading.Thread(target=self._refetch, name="openswx-collab-states",
+                                                            daemon=True)
+                    self._refetch_thread.start()
         return result
 
     def _refetch(self) -> None:
         """Off the command lock: resolve the tree of `live()` again, fetching what is still missing, and hand the
         result to the applier (nothing shown or recorded from here) when a state that was "not here" came."""
-        while True:
+        while not self.closed:
             try:
                 with self.mu:
                     live = self.engine.live()
                 res = self._resolve(asmform.refs_of(live), adopt=False)
+                if self.closed:
+                    break  # (closed meanwhile: nothing of this thread's touches the client or the globals)
                 if res is not None and any(k in res.states for k in list(self.not_here)):
                     self._fresh = res
                     self._reload_due = True
@@ -321,9 +335,18 @@ class AsmClient(D.DocClient):
                 log.exception("could not fetch the missing parts of %s", self.doc_id)
             with self._refetch_mu:
                 if not (self._refetch_again and self.not_here and not self.closed):
-                    self._refetch_again = self._refetching = False
-                    return
+                    break
                 self._refetch_again = False
+        with self._refetch_mu:
+            self._refetch_again = self._refetching = False
+
+    def close(self) -> None:
+        """Stop syncing (doc.py), and let the thread that fetches missing states go: it stops fetching and is waited
+        for a little (a bounded join: it never blocks the close for long)."""
+        super().close()
+        t = self._refetch_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(2.0)
 
     @staticmethod
     def _load(doc: AssemblyDocument, filled: dict) -> None:
