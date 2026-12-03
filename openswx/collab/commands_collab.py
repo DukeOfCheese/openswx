@@ -1041,6 +1041,8 @@ def collab_issue_apply(id: str) -> dict:
     if it["kind"] != "refused" or not it.get("versions"):
         raise DocumentError("only a refused change can be applied again (this issue is a "
                             f"{it['kind'].replace('_', ' ')})")
+    if it.get("no_apply"):
+        raise DocumentError("this change cannot be applied again: " + str(it.get("why") or "").rstrip("."))
     host = ids.host_of(url)
     try:
         base, yours = issues.versions(host, it["id"])

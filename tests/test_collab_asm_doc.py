@@ -582,9 +582,92 @@ def test_a_refused_undo_that_restores_someone_elses_component_is_a_sync_issue(ne
                                                         (cid(doc, "Bracket-1"), "Bracket-1"),
                                                         ("u2.carol.5", "Bracket-2")]
     [it] = stored_issues()
-    assert it["kind"] == "refused" and "undo" in it["why"] and "Bracket-2" in it["why"]
+    assert it["kind"] == "refused" and it["why"] == (
+        "Your undo could not be applied because the name Bracket-2 is now taken by another component; it would have "
+        "brought back the component Bracket-2, so nothing was brought back")
     note = c.status()["notices"][-1]
     assert note["kind"] == "refused" and note["issue"] == it["id"] and note["text"] == it["why"]
+    from openswx.collab import issues
+    assert issues._actions(it) == ["open", "dismiss"]  # (no Apply again: it would send Bob's id as a plain change)
+
+
+def bobs(cont):
+    """`cont` with Bracket-2 and Coincident2 made by Bob (ids this client did not make)."""
+    cont["components"][2]["id"] = "u3.bob1234567.1"
+    cont["mates"][1]["id"] = "u3.bob1234567.2"
+    return cont
+
+
+def test_a_refused_undo_on_a_mate_it_brings_back_is_a_sync_issue_too(net, fetch):
+    """Removing Bob's Bracket-2 takes my Parallel1 (naming it) with it; the undo brings both back, and Carol has since
+    added a Parallel1: the refusal is on the mate (mine), but a remake would still bring back Bob's component."""
+    cont = bobs(content())
+    doc, c = open_asm(net, cont)
+    auto_accept(net)
+    S.add_mate("parallel", "Base-1/Top Plane", "Bracket-2/Top Plane")
+    mine = doc.mates[-1]
+    assert mine["name"] == "Parallel1" and mine["id"].startswith(c.engine.client_id + ".")
+    S.delete_component("Bracket-2")
+    settle(c)
+    assert "Parallel1" not in [m["name"] for m in doc.mates]
+    net.answer = None
+    S.undo()
+    assert "Parallel1" in [m["name"] for m in doc.mates] and cid(doc, "Bracket-2") == "u3.bob1234567.1"
+    undo = net.changes(ASM)[-1]
+    sent = len(net.changes(ASM))
+    carol = {**copy.deepcopy(mine), "id": "u2.carol.6", "b": {"component": "Bracket-1", "plane": plane_ref("Top")}}
+    c.on_frame(insert("mates", carol, c.seq + 1))
+    c.on_frame(taken(undo["change_id"], "Parallel1", "mates"))
+    settle(c)
+    assert net.changes(ASM)[sent:] == [] and c.status()["pending"] == 0  # (no plain remake)
+    assert [x.name for x in doc.components] == ["Base-1", "Bracket-1"]
+    assert [(m["id"], m["name"]) for m in doc.mates if m["name"] == "Parallel1"] == [("u2.carol.6", "Parallel1")]
+    [it] = stored_issues()
+    assert it["why"] == ("Your undo could not be applied because the name Parallel1 is now taken by another mate; it "
+                         "would have brought back the component Bracket-2, so nothing was brought back")
+
+
+def test_a_change_rolled_back_with_a_refused_undo_is_not_remade_either(net, fetch):
+    """My mate naming the component the undo brought back depends on the undo: both are rolled back, neither is made
+    again as a plain change."""
+    doc, c = open_asm(net, bobs(content()))
+    auto_accept(net)
+    S.delete_component("Bracket-2")
+    settle(c)
+    net.answer = None
+    S.undo()
+    undo = net.changes(ASM)[-1]
+    S.add_mate("parallel", "Base-1/Top Plane", "Bracket-2/Top Plane")  # (reads Bob's Bracket-2: depends on the undo)
+    assert undo["change_id"] in net.changes(ASM)[-1].get("depends", [])
+    sent = len(net.changes(ASM))
+    carol = {**copy.deepcopy(next(x for x in bobs(content())["components"] if x["name"] == "Bracket-2")),
+             "id": "u2.carol.7"}
+    c.on_frame(insert("components", carol, c.seq + 1))
+    c.on_frame(taken(undo["change_id"], "Bracket-2", "components"))
+    settle(c)
+    assert net.changes(ASM)[sent:] == [] and c.status()["pending"] == 0
+    assert "Parallel1" not in [m["name"] for m in doc.mates]
+    assert [x.id for x in doc.components if x.name == "Bracket-2"] == ["u2.carol.7"]
+    [it] = stored_issues()
+    assert "the component Bracket-2" in it["why"]
+
+
+def test_an_undo_rolled_back_after_the_refused_change_is_found_too(net, fetch):
+    """The undo need not be the refused change: one rolled back with it (in any place) that brought back another
+    client's item is enough; with no undo among them, a missing foreign item is not looked for."""
+    doc, c = open_asm(net, bobs(content()))
+    with c.mu:
+        before = c.engine.live()
+    live = copy.deepcopy(before)
+    live["components"] = live["components"][:2]  # (Bob's Bracket-2 is not there after the rollback)
+    rolled = [{"change_id": "x1", "command": "add_mate", "offline": False, "at_ms": 1},
+              {"change_id": "x2", "command": "undo", "offline": False, "at_ms": 2}]
+    ev = {"kind": "name_taken", "list": "mates", "name": "Parallel1", "rolled_back": rolled, "before": before}
+    where, item = c._restored_foreign(ev, "mates", live)
+    assert where == "components" and item["id"] == "u3.bob1234567.1"
+    assert c._restored_foreign({**ev, "rolled_back": rolled[:1]}, "mates", live) is None
+    assert c._restored_foreign({**ev, "rolled_back": [{**rolled[1], "command": "redo"}]}, "mates", live) is not None
+    assert c._restored_foreign(ev, "mates", before) is None  # (all of them still there)
 
 
 # ------------------------------------------------------------------------------------------------- Apply again
@@ -716,11 +799,98 @@ def test_client_class_refuses_an_unknown_kind():
 
 
 def test_messages_shown_for_an_assembly_say_assembly(net, fetch):
+    """The words that name the kind of document (DocClient.NOUN) say "assembly": view only, refusals, notices and
+    Sync issues."""
     doc, c = open_asm(net)
+    # refusals
     with pytest.raises(DocumentError, match="nothing of yours to undo in this cloud assembly"):
         c.undo_redo("undo")
+    with pytest.raises(DocumentError, match="nothing to redo in this cloud assembly"):
+        c.undo_redo("redo")
+    c.diverged = True
+    with pytest.raises(DocumentError, match="the cloud assembly Rig was out of date; it was brought up to date"):
+        c._local("move_component")
+    del S.APP.documents[doc.name]
+    with pytest.raises(DocumentError, match="this cloud assembly is not open here"):
+        c.apply_again({}, {"x": 1})
+    S.APP.documents[doc.name] = doc
+    # notices
+    c._upgrade_refused({"code": "invalid", "message": "no"})
+    assert c.status()["notices"][-1]["text"] == ("The server refused to update this assembly to the assembly format of "
+                                                 "this openswx (no); it stays view only")
+    # Sync issues: what was refused is named as a component
+    refuse_move(net, c, doc)
+    assert stored_issues()[-1]["why"] == "Ada changed Bracket-1 first; your change was undone"
+    # view only
     c.read_only, c.read_only_reason = True, None
     assert c.view_only()["message"] == "View only: the collaboration server lets you only look at this assembly."
+    with pytest.raises(DocumentError, match="this cloud assembly is read-only for you"):
+        c.revert(3)
+    c.role = "viewer"
+    assert c.view_only()["message"] == "You can view this assembly. Ask a project owner for edit access."
+    with pytest.raises(S.CommandError, match="Rig is view only: You can view this assembly"):
+        S.move_component("Bracket-1", position=[35, 0, 0])
+    c._gone()
+    assert c.status()["notices"][-1]["text"].startswith("This cloud assembly was deleted or you no longer have access")
+
+
+def test_apply_again_on_a_view_only_assembly_is_refused(net, fetch):
+    doc, c = open_asm(net)
+    refuse_move(net, c, doc)
+    [it] = stored_issues()
+    from openswx.collab import issues
+    base, yours = issues.versions(HOST, it["id"])
+    net.drop(ASM)
+    net.connect(ASM, welcome(c.seq, changes=[], read_only=True))
+    settle(c)
+    with pytest.raises(DocumentError, match="view only"):
+        c.apply_again(base, yours)
+    assert doc.component("Bracket-1").x[4] == pytest.approx(5) and c.status()["pending"] == 0
+
+
+def test_every_component_on_a_state_that_cannot_be_read_is_a_placeholder_at_once(net, fetch):
+    """Bracket-1 and Bracket-2 share one state, and its content is garbage: both are "no_access" placeholders as
+    soon as the assembly is shown (no document asked for first); the other component is shown; nothing is sent."""
+    fetch.states[(BRACKET, 5)] = {"format": "openswx-part", "version": 1, "name": "J", "features": [{"type": 5}],
+                                  "configurations": "x"}
+    doc, c = open_asm(net)
+    by = {x.name: x for x in doc.components}
+    assert by["Bracket-1"].placeholder == by["Bracket-2"].placeholder == "no_access"
+    assert by["Base-1"].placeholder is None and by["Base-1"].doc().body is not None
+    doc.summary()
+    assert net.changes(ASM) == []
+    assert [x["ref"] for x in c._content()["components"]] == [x["ref"] for x in content()["components"]]
+
+
+def test_the_state_cache_removed_under_an_open_assembly(net, fetch):
+    """Review Focus 5: the state cache folder deleted while the assembly is open: nothing fails (what is shown stays,
+    a remote change is shown from memory). Opened again offline: its parts are "Not on this computer" placeholders
+    and the assembly is "Partly on this computer". Opened again online: the states come back."""
+    import shutil
+    doc, c = open_asm(net)
+    shutil.rmtree(ST.StateCache(HOST).root)
+    b1 = cid(doc, "Bracket-1")
+    c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, "x"], "value": [0.0, 0.0, 0.0, 20.0, 5.0, 0.0]}]))
+    settle(c)
+    assert doc.component("Bracket-1").x[4] == pytest.approx(5)
+    assert all(x.placeholder is None for x in doc.components) and c.sync_status()["sync_state"] == "Up to date"
+    c.close()
+    S.APP.documents.clear()
+
+    fetch.down = True
+    offline = FakeNet()  # (never connects: opened from the store)
+    again = D.DocClient.open(SERVER, ASM, META, network=offline, timeout=5)
+    S.APP.documents[again.name] = again
+    c2 = D.client_for(again)
+    assert [x.placeholder for x in again.components] == ["not_here"] * 3
+    assert c2.sync_status()["sync_state"] == "Partly on this computer"
+    c2.close()
+    S.APP.documents.clear()
+
+    fetch.down = False
+    doc3, c3 = open_asm(net, seq=5)
+    assert all(x.placeholder is None and x.doc().body is not None for x in doc3.components)
+    assert c3.sync_status()["sync_state"] == "Up to date"
 
 
 def test_opening_inside_a_command_that_keeps_the_lock_uses_the_cache_only(net, fetch):

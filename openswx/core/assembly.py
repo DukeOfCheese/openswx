@@ -129,7 +129,8 @@ class Component:
             from openswx.exchange import migrate
             part = self.part if isinstance(self.part, dict) else {}
             if self.placeholder or not part:  # nothing to show: a part with no body
-                self._doc = PartDocument(part.get("name", self.name))
+                name = part.get("name")
+                self._doc = PartDocument(name if isinstance(name, str) else self.name)
                 return self._doc
             if self.is_subassembly:  # subassembly: a rigid group of its components
                 self._doc = AssemblyDocument(part.get("name", "SubAssem"))
@@ -139,18 +140,10 @@ class Component:
             # a part (or subassembly) of a newer format is read as it is, not refused: the assembly holding it opens
             # view only (has_newer_parts), and Edit Part in context shows it view only (session.view_only)
             self._doc.newer_format = migrate.newer(part, FORMAT if self.is_subassembly else PART_FORMAT)
-            try:
-                if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
-                    self._doc.load_dict(part, solve=False)
-                else:
-                    self._doc.load_dict(part)
-            except (DocumentError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
-                if self.ref is None:
-                    raise
-                # a pinned state that cannot be read (the server's answer, whatever it holds): a placeholder, as for a
-                # state that cannot be had; the component and its pin are kept as they are
-                name = part.get("name")
-                self.placeholder, self._doc = "no_access", PartDocument(name if isinstance(name, str) else self.name)
+            if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
+                self._doc.load_dict(part, solve=False)
+            else:
+                self._doc.load_dict(part)
         return self._doc
 
     def matrix(self, x=None):
@@ -375,6 +368,7 @@ class AssemblyDocument:
         self._ensure_ids()
         self._park()
         self.share_state_docs(docs)  # (before the mates load any component's document)
+        self._load_pinned()
         if solve:
             self.solve()
         else:
@@ -418,6 +412,24 @@ class AssemblyDocument:
                 c._share = None if c is lead else lead
                 if c is not lead and c._doc is not lead._doc:
                     c._doc = lead._doc  # (None while the lead's is not loaded: doc() then asks the lead)
+
+    def _load_pinned(self) -> None:
+        """Load now the document of every state a component is pinned to (once per state: the components pinned to
+        it share it). A state that cannot be read (the server's answer, whatever it holds) makes every component
+        pinned to it a "no_access" placeholder, as for a state that cannot be had; the components and their pins are
+        kept as they came. Call after `share_state_docs`."""
+        groups: dict[tuple, list[Component]] = {}
+        for c in self._all_components():
+            if c.state_key is not None and not c.placeholder:
+                groups.setdefault(c.state_key, []).append(c)
+        live = getattr(self, "live_docs", None)
+        for group in groups.values():
+            lead = next((c for c in group if c._share is None), group[0])
+            try:
+                lead.doc(live)
+            except (DocumentError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
+                for c in group:
+                    c.placeholder, c._doc, c._share = "no_access", None, None
 
     def save_copy(self, path: str) -> str:
         """Write the assembly to `path` (.oswasm) as a copy, as it was read (each component's stored copy and file

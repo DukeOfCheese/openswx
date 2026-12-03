@@ -1038,17 +1038,18 @@ class DocClient:
             self.conflicts = self.conflicts[-50:]
         self._notice(ev["kind"], text, path, issue)
 
-    def _refused_issue(self, ev: dict, text: str, who, path) -> str | None:
-        """Every rollback of a refused change is a Sync issue (issues.py), with what Apply again needs: the
-        engine's live() right after the refusal (the base) and the event's `before` (yours). Its id, or None
-        when it could not be written (logged: the rollback stands either way)."""
+    def _refused_issue(self, ev: dict, text: str, who, path, apply: bool = True) -> str | None:
+        """Every rollback of a refused change is a Sync issue (issues.py), with what Apply again and Open need: the
+        engine's live() right after the refusal (the base) and the event's `before` (yours). apply=False: the issue
+        offers no Apply again. Its id, or None when it could not be written (logged: the rollback stands either
+        way)."""
         try:
             with self.mu:
                 base = self.engine.live()
         except (RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
             log.exception("could not read the document of %s for its Sync issue", self.doc_id)
             return None
-        return self._issue(issues.REFUSED, text, who=who, copy=path, base=base, yours=ev["before"])
+        return self._issue(issues.REFUSED, text, who=who, copy=path, base=base, yours=ev["before"], apply=apply)
 
     def _issue(self, kind: str, why: str, **kw) -> str | None:
         try:
@@ -1124,9 +1125,12 @@ class DocClient:
             renamed = None
         if restored is not None:
             word = self._item_word(list_name)
-            text = (f"Your undo could not be applied: it would bring back the {word} {ev['name']}, a name someone has "
-                    f"since given to another {word}; nothing was brought back")
-            self._notice("refused", text, None, self._refused_issue(ev, text, [], None))
+            where, item = restored
+            text = (f"Your undo could not be applied because the name {ev['name']} is now taken by another {word}; it "
+                    f"would have brought back the {self._item_word(where)} {item.get('name') or item['id']}, so "
+                    f"nothing was brought back")
+            # (no Apply again: it would bring back another client's item as a plain change, which only an undo may)
+            self._notice("refused", text, None, self._refused_issue(ev, text, [], None, apply=False))
             return self._patch(rollback_ops)
         if renamed is not None:
             rolled = ev.get("rolled_back") or []
@@ -1152,22 +1156,31 @@ class DocClient:
         """What the messages call an item of `list_name`."""
         return "feature"
 
-    def _restored_foreign(self, ev: dict, list_name: str, live: dict) -> dict | None:
-        """The item named `ev["name"]` that the refused change, an undo or a redo, brought back although another
-        client made it (its id does not start with ours; it is not in `live`, the document after the rollback), or
-        None. The refused change is the first rolled back; undo and redo are the engine's own commands."""
+    KEYED = ("features",)  # (the keyed lists whose items a remake could bring back: an assembly's are more)
+
+    def _restored_foreign(self, ev: dict, list_name: str, live: dict) -> tuple[str, dict] | None:
+        """(list, item) of an item that the rolled-back changes brought back although another client made it, or
+        None. Only an undo or a redo (the engine's own commands) can bring one back, so one must be among the
+        rolled-back changes, in any place (the refused one, or one rolled back with it). The item: in one of the
+        KEYED lists of `before` (live() before the rollback), not in `live` (after it), its id not starting with
+        ours: remade from `before` as a plain change, it would be a new item with an id that is not ours. The item
+        named in the clash comes first when it is one."""
         rolled = ev.get("rolled_back") or []
-        if not rolled or not isinstance(rolled[0], dict) or rolled[0].get("command") not in ("undo", "redo"):
+        if not any(isinstance(r, dict) and r.get("command") in ("undo", "redo") for r in rolled):
             return None
+        before = ev.get("before") if isinstance(ev.get("before"), dict) else {}
         prefix = self.engine.client_id + "."
-        items = live.get(list_name)
-        here = {x.get("id") for x in items if isinstance(x, dict)} if isinstance(items, list) else set()
-        items = ev["before"].get(list_name) if isinstance(ev.get("before"), dict) else None
-        for x in items if isinstance(items, list) else ():
-            if (isinstance(x, dict) and x.get("name") == ev["name"] and isinstance(x.get("id"), str)
-                    and x["id"] not in here and not x["id"].startswith(prefix)):
-                return x
-        return None
+        found = []
+        for name in self.KEYED:
+            items = live.get(name)
+            here = {x.get("id") for x in items if isinstance(x, dict)} if isinstance(items, list) else set()
+            items = before.get(name)
+            for x in items if isinstance(items, list) else ():
+                if (isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"] not in here
+                        and not x["id"].startswith(prefix)):
+                    found.append((name, x))
+        found.sort(key=lambda f: not (f[0] == list_name and f[1].get("name") == ev.get("name")))
+        return found[0] if found else None
 
     def _lost_blob(self, ev: dict) -> bool:
         """`missing_blob`: the server lacks a blob the change refers to (it should not happen: blobs go before their
@@ -1642,24 +1655,30 @@ class DocClient:
                                     "this computer. Nothing was applied; the issue stays, and Open shows your "
                                     "version as far as it can") from exc
             try:
-                first = patch.apply_ops(doc, ops)
+                self._apply_again_ops(ops)
             except patch.PatchError as exc:
                 log.info("Apply again on %s does not fit: %s", self.doc_id, exc)
                 raise DocumentError(f"your edit cannot be applied again: what it changed is no longer in {doc.name} "
                                     f"as it was (someone deleted or replaced it since). Nothing was applied; the "
                                     f"issue stays, and Open shows your version") from exc
-            if first is not None:
-                try:
-                    doc.rebuild()
-                except Exception as exc:  # noqa: BLE001 - never leave a half-built part: the engine's document again
-                    log.exception("rebuild of %s after Apply again failed", self.doc_id)
-                    self._reload()
-                    raise DocumentError(f"your edit could not be applied again: {doc.name} did not rebuild with it "
-                                        f"({type(exc).__name__}). Nothing was applied") from exc
-            self._local("apply again")  # (one change, judged by the engine; undone with the part on failure)
+            self._local("apply again")  # (one change, judged by the engine; undone with the document on failure)
         with self.mu:
             after = self.engine.pending_count
         return {"applied": True, "changed": after > before, "pending": after}
+
+    def _apply_again_ops(self, ops: list[dict]) -> None:
+        """Apply Apply again's operations (blobs in) to the open document and show it: patch.PatchError when one
+        does not fit (nothing changed then); DocumentError when it cannot be shown with them (the engine's
+        document shown again)."""
+        doc = self.doc
+        if patch.apply_ops(doc, ops) is not None:
+            try:
+                doc.rebuild()
+            except Exception as exc:  # noqa: BLE001 - never leave a half-built part: the engine's document again
+                log.exception("rebuild of %s after Apply again failed", self.doc_id)
+                self._reload()
+                raise DocumentError(f"your edit could not be applied again: {doc.name} did not rebuild with it "
+                                    f"({type(exc).__name__}). Nothing was applied") from exc
 
     def _stopped(self) -> None:
         """The engine stopped after an internal error: load it again from the store, show its document."""

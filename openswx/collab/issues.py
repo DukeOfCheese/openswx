@@ -101,10 +101,10 @@ def _host(server: str) -> str:
 
 
 def add(host: str, kind: str, doc_id: str, part: str, why: str, *, who=(), copy=None, base: dict | None = None,
-        yours: dict | None = None) -> dict:
+        yours: dict | None = None, apply: bool = True) -> dict:
     """Record an issue of `kind` ("refused" or "kept_copy") for the cloud part doc_id on `host` and return it.
     For "refused", base and yours (engine documents) are written first; when the record then cannot be written,
-    they are removed again. Raises OSError when it cannot be written (the caller logs it: an issue never stops
+    they are removed again. apply=False: a refused change that cannot be applied again (Open still shows yours). Raises OSError when it cannot be written (the caller logs it: an issue never stops
     what made it). With no account signed in nothing is written (no one could see the issue) and the record
     returned has id None.
 
@@ -118,6 +118,8 @@ def add(host: str, kind: str, doc_id: str, part: str, why: str, *, who=(), copy=
     rec = {"id": uuid.uuid4().hex, "kind": kind, "doc_id": doc_id, "part": str(part or "Part")[:200],
            "when": time.time(), "why": str(why or "")[:WHY_MAX], "who": [str(w)[:200] for w in who][:20],
            "copy": str(copy) if copy else None, "user": _me()}
+    if not apply:
+        rec["no_apply"] = True
     if rec["user"] is None:
         log.info("no account signed in: the Sync issue of %s is not kept", doc_id)
         return {**rec, "id": None}
@@ -447,7 +449,7 @@ def _actions(issue: dict) -> list[str]:
     can = []
     if issue.get("copy") or issue.get("doc_id") or (kind == MOVE_FAILED and issue.get("source")):
         can.append("open")
-    if kind == REFUSED and issue.get("versions"):
+    if kind == REFUSED and issue.get("versions") and not issue.get("no_apply"):
         can.append("apply")
     can.append("dismiss")
     return can

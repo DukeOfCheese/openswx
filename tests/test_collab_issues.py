@@ -261,8 +261,14 @@ def test_a_refused_undo_that_restores_someone_elses_feature_is_a_sync_issue(net)
     assert bob not in [f["id"] for f in doc.features]
     [it] = listed()
     assert it["kind"] == "refused" and it["why"] == (
-        "Your undo could not be applied: it would bring back the feature Boss-Extrude2, a name someone has since "
-        "given to another feature; nothing was brought back")
+        "Your undo could not be applied because the name Boss-Extrude2 is now taken by another feature; it would "
+        "have brought back the feature Boss-Extrude2, so nothing was brought back")
+    assert it["actions"] == ["open", "apply", "dismiss"][::2]  # (open and dismiss: no Apply again)
+    with pytest.raises(S.CommandError, match="this change cannot be applied again: Your undo could not be applied"):
+        S.collab_issue_apply(id=it["id"])
+    assert net.changes("doc1")[sent:] == []
+    out = S.collab_issue_open(id=it["id"])  # (your version, as for any refused change)
+    assert out["opened"] and listed()[0]["copy"] == out["opened"]
 
 
 # ------------------------------------------------------------------------------------- held, kept, moves

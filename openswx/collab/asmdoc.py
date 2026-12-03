@@ -26,12 +26,10 @@ import logging
 import threading
 
 from openswx import session as S
-from openswx.collab import asmform, issues
-from openswx.collab import blobs as B
+from openswx.collab import asmform
 from openswx.collab import doc as D
 from openswx.collab import resolve as R
 from openswx.collab import states as ST
-from openswx.collab.patch import PatchError
 from openswx.core.assembly import FORMAT as ASM_FORMAT
 from openswx.core.assembly import AssemblyDocument
 from openswx.core.document import DocumentError
@@ -117,6 +115,7 @@ class AsmClient(D.DocClient):
 
     KIND = "assembly"
     NOUN = "assembly"
+    KEYED = LISTS
     FORMAT = ASM_FORMAT
 
     def __init__(self, server: str, doc_id: str, meta: dict, network=None):
@@ -355,50 +354,17 @@ class AsmClient(D.DocClient):
     def _item_word(self, list_name: str) -> str:
         return {"components": "component", "mates": "mate"}.get(list_name, "assembly feature")
 
-    def apply_again(self, base: dict, yours: dict) -> dict:
-        """A refused change made again on top of the assembly as it is now (the Sync issues list's Apply again;
-        APP.lock held): the operations from `base` to `yours` (without each person's own view) applied to the open
-        assembly's cloud form (`asmform.apply_ops`), shown (`_show`: states from memory or the cache) and sent as
-        one local change. When they no longer fit (what they edit is gone), DocumentError and nothing is applied.
-        Returns {applied, changed (False: the assembly had your edit already), pending}."""
-        from openswx_collab_core import diff
-        doc = self.doc
-        if self.closed or not self._shown_here():
-            raise DocumentError("this cloud assembly is not open here")
-        with self.mu:
-            held = issues._held_client(self)
-        if self.read_only or held:
-            raise DocumentError(f"{doc.name} is view only for you now ({held or 'read only'}): your edit cannot be "
-                                f"applied again")
-        if not self._catch_up():
-            raise DocumentError(f"{doc.name} could not be brought up to date with the collaboration server, so your "
-                                f"edit was not applied again; close and open the assembly again")
+    def _apply_again_ops(self, ops: list[dict]) -> None:
+        """Apply Again's operations applied to the assembly's cloud form (`asmform.apply_ops`: PatchError when one
+        does not fit) and shown (`_show`: states from memory or the cache, never the network)."""
+        target = asmform.apply_ops(self.doc.to_dict(cloud=True), ops)
         try:
-            ops = [op for op in diff(base, yours) if (op.get("path") or op.get("list") or [""])[0] not in self.VIEW_KEYS]
-        except ValueError as exc:
-            raise DocumentError(f"the versions saved with this issue cannot be compared ({exc})") from exc
-        with self.mu:
-            before = self.engine.pending_count
-        if ops:
-            self._prime()
-            try:
-                target = asmform.apply_ops(doc.to_dict(cloud=True), self.blobs.internalize(ops))
-            except (PatchError, B.MissingBlob) as exc:
-                log.info("Apply again on %s does not fit: %s", self.doc_id, exc)
-                raise DocumentError(f"your edit cannot be applied again: what it changed is no longer in {doc.name} "
-                                    f"as it was (someone deleted or replaced it since). Nothing was applied; the "
-                                    f"issue stays, and Open shows your version") from exc
-            try:
-                self._show(target)
-            except Exception as exc:  # noqa: BLE001 - never leave a half-loaded assembly: the engine's document again
-                log.exception("showing %s after Apply again failed", self.doc_id)
-                self._reload()
-                raise DocumentError(f"your edit could not be applied again: {doc.name} could not be shown with it "
-                                    f"({type(exc).__name__}). Nothing was applied") from exc
-            self._local("apply again")  # (one change, judged by the engine; undone with the assembly on failure)
-        with self.mu:
-            after = self.engine.pending_count
-        return {"applied": True, "changed": after > before, "pending": after}
+            self._show(target)
+        except Exception as exc:  # noqa: BLE001 - never leave a half-loaded assembly: the engine's document again
+            log.exception("showing %s after Apply again failed", self.doc_id)
+            self._reload()
+            raise DocumentError(f"your edit could not be applied again: {self.doc.name} could not be shown with it "
+                                f"({type(exc).__name__}). Nothing was applied") from exc
 
     def _report(self) -> None:
         """Assemblies have no rebuild report."""
