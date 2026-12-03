@@ -231,7 +231,11 @@ const MIXIN = {
     if (!d.moved && Math.hypot(e.x - d.x0, e.y - d.y0) < 4) return;
     if (d.fixed) { if (!d.warned) { d.warned = true; this.toast(`${d.name} is fixed: Float it to drag it.`); } return; }
     d.moved = true;
-    if (!d.lock && this.asmIsCloud()) d.lock = this.asmCloudLock(d.name); // (a cloud assembly: the component is locked while it is dragged)
+    if (!d.lock && this.asmIsCloud()) d.lock = this.asmCloudLock(d.name).then((ok) => { // (a cloud assembly: the component is locked while it is dragged)
+      if (!ok) { d.denied = true; this.vp.setComponentPoses(null, d.cur); } // (stop drawing the move: the toast says who holds it)
+      return ok;
+    });
+    if (d.denied) return;
     const a = this.vp.screenToWorldOnTargetPlane(d.x0, d.y0), b = this.vp.screenToWorldOnTargetPlane(e.x, e.y);
     d.delta = [b.x - a.x, b.y - a.y, b.z - a.z];
     const pose = d.c.pose.slice(); for (let i = 0; i < 3; i++) pose[3 + i] += d.delta[i];
@@ -242,6 +246,7 @@ const MIXIN = {
     const d = this.compDrag; this.compDrag = null;
     if (!d.moved || !d.delta) return;
     this.vp.setComponentPoses(null, d.cur);
+    if (d.denied) return;
     const pos = d.c.pose.slice(3).map((v, i) => +(v + d.delta[i]).toFixed(4));
     if (d.lock && !(await d.lock)) return; // (someone else holds it: nothing moves)
     try { await this.run("move_component", { name: d.name, position: pos }).catch(() => {}); }

@@ -256,7 +256,7 @@ def test_review_lists_each_document_as_in_the_sketch(page, show):
     open_review(page, [MOUNT, PLATE, GEARBOX])
     mount = page.inner_text(".ar-row[data-doc='d1']").replace("\n", " ")
     assert "Motor mount" in mount and "Rev A (seq 41)" in mount and "latest (seq 58)" in mount
-    assert "17 changes" in mount and "Ada L, Sam K" in mount and "2 h ago" in mount
+    assert "17 changes" in mount and "by AL, SK" in mount and "2 h ago" in mount
     assert "⚠ 1 mate would fail: Concentric3" in mount
     assert page.query_selector(".ar-row[data-doc='d1'] .ar-hist") is not None
     plate = page.inner_text(".ar-row[data-doc='d2']").replace("\n", " ")
@@ -393,3 +393,39 @@ def test_a_component_someone_else_holds_is_not_moved(page, show):
     }""")
     assert page.evaluate("window.CALLS.map((c) => c.name)") == ["collab_lock"]
     assert "Sam" in page.inner_text("#toasts")
+
+
+def test_a_local_assembly_cannot_be_moved_to_the_cloud_yet(page, show):
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('not available yet')")
+    assert "make a new assembly in the Cloud and insert cloud parts" in page.inner_text("#toasts")
+    assert "Move to Cloud" not in page.inner_text("#toasts")
+
+
+def test_a_denied_drag_stops_at_once(page, show):
+    show([comp("Plate-1", cloud("d2", 12))], None)
+    page.evaluate("""() => { window.STUB.collab_lock = {granted: [], denied: {'Plate-1': 'Sam'}};
+                            window.STUB.collab_unlock = {released: []}; }""")
+    page.evaluate("""async () => {
+        const a = window.app; a.startCompDrag({x: 10, y: 10}, {id: 'Plate-1/Face0'});
+        a.moveCompDrag({x: 90, y: 60}); await new Promise((r) => setTimeout(r, 50));
+        window.DENIED = a.compDrag.denied; await a.endCompDrag();
+    }""")
+    assert page.evaluate("window.DENIED") is True
+    assert "Sam" in page.inner_text("#toasts")
+
+
+def test_review_shows_initials_and_a_failing_update_still_refreshes(page, show):
+    show(COMPS, BANNER)
+    open_review(page, [MOUNT, PLATE])
+    assert "by AL, SK" in page.inner_text(".ar-row[data-doc='d1']").replace("\n", " ")
+    page.select_option(".ar-row[data-doc='d2'] .ar-target", label="Rev B (seq 20)")
+    page.evaluate("""() => { window.REFRESHED = 0; const r = window.app.refresh; window.app.refresh = async () => { window.REFRESHED++; };
+        window.STUB.collab_update = (a) => { if (a.target === 20) throw new Error('x'); return {updated: a.components, failing_mates: []}; }; }""")
+    page.evaluate("""() => { const api = window.app.api; window.app.api = async (p, b) => {
+        if (b && b.name === 'collab_update' && b.args.target === 20) { window.CALLS.push({name: 'collab_update', args: b.args}); return {ok: false, error: 'refused'}; }
+        return api(p, b); }; }""")
+    page.evaluate("T.ok()")
+    page.wait_for_function("window.REFRESHED > 0")
+    assert len(calls(page, "collab_update")) == 2
+    assert "refused" in page.inner_text("#toasts")

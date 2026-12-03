@@ -16,6 +16,8 @@ const PLACEHOLDER = "Not available";
 const WHY = { no_access: "This part is not available to you", not_here: "Not on this computer" };
 const UPDATE_TITLE = { version: "A newer named version of this part is available", edits: "This part has newer changes" };
 const OFFLINE_TIP = "Updating needs the collaboration server: it is not reachable now";
+const VIEWER_TIP = "You can only view this assembly: ask a project owner for edit access";
+const initials = (n) => String(n || "").trim().split(/\s+/).map((w) => w[0]).join("").slice(0, 3).toUpperCase();
 const LOCAL_REFUSAL = "a local file cannot go into a cloud assembly: move it to the Cloud first";
 const NOTE_TIME = (t) => { const d = new Date(t * 1000); return isNaN(d) ? "" : d.toLocaleString(); };
 const ago = (t) => {
@@ -74,7 +76,7 @@ const MIXIN = {
       if (!viewer) {
         const mk = (cls, label, fn) => {
           const b = el("button", `ac-btn ${cls}`, label); b.type = "button";
-          if (offline || !ban.review) { b.disabled = true; b.title = OFFLINE_TIP; } else b.onclick = fn;
+          if (offline || !ban.review) { b.disabled = true; b.title = offline ? OFFLINE_TIP : VIEWER_TIP; } else b.onclick = fn;
           bar.append(b);
         };
         mk("ac-review", "Review", () => this.asmReview());
@@ -107,9 +109,12 @@ const MIXIN = {
         const t = target(e, pick[i]), key = t.label === "latest" ? "latest" : t.seq;
         groups.set(key, [...(groups.get(key) || []), ...e.components]);
       }
-      for (const [key, components] of groups) await this.asmCommand("collab_update", { components, target: key });
+      let failed = null;
+      try { for (const [key, components] of groups) await this.asmCommand("collab_update", { components, target: key }); }
+      catch (err) { failed = err; } // (asmCommand showed it; what was updated before it still shows)
       await this.refresh();
       this.refreshCollab();
+      if (failed) throw failed;
     }, "refresh");
     const box = $("#modal-box"); box.classList.add("ar-box");
     const count = () => {
@@ -126,7 +131,7 @@ const MIXIN = {
       const sel = e.targets.length > 1 ? `<select class="ar-target" aria-label="Update to">${e.targets.map((x, k) =>
         `<option value="${k}"${k === pick[i] ? " selected" : ""}>${esc(x.label)} (seq ${x.seq})</option>`).join("")}</select>` : "";
       const to = t ? (sel || `${esc(t.label)} (seq ${t.seq})`) : "";
-      const meta = [plural(e.changes ?? 0, "change", "changes"), e.authors?.length ? `by ${esc(e.authors.join(", "))}` : "", ago(e.last_time)]
+      const meta = [plural(e.changes ?? 0, "change", "changes"), e.authors?.length ? `by ${esc((e.initials || e.authors.map(initials)).join(", "))}` : "", ago(e.last_time)]
         .filter(Boolean).join(" · ");
       const mates = cannot ? `<span class="ar-cannot">${esc(cannot)}</span>`
         : t?.error ? `<span class="ar-warn">${esc(t.error)}</span>`
@@ -167,7 +172,7 @@ const MIXIN = {
     });
     const go = async () => { await this.asmCommand("collab_update", { components, target: "latest" }); await this.refresh(); this.refreshCollab(); };
     if (!would.length) return go().catch(() => {});
-    this.modal("Update all", `<p>Updating would leave ${plural(would.length, "part's mates", "parts' mates")} failing (they stay in the assembly, and undo takes the update back):</p>
+    this.modal("Update all", `<p>${would.length === 1 ? "Updating would leave mates failing in one part" : `Updating would leave mates failing in ${would.length} parts`} (they stay in the assembly, and undo takes the update back):</p>
       <ul>${would.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`, go, "refresh");
   },
 

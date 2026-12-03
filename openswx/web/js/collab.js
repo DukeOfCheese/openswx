@@ -1134,7 +1134,7 @@ const MIXIN = {
 
   async collabShareDialog() {
     if (this.collabDoc()) return this.toast(`${esc(this.model.name)} is already shared`);
-    if ((this.model?.kind || "part") !== "part") return this.toast("An assembly goes to the Cloud with its parts: move it from Home (Move to Cloud)", "err");
+    if ((this.model?.kind || "part") !== "part") return this.toast("Moving a local assembly to the Cloud is not available yet: make a new assembly in the Cloud and insert cloud parts.", "err");
     const orgs = await this.collabProjects();
     if (!orgs) return;
     if (!orgs.length) return this.modal("Share This Part", "<p>Your account is not in any organisation on this server yet: ask its owner for an invitation.</p>", null, "help");
