@@ -1380,3 +1380,16 @@ def test_an_editor_s_part_is_not_view_only(net):
     assert c.status()["view_only"] is None and S.get_model()["view_only"] is None
     S.edit_feature("Boss-Extrude1", {"depth": 9})
     assert len(net.changes("doc1")) == 1
+
+
+def test_a_fill_keeps_this_users_view_and_takes_the_servers_counters(net):
+    doc = three_features()
+    doc.next_id, doc.counters = 77, {"Sketch": 5}  # (what the server holds: it is in the content shared)
+    doc.display_states = {"Shaded": {"hidden": []}}
+    c = share(net, doc)
+    doc.rollback, doc.display_state = 2, "Shaded"  # (this user's own view)
+    doc.next_id, doc.counters = 1, {"Sketch": 1}  # (stale)
+    c._fill(doc)
+    assert (doc.rollback, doc.display_state) == (2, "Shaded")
+    assert doc.next_id == 77 and doc.counters == {"Sketch": 5}
+    assert doc.journal is None  # (the commands that built it are not known for a part that changed under them)

@@ -14,8 +14,6 @@ from pathlib import Path
 
 import pytest
 
-from openswx.collab import protected
-
 pytest.importorskip("openswx_collab_core")
 pytest.importorskip("websockets")
 httpx = pytest.importorskip("httpx")
@@ -30,6 +28,7 @@ from openswx.collab import blobs as B  # noqa: E402
 from openswx.collab import doc as D  # noqa: E402
 from openswx.collab import ids  # noqa: E402
 from openswx.collab import net as N  # noqa: E402
+from openswx.collab import protected  # noqa: E402
 from openswx.collab.store import DocStore  # noqa: E402
 from openswx.core.document import PartDocument  # noqa: E402
 

@@ -449,7 +449,11 @@ class DocClient:
         with self.mu:
             live = self.engine.live()
         target = dict(self.blobs.internalize(live))  # (MissingBlob: nothing changed)
-        target = protected.carry(protected.strip(target), doc.to_dict())  # (this user's own view kept)
+        # this user's own view is kept; next_id and counters are the server's, so they stay as `target` has them
+        # (never the open document's, which can be stale); the journal is dropped (what built the part is no longer
+        # known once others change it); the name is this user's own (name_taken renames it)
+        target = protected.carry(protected.strip(target, protected.OWN + (("journal",),)), protected.view(doc),
+                                 protected.OWN)
         target["name"] = doc.name
         if isinstance(target.get("rollback"), int):
             target["rollback"] = min(target["rollback"], len(target.get("features") or []))

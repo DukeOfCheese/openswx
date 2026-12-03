@@ -1,7 +1,11 @@
 """The per-user paths of a collaborative document come from the wheel, and the helpers around them."""
 import copy
 
-from openswx.collab import protected as P
+import pytest
+
+pytest.importorskip("openswx_collab_core")
+
+from openswx.collab import protected as P  # noqa: E402
 
 
 def test_paths_come_from_the_wheel():
@@ -29,3 +33,15 @@ def test_carry_keeps_this_users_view():
     got = P.carry({"explode": {"steps": []}},
                   {"explode": {"steps": [9], "active": True}, "active_config": "Big"})
     assert got == {"explode": {"steps": [], "active": True}, "active_config": "Big"}
+
+
+def test_carry_leaves_a_shared_value_of_another_shape_alone():
+    assert P.carry({"explode": 5}, {"explode": {"active": True}}) == {"explode": 5}
+
+
+def test_view_reads_attributes_without_serialising():
+    class Doc:
+        rollback, active_config, journal = 2, None, ["x"]
+        explode = {"steps": [1], "active": True}
+
+    assert P.view(Doc()) == {"rollback": 2, "explode": {"active": True}}  # (the journal is the server's)

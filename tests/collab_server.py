@@ -45,11 +45,6 @@ SKIP_REASON = (f"no openswx-collab server program: set OPENSWX_COLLAB_SERVER_BIN
                f"{ROOT.parent / 'openswx-collab'} (cargo build -p oswx-serverd)")
 
 
-# paths each user keeps for themself, never on the server (the wheel's list)
-import openswx_collab_core  # noqa: E402
-PROTECTED = openswx_collab_core.PROTECTED
-
-
 def fingerprint(d: dict) -> str:
     """A document as the server keeps it, hashed: per-user keys left out, keys in order."""
     from openswx.collab import protected
