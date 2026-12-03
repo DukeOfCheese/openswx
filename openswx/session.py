@@ -477,6 +477,12 @@ def lock_held() -> bool:
     return APP.lock._is_owned()  # noqa: SLF001 - RLock has no public test for its owner
 
 
+def can_unlock() -> bool:
+    """Whether `unlocked()` would let go of the command lock here (the outermost command, not a preview), asked
+    without letting go of it."""
+    return lock_held() and not getattr(_TL, "preview", False) and getattr(_TL, "depth", 0) == 1
+
+
 @contextlib.contextmanager
 def unlocked():
     """Let other commands run during a long computation. Use inside a command, around work on data it has

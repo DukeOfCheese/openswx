@@ -24,6 +24,7 @@ banner, the review's data and the update itself.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -41,6 +42,8 @@ log = logging.getLogger("openswx.collab")
 
 CHECK_EVERY = 300.0  # seconds between two checks of an open assembly
 CLOSE_WAIT = 2.0  # how long a closing assembly waits for a check of it that is running
+MIN_GAP = 2.0  # seconds between two checks of one assembly asked for by `reference.update` (later ones coalesce)
+META_ROWS = 10_000  # rows kept in the store's meta (only those the banner, the markers and keep_deleted use)
 MAX_ROWS = 100_000  # rows kept from one answer (the server's limit of components per assembly)
 NAME_MAX = 200
 KINDS = ("part", "assembly")
@@ -122,6 +125,15 @@ def _component_ids(client) -> set[str]:
         comps, list) else set()
 
 
+def kept_form(got: dict) -> dict:
+    """What the store's meta keeps of a check: only the rows the banner, the markers and keep_deleted use (a
+    document this user can open that moved on, or that is deleted), at most META_ROWS of them; the rest (rows with
+    nothing new, rows of documents this user cannot open) are left out, as they show nothing."""
+    rows = [r for r in got.get("rows") or [] if r["document"].get("accessible") and (
+        r["document"].get("deleted") or r.get("newer_edits") or r.get("update_available"))]
+    return {"time": got["time"], "rows": rows[:META_ROWS]}
+
+
 def load_kept(client) -> None:
     """The last check kept in the store's meta (offline, after a restart), unless a check came first."""
     if client.references is not None or client.store is None:
@@ -194,7 +206,7 @@ def check(client, get: Get | None = None) -> None:
         client.references = got
         if client.store is not None:
             try:
-                client.store.write_meta(references=got)
+                client.store.write_meta(references=kept_form(got))
             except OSError:
                 log.exception("could not keep the update check of %s", client.doc_id)
     _deleted(client)
@@ -204,12 +216,14 @@ def check(client, get: Get | None = None) -> None:
 def _deleted(client) -> None:
     """Documents deleted but that this user could open stay in the state cache while pinned and are shown marked:
     when that set changed, the assembly is shown again (by the applier, from memory and the cache)."""
-    rows = (client.references or {}).get("rows") or []
-    now = {r["document"]["id"] for r in rows if r["document"].get("accessible") and r["document"].get("deleted")}
-    if now != client.deleted and not client.closed:
+    with client.mu:
+        rows = (client.references or {}).get("rows") or []
+        now = {r["document"]["id"] for r in rows if r["document"].get("accessible") and r["document"].get("deleted")}
+        if now == client.deleted or client.closed:
+            return
         client.deleted = now
         client._reload_due = True
-        D.APPLIER.poke()
+    D.APPLIER.poke()
 
 
 class _Checker:
@@ -221,7 +235,7 @@ class _Checker:
         self._idle = threading.Condition(self._mu)
         self._wake = threading.Event()
         self._clients: dict[int, object] = {}  # (id -> client: the open assemblies)
-        self._due: dict[int, object] = {}  # (poked, not yet checked)
+        self._due: dict[int, tuple] = {}  # (poked, not yet checked: id -> (client, not before: monotonic time))
         self._last: dict[int, float] = {}
         self._running = None
         self._thread: threading.Thread | None = None
@@ -240,13 +254,16 @@ class _Checker:
             self._last.setdefault(id(client), time.monotonic())
             self._start()
 
-    def poke(self, client) -> None:
-        """Check `client` now (on the checker's thread; a check already waiting is not doubled)."""
+    def poke(self, client, throttle: bool = False) -> None:
+        """Check `client` now (on the checker's thread; a check already waiting is not doubled). throttle: not
+        sooner than MIN_GAP seconds after its last check (pokes meanwhile make one check at the end of the gap)."""
         with self._mu:
             if client.closed:
                 return
             self._clients[id(client)] = client
-            self._due[id(client)] = client
+            at = self._last.get(id(client), 0.0) + MIN_GAP if throttle else 0.0
+            old = self._due.get(id(client))
+            self._due[id(client)] = (client, at if old is None else min(old[1], at))
             self._start()
         self._wake.set()
 
@@ -271,10 +288,15 @@ class _Checker:
     def _next(self):
         """(the client to check now or None, how long to sleep otherwise); (None, None) when the thread ends."""
         now = time.monotonic()
-        for k, c in list(self._due.items()):
-            del self._due[k]
-            if not c.closed:
+        wait = None
+        for k, (c, at) in list(self._due.items()):
+            if c.closed:
+                del self._due[k]
+            elif at <= now:
+                del self._due[k]
                 return c, 0.0
+            else:
+                wait = at - now if wait is None else min(wait, at - now)
         for k, c in list(self._clients.items()):
             if c.closed:
                 for d in (self._clients, self._last):
@@ -288,7 +310,7 @@ class _Checker:
         if due <= now:
             k = min(self._clients, key=lambda k: self._last.get(k, now))
             return self._clients[k], 0.0
-        return None, min(due - now, 60.0)
+        return None, min(due - now, 60.0, *([wait] if wait is not None else []))
 
     def _run(self) -> None:
         while True:
@@ -316,8 +338,8 @@ class _Checker:
 CHECKER = _Checker()
 
 
-def poke(client) -> None:
-    CHECKER.poke(client)
+def poke(client, throttle: bool = False) -> None:
+    CHECKER.poke(client, throttle)
 
 
 # ------------------------------------------------------------------------------------------------ showing
@@ -402,8 +424,19 @@ def _active():
 
 
 def _can_let_go() -> bool:
-    with S.unlocked():
-        return not S.lock_held()
+    return S.can_unlock()
+
+
+@contextlib.contextmanager
+def _held(client):
+    """Remote frames wait (the client's `busy` count) while the command lets go of the lock and until it ends; the
+    count is taken back whatever happens, and the applier woken."""
+    client.busy += 1
+    try:
+        yield
+    finally:
+        client.busy = max(0, client.busy - 1)
+        D.APPLIER.poke()
 
 
 def _entries(client, components) -> list[dict]:
@@ -520,8 +553,9 @@ def _mate_names(mate: dict) -> set:
 
 
 def _would_fail(client, asm, cont: dict, doc_id: str, comps: set[str], pins: set, seq: int, known: dict) -> list[str]:
-    """The mates naming one of `comps` that fail once the components pinned to `pins` of `doc_id` show state
-    `seq`: a scratch copy of the assembly filled from the cache and solved (the lock held: nothing is fetched)."""
+    """The mates naming one of `comps` that fail once the components of `cont` (the assembly as the command read it)
+    pinned to `pins` of `doc_id` show state `seq`: a scratch copy filled from the cache and solved (the lock held:
+    nothing is fetched)."""
     from openswx.collab import asmdoc
     from openswx.core.assembly import AssemblyDocument
     scratch = {**cont, "components": []}
@@ -535,54 +569,75 @@ def _would_fail(client, asm, cont: dict, doc_id: str, comps: set[str], pins: set
         return known.get((d, s)) or client.cache.get(d, s)
     filled = asmdoc.bound_expansion(asmform.fill(scratch, state, lambda d, s: "not_here"))
     trial = AssemblyDocument(asm.name)
-    trial.load_dict(filled, solve=True, docs=reusable_docs(asm, filled))
+    trial.load_dict(filled, solve=True, docs=reusable_docs(asm, filled))  # (documents of immutable states only)
     failing = set(trial.status.get("failing", []))
     return [m["name"] for m in trial.mates if isinstance(m, dict) and m.get("name") in failing
             and _mate_names(m) & comps]
 
 
+def _pins_in(cont: dict, e: dict) -> set:
+    """(document, seq) of the pins of `e`'s document that its components have in `cont`."""
+    names = set(e["components"])
+    out = set()
+    for cd in cont.get("components") or []:
+        r = asmform.valid_ref(cd.get("ref")) if isinstance(cd, dict) else None
+        if r is not None and r[0] == e["document"] and cd.get("name") in names:
+            out.add(r)
+    return out
+
+
 def review(components: list[str] | None = None) -> dict:
-    """collab_updates (the command lock held, as a command)."""
+    """collab_updates (the command lock held, as a command). Remote frames wait while it lets go of the lock (the
+    client's `busy`), so the assembly it read before (`cont`) is still the one shown when it is tried."""
     client, asm = _active()
     if not _can_let_go():
         raise DocumentError("collab_updates asks the collaboration server, so it cannot run inside a batch or another "
                             "command: call it on its own")
     if not client.online:
         raise DocumentError("reviewing newer changes needs the collaboration server")
-    entries = _entries(client, components)
-    cont = D.plain(asm.to_dict(cloud=True))
-    pins = {e["document"]: {(e["document"], s) for s in _pins_of(asm, e)} for e in entries}
-    found: dict = {}
-    with S.unlocked():
+    with _held(client):
+        entries = _entries(client, components)
+        cont = D.plain(asm.to_dict(cloud=True))
+        refs_time = (client.references or {}).get("time")
+        pins = {e["document"]: _pins_in(cont, e) for e in entries}
+        found: dict = {}
+        with S.unlocked():
+            for e in entries:
+                targets = _targets(e)
+                res = _fetch(client, [(e["document"], t["seq"]) for t in targets])
+                for t in targets:
+                    key = (e["document"], t["seq"])
+                    uses = key in res.states and client.doc_id in _contains(client, res, key)
+                    t["cannot"] = CANNOT if uses else None
+                authors, last = _history(client, e)
+                found[e["document"]] = {"targets": targets, "res": res, "authors": authors, "last_time": last,
+                                        "nested_updates": _nested(client, e) if e["kind"] == "assembly" else None}
+        if not any(d is asm for d in S.APP.documents.values()) or D.client_for(asm) is not client:
+            raise DocumentError(f"{asm.name} was closed meanwhile")
+        out = []
         for e in entries:
-            targets = _targets(e)
-            res = _fetch(client, [(e["document"], t["seq"]) for t in targets])
-            latest = (e["document"], e["head_seq"])
-            authors, last = _history(client, e)
-            found[e["document"]] = {
-                "targets": targets, "res": res, "authors": authors, "last_time": last,
-                "cannot": CANNOT if latest in res.states and client.doc_id in _contains(client, res, latest) else None,
-                "nested_updates": _nested(client, e) if e["kind"] == "assembly" else None}
-    if not any(d is asm for d in S.APP.documents.values()) or D.client_for(asm) is not client:
-        raise DocumentError(f"{asm.name} was closed meanwhile")
-    out = []
-    for e in entries:
-        f = found[e["document"]]
-        comps = set(e["components"]) | {c.name for c in asm._all_components() if c.state_key in pins[e["document"]]}
-        failing = {}
-        for t in f["targets"]:
-            key = (e["document"], t["seq"])
-            if key not in f["res"].states or (f["cannot"] and t["label"] == "latest"):
-                continue
-            try:
-                failing[str(t["seq"])] = _would_fail(client, asm, cont, e["document"], comps, pins[e["document"]],
-                                                     t["seq"], f["res"].states)
-            except (DocumentError, ValueError, TypeError, KeyError, RecursionError):
-                log.exception("could not try %s at seq %s", e["name"], t["seq"])
-        out.append({**e, "targets": f["targets"], "authors": f["authors"], "last_time": f["last_time"],
-                    "failing": failing, "cannot": f["cannot"], "nested_updates": f["nested_updates"]})
-    refs = client.references or {}
-    return {"as_of": refs.get("time"), "documents": out}
+            f = found[e["document"]]
+            comps = set(e["components"]) | {cd.get("name") for cd in cont.get("components") or []
+                                            if isinstance(cd, dict) and asmform.valid_ref(cd.get("ref"))
+                                            in pins[e["document"]]}
+            failing = {}
+            for t in f["targets"]:
+                key = (e["document"], t["seq"])
+                if t["cannot"]:
+                    continue
+                if key not in f["res"].states:
+                    t["error"] = "this state could not be had (no access, deleted, or the server could not be reached)"
+                    continue
+                try:
+                    failing[str(t["seq"])] = _would_fail(client, asm, cont, e["document"], comps, pins[e["document"]],
+                                                         t["seq"], f["res"].states)
+                except Exception as exc:  # noqa: BLE001 - said on the target, never dropped silently
+                    log.exception("could not try %s at seq %s", e["name"], t["seq"])
+                    t["error"] = f"could not be tried: {type(exc).__name__}: {exc}"[:300]
+            latest = next(t for t in f["targets"] if t["label"] == "latest")
+            out.append({**e, "targets": f["targets"], "authors": f["authors"], "last_time": f["last_time"],
+                        "failing": failing, "cannot": latest["cannot"], "nested_updates": f["nested_updates"]})
+    return {"as_of": refs_time, "documents": out}
 
 
 def _contains(client, res: R.Resolved, key) -> set[str]:
@@ -602,36 +657,34 @@ def _contains(client, res: R.Resolved, key) -> set[str]:
     return out
 
 
-def _pins_of(asm, e: dict) -> set[int]:
-    """The seqs of `e`'s document that the components `e` names are pinned to."""
-    names = set(e["components"])
-    return {c.state_key[1] for c in asm._all_components() if c.name in names and c.state_key is not None
-            and c.state_key[0] == e["document"]}
-
-
 # ------------------------------------------------------------------------------------------------ updating
 
 
-def _target_of(e: dict, target) -> tuple[int, str | None]:
-    """(seq, version name or None) of `target` for entry `e`."""
-    lv = e["latest_version"]
+def _target_seq(e: dict, target) -> int:
+    """The seq `target` means for entry `e`'s document."""
     if target == "latest":
-        seq = e["head_seq"]
-    elif target == "version":
-        if lv is None or lv["seq"] <= e["pinned"]["seq"]:
-            raise DocumentError(f"{e['name']} has no named version newer than its pin")
-        seq = lv["seq"]
-    elif _int(target):
-        if target > e["head_seq"]:
-            raise DocumentError(f"{e['name']} has no state {target} (its latest is {e['head_seq']})")
-        seq = target
-    else:
-        raise DocumentError("target: 'latest', 'version' or a change number (a whole number from 0)")
-    return seq, (lv["name"] if lv is not None and lv["seq"] == seq else None)
+        return e["head_seq"]
+    lv = e["latest_version"]
+    if target == "version":
+        if lv is None:
+            raise DocumentError(f"{e['name']} has no named version")
+        return lv["seq"]
+    if target > e["head_seq"]:
+        raise DocumentError(f"{e['name']} has no state {target} (its latest is {e['head_seq']})")
+    return target
+
+
+def _groups(asm, e: dict, chosen: set | None) -> list[tuple]:
+    """The pins (document, seq) of `e`'s document held by the chosen components (all of `e`'s when None)."""
+    names = set(e["components"]) if chosen is None else set(e["components"]) & chosen
+    return sorted({c.state_key for c in asm._all_components() if c.name in names and c.state_key is not None
+                   and c.state_key[0] == e["document"]})
 
 
 def update(components: list[str] | None = None, target="latest") -> dict:
-    """collab_update (the command lock held, as a command)."""
+    """collab_update (the command lock held, as a command). An update never moves a component back: each pin of
+    a document older than the target goes to it, the others stay. Remote frames wait (`busy`) from before the
+    command reads the assembly until its change is made."""
     from openswx.collab import commands_collab as cc
     client, asm = _active()
     if not client.online:
@@ -641,49 +694,55 @@ def update(components: list[str] | None = None, target="latest") -> dict:
     if not _can_let_go():
         raise DocumentError("collab_update fetches the newer states from the collaboration server, so it cannot run "
                             "inside a batch or another command: call it on its own")
-    entries = _entries(client, components)
-    if not entries:
-        raise DocumentError("no component has newer changes")
     if isinstance(target, bool) or not (target in ("latest", "version") or _int(target)):
         raise DocumentError("target: 'latest', 'version' or a change number (a whole number from 0)")
-    chosen = set(components) if components is not None else None
-    plan = []  # (entry, [(document, pinned seq)], seq, version)
-    for e in entries:
-        seq, version = _target_of(e, target)
-        names = set(e["components"]) if chosen is None else set(e["components"]) & chosen
-        pins = {c.state_key for c in asm._all_components() if c.name in names and c.state_key is not None
-                and c.state_key[0] == e["document"]}
-        plan.append((e, sorted(pins), seq, version))
-    with S.unlocked():
-        res = _fetch(client, [(e["document"], seq) for e, _, seq, _ in plan])
-    for e, _, seq, _ in plan:
-        key = (e["document"], seq)
-        if key not in res.states:
-            raise DocumentError(f"{e['name']} at seq {seq} could not be had (no access, deleted, or the server could "
-                                f"not be reached): nothing was updated")
-        if client.doc_id in _contains(client, res, key):
-            raise DocumentError(f"{e['name']}: {CANNOT}")
-    if not any(d is asm for d in S.APP.documents.values()) or D.client_for(asm) is not client or not asm.cloud:
-        raise DocumentError(f"{asm.name} was closed meanwhile: nothing was changed")
-    if not client._catch_up():
-        raise DocumentError(f"{asm.name} could not be brought up to date: nothing was changed")
-    client._prime()
-    done: list[str] = []
-    try:
-        for e, pins, seq, version in plan:
-            got = {"document_id": e["document"], "seq": seq, "content": res.states[(e["document"], seq)]}
-            part = cc._state_part(got, client.cache)
-            ref = {"document": e["document"], "seq": seq, **({"version": version} if version else {})}
-            for pin in pins:  # (components a remote change re-pinned meanwhile are left alone)
-                lead = next((c for c in asm.components if c.state_key == tuple(pin) and not c.derived), None)
-                if lead is not None:
-                    done += asm.replace_with_state(lead.name, part, ref, all_instances=True, need_body=False)
-        if not done:
-            raise DocumentError("those components were re-pinned by someone meanwhile: nothing was changed")
-        client._local("collab_update")
-    except BaseException:
-        client._reload()  # (nothing half-made stays on screen)
-        raise
-    client._set_tree([*(client.tree or []), *[list(k) for k in res.states], *[list(k) for k in res.missing]])
+    with _held(client):
+        entries = _entries(client, components)
+        if not entries:
+            raise DocumentError("no component has newer changes")
+        chosen = set(components) if components is not None else None
+        plan = []  # (entry, [pins older than the target], seq, version)
+        for e in entries:
+            seq = _target_seq(e, target)
+            groups = _groups(asm, e, chosen)
+            older = [g for g in groups if g[1] < seq]
+            if not older:
+                what = "its latest named version" if target == "version" else f"seq {seq}"
+                pinned = ", ".join(str(g[1]) for g in groups)
+                raise DocumentError(f"{e['name']}: {what} is not newer than where its components are pinned (seq "
+                                    f"{pinned}): an update never moves a component back")
+            lv = e["latest_version"]
+            plan.append((e, older, seq, lv["name"] if lv is not None and lv["seq"] == seq else None))
+        with S.unlocked():
+            res = _fetch(client, [(e["document"], seq) for e, _, seq, _ in plan])
+        for e, _, seq, _ in plan:
+            key = (e["document"], seq)
+            if key not in res.states:
+                raise DocumentError(f"{e['name']} at seq {seq} could not be had (no access, deleted, or the server "
+                                    f"could not be reached): nothing was updated")
+            if client.doc_id in _contains(client, res, key):
+                raise DocumentError(f"{e['name']}: {CANNOT}")
+        if not any(d is asm for d in S.APP.documents.values()) or D.client_for(asm) is not client or not asm.cloud:
+            raise DocumentError(f"{asm.name} was closed meanwhile: nothing was changed")
+        if not client._catch_up():
+            raise DocumentError(f"{asm.name} could not be brought up to date: nothing was changed")
+        client._prime()
+        done: list[str] = []
+        try:
+            for e, pins, seq, version in plan:
+                got = {"document_id": e["document"], "seq": seq, "content": res.states[(e["document"], seq)]}
+                part = cc._state_part(got, client.cache)
+                ref = {"document": e["document"], "seq": seq, **({"version": version} if version else {})}
+                for pin in pins:  # (components another command re-pinned meanwhile are left alone)
+                    lead = next((c for c in asm.components if c.state_key == tuple(pin) and not c.derived), None)
+                    if lead is not None:
+                        done += asm.replace_with_state(lead.name, part, ref, all_instances=True, need_body=False)
+            if not done:
+                raise DocumentError("those components were re-pinned meanwhile: nothing was changed")
+            client._local("collab_update")
+        except BaseException:
+            client._reload()  # (nothing half-made stays on screen)
+            raise
+        client._set_tree([*(client.tree or []), *[list(k) for k in res.states], *[list(k) for k in res.missing]])
     poke(client)  # (the rows are stale now: ask again)
     return {"updated": done, "failing_mates": list(asm.status.get("failing", [])), "assembly": asm.summary()}

@@ -1325,7 +1325,7 @@ class AssemblyDocument:
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,
-                                **({} if marks is None else {"cloud": self._cloud_of(c, marks)})}
+                                **({} if marks is None else {"cloud": self._cloud_of(self._seed_of(c), marks)})}
                                for c in self.components for x in [self.shown_pose(c)]],
                 "alternate_positions": {k: None for k in getattr(self, "alternate_positions", {})},
                 "active_alternate_position": getattr(self, "active_alternate_position", None),
@@ -1339,6 +1339,15 @@ class AssemblyDocument:
                 "display_states": list(self.display_states), "display_state": self.display_state,
                 "hidden_components": list(self.display_states.get(self.display_state, {}).get("hidden", [])) if self.display_state else [], "named_views": getattr(self, "named_views", {}),
                 "render": getattr(self, "render", {})}
+
+    def _seed_of(self, c: Component) -> Component:
+        """A pattern or mirror instance's seed (its state is the seed's: the cloud form says so), else `c`."""
+        seed = c.derived.get("seed") if isinstance(c.derived, dict) else None
+        if isinstance(seed, str):
+            for x in self.components:
+                if x.name == seed and x is not c:
+                    return x
+        return c
 
     @staticmethod
     def _cloud_of(c: Component, marks: dict) -> dict:

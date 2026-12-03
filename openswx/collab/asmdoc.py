@@ -447,7 +447,7 @@ class AsmClient(D.DocClient):
         thread, never here."""
         super()._other(m)
         if m.get("t") in ("welcome", "reference.update") and not self.closed:
-            updates.poke(self)
+            updates.poke(self, throttle=m.get("t") == "reference.update")
 
     def update_marks(self) -> dict[str, str]:
         """Component name -> "version" | "edits": the components whose document moved on (the summary's markers)."""

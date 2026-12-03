@@ -15,10 +15,12 @@ httpx = pytest.importorskip("httpx")
 msgpack = pytest.importorskip("msgpack")
 
 from openswx import session as S  # noqa: E402
+from openswx.collab import asmdoc as A  # noqa: E402
 from openswx.collab import doc as D  # noqa: E402
+from openswx.collab import store  # noqa: E402
 from openswx.collab import updates  # noqa: E402
 from openswx.core.document import PartDocument  # noqa: E402
-from collab_fakes import settle, welcome  # noqa: E402
+from collab_fakes import HOST, remote, settle, welcome  # noqa: E402
 from test_collab_asm_commands import FAILS, OUTER, assembly_of, open_rig, rev_a  # noqa: E402
 from test_collab_asm_commands import world  # noqa: E402, F401 (the fixture `w` uses)
 from test_collab_asm_doc import ASM, BASE, BRACKET, part_states  # noqa: E402
@@ -196,7 +198,8 @@ def test_review_lists_mates_that_would_fail(w):
     docs = {d["document"]: d for d in got["documents"]}
     assert got["as_of"] == c.references["time"]
     b = docs[BRACKET]
-    assert b["targets"] == [{"seq": 7, "label": "latest"}, {"seq": 6, "label": "Rev B"}]
+    assert b["targets"] == [{"seq": 7, "label": "latest", "cannot": None},
+                            {"seq": 6, "label": "Rev B", "cannot": None}]
     assert face_mate in b["failing"]["7"] and b["failing"]["6"] == []
     assert b["authors"] == ["Sam", "Ada"] and b["last_time"] == 20.0
     assert b["cannot"] is None and b["nested_updates"] is None
@@ -370,3 +373,210 @@ def test_references_never_fetched_under_the_lock(w, monkeypatch):
     updates.poke(c)  # (on the checker's thread)
     assert updates.CHECKER.settle()
     assert seen == [False] and w.fake.count("GET", REFS) == 2
+
+
+# ------------------------------------------------------------------------------------------ fix round 1
+
+
+def _during_fetch(monkeypatch, doc, seq, action):
+    """Run `action()` once, while the command lock is let go, when the state (doc, seq) is fetched."""
+    real = A.fetch_for
+    done = []
+
+    def fetch_for(server, cache):
+        inner = real(server, cache)
+
+        def fetch(d, s):
+            if (d, s) == (doc, seq) and not done:
+                done.append(True)
+                action()
+            return inner(d, s)
+        return fetch
+    monkeypatch.setattr(A, "fetch_for", fetch_for)
+
+
+def _remote_meanwhile(asm, c, seen):
+    bid = asm.component("Base-1").id
+
+    def action():
+        c.on_frame(remote(5, [{"op": "set", "path": ["components", bid, "fixed"], "value": False}]))
+        seen["left"] = c.pump(wait=5)  # (the command is in flight: the frame waits)
+        seen["fixed"] = asm.component("Base-1").fixed
+    return action
+
+
+def test_a_remote_frame_during_the_review_waits_for_it(w, monkeypatch):
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+    seen = {}
+    _during_fetch(monkeypatch, BRACKET, 6, _remote_meanwhile(asm, c, seen))
+    got = S.collab_updates()
+    assert seen == {"left": True, "fixed": True}
+    assert got["documents"][0]["failing"] == {"6": []} and c.busy == 0
+    settle(c)
+    assert asm.component("Base-1").fixed is False  # (applied after the command)
+
+
+def test_a_remote_frame_during_the_update_waits_for_it(w, monkeypatch):
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+    seen = {}
+    _during_fetch(monkeypatch, BRACKET, 6, _remote_meanwhile(asm, c, seen))
+    sent = len(w.net.changes(ASM))
+    S.collab_update()
+    assert seen == {"left": True, "fixed": True} and c.busy == 0
+    [change] = w.net.changes(ASM)[sent:]
+    assert all("fixed" not in (op.get("path") or []) for op in change["ops"])  # (the remote change is not in it)
+    settle(c)
+    assert asm.component("Base-1").fixed is False and asm.component("Bracket-1").ref["seq"] == 6
+
+
+def test_the_busy_count_is_taken_back_when_the_command_fails(w):
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+    w.fake.down = True  # (the fetch fails)
+    for name in ("collab_update", "collab_updates"):
+        try:
+            getattr(S, name)()
+        except FAILS:
+            pass
+        assert c.busy == 0
+
+
+def _two_pins(w, asm, c):
+    """Bracket at seq 5 (Bracket-1, Bracket-2) and seq 8 (Bracket-3); its head is 9 and Rev B (seq 6) its latest
+    named version."""
+    for s in (6, 7, 8, 9):
+        w.fake.states[(BRACKET, s)] = rev_a()
+    S.insert_component(document_id=BRACKET, seq=8)
+    w.fake.docs[BRACKET]["seq"] = 9
+    w.fake.references[ASM] = [*(row(asm, n, BRACKET, 5, 9, latest=REV_B) for n in ("Bracket-1", "Bracket-2")),
+                              row(asm, "Bracket-3", BRACKET, 8, 9, latest=REV_B)]
+    checked(c)
+    assert updates.newer(c)[0]["components"] == ["Bracket-1", "Bracket-2", "Bracket-3"]
+
+
+def _seqs(asm):
+    return [asm.component(n).ref.get("seq") for n in ("Bracket-1", "Bracket-2", "Bracket-3")]
+
+
+def test_an_update_never_moves_a_component_back(w):
+    _, asm, c = opened(w)
+    _two_pins(w, asm, c)
+    out = S.collab_update(target="version")
+    assert out["updated"] == ["Bracket-1", "Bracket-2"] and _seqs(asm) == [6, 6, 8]
+    assert asm.component("Bracket-1").ref["version"] == "Rev B"
+    S.undo()
+    assert _seqs(asm) == [5, 5, 8]
+    S.collab_update(target=7)
+    assert _seqs(asm) == [7, 7, 8]
+    S.undo()
+    S.collab_update(target="latest")
+    assert _seqs(asm) == [9, 9, 9]
+    S.undo()
+    for target, comps in ((4, None), (5, None), (8, ["Bracket-3"]), ("version", ["Bracket-3"])):
+        with pytest.raises(FAILS, match="an update never moves a component back"):
+            S.collab_update(components=comps, target=target)
+    assert _seqs(asm) == [5, 5, 8]
+
+
+def test_cannot_is_said_for_every_target(w):
+    w.fake.doc("p1", "Outer", kind="assembly", doc_id=OUTER)
+    w.fake.docs[OUTER]["seq"] = 4
+    w.fake.states[(OUTER, 2)] = assembly_of((BASE, 3))
+    w.fake.states[(OUTER, 3)] = assembly_of((BASE, 3), (ASM, 4))  # (Rev O uses the Rig)
+    w.fake.states[(OUTER, 4)] = assembly_of((BASE, 3))  # (the latest does not)
+    _, asm, c = opened(w)
+    name = S.insert_component(document_id=OUTER, seq=2)["component"]
+    w.fake.references[ASM] = [row(asm, name, OUTER, 2, 4, kind="assembly", title="Outer",
+                                  latest={"id": "2" * 32, "name": "Rev O", "seq": 3})]
+    checked(c)
+    [d] = S.collab_updates()["documents"]
+    assert d["targets"] == [{"seq": 4, "label": "latest", "cannot": None},
+                            {"seq": 3, "label": "Rev O", "cannot": "latest uses this assembly: cannot update"}]
+    assert d["cannot"] is None and set(d["failing"]) == {"4"}
+    with pytest.raises(FAILS, match="cannot update"):
+        S.collab_update(target="version")
+
+
+def test_a_target_that_cannot_be_tried_says_so(w, monkeypatch):
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+
+    def boom(*a, **k):
+        raise ValueError("no solve")
+    monkeypatch.setattr(updates, "_would_fail", boom)
+    [d] = S.collab_updates()["documents"]
+    assert d["failing"] == {} and d["targets"][0]["error"] == "could not be tried: ValueError: no solve"
+
+
+HOSTILE_HISTORY = [7, "x", None, {"author_name": 5, "time": "now"}, {"author": {"name": "Bo"}, "time": float("nan")},
+                   {"author_name": "x" * 500, "time": float("inf")}, {"author_name": "Ann", "time": True},
+                   {"author_name": "Ann" + chr(0), "time": 3.0}, {"author_name": "Cy", "time": 2.0},
+                   {"author": "u9"}]
+
+
+@pytest.mark.parametrize("answer, authors, last", [
+    (None, [], None), ("nope", [], None), ({"rows": []}, [], None), (HOSTILE_HISTORY, ["Bo", "Ann", "Cy"], 3.0)])  # (a bad name: its time still counts)
+def test_hostile_history_answers(w, monkeypatch, answer, authors, last):
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+    monkeypatch.setattr(updates, "_json", lambda client, path, params=None: answer)
+    assert updates._history(c, updates.newer(c)[0]) == (authors, last)
+
+
+def test_hostile_nested_answers(w, monkeypatch):
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+    e = updates.newer(c)[0]
+    good = {"component": "x", "document": {"id": BASE, "name": "Base", "project_id": "p1", "kind": "part",
+                                            "accessible": True, "deleted": False},
+            "pinned": {"seq": 1, "versions": []}, "head_seq": 2, "latest_version": None, "update_available": False,
+            "newer_edits": True, "changes_since_pinned": 1}
+    hidden = {"component": "y", "document": {"id": BRACKET, "accessible": False}, "pinned": {"seq": 1},
+              "newer_edits": True}
+    dead = {**good, "document": {**good["document"], "deleted": True}}
+    quiet = {**good, "newer_edits": False, "document": {**good["document"], "id": BRACKET}}
+    for answer, n in ((None, None), ("x", None), ({"a": 1}, None), ([], 0),
+                      ([good, good, dead, hidden, {**good, "head_seq": "2"}, 5, None, quiet], 1)):
+        monkeypatch.setattr(updates, "_json", lambda client, path, params=None, a=answer: a)
+        assert updates._nested(c, e) == n
+
+
+def test_reference_update_checks_are_coalesced(w):
+    _, asm, c = opened(w)
+    n = w.fake.count("GET", REFS)
+    for _ in range(5):
+        c.on_frame(msgpack.packb({"t": "reference.update", "document": BRACKET, "components": []}))
+    assert updates.CHECKER.settle()
+    assert w.fake.count("GET", REFS) == n + 1  # (one check, at the end of the gap)
+
+
+def test_the_store_keeps_only_the_rows_that_show_something(w):
+    _, asm, c = opened(w)
+    w.fake.references[ASM] = [row(asm, "Base-1", BASE, 3, 3),  # (nothing new)
+                              row(asm, "Bracket-1", BRACKET, 5, 6),
+                              {"component": asm.component("Bracket-2").id,
+                               "document": {"id": BRACKET, "accessible": False}, "pinned": {"seq": 5}}]
+    checked(c)
+    assert len(c.references["rows"]) == 3
+    kept = store.DocStore.read_meta(c.store)["references"]
+    assert [r["component"] for r in kept["rows"]] == [asm.component("Bracket-1").id]
+    assert kept["time"] == c.references["time"] and HOST
+
+
+def test_a_pattern_instance_shows_its_seed_pin_and_marker(w):
+    _, asm, c = opened(w)
+    S.component_pattern(["Bracket-1"], "linear", 2, spacing=40, direction=[0, 1, 0])
+    inst = next(x for x in asm.components if x.derived)
+    bracket_moved_on(w, asm)
+    checked(c)
+    cloud = {x["name"]: x["cloud"] for x in asm.summary()["components"]}
+    assert cloud[inst.name]["document"] == BRACKET and cloud[inst.name]["seq"] == 5
+    assert cloud[inst.name]["update"] == "edits"

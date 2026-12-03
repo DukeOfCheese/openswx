@@ -950,7 +950,8 @@ def collab_updates(components: list[str] | None = None) -> dict:
     Needs the collaboration server, and runs on its own (not inside a batch). Returns {as_of (the time of the
     update check), documents: [{document, name, kind ('part' or 'assembly'), components (names), pinned: {seq,
     versions}, head_seq, latest_version, update ('version': a named version newer than the pin; 'edits'), changes,
-    targets: [{seq, label: 'latest' or the version's name}], authors (names of who changed it since the pin),
+    targets: [{seq, label: 'latest' or the version's name, cannot ('latest uses this assembly: cannot
+    update' when that state uses this assembly, else None), error (only when it could not be fetched or tried)}], authors (names of who changed it since the pin),
     last_time, failing: {'<target seq>': [mate names that would fail]}, cannot ('latest uses this assembly: cannot
     update' when the latest state uses this assembly, else None), nested_updates (a subassembly: how many of its
     own parts have newer changes)}]}. Update with collab_update."""
@@ -962,14 +963,15 @@ def collab_updates(components: list[str] | None = None) -> dict:
 @command(category="collab")
 def collab_update(components: list[str] | None = None, target: Literal["latest", "version"] | int = "latest") -> dict:
     """Update components of the active cloud assembly to a newer state of the part or subassembly they are pinned
-    to, for everyone, as one change that undo takes back (offline too). Each chosen component and every instance
-    pinned to the same state of that document are re-pinned together; the assembly is solved, and mates that no
-    longer resolve are left failing (never deleted; collab_updates shows them first). components: component names
-    (each must have newer changes: see collab_updates); None: every component with newer changes. target:
-    'latest' (the document's latest state), 'version' (its latest named version, which must be newer than the
-    pin), or a change number of that document. The new pin carries the version's name when the state is a named
-    version. Needs the collaboration server (the newer states are fetched first), and runs on its own (not inside a
-    batch). Returns {updated: the re-pinned component names, failing_mates, assembly: the summary}."""
+    to, for everyone, as one change. Updating needs the collaboration server (the newer states are fetched first)
+    and runs on its own (not inside a batch); undo takes the update back, offline too. Each chosen component and
+    every instance pinned to the same state of that document are re-pinned together; an update never moves a
+    component back (instances already pinned at or past the target stay). The assembly is solved, and mates that
+    no longer resolve are left failing (never deleted; collab_updates shows them first). components: component
+    names (each must have newer changes: see collab_updates); None: every component with newer changes. target:
+    'latest' (the document's latest state), 'version' (its latest named version), or a change number of that
+    document; refused when it is not newer than any chosen pin. The new pin carries the version's name when the
+    state is a named version. Returns {updated: the re-pinned component names, failing_mates, assembly: the summary}."""
     from openswx.collab import updates
     _need()
     return updates.update(components, target)
