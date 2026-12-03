@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import os
+import re
 import shutil
 import sys
 import threading
@@ -37,6 +37,17 @@ class Offline(Exception):
     """No answer from the server (network failure, 5xx, or an answer that makes no sense)."""
 
 
+_LOCKS: dict[str, threading.RLock] = {}  # (cache folder -> the lock every StateCache of it shares)
+_LOCKS_MU = threading.Lock()
+_FILE = re.compile(r"(0|[1-9][0-9]*)\.json", re.ASCII)
+_DIGITS = re.compile(r"[0-9]+", re.ASCII)
+
+
+def _lock_for(root: Path) -> threading.RLock:
+    with _LOCKS_MU:
+        return _LOCKS.setdefault(str(root), threading.RLock())
+
+
 def _valid(doc, seq) -> bool:
     return asmform.valid_ref({"document": doc, "seq": seq}) is not None
 
@@ -48,7 +59,8 @@ class StateCache:
         self.host = _safe_host(host)
         self.root = ids.folder() / "docs" / self.host / "states"
         self.blobs = B.Blobs(self.root / "blobs", limit=MEMORY_BLOBS)
-        self._mu = threading.RLock()
+        self._mu = _lock_for(self.root)
+        self._dirty = False  # (`used` changed by reads: written with the next index save)
         self._index: dict[str, dict] | None = None
         self._clock = 0.0
         self.bytes_added = 0  # what `put` wrote since this object was made
@@ -64,18 +76,64 @@ class StateCache:
             idx: dict[str, dict] = {}
             try:
                 raw = json.loads((self.root / "index.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 raw = {}
             for k, v in (raw.items() if isinstance(raw, dict) else ()):
-                doc, _, seq = k.partition("/")
-                if (isinstance(v, dict) and seq.isdigit() and _valid(doc, int(seq)) and isinstance(v.get("bytes"), int)
-                        and isinstance(v.get("used"), (int, float)) and isinstance(v.get("blobs"), list)
-                        and all(isinstance(s, str) and B._SHA.fullmatch(s) for s in v["blobs"])):
-                    idx[k] = {"bytes": v["bytes"], "used": float(v["used"]), "blobs": list(v["blobs"])}
+                try:
+                    doc, _, seq = k.partition("/")
+                    if (_DIGITS.fullmatch(seq) and _valid(doc, int(seq)) and isinstance(v, dict)
+                            and isinstance(v.get("bytes"), int) and isinstance(v.get("used"), (int, float))
+                            and isinstance(v.get("blobs"), list)
+                            and all(isinstance(x, str) and B._SHA.fullmatch(x) for x in v["blobs"])):
+                        idx[k] = {"bytes": v["bytes"], "used": float(v["used"]), "blobs": list(v["blobs"])}
+                except (TypeError, ValueError, AttributeError):
+                    continue  # (a damaged entry: found again by the scan below)
             self._index = idx
+            self._scan()
         return self._index
 
+    def _scan(self) -> None:
+        """Make the index agree with the files: a state file it does not know is added (its bytes, blobs and time read
+        from the file; an unreadable one is removed), an entry whose file is gone is forgotten. So every state on disk
+        is counted and trimmable, whatever damaged the index or whichever StateCache instance wrote the file."""
+        idx = self._index
+        on_disk: set[str] = set()
+        try:
+            docs = [q for q in self.root.iterdir() if q.is_dir() and q.name != "blobs"]
+        except OSError:
+            docs = []
+        for d in docs:
+            if not asmform.valid_ref({"document": d.name, "seq": 0}):
+                continue
+            try:
+                files = list(d.iterdir())
+            except OSError:
+                continue
+            for f in files:
+                m = _FILE.fullmatch(f.name)
+                if m is None or not _valid(d.name, int(m.group(1))):
+                    continue
+                key = f"{d.name}/{int(m.group(1))}"
+                on_disk.add(key)
+                if key in idx:
+                    continue
+                try:
+                    data = f.read_bytes()
+                    content = json.loads(data)
+                    if not isinstance(content, dict):
+                        raise ValueError("not an object")
+                    idx[key] = {"bytes": len(data), "used": f.stat().st_mtime, "blobs": sorted(B.refs(content))}
+                except (OSError, ValueError, RecursionError):
+                    on_disk.discard(key)
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+        for k in [k for k in idx if k not in on_disk]:
+            del idx[k]
+
     def _save_index(self) -> None:
+        self._dirty = False
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             _write_atomic(self.root / "index.json", json.dumps(self._load()).encode("utf-8"))
@@ -122,6 +180,7 @@ class StateCache:
             entry = self._load().get(f"{doc}/{seq}")
             if entry is not None:
                 entry["used"] = self._tick()
+                self._dirty = True
             return content
 
     def internalize(self, content: dict) -> dict:
@@ -177,6 +236,8 @@ class StateCache:
         if not (isinstance(doc, str) and asmform.valid_ref({"document": doc, "seq": 0})):
             return 0
         with self._mu:
+            self._load()
+            self._scan()
             n = sum(1 for k in list(self._load()) if k.startswith(doc + "/"))
             for k in [k for k in self._load() if k.startswith(doc + "/")]:
                 del self._load()[k]
@@ -190,6 +251,8 @@ class StateCache:
     def size(self) -> int:
         """Bytes in use: the kept states and their blob files."""
         with self._mu:
+            self._load()
+            self._scan()
             total = sum(e["bytes"] for e in self._load().values())
             try:
                 for q in self.blobs.folder.iterdir():
@@ -203,6 +266,8 @@ class StateCache:
         """Remove the least recently used states (never one in `keep`) until the cache fits `cap_bytes`, or only
         `keep` is left, and the blobs nothing refers to any more. How many states went."""
         with self._mu:
+            self._load()
+            self._scan()
             idx = self._load()
             order = []
             for key, entry in sorted(idx.items(), key=lambda kv: kv[1]["used"]):
@@ -220,8 +285,9 @@ class StateCache:
                     at += 1
                 self._collect_blobs()  # (what only they used; the blobs may have outweighed them)
                 total = self.size()
-            if gone:
+            if gone or self._dirty:
                 self._save_index()
+            if gone:
                 try:
                     for d in [q for q in self.root.iterdir() if q.is_dir() and q.name != "blobs"]:
                         try:

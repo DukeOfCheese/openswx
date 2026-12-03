@@ -8,6 +8,7 @@ subassembly that would be level 17 is not used: "no_access"), and at most 4,096 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -36,8 +37,18 @@ class Resolved:
     contains: set[str] = field(default_factory=set)  # every document id met in the tree
 
 
-_ONCE: dict[tuple[str, str, int], Future] = {}  # (host, doc, seq) being fetched now: asked of the server once
+# (host, doc, seq) being fetched now: asked of the server once at a time. A finished fetch is forgotten on purpose: the
+# content is not kept in memory, the cache holds it, so a state that a trim or a 404 drop removed is fetched again.
+_ONCE: dict[tuple[str, str, int], Future] = {}
 _ONCE_MU = threading.Lock()
+SLOTS = 8  # state fetches in flight at once per server, whatever number of resolves are running
+_SLOTS: dict[str, threading.BoundedSemaphore] = {}
+LOCK_MESSAGE = "network call under the command lock"
+
+
+def _slots(host: str) -> threading.BoundedSemaphore:
+    with _ONCE_MU:
+        return _SLOTS.setdefault(host, threading.BoundedSemaphore(SLOTS))
 
 
 def _once(host: str, key: Ref, work: Callable[[], dict]) -> dict:
@@ -64,13 +75,22 @@ def resolve(roots: list[Ref], cache: StateCache, fetch: Fetch, *, keep_deleted: 
             workers: int = 8, on_progress: Callable[[int, int], None] | None = None) -> Resolved:
     """The states of `roots` (the refs of the top assembly's components) and of everything below them."""
     if S.lock_held():
-        raise RuntimeError("resolving a tree waits for the network: it must not run under the command lock")
+        raise RuntimeError(LOCK_MESSAGE)
     out = Resolved()
     started = cache.bytes_added
     level = 1  # the assembly level whose components the frontier is
-    frontier: list[Ref] = list(dict.fromkeys(r for r in roots if asmform.valid_ref({"document": r[0], "seq": r[1]})))
-    for doc, _ in frontier:
-        out.contains.add(doc)
+    frontier: list[Ref] = []
+    for r in roots:
+        ok = isinstance(r, (tuple, list)) and len(r) == 2 and asmform.valid_ref({"document": r[0], "seq": r[1]})
+        if ok:
+            frontier.append((r[0], r[1]))
+            out.contains.add(r[0])
+        else:  # (a ref nothing can be fetched for)
+            try:
+                out.missing[(r[0], r[1])] = "no_access"
+            except (TypeError, IndexError, KeyError):
+                pass
+    frontier = list(dict.fromkeys(frontier))
 
     def load(key: Ref) -> tuple[dict | None, str | None]:
         doc, seq = key
@@ -79,14 +99,22 @@ def resolve(roots: list[Ref], cache: StateCache, fetch: Fetch, *, keep_deleted: 
             return got, None
 
         def work() -> dict:
-            content, blobs = fetch(doc, seq)
-            if not isinstance(content, dict):
-                raise Offline("the server's answer is not a document")
+            again = cache.get(doc, seq)  # (another resolve may have kept it since we looked)
+            if again is not None:
+                return again
             try:
+                with _slots(cache.host):
+                    content, blobs = fetch(doc, seq)
+                if not isinstance(content, dict):
+                    raise Offline("the server's answer is not a document")
                 cache.put(doc, seq, content, blobs)
                 return cache.internalize(content)
-            except (OSError, ValueError, B.MissingBlob) as exc:
-                raise Offline(f"could not keep the state: {type(exc).__name__}") from exc
+            except (Gone, Offline):
+                raise
+            except RecursionError as exc:  # (a hostile answer nested too deeply: this state is "not here", the rest go on)
+                raise Offline("the answer is nested too deeply") from exc
+            except (OSError, ValueError, TypeError, KeyError, B.MissingBlob) as exc:
+                raise Offline(f"could not use the answer: {type(exc).__name__}") from exc
 
         try:
             return _once(cache.host, key, work), None
@@ -124,7 +152,8 @@ def resolve(roots: list[Ref], cache: StateCache, fetch: Fetch, *, keep_deleted: 
                         out.contains.add(ref[0])
                         nxt.append(ref)
             if on_progress is not None:
-                on_progress(len(out.states) + len(out.missing), len(out.states) + len(out.missing) + len(nxt))
+                done = len(out.states) + len(out.missing)
+                on_progress(done, done + len({k for k in nxt if k not in out.states and k not in out.missing}))
             frontier, level = nxt, level + 1
     if cache.bytes_added - started > TRIM_AFTER:
         try:
@@ -145,12 +174,12 @@ def _project(c, server: str, doc: str, from_answer) -> str:
         got = _PROJECTS.get((server, doc))
     if got is not None:
         return got
-    p = from_answer if isinstance(from_answer, str) else None
+    p = from_answer if isinstance(from_answer, str) and from_answer else None
     if p is None:
         r = _get(c, f"/api/documents/{doc}")
         try:
             p = r.json().get("project_id")
-        except (ValueError, AttributeError):
+        except (ValueError, RecursionError, AttributeError):
             p = None
         if not isinstance(p, str) or not p:
             raise Offline("the server did not say which project the document is in")
@@ -172,20 +201,23 @@ def _get(c, url: str, **kw):
     return r
 
 
-def http_fetch(server: str, cache: StateCache | None = None) -> Fetch:
+def http_fetch(server: str, cache: StateCache | None = None, *, client=None, transport=None) -> Fetch:
     """A `fetch` for `resolve`: `GET /api/documents/{id}/content?seq=`, and the blobs the cache lacks (all of them
-    without `cache`) through the document's project."""
+    without `cache`) through the document's project. `client` (an httpx.Client) and `transport` (for the blob
+    downloads): for tests; the app's shared signed-in client is used otherwise."""
     from openswx.collab import auth
-    http = B.Http()
+    http = B.Http(transport=transport)
 
     def fetch(doc: str, seq: int) -> tuple[dict, dict[str, bytes]]:
+        if S.lock_held():
+            raise RuntimeError(LOCK_MESSAGE)
         if asmform.valid_ref({"document": doc, "seq": seq}) is None:
             raise Gone(doc)
-        with auth.shared(server) as c:
+        with (contextlib.nullcontext(client) if client is not None else auth.shared(server)) as c:
             r = _get(c, f"/api/documents/{quote(doc, safe='')}/content", params={"seq": seq})
             try:
                 answer = r.json()
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise Offline("the server's answer is not JSON") from exc
             content = answer.get("content") if isinstance(answer, dict) else None
             if not isinstance(content, dict) or answer.get("seq") != seq:

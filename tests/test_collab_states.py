@@ -20,6 +20,7 @@ HOST = "collab.test"
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENSWX_HOME", str(tmp_path))
     R._ONCE.clear()
+    R._PROJECTS.clear()
     return tmp_path
 
 
@@ -224,8 +225,10 @@ def test_resolve_stops_at_the_limits():
 def test_resolving_under_the_command_lock_is_refused():
     with S.APP.lock:
         assert S.lock_held()
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="^network call under the command lock$"):
             R.resolve([(did(1), 1)], ST.StateCache(HOST), Fake({}))
+        with pytest.raises(RuntimeError, match="^network call under the command lock$"):
+            R.http_fetch("http://s.test")(did(1), 1)
     assert not S.lock_held()
 
 
@@ -243,7 +246,8 @@ def test_the_cache_folder_removed_while_in_use():
 def test_a_hostile_answer_is_not_trusted():
     bad = lambda doc, seq: ([1, 2], {})  # noqa: E731
     got = R.resolve([(did(1), 1), ("../x", 1), (did(2), -1)], ST.StateCache(HOST), bad)
-    assert got.missing == {(did(1), 1): "not_here"} and not got.states
+    assert got.missing == {(did(1), 1): "not_here", ("../x", 1): "no_access", (did(2), -1): "no_access"}
+    assert not got.states
     sha, _ = blob_of("abc")
     wrong = lambda doc, seq: ({"b": {"$blob": sha}}, {sha: b"other"})  # noqa: E731
     assert R.resolve([(did(1), 1)], ST.StateCache(HOST), wrong).missing == {(did(1), 1): "not_here"}
@@ -269,3 +273,140 @@ def test_from_store_reads_a_kept_document():
     seq, content = ST.from_store(HOST, did(7))
     assert seq == 5 and content == {"name": "P", "brep": big}
     assert ST.from_store(HOST, did(6)) is None and ST.from_store(HOST, "../x") is None
+
+
+def test_the_eight_fetch_limit_is_per_server_across_resolves():
+    a = {(did(i), 1): part() for i in range(1, 25)}
+    b = {(did(i), 1): part() for i in range(101, 125)}
+    fake = Fake({**a, **b}, delay=0.05)
+    out = []
+    ts = [threading.Thread(target=lambda r=r: out.append(R.resolve(r, ST.StateCache(HOST), fake)))
+          for r in (list(a), list(b))]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(fake.calls) == 48 and fake.peak == 8 and all(len(o.states) == 24 for o in out)
+
+
+def test_a_deeply_nested_answer_marks_only_its_state_not_here():
+    deep = cur = {}
+    for _ in range(50000):
+        cur["a"] = {}
+        cur = cur["a"]
+    fake = Fake({(did(1), 1): deep, (did(2), 1): part()})
+    got = R.resolve([(did(1), 1), (did(2), 1)], ST.StateCache(HOST), fake)
+    assert got.missing == {(did(1), 1): "not_here"} and (did(2), 1) in got.states
+
+
+def test_two_instances_and_a_damaged_index_lose_nothing():
+    a, b = ST.StateCache(HOST), ST.StateCache(HOST)
+    a.put(did(1), 1, {"name": "p" * 100}, {})
+    b.put(did(2), 1, {"name": "q" * 100}, {})
+    fresh = ST.StateCache(HOST)
+    assert fresh.size() >= 200 and a.size() == fresh.size() == b.size()
+    (fresh.root / "index.json").write_text("{damaged", encoding="utf-8")
+    again = ST.StateCache(HOST)
+    assert again.size() == fresh.size()
+    assert again.trim(0, set()) == 2 and not again.has(did(1), 1) and not again.has(did(2), 1)
+    # an index with damaged entries does not crash it
+    again.put(did(3), 1, part(), {})
+    (again.root / "index.json").write_text(json.dumps({f"{did(3)}/²": {}, f"{did(3)}/1": 5, "x": 1}), encoding="utf-8")
+    assert ST.StateCache(HOST).has(did(3), 1) and ST.StateCache(HOST).size() > 0
+
+
+def test_invalid_roots_are_no_access_and_progress_counts_distinct_states():
+    seen = []
+    states = {(did(1), 1): asm((did(3), 1), (did(3), 1)), (did(2), 1): asm((did(3), 1)), (did(3), 1): part()}
+    got = R.resolve([(did(1), 1), (did(2), 1), ("../x", 1)], ST.StateCache(HOST), Fake(states),
+                    on_progress=lambda d, t: seen.append((d, t)))
+    assert got.missing == {("../x", 1): "no_access"} and "../x" not in got.contains
+    assert seen[0] == (3, 4) and seen[-1] == (4, 4)
+
+
+# ---- http_fetch against a fake server ----
+
+httpx = pytest.importorskip("httpx")
+
+
+def serve(handler, base="http://s.test"):
+    return httpx.Client(transport=httpx.MockTransport(handler), base_url=base)
+
+
+def answer(doc, seq, content, project="p1"):
+    return {"document": {"id": doc, "project_id": project, "kind": "part"}, "seq": seq, "content": content}
+
+
+def test_http_fetch_friendly_and_blobs():
+    big = "w" * 20000
+    sha, data = blob_of(big)
+    content = {"name": "P", "brep": {"$blob": sha, "len": len(big)}}
+    seen = []
+
+    def handler(req):
+        seen.append(req.url.path)
+        if req.url.path == f"/api/documents/{did(1)}/content":
+            assert req.url.params["seq"] == "3"
+            return httpx.Response(200, json=answer(did(1), 3, content))
+        if req.url.path == f"/api/projects/p1/blobs/{sha}":
+            return httpx.Response(200, content=data)
+        return httpx.Response(404)
+
+    fetch = R.http_fetch("http://s.test", client=serve(handler), transport=httpx.MockTransport(handler))
+    got, blobs = fetch(did(1), 3)
+    assert got == content and blobs == {sha: data}
+    cache = ST.StateCache(HOST)
+    cache.blobs.put(sha, data)  # (a blob the cache has is not downloaded again)
+    seen.clear()
+    fetch = R.http_fetch("http://s.test", cache, client=serve(handler), transport=httpx.MockTransport(handler))
+    assert fetch(did(1), 3)[1] == {} and seen == [f"/api/documents/{did(1)}/content"]
+    resolved = R.resolve([(did(1), 3)], cache, fetch)
+    assert resolved.states[(did(1), 3)] == {"name": "P", "brep": big}
+
+
+@pytest.mark.parametrize("response,error", [
+    (httpx.Response(404), ST.Gone),
+    (httpx.Response(500), ST.Offline),
+    (httpx.Response(503), ST.Offline),
+    (httpx.Response(401), ST.Offline),
+    (httpx.Response(200, content=b"not json"), ST.Offline),
+    (httpx.Response(200, json=answer(did(1), 9, {})), ST.Offline),  # (the wrong seq)
+    (httpx.Response(200, json=answer(did(1), 1, [1])), ST.Offline),  # (content that is no object)
+    (httpx.Response(200, json=[1]), ST.Offline),
+    (httpx.Response(200, content=b"[" * 100000), ST.Offline),  # (nested too deeply)
+])
+def test_http_fetch_hostile_answers(response, error):
+    fetch = R.http_fetch("http://s.test", client=serve(lambda req: response))
+    with pytest.raises(error):
+        fetch(did(1), 1)
+    got = R.resolve([(did(1), 1)], ST.StateCache(HOST), fetch)  # (a safe failure, never a crash)
+    assert list(got.missing.values()) == ["no_access" if error is ST.Gone else "not_here"]
+
+
+def test_http_fetch_network_error_project_and_blob_failures():
+    def down(req):
+        raise httpx.ConnectError("down")
+
+    with pytest.raises(ST.Offline):
+        R.http_fetch("http://s.test", client=serve(down))(did(1), 1)
+    sha, data = blob_of("abc")
+    content = {"b": {"$blob": sha, "len": 3}}
+
+    def handler(project, blob):
+        def h(req):
+            if req.url.path.endswith("/content"):
+                return httpx.Response(200, json=answer(did(1), 1, content, project=project))
+            if req.url.path == f"/api/documents/{did(1)}":
+                return httpx.Response(200, json={"project_id": ""})
+            return blob
+        return h
+
+    for project, blob in ((None, httpx.Response(200, content=data)), ("", httpx.Response(200, content=data)),
+                          ("p1", httpx.Response(404)), ("p1", httpx.Response(500)),
+                          ("p1", httpx.Response(200, content=b"other")), ("p1", httpx.Response(200, content=b"x" * 100))):
+        R._PROJECTS.clear()
+        h = handler(project, blob)
+        fetch = R.http_fetch("http://s.test", client=serve(h), transport=httpx.MockTransport(h))
+        with pytest.raises(ST.Offline):
+            fetch(did(1), 1)
+    for bad in ("../x", "a" * 33):
+        with pytest.raises(ST.Gone):
+            R.http_fetch("http://s.test", client=serve(down))(bad, 1)
