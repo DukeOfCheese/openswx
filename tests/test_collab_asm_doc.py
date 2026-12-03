@@ -813,10 +813,13 @@ def test_messages_shown_for_an_assembly_say_assembly(net, fetch):
     c.diverged = True
     with pytest.raises(DocumentError, match="the cloud assembly Rig was out of date; it was brought up to date"):
         c._local("move_component")
-    del S.APP.documents[doc.name]
-    with pytest.raises(DocumentError, match="this cloud assembly is not open here"):
-        c.apply_again({}, {"x": 1})
-    S.APP.documents[doc.name] = doc
+    with S.APP.lock:  # (as a command would: the applier closes an open assembly it finds gone from the documents)
+        del S.APP.documents[doc.name]
+        try:
+            with pytest.raises(DocumentError, match="this cloud assembly is not open here"):
+                c.apply_again({}, {"x": 1})
+        finally:
+            S.APP.documents[doc.name] = doc
     # notices
     c._upgrade_refused({"code": "invalid", "message": "no"})
     assert c.status()["notices"][-1]["text"] == ("The server refused to update this assembly to the assembly format of "
@@ -896,14 +899,22 @@ def test_the_state_cache_removed_under_an_open_assembly(net, fetch):
     assert c3.sync_status()["sync_state"] == "Up to date"
 
 
-def test_opening_inside_a_command_that_keeps_the_lock_uses_the_cache_only(net, fetch):
+def test_opening_inside_a_command_that_keeps_the_lock_uses_the_cache_only(net, fetch, monkeypatch):
     """Inside a command nested in another (session.unlocked cannot let go of the lock), states come from the cache
-    only: nothing is fetched, the rest are placeholders; a refill (a remote change) fetches nothing either."""
+    only: nothing is fetched, the rest are placeholders; a refill (a remote change) fetches nothing either. The
+    welcome of that open (the store had the document: it came after the open) starts the thread that fetches what
+    was not here, off the lock: it is held at its first fetch until the command is over, then shows Base-1."""
     doc, c = open_asm(net)
     c.close()
     S.APP.documents.clear()
     ST.StateCache(HOST).drop(BASE)
     fetched = len(fetch.calls)
+    gate = threading.Event()
+
+    def held(doc_id, seq):
+        assert gate.wait(10)
+        return fetch(doc_id, seq)
+    monkeypatch.setattr(A, "fetch_for", lambda server, cache: held)
     with S.APP.lock:
         S._TL.depth = 2
         try:
@@ -915,9 +926,17 @@ def test_opening_inside_a_command_that_keeps_the_lock_uses_the_cache_only(net, f
             settle(c)
             assert doc.component("Bracket-1").x[4] == pytest.approx(5)
             assert doc.component("Base-1").placeholder == "not_here"
+            assert len(fetch.calls) == fetched
         finally:
             S._TL.depth = 0
-    assert len(fetch.calls) == fetched
+            gate.set()  # (the command is over: the held fetch goes on)
+    t = c._refetch_thread
+    assert t is not None
+    t.join(10)
+    assert not t.is_alive()
+    assert fetch.calls[fetched:] == [(BASE, 3)] and not any(fetch.locked[fetched:])
+    settle(c)
+    assert doc.component("Base-1").placeholder is None
 
 
 def test_a_hostile_remote_frame_and_answer_write_nothing_back(net, fetch):
@@ -1328,6 +1347,8 @@ def test_a_peer_s_link_and_envelope_false_are_kept_and_the_link_is_never_followe
     """The reviewer's probe: a peer writes `link`, `file`, `part`, `envelope: false`, `speedpak: false` and
     `derived: null` on Bracket-1. A local command elsewhere sends none of them back (no unset), and the link never
     makes the component show (or solve against) a local open document of that name."""
+    nope = _box_state("Nope", 40)  # (before the open: _box_state empties APP.documents, and an open assembly that
+    # leaves them is closed by the applier, which may pump at any time)
     doc, c = open_asm(net)
     auto_accept(net, start=6)
     b1 = cid(doc, "Bracket-1")
@@ -1335,8 +1356,7 @@ def test_a_peer_s_link_and_envelope_false_are_kept_and_the_link_is_never_followe
     peer = {"link": "Nope", "file": "C:/peer/bracket.oswprt", "part": {"name": "Theirs"}, "envelope": False,
             "speedpak": False, "derived": None}
     local = PartDocument("Nope")  # (a local open part of that name: another body altogether)
-    local.load_dict(_box_state("Nope", 40))
-    S.APP.documents[doc.name] = doc
+    local.load_dict(nope)
     S.APP.documents["Nope"] = local
     S.APP.active = doc.name
     c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, k], "value": v} for k, v in peer.items()]))
@@ -1469,3 +1489,21 @@ def test_a_local_delete_never_moves_a_malformed_mate_or_its_neighbours(net, fetc
     with c.mu:
         names = [m.get("name") for m in c.engine.live()["mates"]]
     assert names == ["Coincident2", "Parallel1"]
+
+
+def test_many_malformed_mates_go_back_in_linear_time():
+    """A peer decides how many malformed mates there are: 20,000 of them (between usable ones) are written back in
+    their order in well under a second."""
+    good = [{"id": f"g{i}", "name": f"Coincident{i}", "type": "coincident", "a": {"component": "A"},
+             "b": {"component": "B"}} for i in range(3)]
+    junk = [{"id": f"m{i}", "type": "teleport"} for i in range(20_000)]
+    mates = [good[0], *junk[:10_000], good[1], *junk[10_000:], good[2]]
+    asm = AssemblyDocument("Many")
+    asm.load_dict({"format": "openswx-assembly", "version": 1, "name": "Many", "components": [], "mates": mates},
+                  solve=False, cloud=True)
+    t0 = time.perf_counter()
+    got = asm.to_dict(cloud=True)["mates"]
+    assert time.perf_counter() - t0 < 0.5
+    assert [m["id"] for m in got] == [m["id"] for m in mates]
+    asm.mates = [m for m in asm.mates if m["id"] != "g1"]  # (a usable one goes: the rest keep their order)
+    assert [m["id"] for m in asm.to_dict(cloud=True)["mates"]] == [m["id"] for m in mates if m["id"] != "g1"]

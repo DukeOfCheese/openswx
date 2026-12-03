@@ -347,22 +347,37 @@ class AssemblyDocument:
     def _written_mates(self) -> list:
         """The mates as saved, with each mate openswx cannot use back where it came: right after the nearest mate
         before it (at load) that is still there (a usable one found by its id), else first. So a local command
-        that removes or adds other mates never moves it, nor its neighbours."""
+        that removes or adds other mates never moves it, nor its neighbours. Linear in the number of mates (a peer
+        decides how many malformed ones there are)."""
         out = self._all_mates(base=True)
-        order = getattr(self, "_mate_order", [])
-        for i, m in sorted(getattr(self, "_bad_mates", []), key=lambda e: e[0]):
-            at = 0
-            for prev in reversed(order[:i]):
-                if usable_mate(prev):
-                    j = next((k for k, x in enumerate(out) if isinstance(x, dict) and x.get("id") == prev.get("id")),
-                             None)
-                else:
-                    j = next((k for k, x in enumerate(out) if x is prev), None)
-                if j is not None:
-                    at = j + 1
-                    break
-            out.insert(at, m)
-        return out
+        bad = getattr(self, "_bad_mates", [])
+        if not bad:
+            return out
+        here = {x.get("id") for x in out if isinstance(x, dict)}
+        bad_ids = {id(m) for _, m in bad}
+        after: dict[tuple, list] = {}  # (what a malformed mate follows) -> the malformed mates right after it
+        last: tuple = ("start",)
+        for m in getattr(self, "_mate_order", []):
+            if id(m) in bad_ids:
+                after.setdefault(last, []).append(m)
+                last = ("bad", id(m))
+            elif isinstance(m, dict) and m.get("id") in here:
+                last = ("mate", m.get("id"))
+        result: list = []
+
+        def emit(key: tuple) -> None:
+            stack = list(reversed(after.get(key, ())))
+            while stack:
+                m = stack.pop()
+                result.append(m)
+                stack.extend(reversed(after.get(("bad", id(m)), ())))
+
+        emit(("start",))
+        for x in out:
+            result.append(x)
+            if isinstance(x, dict):
+                emit(("mate", x.get("id")))
+        return result
 
     def _written_configurations(self):
         """The configurations as saved: those openswx cannot use (or the whole value, when it is not a map) as they
