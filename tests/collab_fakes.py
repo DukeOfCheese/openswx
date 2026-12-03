@@ -141,7 +141,8 @@ class FakeServer:
     """Just enough of the REST interface (docs/protocol.md) in memory. `down` makes every request fail to
     connect; `requests` records (method, path, query). Document states (`content?seq=` / `version=`) are what the
     test puts in `states` ((document, seq) -> content); `references` (assembly -> the answer), `versions` (document
-    -> [{id, name, seq}], newest last) and `history` (document -> [{seq, ...}]) likewise."""
+    -> [{id, name, seq}], newest last) and `history` (document -> [{seq, ...}]) likewise. A document created
+    (POST) is recorded in `posted` and kept at seq 0 with the content it was sent."""
 
     def __init__(self):
         self.down = False
@@ -159,6 +160,7 @@ class FakeServer:
         self.references: dict[str, list] = {}
         self.versions: dict[str, list[dict]] = {}
         self.history: dict[str, list[dict]] = {}
+        self.posted: list[dict] = []  # (the bodies of POST /api/projects/{id}/documents: the document made at seq 0)
 
     def folder(self, project, name, parent=None):
         fid = next(self._ids)
@@ -207,6 +209,14 @@ class FakeServer:
                     return httpx.Response(422, json={"detail": "no such folder in this project"})
                 fid = self.folder(pid, body["name"].strip(), parent)
                 return httpx.Response(201, json=self.folders[fid])
+            if parts[2] == "documents" and m == "POST":
+                if role == "viewer":
+                    return httpx.Response(403, json={"detail": "your role is too low"})
+                self.posted.append(body)
+                did = self.doc(pid, body["name"], body.get("folder_id"), body.get("kind", "part"))
+                self.docs[did]["seq"] = 0
+                self.states[(did, 0)] = body["content"]
+                return httpx.Response(201, json={**self.docs[did], "role": role})
             if parts[2] == "documents" and m == "GET":
                 where = q.get("folder")
                 out = [d for d in self.docs.values() if d["project_id"] == pid

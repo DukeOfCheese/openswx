@@ -13,7 +13,7 @@ import time
 from typing import Any, Literal
 
 from openswx.core.document import DocumentError
-from openswx.session import APP, command, confine, newer_format, unlocked
+from openswx.session import APP, command, confine, lock_held, newer_format, unlocked
 from openswx.collab import MISSING, available
 
 __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_status", "collab_projects", "collab_create_project",
@@ -22,7 +22,8 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_create_org", "collab_members", "collab_invite", "collab_cancel_invite", "collab_set_role",
            "collab_remove_member", "collab_accept_invite", "collab_project_members", "collab_set_project_role",
            "collab_remove_project_member", "collab_discard_held", "collab_revert", "collab_issues", "collab_issue_open",
-           "collab_issue_apply", "collab_issue_dismiss"]
+           "collab_issue_apply", "collab_issue_dismiss", "collab_new_assembly", "collab_fetch_state",
+           "collab_insertable"]
 
 
 def _need():
@@ -127,6 +128,8 @@ def collab_server_info(server: str) -> dict:
 
 
 PROTOCOL = 2  # the collaboration protocol this openswx speaks (docs/protocol.md of openswx-collab)
+KINDS = ("part", "assembly")  # the kinds of cloud document openswx opens
+ASSEMBLY_REFUSAL = "an assembly goes to the Cloud with its parts: use files_move or files_copy"
 
 
 def _auth_call(fn, *args, **kw):
@@ -225,11 +228,12 @@ def _fetch_orgs(s) -> list:
 
 
 def _remember(document_id: str, info: dict, url: str | None) -> None:
-    """Put a cloud part in Recent, by its id (it keeps its entry when it is renamed or moved)."""
+    """Put a cloud part or assembly in Recent, by its id (it keeps its entry when it is renamed or moved)."""
     from openswx.files import cloud
     from openswx.system import recent
+    kind = info.get("kind") if info.get("kind") in KINDS else "part"
     try:
-        recent.add(doc_id=document_id, kind=info.get("kind") or "part", name=info.get("name"), server=url,
+        recent.add(doc_id=document_id, kind=kind, name=info.get("name"), server=url,
                    folder=cloud.cached_place(url, info.get("project_id"), info.get("folder_id")) or None)
     except ValueError:
         pass  # (an id Recent cannot keep: the open still stands)
@@ -376,12 +380,12 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     change is sent to the server as you make it (offline, changes wait on disk and go when the connection is
     back); changes from others appear in the model as they come. Undo takes back only your own changes, and a
     change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud
-    document's name (default: the part's). Parts only for now; a part made with a newer openswx is refused (this
+    document's name (default: the part's). Parts only: an assembly goes to the Cloud with its parts (files_move or
+    files_copy), and collab_new_assembly makes one there; a part made with a newer openswx is refused (this
     version would change it). Returns the document id and status."""
     auth, client = _need()
     doc = APP.active_doc
-    if getattr(doc, "kind", "part") != "part":
-        raise DocumentError("only parts can be shared for now (assemblies come later)")
+    _only_parts(doc)
     if client.client_for(doc) is not None:
         raise DocumentError(f"{doc.name} is already a cloud document")
     with _server() as s:
@@ -391,6 +395,15 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     if c is None:
         return {**out, "closed_meanwhile": True}
     return {**out, **_brief(c)}
+
+
+def _only_parts(doc) -> None:
+    """Refuse to share anything but a part on its own (an assembly goes with its parts: the files_* moves)."""
+    kind = getattr(doc, "kind", "part")
+    if kind == "assembly":
+        raise DocumentError(ASSEMBLY_REFUSAL)
+    if kind != "part":
+        raise DocumentError(f"only parts can be put in the Cloud this way (this is a {kind})")
 
 
 def part_content(doc) -> tuple[dict, dict[str, bytes]]:
@@ -411,12 +424,17 @@ def newer_refusal(doc) -> str:
 
 
 def create_document(project_id: str, name: str, content: dict, sink: dict[str, bytes],
-                    folder_id: str | None = None, url: str | None = None) -> dict:
-    """Upload a part's blobs, then create it as a cloud document in a project (folder_id: in that folder). Talks
-    to the server only, without the command lock; never reads or changes an open document. Returns the server's
-    document row. DocumentError when the server refuses or cannot be reached (_unreachable says which)."""
+                    folder_id: str | None = None, url: str | None = None, kind: str = "part") -> dict:
+    """Upload a document's blobs, then create it as a cloud document of `kind` ("part" or "assembly") in a project
+    (folder_id: in that folder). Talks to the server only, without the command lock; never reads or changes an
+    open document. Returns the server's document row. DocumentError when the server refuses or cannot be reached
+    (_unreachable says which)."""
     from openswx.collab import blobs
+    if kind not in KINDS:
+        raise DocumentError(f"not a kind of cloud document: {kind!r}"[:200])
     body: dict[str, Any] = {"name": name, "content": content}
+    if kind != "part":  # (the server's default; a part's request stays as it was)
+        body["kind"] = kind
     if folder_id is not None:
         body["folder_id"] = folder_id
     with _server(url) as s:
@@ -444,8 +462,7 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
     cloud document then holds the part as it was when the share began)."""
     auth, client = _need()
     with APP.lock:
-        if getattr(doc, "kind", "part") != "part":
-            raise DocumentError("only parts can be shared for now (assemblies come later)")
+        _only_parts(doc)
         if client.client_for(doc) is not None:
             raise DocumentError(f"{doc.name} is already a cloud document")
         if id(doc) in _SHARING:
@@ -507,8 +524,8 @@ def _online(url: str | None):
 
 
 def _open(document_id: str, info: dict | None = None) -> dict:
-    """Open a cloud document as a new part (from its local store when it has one: offline too), or fail
-    leaving nothing behind."""
+    """Open a cloud document as a new part or assembly (by its kind; from its local store when it has one: offline
+    too), or fail leaving nothing behind."""
     auth, client = _need()
     document_id = _id(document_id, "document")
     url, tok = auth.server(), auth.token()
@@ -529,8 +546,9 @@ def _open(document_id: str, info: dict | None = None) -> dict:
             if info is None:
                 raise _offline(url) from exc
     same_sign_in()
-    if info.get("kind", "part") != "part":
-        raise DocumentError("only parts can be opened for now (assemblies come later)")
+    if not isinstance(info, dict):
+        raise DocumentError("opening the cloud document: the server's answer is not a document")
+    info = {**info, "kind": info.get("kind") or "part"}  # (an unknown kind: client_class refuses it)
     doc = client.DocClient.open(url, document_id, info, network=client.network())  # (waits for the welcome without the command lock)
     try:
         same_sign_in()
@@ -553,7 +571,7 @@ def _open(document_id: str, info: dict | None = None) -> dict:
 
 
 def _stored_meta(url: str | None, document_id: str) -> dict | None:
-    """The name and project of a cloud part kept on this computer (its store), for opening it offline."""
+    """The name, project and kind of a cloud document kept on this computer (its store), for opening it offline."""
     from openswx.collab import ids, store
     try:
         st = store.DocStore(ids.host_of(url or ""), document_id)
@@ -568,11 +586,13 @@ def _stored_meta(url: str | None, document_id: str) -> dict | None:
 
 @command(category="collab")
 def collab_open(document_id: str) -> dict:
-    """Open a cloud document (live collaboration) by its id (collab_documents lists them): it opens as a new part
-    showing the server's current state, and stays in sync with everyone editing it. If it is already open it is
-    made active. A part opened on this computer before opens offline too, from what is kept here (your changes
-    wait on disk and go when the server is back); one never opened here needs the server, and otherwise nothing
-    is opened. Returns its status (role, read_only and why, peers)."""
+    """Open a cloud document (live collaboration) by its id (collab_documents lists them): a part opens as a new
+    part, an assembly as a new assembly whose components show the part (or subassembly) states they are pinned to,
+    fetched into this computer's state cache first ("Not available" placeholders for those you cannot see). It
+    shows the server's current state and stays in sync with everyone editing it. If it is already open it is
+    made active. A document opened on this computer before opens offline too, from what is kept here (your
+    changes wait on disk and go when the server is back); one never opened here needs the server, and otherwise
+    nothing is opened. Returns its status (role, read_only and why, peers)."""
     return open_cloud_document(document_id)
 
 
@@ -605,6 +625,355 @@ def collab_new_part(project: str, name: str = "Part") -> dict:
                           json={"name": name, "content": client.plain(PartDocument(name).to_dict())}),
                    "creating the cloud part")
     return {**_open(info["id"], info), "project": p["name"]}
+
+
+@command(category="collab")
+def collab_new_assembly(project: str, name: str = "Assem1", folder: str | None = None) -> dict:
+    """Create a new, empty assembly straight in the Cloud, in a project (id or name; see collab_projects; folder:
+    a folder id of that project, from files_list), and open it: everyone in the project can open it and edit it
+    with you. Put parts and subassemblies of the same organisation into it with insert_component(document_id=...)
+    (collab_insertable lists them); each component is pinned to a state of its document. Nothing is made if the
+    server cannot be reached. Returns {document_id, name, project} and its status."""
+    from openswx.core.assembly import AssemblyDocument
+    auth, client = _need()
+    name = (name or "").strip()[:200] or "Assem1"
+    folder = _id(folder, "folder") if folder is not None else None
+    url = auth.server()
+    with _online(url), _server() as s:
+        p = _project(s, project)
+    content = client.plain(AssemblyDocument(name).to_dict(cloud=True))
+    with _online(url):
+        info = create_document(p["id"], name, content, {}, folder_id=folder, url=url, kind="assembly")
+    info = {**info, "kind": "assembly", "project_id": info.get("project_id") or p["id"]}
+    return {**_open(info["id"], info), "project": p["name"]}
+
+
+# ------------------------------------------------------------------------------- states of other documents
+
+# (server host, document, version or None) -> the seq collab_fetch_state (or an insert) last fetched for it: what a
+# command that cannot let go of the command lock (inside a batch) pins to without asking the server
+_PINS: dict[tuple[str, str, str | None], int] = {}
+_NO_CACHE = "this part is not on this computer yet: collab_fetch_state first"
+
+
+def check_pin(document_id, seq=None, version=None) -> None:
+    """Refuse a pin a client should not send (before anything is fetched): document_id 32 lowercase hex digits,
+    seq an int from 0 (not a bool), version a name of 1 to 200 characters, not seq and version together."""
+    from openswx.collab import asmform
+    if not isinstance(document_id, str) or asmform.valid_ref({"document": document_id, "seq": 0}) is None:
+        raise DocumentError(f"not a valid cloud document id: {document_id!r}"[:200])
+    if seq is not None and asmform.valid_ref({"document": document_id, "seq": seq}) is None:
+        raise DocumentError("seq: a state of the document, a change number from 0 up (collab_history lists them)")
+    if version is not None and asmform.valid_ref({"document": document_id, "seq": 0, "version": version}) is None:
+        raise DocumentError("version: the name of one of the document's named versions (1 to 200 characters)")
+    if seq is not None and version is not None:
+        raise DocumentError("give seq or version, not both")
+
+
+def _cache_for(url: str):
+    """The state cache of the server: the active cloud assembly's, or one of its own (they share the files)."""
+    from openswx.collab import ids
+    from openswx.collab import states as ST
+    _, client = _need()
+    c = client.client_for(APP.documents.get(APP.active)) if APP.active else None
+    if c is not None and c.KIND == "assembly" and c.server == url.rstrip("/"):
+        return c.cache
+    return ST.StateCache(ids.host_of(url))
+
+
+def _contains(cache, doc: str, seq: int) -> set[str] | None:
+    """Every document the tree of state (doc, seq) uses, from the state cache only (`Resolved.contains`), with the
+    command lock let go; None inside a command that cannot let go of it (the server decides then)."""
+    from openswx.collab import resolve as R
+    from openswx.collab import states as ST
+
+    def cache_only(d: str, s: int):
+        raise ST.Offline("from the cache only")
+    with unlocked():
+        if lock_held():
+            return None
+        return R.resolve([(doc, seq)], cache, cache_only).contains
+
+
+def _seq_of(v) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise DocumentError("the server's answer has no usable seq")
+    return v
+
+
+def _fetch_online(url: str, cache, doc: str, seq: int | None, version: str | None) -> dict | None:
+    """With the command lock let go: the state's seq (given; a version's; else the open document's confirmed seq,
+    or the server's latest) and its tree fetched into the cache. None when the server cannot be reached."""
+    from openswx.collab import asmdoc
+    from openswx.collab import resolve as R
+    _, client = _need()
+    row = None
+    try:
+        with _server(url, unlock=False) as s:
+            if seq is None and version is not None:
+                r = s.get(f"/api/documents/{doc}/versions")
+                if r.status_code == 404:
+                    raise DocumentError(f"no cloud document {doc} that you can use")
+                hits = [v for v in _ok(r, "reading the versions") or [] if isinstance(v, dict)
+                        and v.get("name") == version]
+                if not hits:
+                    raise DocumentError(f"no version named {version!r} of that document (collab_history lists its "
+                                        f"versions)"[:300])
+                seq = _seq_of(hits[0].get("seq"))
+            elif seq is None:
+                open_c = client.CLIENTS.get(doc)
+                seq = open_c.seq if open_c is not None and not open_c.closed else None
+                if seq is None:
+                    r = s.get(f"/api/documents/{doc}")
+                    if r.status_code == 404:
+                        raise DocumentError(f"no cloud document {doc} that you can use")
+                    row = _ok(r, "reading the cloud document")
+                    seq = _seq_of(row.get("seq") if isinstance(row, dict) else None)
+    except DocumentError as exc:
+        if _unreachable(exc):
+            return None
+        raise
+    res = R.resolve([(doc, seq)], cache, asmdoc.fetch_for(url, cache))
+    why = res.missing.get((doc, seq))
+    if why == "not_here":
+        return None  # (the server stopped answering: what this computer has)
+    if why is not None or (doc, seq) not in res.states:
+        raise DocumentError(f"that document is not available to you at seq {seq} (deleted, no access, or no such "
+                            f"state)")
+    state = res.states[(doc, seq)]
+    name = state.get("name") if isinstance(state.get("name"), str) and state.get("name") else None
+    return {"document_id": doc, "seq": seq, "version": version, "kind": res.kinds.get(doc, "part"),
+            "name": name or (row or {}).get("name") or doc, "content": state, "contains": res.contains}
+
+
+def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None, free: bool) -> dict:
+    """The state from this computer (the command lock held, or the server out of reach): the seq given, or the one
+    last fetched, or the open document's confirmed one, or its store's; the content from the state cache, else
+    from its store at that seq (then kept in the cache)."""
+    from openswx.collab import blobs as B
+    from openswx.collab import ids
+    from openswx.collab import states as ST
+    _, client = _need()
+    host = ids.host_of(url)
+    stored = None
+    if seq is None:
+        seq = _PINS.get((host, doc, version))
+    if seq is None and version is None:
+        open_c = client.CLIENTS.get(doc)
+        seq = open_c.seq if open_c is not None and not open_c.closed else None
+        if seq is None and free:  # (offline: the confirmed state kept here)
+            stored = ST.from_store(host, doc)
+            seq = stored[0] if stored is not None else None
+    words = _NO_CACHE if not free else (f"cannot reach {url}, and that state is not on this computer (a document "
+                                        f"opened here before can be used offline)")
+    if seq is None:
+        raise DocumentError(words)
+    state = cache.get(doc, seq)
+    if state is None:
+        stored = stored or ST.from_store(host, doc)
+        if stored is not None and stored[0] == seq:
+            sink: dict[str, bytes] = {}
+            try:
+                cache.put(doc, seq, B.externalize(stored[1], sink), sink)
+            except (OSError, ValueError):
+                pass  # (used from memory this time)
+            state = stored[1]
+    if state is None:
+        raise DocumentError(words)
+    kind = "assembly" if isinstance(state.get("components"), list) else "part"
+    name = state.get("name") if isinstance(state.get("name"), str) and state.get("name") else doc
+    return {"document_id": doc, "seq": seq, "version": version, "kind": kind, "name": name, "content": state,
+            "contains": _contains(cache, doc, seq) if kind == "assembly" else set()}
+
+
+def fetch_state(document_id: str, seq: int | None = None, version: str | None = None, cache=None) -> dict:
+    """A state of a cloud document, fetched into the state cache with the command lock let go (call with it held,
+    as a command): {document_id, seq, version, kind, name, content (blobs in), contains (the documents its tree
+    uses; None: not known)}. Inside a command that cannot let go of the lock, or offline, from this computer only
+    (`_fetch_here`). DocumentError for a hostile pin (`check_pin`) before anything is fetched."""
+    check_pin(document_id, seq, version)
+    auth, _ = _need()
+    from openswx.collab import ids
+    url = auth.server()
+    if not url or not auth.token():
+        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+    cache = cache if cache is not None else _cache_for(url)
+    got, free = None, False
+    with unlocked():
+        if not lock_held():
+            free = True
+            got = _fetch_online(url, cache, document_id, seq, version)
+    if got is None:
+        got = _fetch_here(url, cache, document_id, seq, version, free)
+    _PINS[(ids.host_of(url), document_id, version)] = got["seq"]
+    return got
+
+
+@command(mutates=False, category="collab")
+def collab_fetch_state(document_id: str, seq: int | None = None, version: str | None = None) -> dict:
+    """Fetch a state of a cloud part or assembly into this computer's state cache (with what a subassembly's
+    state uses), so insert_component / replace_component with that document_id can use it even inside a batch
+    (a command inside a batch cannot wait for the server). document_id: from collab_insertable. seq: that state
+    (a change number); version: a named version's name (e.g. 'Rev A'); neither: the latest (the open document's
+    confirmed seq, else the server's). Offline: the state kept on this computer for a document opened here.
+    Returns {document_id, seq, version, kind ('part' or 'assembly'), name}."""
+    got = fetch_state(document_id, seq, version)
+    return {k: got[k] for k in ("document_id", "seq", "version", "kind", "name")}
+
+
+def _state_part(got: dict, cache) -> dict:
+    """The state of `got` as a component's `part`: a part's content, or a subassembly's filled from the cache."""
+    from openswx.collab import asmform
+    top = (got["document_id"], got["seq"])
+
+    def state(d: str, s: int):
+        return got["content"] if (d, s) == top else cache.get(d, s)
+    wrapper = {"components": [{"ref": {"document": top[0], "seq": top[1]}}]}
+    cd = asmform.fill(wrapper, state, lambda d, s: "not_here")["components"][0]
+    if "~placeholder" in cd:
+        raise DocumentError(_NO_CACHE)
+    return cd["part"]
+
+
+def _cloud_target(asm, document_id: str, seq, version) -> tuple[dict, dict, Any]:
+    """For insert/replace in the cloud assembly `asm`: (the fetched state, its ref, the cache). The lock may be let
+    go meanwhile: the assembly must still be open and a cloud assembly afterwards."""
+    auth, _ = _need()
+    c = asm._collab
+    if document_id == c.doc_id:
+        raise DocumentError("an assembly cannot contain itself")
+    if (auth.server() or "").rstrip("/") != c.server:
+        raise DocumentError("signed in to another collaboration server than this assembly's")
+    got = fetch_state(document_id, seq, version, cache=c.cache)
+    if not any(d is asm for d in APP.documents.values()) or not asm.cloud:
+        raise DocumentError(f"{asm.name} was closed meanwhile: nothing was changed")
+    if got.get("contains") and c.doc_id in got["contains"]:
+        raise DocumentError(f"{got['name']} uses this assembly: it cannot go into it")
+    ref = {"document": got["document_id"], "seq": got["seq"], **({"version": version} if version else {})}
+    return got, ref, c.cache
+
+
+def insert_cloud(asm, document_id: str, seq=None, version=None, position=None, rotation=None, fixed=None) -> dict:
+    """insert_component(document_id=...) in a cloud assembly (the command lock held)."""
+    got, ref, cache = _cloud_target(asm, document_id, seq, version)
+    comp = asm.insert_state(got["name"], _state_part(got, cache), ref, position or [0, 0, 0], rotation or [0, 0, 0],
+                            fixed)
+    return {"component": comp.name, "document_id": got["document_id"], "seq": got["seq"], "version": version,
+            "assembly": asm.summary()}
+
+
+def replace_cloud(asm, name: str, document_id: str, seq=None, version=None, all_instances: bool = False) -> dict:
+    """replace_component(document_id=...) in a cloud assembly (the command lock held)."""
+    asm.component(name)  # (an unknown name: refused before anything is fetched)
+    got, ref, cache = _cloud_target(asm, document_id, seq, version)
+    done = asm.replace_with_state(name, _state_part(got, cache), ref, all_instances)
+    return {"replaced": done, "document_id": got["document_id"], "seq": got["seq"], "version": version,
+            "failing_mates": asm.status.get("failing", []), "assembly": asm.summary()}
+
+
+@command(mutates=False, category="collab")
+def collab_insertable() -> dict:
+    """What can go into the active cloud assembly (Insert Component from the Cloud): the parts and assemblies of
+    its organisation, from every project of it you can open, without the assembly itself and without assemblies
+    whose latest state (as kept on this computer) uses it (the server has the last word). Each: {id, name, kind
+    ('part' or 'assembly'), project_id, project, path (where it is: 'Project › Folder'), seq (its latest state,
+    which insert_component(document_id=id) pins to), kept (kept on this computer: usable offline)}. Offline, only
+    the documents kept on this computer, at their last confirmed state, with offline: true. Returns {documents,
+    offline}."""
+    from openswx.collab import store
+    _, client = _need()
+    c = client.client_for(APP.documents.get(APP.active)) if APP.active else None
+    if c is None or c.KIND != "assembly":
+        raise DocumentError("the active document is not a cloud assembly: open one with collab_open")
+    url, host = c.server, c.host
+    project_id = c.project_id or c.meta.get("project_id")
+    try:
+        out = _insertable_online(c, url, project_id)
+        offline = False
+    except DocumentError as exc:
+        if not _unreachable(exc):
+            raise
+        out, offline = _insertable_here(c, host, project_id), True
+    here = store.kept_documents(host)
+    docs = []
+    for d in out:
+        if d["id"] == c.doc_id:
+            continue
+        if d["kind"] == "assembly" and isinstance(d["seq"], int) and c.cache.has(d["id"], d["seq"]):
+            uses = _contains(c.cache, d["id"], d["seq"])  # (its latest state as kept here; None: not known)
+            if uses and c.doc_id in uses:
+                continue
+        docs.append({**d, "kept": d["id"] in here})
+    return {"documents": docs, "offline": offline}
+
+
+def _org_projects(orgs, project_id) -> list[dict]:
+    """The projects of the organisation that holds `project_id` ([{id, name, ...}])."""
+    for o in orgs if isinstance(orgs, list) else ():
+        ps = [p for p in o.get("projects") or [] if isinstance(p, dict)] if isinstance(o, dict) else []
+        if any(p.get("id") == project_id for p in ps):
+            return ps
+    return []
+
+
+def _place(p: dict, folder_id, folders: dict) -> str:
+    from openswx.files.cloud import _SEP, _folder_path
+    return _SEP.join((str(p.get("name") or p.get("id")), *_folder_path(folder_id, folders)))
+
+
+def _row(d: dict, p: dict, folders: dict) -> dict | None:
+    """A listing's document as collab_insertable gives it (None: not a part or assembly, or a bad row)."""
+    if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d.get("kind", "part") not in KINDS:
+        return None
+    seq = d.get("seq")
+    return {"id": d["id"], "name": str(d.get("name") or ""), "kind": d.get("kind", "part"), "project_id": p["id"],
+            "project": str(p.get("name") or p["id"]), "path": _place(p, d.get("folder_id"), folders),
+            "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else None}
+
+
+def _insertable_online(c, url: str, project_id) -> list[dict]:
+    """Every part and assembly of the assembly's organisation, from the Cloud listings (each saved on this computer
+    as it loads, as the file browser saves them). DocumentError when the server cannot be reached (_unreachable)."""
+    with _server(url) as s:
+        orgs = _fetch_orgs(s)
+    _save_listing("orgs", "", orgs)
+    out = []
+    for p in _org_projects(orgs, project_id):
+        with _server(url) as s:
+            fs = _ok(s.get(f"/api/projects/{p['id']}/folders"), "listing folders")
+            ds = _ok(s.get(f"/api/projects/{p['id']}/documents"), "listing documents")
+        _save_listing("folders", p["id"], fs)
+        _save_listing("documents", p["id"], ds)
+        by_id = {f["id"]: f for f in fs or [] if isinstance(f, dict) and isinstance(f.get("id"), str)}
+        out += [r for r in (_row(d, p, by_id) for d in ds or []) if r is not None]
+    return out
+
+
+def _insertable_here(c, host: str, project_id) -> list[dict]:
+    """Offline: the documents of the organisation kept on this computer, at their confirmed seq."""
+    from openswx.collab import states as ST
+    from openswx.collab import store
+    kept = (store.cached_listing(host).get("orgs") or {}).get("")
+    orgs = kept.get("data") if isinstance(kept, dict) and kept.get("user") == _me() else None
+    projects = {p.get("id"): p for p in _org_projects(orgs, project_id)} or (
+        {project_id: {"id": project_id, "name": c.meta.get("project_name") or project_id}} if project_id else {})
+    _, client = _need()
+    out = []
+    for doc_id in sorted(store.kept_documents(host)):
+        if doc_id == c.doc_id:
+            continue
+        open_c = client.CLIENTS.get(doc_id)
+        meta = dict(open_c.meta) if open_c is not None and not open_c.closed else _stored_meta(c.server, doc_id)
+        if meta is None or meta.get("project_id") not in projects or (meta.get("kind") or "part") not in KINDS:
+            continue
+        got = ST.from_store(host, doc_id)
+        if got is None:
+            continue
+        p = projects[meta["project_id"]]
+        out.append({"id": doc_id, "name": str(meta.get("name") or ""), "kind": meta.get("kind") or "part",
+                    "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": _place(p, None, {}),
+                    "seq": got[0]})
+    return out
 
 
 def _org(s, org: str | None) -> dict:
@@ -789,17 +1158,41 @@ def collab_unlock(features: list[str], document: str | None = None, owner: str |
 
 
 @command(mutates=False, category="collab")
-def collab_history(limit: int = 50) -> dict:
+def collab_history(limit: int = 50, document_id: str | None = None, after: int | None = None,
+                   before: int | None = None) -> dict:
     """The edit history of the active cloud document, newest first: [{seq, author: {id, name}, time, command,
     reverts, reverted_by, broke, by_server: a restore or a revert the server made}], plus its named versions. Use a
     seq or version name with collab_restore (the whole document back to then), or a seq with collab_revert (that
-    one change taken back)."""
-    c = _client()
-    with _server(c.server) as s:
-        hist = _ok(s.get(f"/api/documents/{c.document_id}/history", params={"limit": max(1, min(limit, 500))}),
-                   "reading the history")
-        versions = _ok(s.get(f"/api/documents/{c.document_id}/versions"), "reading the versions")
-    return {"seq": c.seq, "history": [_entry(h) for h in hist or [] if isinstance(h, dict)], "versions": versions}
+    one change taken back). document_id: another cloud document's history instead (open or not; e.g. a part a
+    cloud assembly uses, to see what changed since the state it is pinned to). after / before: only the changes
+    with a seq above `after` and below `before`. limit: at most this many (1 to 500). Returns {document_id, seq
+    (the open document's seq, or None), history, versions}."""
+    def number(v, what: str):
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 2**53 - 1):
+            raise DocumentError(f"{what}: a change number (a whole number from 0)")
+        return v
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise DocumentError("limit: a whole number from 1 to 500")
+    after, before = number(after, "after"), number(before, "before")
+    if document_id is None:
+        c = _client()
+        doc, url, seq = c.document_id, c.server, c.seq
+    else:
+        check_pin(document_id)
+        auth, client = _need()
+        c = client.CLIENTS.get(document_id)
+        open_c = c is not None and not c.closed
+        doc, url, seq = document_id, c.server if open_c else auth.server(), c.seq if open_c else None
+    params: dict[str, Any] = {"limit": max(1, min(limit, 500))}
+    if after is not None:
+        params["after"] = after
+    if before is not None:
+        params["before"] = before
+    with _server(url) as s:
+        hist = _ok(s.get(f"/api/documents/{doc}/history", params=params), "reading the history")
+        versions = _ok(s.get(f"/api/documents/{doc}/versions"), "reading the versions")
+    return {"document_id": doc, "seq": seq, "history": [_entry(h) for h in hist or [] if isinstance(h, dict)],
+            "versions": versions}
 
 
 def _entry(h: dict) -> dict:

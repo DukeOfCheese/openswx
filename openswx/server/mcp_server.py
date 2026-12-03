@@ -121,10 +121,12 @@ TOOLSETS = {
     "manufacturing": ("CAM toolpaths and G-code, plastics fill analysis", ("cam", "plastics")),
     "ecosystem": ("PDM vault, rendering scenes and decals, Composer steps, eDrawings export, macro recording",
                   ("pdm", "render", "composer", "file", "tools")),
-    "collab": ("Live collaboration: sign in to an openswx-collab server, share or open cloud documents, the Sync "
-               "issues list (collab_issues, collab_issue_open, collab_issue_apply, collab_issue_dismiss), locks, "
-               "history, named versions, presence. Folders, and moving parts into and out of the Cloud, are the "
-               "files_* tools of the 'document' toolset", ("collab",)),
+    "collab": ("Live collaboration: sign in to an openswx-collab server, share or open cloud parts and assemblies, "
+               "new cloud assemblies (collab_new_assembly) and what can go into them (collab_insertable, "
+               "collab_fetch_state; then insert_component(document_id=...)), the Sync issues list (collab_issues, "
+               "collab_issue_open, collab_issue_apply, collab_issue_dismiss), locks, history, named versions, "
+               "presence. Folders, and moving parts into and out of the Cloud, are the files_* tools of the "
+               "'document' toolset", ("collab",)),
 }
 # commands that remove or overwrite something the user may not get back
 DESTRUCTIVE = {"close_document", "delete_custom_material", "discard_recovered", "delete_library_item",

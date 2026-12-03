@@ -713,6 +713,61 @@ class AssemblyDocument:
         self.solve()
         return comp
 
+    def _pinned_doc(self, probe: Component):
+        """The document showing `probe`'s pinned state: the one a component already pinned to that state uses (made
+        once per state), else made from `probe.part`. DocumentError when it has no solid body."""
+        key = probe.state_key
+        same = next((x for x in self._all_components() if key is not None and x.state_key == key
+                     and not x.placeholder and x is not probe), None)
+        doc = same.doc() if same is not None else probe.doc()
+        if doc.body is None:
+            raise DocumentError(f"{doc.name} has no solid body to insert")
+        return doc
+
+    def insert_state(self, name: str, part: dict, ref: dict, position=(0, 0, 0), rotation=(0, 0, 0),
+                     fixed=None) -> Component:
+        """Insert a component pinned to a cloud state (a cloud assembly): `ref` ({"document", "seq", "version"?}),
+        `part` its state as `load_dict` takes it (a subassembly's filled), named `<name>-<n>`. Components pinned to the
+        same state share its document."""
+        if not valid_ref(ref):
+            raise DocumentError("not a state a component can be pinned to")
+        rv = Rotation.from_euler("xyz", rotation, degrees=True).as_rotvec()
+        comp = Component(f"{name}-{self._instance_number(name)}", part, None, [*rv, *position],
+                         fixed if fixed is not None else not self.components)
+        comp.ref = dict(ref)
+        comp._doc = self._pinned_doc(comp)
+        self._checkpoint()
+        self.components.append(comp)
+        self.share_state_docs()
+        self.solve()
+        return comp
+
+    def replace_with_state(self, name: str, part: dict, ref: dict, all_instances: bool = False) -> list[str]:
+        """Replace Components with a cloud state (a cloud assembly): the component (all_instances: every component
+        pinned to its state, or sharing its part) is pinned to `ref` and shows `part`, keeping where it is; mates
+        that no longer find their faces fail. Returns the replaced names."""
+        if not valid_ref(ref):
+            raise DocumentError("not a state a component can be pinned to")
+        c = self.component(name)
+        key = c.state_key
+        targets = [x for x in self.components if x is c or all_instances and not x.derived and (
+            x.state_key == key if key is not None else x.part is c.part)]
+        probe = Component(c.name, part, None, [0.0] * 6, False)
+        probe.ref = dict(ref)
+        doc = self._pinned_doc(probe)
+        self._checkpoint()
+        for x in targets:
+            x.part, x.link, x.file, x.ref, x._doc = part, None, None, dict(ref), None
+            x.placeholder, x.deleted = None, False
+            x.raw.pop("ref", None)
+        self._unshare(targets)
+        targets[0]._doc = doc
+        self.share_state_docs()
+        self.__dict__.pop("_ent_cache", None)
+        self.__dict__.pop("_cut_cache", None)
+        self.solve()
+        return [x.name for x in targets]
+
     def move(self, name: str, position=None, rotation=None) -> None:
         c = self.component(name)
         self._checkpoint()
