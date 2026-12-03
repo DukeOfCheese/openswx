@@ -13,6 +13,7 @@ const MIXIN = {
     if (this.treePlaneHover) { this.treePlaneHover = false; this.vp.setHover(null); }
     tree.innerHTML = "";
     this.renderConfigPane();
+    this.asmCloudRender(); // (a cloud assembly: loading progress and the update banner)
     if (m.kind === "assembly") return this.renderAssemblyTree(tree, m);
     const filter = $("#treefilter").value.trim().toLowerCase();
     const row = (opts) => {
@@ -95,6 +96,8 @@ const MIXIN = {
       r.style.paddingLeft = `${4 + depth * 16}px`;
       r.append(el("span", "tw", ""), el("span", "", icon(ic)), el("span", "lbl", escapeHtml(label)));
       if (opts.error) { const b = el("span", "badge", "!"); b.title = opts.error; r.append(b); }
+      if (opts.marks) r.append(...opts.marks);
+      if (opts.component) r.dataset.component = opts.component;
       if (opts.selected) r.classList.add("selected");
       r.onclick = (e) => opts.click?.(e); r.ondblclick = (e) => opts.dbl?.(e); r.oncontextmenu = (e) => { e.preventDefault(); opts.ctx?.(e); };
       tree.append(r);
@@ -107,12 +110,14 @@ const MIXIN = {
       const prefix = c.fixed ? "(f) " : c.derived ? "" : c.dof > 0 ? "(-) " : "";
       const it = { kind: "component", id: c.name };
       row(c.subassembly ? "assembly" : "component", `${prefix}${c.name}${c.derived ? `  [${c.derived.feature}]` : ""}`, 0.6, {
-        cls: this.hiddenComps.has(c.name) ? "suppressed" : "",
+        cls: (this.hiddenComps.has(c.name) ? "suppressed" : "") + (c.cloud?.placeholder ? " asm-placeholder" : ""),
+        component: c.name, marks: this.asmMarks(c),
         selected: this.selection.some((s) => s.kind === "component" && s.id === c.name),
         click: (e) => this.setSelection(e.ctrlKey ? (this.selection.some((s) => s.kind === "component" && s.id === c.name)
           ? this.selection.filter((s) => !(s.kind === "component" && s.id === c.name)) : [...this.selection, it]) : [it]),
         ctx: (e) => this.ctxMenu(e, [
           ...(!c.subassembly && !c.derived ? [["edit", "Edit Part (in context)", () => this.run("edit_in_context", { component: c.name }).then(() => this.vp.zoomFit())]] : []),
+          ...(c.subassembly && c.cloud?.document ? [["assembly", "Open Subassembly", () => this.run("collab_open", { document_id: c.cloud.document }).then(() => { this.vp.zoomFit(); this.refreshCollab(); })]] : []),
           ...(c.link ? [["edit", "Open Part", () => this.run("activate_document", { name: c.link }).then(() => this.vp.zoomFit())]] : []),
           [c.fixed ? "eye" : "options", c.fixed ? "Float" : "Fix", () => this.run("fix_component", { name: c.name, fixed: !c.fixed })],
           ...(!c.derived ? [["insert_comp", "Replace Component...", () => this.modal(`Replace ${c.name}`, `<div class="field"><label>With (an open part's name or a file path)</label><input id="rcs" value=""></div>
@@ -262,6 +267,7 @@ const MIXIN = {
   async newAssembly() { await this.run("new_assembly"); this.insertComponentDialog(); },
 
   insertComponentDialog() {
+    if (this.asmIsCloud()) return this.asmCloudInsertDialog(); // (the Cloud's parts: a local file cannot go in)
     const parts = (this.docs?.documents || []).filter((d) => d.name !== this.model.name);
     this.modal("Insert Components", `<p>Open documents:</p><div class="pm-list">${parts.map((d) => `<button class="pm-rel" data-doc="${escapeHtml(d.name)}">${icon("part")}<span>${escapeHtml(d.name)}</span></button>`).join("") || "<i>No other open parts</i>"}</div>
       <div class="field" style="margin-top:10px"><label>…or a file path (.oswprt / .step / .x_t / .sldprt)</label><input id="compfile" placeholder="C:\\path\\part.oswprt"></div>
@@ -276,7 +282,7 @@ const MIXIN = {
     const pos = typed.trim() ? typed.split(",").map((x) => parseFloat(x) || 0) : null;
     if (pos || !(this.model.components || []).length) return this.insertComponent(source, pos || [0, 0, 0]);
     this.placing = { source, busy: false };
-    this.prompt(`Click in the graphics area to place ${source} (Esc cancels).`);
+    this.prompt(`Click in the graphics area to place ${source.name || source} (Esc cancels).`);
   },
 
   placeAt(e) {
@@ -288,7 +294,7 @@ const MIXIN = {
   async placingMove(e) {
     const pl = this.placing; if (pl.busy) { pl.next = e; return; }
     pl.busy = true;
-    const res = await this.api("/api/preview", { name: "insert_component", args: { source: pl.source, position: this.placeAt(e) } });
+    const res = await this.api("/api/preview", { name: "insert_component", args: this.placeArgs(pl.source, this.placeAt(e)) });
     pl.busy = false;
     if (this.placing !== pl) return;
     if (res.ok) { // only the new component
@@ -303,10 +309,15 @@ const MIXIN = {
     await this.insertComponent(pl.source, this.placeAt(e));
   },
 
+  // insert_component's arguments: a name or file path, or {document_id, seq} of a Cloud document (cloud assemblies)
+  placeArgs(source, position) {
+    return typeof source === "object" ? { document_id: source.document_id, ...(source.seq != null ? { seq: source.seq } : {}), position } : { source, position };
+  },
+
   cancelPlacing() { if (this.placing) { this.placing = null; this.vp.setPreview(null); this.prompt(""); } },
 
   async insertComponent(source, pos = [0, 0, 0]) {
-    await this.run("insert_component", { source, position: pos });
+    await this.run("insert_component", this.placeArgs(source, pos));
     if ((this.model.components || []).length === 1) this.vp.zoomFit();
   },
 
