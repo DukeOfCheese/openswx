@@ -713,14 +713,14 @@ class AssemblyDocument:
         self.solve()
         return comp
 
-    def _pinned_doc(self, probe: Component):
+    def _pinned_doc(self, probe: Component, need_body: bool = True):
         """The document showing `probe`'s pinned state: the one a component already pinned to that state uses (made
-        once per state), else made from `probe.part`. DocumentError when it has no solid body."""
+        once per state), else made from `probe.part`. DocumentError when it has no solid body (need_body)."""
         key = probe.state_key
         same = next((x for x in self._all_components() if key is not None and x.state_key == key
                      and not x.placeholder and x is not probe), None)
         doc = same.doc() if same is not None else probe.doc()
-        if doc.body is None:
+        if need_body and doc.body is None:
             raise DocumentError(f"{doc.name} has no solid body to insert")
         return doc
 
@@ -742,10 +742,12 @@ class AssemblyDocument:
         self.solve()
         return comp
 
-    def replace_with_state(self, name: str, part: dict, ref: dict, all_instances: bool = False) -> list[str]:
+    def replace_with_state(self, name: str, part: dict, ref: dict, all_instances: bool = False,
+                           need_body: bool = True) -> list[str]:
         """Replace Components with a cloud state (a cloud assembly): the component (all_instances: every component
         pinned to its state, or sharing its part) is pinned to `ref` and shows `part`, keeping where it is; mates
-        that no longer find their faces fail. Returns the replaced names."""
+        that no longer find their faces fail. need_body=False: a state without a solid body is taken too (an update
+        to a newer state of the same document). Returns the replaced names."""
         if not valid_ref(ref):
             raise DocumentError("not a state a component can be pinned to")
         c = self.component(name)
@@ -754,7 +756,7 @@ class AssemblyDocument:
             x.state_key == key if key is not None else x.part is c.part)]
         probe = Component(c.name, part, None, [0.0] * 6, False)
         probe.ref = dict(ref)
-        doc = self._pinned_doc(probe)
+        doc = self._pinned_doc(probe, need_body)
         self._checkpoint()
         for x in targets:
             x.part, x.link, x.file, x.ref, x._doc = part, None, None, dict(ref), None
@@ -1312,14 +1314,18 @@ class AssemblyDocument:
                         vol, nb = vol + g.Mass(), nb + 1
             mp = {"volume": vol, "bodies": nb}
             self._mp_cache = (key, mp)
-        return {"kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
+        coll = getattr(self, "_collab", None) if self.cloud else None
+        marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None
+        cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
+        return {**cloud, "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
                 "dirty": self.dirty, "can_undo": bool(self._undo), "can_redo": bool(self._redo),
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
                 "components": [{"name": c.name, "fixed": c.fixed, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
                                 "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
-                                "envelope": c.envelope, "speedpak": c.speedpak}
+                                "envelope": c.envelope, "speedpak": c.speedpak,
+                                **({} if marks is None else {"cloud": self._cloud_of(c, marks)})}
                                for c in self.components for x in [self.shown_pose(c)]],
                 "alternate_positions": {k: None for k in getattr(self, "alternate_positions", {})},
                 "active_alternate_position": getattr(self, "active_alternate_position", None),
@@ -1333,6 +1339,16 @@ class AssemblyDocument:
                 "display_states": list(self.display_states), "display_state": self.display_state,
                 "hidden_components": list(self.display_states.get(self.display_state, {}).get("hidden", [])) if self.display_state else [], "named_views": getattr(self, "named_views", {}),
                 "render": getattr(self, "render", {})}
+
+    @staticmethod
+    def _cloud_of(c: Component, marks: dict) -> dict:
+        """A cloud assembly's component in the summary: its pin, whether it can be shown (placeholder: "no_access" /
+        "not_here"), whether its document is deleted, and whether that document has moved on ("version": a named
+        version newer than the pin; "edits": newer edits; None)."""
+        r = c.ref if isinstance(c.ref, dict) else {}
+        return {"document": r.get("document"), "seq": r.get("seq"), "version": r.get("version"),
+                "placeholder": c.placeholder, "deleted": c.deleted, "update": marks.get(c.name),
+                "pending_repin": False}
 
     def topology(self) -> dict:
         faces, edges = [], []

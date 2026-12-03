@@ -30,6 +30,7 @@ from openswx.collab import asmform
 from openswx.collab import doc as D
 from openswx.collab import resolve as R
 from openswx.collab import states as ST
+from openswx.collab import updates
 from openswx.core.assembly import FORMAT as ASM_FORMAT
 from openswx.core.assembly import AssemblyDocument
 from openswx.core.document import DocumentError
@@ -133,6 +134,7 @@ class AsmClient(D.DocClient):
         self._refetch_again = False  # a welcome came while a refetch ran: run it once more afterwards
         self._refetch_thread: threading.Thread | None = None
         self._refetching = False  # a thread is fetching the states a reconnect found missing
+        self.references: dict | None = None  # the last update check: {"time", "rows"} (updates.py)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -145,6 +147,8 @@ class AsmClient(D.DocClient):
     def _ready(self) -> None:
         """Resolve the pinned tree of `live()` with the command lock let go (inside another command it cannot be:
         then only what is on this computer is shown)."""
+        updates.load_kept(self)  # (the last update check, for offline: a check after the welcome replaces it)
+        updates.CHECKER.add(self)
         with self.mu:
             live = self.engine.live()
         with S.unlocked():
@@ -342,34 +346,24 @@ class AsmClient(D.DocClient):
 
     def close(self) -> None:
         """Stop syncing (doc.py), and let the thread that fetches missing states go: it stops fetching and is waited
-        for a little (a bounded join: it never blocks the close for long)."""
+        for a little (a bounded join: it never blocks the close for long). The update checker forgets the assembly
+        (a check of it that is running is waited for, as briefly)."""
         super().close()
+        updates.CHECKER.remove(self)
         t = self._refetch_thread
         if t is not None and t is not threading.current_thread():
             t.join(2.0)
+
+    def _abort(self) -> None:
+        super()._abort()
+        updates.CHECKER.remove(self)  # (a welcome while opening may have asked for a check)
 
     @staticmethod
     def _load(doc: AssemblyDocument, filled: dict) -> None:
         """`doc.load_dict(filled, solve=False)`, giving each component pinned to a state shown before the document
         made for it then (a part: its state never changes; a subassembly: when its filled content is the same), so
-        a load builds only the states it did not show yet (load_dict's `docs`)."""
-        prev: dict = {}
-        for c in doc._all_components():
-            key = c.state_key
-            made = c._doc if c._doc is not None else (c._share._doc if c._share is not None else None)
-            if key is not None and not c.placeholder and made is not None:
-                prev.setdefault(key, (c.part, c.is_subassembly, made))
-        docs: dict = {}
-        for cd in filled.get("components") or []:
-            key = asmform.valid_ref(cd.get("ref")) if isinstance(cd, dict) and "~placeholder" not in cd else None
-            old = prev.get(key) if key is not None else None
-            if old is None or key in docs:
-                continue
-            part = cd.get("part")
-            sub = isinstance(part, dict) and part.get("format") == ASM_FORMAT
-            if old[1] == sub and (not sub or old[0] == part):
-                docs[key] = old[2]
-        doc.load_dict(filled, solve=False, docs=docs)
+        a load builds only the states it did not show yet (load_dict's `docs`: updates.reusable_docs)."""
+        doc.load_dict(filled, solve=False, docs=updates.reusable_docs(doc, filled))
 
     def _patch(self, ops: list[dict]) -> bool:
         """A remote change, an undo or a rollback: show `live()` whole, as given (never solved). No rebuild."""
@@ -444,6 +438,24 @@ class AsmClient(D.DocClient):
 
     def _fix_labels(self, fids: set[str]) -> bool:
         return False  # (sketch labels: parts only)
+
+    # ---------------------------------------------------------------------------------- the update check
+
+    def _other(self, m: dict) -> None:
+        """doc.py's, then an update check after every welcome (on open and after a reconnect) and at once on
+        `reference.update` (a document a component uses got a named version). The check runs on the checker's
+        thread, never here."""
+        super()._other(m)
+        if m.get("t") in ("welcome", "reference.update") and not self.closed:
+            updates.poke(self)
+
+    def update_marks(self) -> dict[str, str]:
+        """Component name -> "version" | "edits": the components whose document moved on (the summary's markers)."""
+        return updates.marks(self)
+
+    def cloud_banner(self) -> dict | None:
+        """The update banner (updates.banner), or None."""
+        return updates.banner(self)
 
     def _item_word(self, list_name: str) -> str:
         return {"components": "component", "mates": "mate"}.get(list_name, "assembly feature")

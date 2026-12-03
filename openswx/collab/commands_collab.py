@@ -23,7 +23,7 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_remove_member", "collab_accept_invite", "collab_project_members", "collab_set_project_role",
            "collab_remove_project_member", "collab_discard_held", "collab_revert", "collab_issues", "collab_issue_open",
            "collab_issue_apply", "collab_issue_dismiss", "collab_new_assembly", "collab_fetch_state",
-           "collab_insertable"]
+           "collab_insertable", "collab_updates", "collab_update"]
 
 
 def _need():
@@ -938,6 +938,41 @@ def collab_insertable() -> dict:
         docs.append({**d, "kept": d["id"] in here})
     return {"documents": docs, "offline": offline, "here_only": note is not None, "failed": failed,
             **({"note": note} if note is not None else {})}
+
+
+@command(mutates=False, category="collab")
+def collab_updates(components: list[str] | None = None) -> dict:
+    """Review the newer changes of the parts and subassemblies the active cloud assembly's components are pinned
+    to (what the update banner counts): for each document that moved on since a component's pin, the states it can
+    be updated to and what that would do. Each target state is fetched (into this computer's state cache) and tried
+    on a copy of the assembly, which is solved: the mates naming one of that document's components that would fail
+    are listed. components: only the documents of these component names (each must have newer changes); None: all.
+    Needs the collaboration server, and runs on its own (not inside a batch). Returns {as_of (the time of the
+    update check), documents: [{document, name, kind ('part' or 'assembly'), components (names), pinned: {seq,
+    versions}, head_seq, latest_version, update ('version': a named version newer than the pin; 'edits'), changes,
+    targets: [{seq, label: 'latest' or the version's name}], authors (names of who changed it since the pin),
+    last_time, failing: {'<target seq>': [mate names that would fail]}, cannot ('latest uses this assembly: cannot
+    update' when the latest state uses this assembly, else None), nested_updates (a subassembly: how many of its
+    own parts have newer changes)}]}. Update with collab_update."""
+    from openswx.collab import updates
+    _need()
+    return updates.review(components)
+
+
+@command(category="collab")
+def collab_update(components: list[str] | None = None, target: Literal["latest", "version"] | int = "latest") -> dict:
+    """Update components of the active cloud assembly to a newer state of the part or subassembly they are pinned
+    to, for everyone, as one change that undo takes back (offline too). Each chosen component and every instance
+    pinned to the same state of that document are re-pinned together; the assembly is solved, and mates that no
+    longer resolve are left failing (never deleted; collab_updates shows them first). components: component names
+    (each must have newer changes: see collab_updates); None: every component with newer changes. target:
+    'latest' (the document's latest state), 'version' (its latest named version, which must be newer than the
+    pin), or a change number of that document. The new pin carries the version's name when the state is a named
+    version. Needs the collaboration server (the newer states are fetched first), and runs on its own (not inside a
+    batch). Returns {updated: the re-pinned component names, failing_mates, assembly: the summary}."""
+    from openswx.collab import updates
+    _need()
+    return updates.update(components, target)
 
 
 def _row(d: dict, p: dict, folders: dict) -> dict | None:

@@ -90,7 +90,7 @@ REVISION = [0]  # goes up whenever anything a screen shows about collaboration c
 ROLLBACK_EVENTS = ("refused", "name_taken", "too_old")
 FATAL = ("signed_out", "gone", "server_too_old", "replaced", "error")  # (states the network stops in)
 DIRECT = frozenset({"peer.joined", "peer.left", "presence", "draft", "presence.batch", "peer.list", "lock.result",
-                    "lock.changed", "pong", "version.created"})  # (frames no document depends on)
+                    "lock.changed", "pong", "version.created", "reference.update"})  # (frames no document depends on)
 DIRECT_MAX = 256 * 1024  # (larger frames are never soft ones: not worth decoding twice)
 # The snapshot (engine.save(): the whole document) is rewritten after SNAPSHOT_EVERY records appended or changes
 # received since the last one, after a rollback (the engine contract), on close, and once the part has been
