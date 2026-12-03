@@ -31,7 +31,7 @@ def new_assembly(name: str | None = None) -> dict:
     return APP.active_doc.summary()
 
 
-_LOCAL_IN_CLOUD = "a local file cannot go into a cloud assembly: move it to the Cloud first"
+_LOCAL_IN_CLOUD = "a local part cannot go into a cloud assembly: move it to the Cloud first"
 
 
 def _cloud_pin(asm, source: str | None, document_id: str | None, seq, version) -> str | None:

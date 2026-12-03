@@ -238,7 +238,7 @@ const MIXIN = {
   },
 
   motionDialog() {
-    const mates = (this.model.mates || []).filter((m) => ["distance", "angle"].includes(m.type));
+    const mates = (this.model.mates || []).filter((m) => !m.malformed && ["distance", "angle"].includes(m.type));
     if (!mates.length) return this.toast("Add a distance or angle mate to drive (the motor).");
     this.modal("Motion Study", `<div class="field"><label>Driven mate (motor)</label><select id="mom">${mates.map((m) => `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} (${m.value})</option>`).join("")}</select></div>
       <div class="field"><label>From</label><input id="mo0" type="number" value="${mates[0].value}"></div>
@@ -272,7 +272,7 @@ const MIXIN = {
   async newAssembly() { await this.run("new_assembly"); this.insertComponentDialog(); },
 
   insertComponentDialog() {
-    if (this.asmIsCloud()) return this.asmCloudInsertDialog(); // (the Cloud's parts: a local file cannot go in)
+    if (this.asmIsCloud()) return this.asmCloudInsertDialog(); // (the Cloud's parts: a local part cannot go in)
     const parts = (this.docs?.documents || []).filter((d) => d.name !== this.model.name);
     this.modal("Insert Components", `<p>Open documents:</p><div class="pm-list">${parts.map((d) => `<button class="pm-rel" data-doc="${escapeHtml(d.name)}">${icon("part")}<span>${escapeHtml(d.name)}</span></button>`).join("") || "<i>No other open parts</i>"}</div>
       <div class="field" style="margin-top:10px"><label>…or a file path (.oswprt / .step / .x_t / .sldprt)</label><input id="compfile" placeholder="C:\\path\\part.oswprt"></div>

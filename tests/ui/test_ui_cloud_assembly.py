@@ -340,6 +340,17 @@ def test_a_mate_openswx_cannot_use_shows_failing_without_edits(page, show):
         assert not page.locator(f"#ctxmenu .cx-item:has-text('{item}')").is_visible()
 
 
+def test_motion_study_leaves_out_a_mate_openswx_cannot_use(page, show):
+    show([comp("Plate-1", cloud("d1"), fixed=True)], None)
+    page.evaluate("""() => { window.app.model.mates = [
+        {id: 'm9', name: 'Distance9', type: 'distance', error: true, malformed: true},
+        {id: 'm1', name: 'Distance1', type: 'distance', value: 5, a: {component: 'Plate-1'}, b: {component: 'Plate-1'}}];
+        window.app.motionDialog(); }""")
+    page.wait_for_selector("#mom")
+    assert page.eval_on_selector_all("#mom option", "(r) => r.map((o) => o.value)") == ["Distance1"]
+    page.evaluate("document.querySelector('#modal').classList.add('hidden')")
+
+
 # ------------------------------------------------------------------------------------------------ insert from the Cloud
 
 
@@ -359,7 +370,7 @@ def test_insert_component_lists_the_cloud_and_refuses_a_local_file(page, show):
     assert "Hardware › Fasteners" in page.inner_text(".ai-doc[data-id='p1']")
     assert "Gearbox" in page.inner_text(".ai-doc[data-id='g1']")
     assert page.query_selector("#compfile") is None
-    assert "a local file cannot go into a cloud assembly: move it to the Cloud first" in page.evaluate("T.text()")
+    assert "a local part cannot go into a cloud assembly: move it to the Cloud first" in page.evaluate("T.text()")
     # an empty assembly places the first component at the origin: fetched, then inserted pinned to its latest state
     page.click(".ai-doc[data-id='p1']")
     page.wait_for_function("window.CALLS.some((c) => c.name === 'insert_component')")
@@ -368,19 +379,19 @@ def test_insert_component_lists_the_cloud_and_refuses_a_local_file(page, show):
 
 
 def test_replace_component_offers_the_cloud_list(page, show):
-    show([comp("Plate-1", cloud("d1"), fixed=True)], None)
+    show([comp("A&B-1", cloud("d1"), fixed=True)], None)
     page.evaluate("(d) => { window.STUB.collab_insertable = d; window.STUB.collab_fetch_state = {document_id: 'p1', seq: 4}; "
                   "window.STUB.replace_component = {replaced: ['Plate-1']}; }", DOCS)
-    page.click("#tree .t-row[data-component='Plate-1']", button="right")
+    page.click("#tree .t-row[data-component='A&B-1']", button="right")
     page.click("#ctxmenu .cx-item:has-text('Replace Component')")
     page.wait_for_selector(".ai-doc[data-id='p1']")
     assert page.query_selector("#rcs") is None and page.query_selector("#comppos") is None
-    assert "Replace Plate-1 from the Cloud" in page.inner_text("#modal")
+    assert "Replace A&B-1 from the Cloud" in page.inner_text("#modal")  # (escaped once, by modal())
     page.check("#rca")
     page.click(".ai-doc[data-id='p1']")
     page.wait_for_function("window.CALLS.some((c) => c.name === 'replace_component')")
     assert calls(page, "collab_fetch_state") == [{"document_id": "p1", "seq": 4}]
-    assert calls(page, "replace_component") == [{"name": "Plate-1", "document_id": "p1", "seq": 4, "all_instances": True}]
+    assert calls(page, "replace_component") == [{"name": "A&B-1", "document_id": "p1", "seq": 4, "all_instances": True}]
 
 
 def test_insert_component_offline_says_only_this_computers_parts_are_listed(page, show):

@@ -87,6 +87,10 @@ def field_pins(obj, current: Callable[[str], Ref | None], after: dict | None = N
             if isinstance(ops, list):
                 touched: dict[str, None] = {}
                 for op in ops:
+                    made = _inserted_ref(op)
+                    if made is not None and (made[0] in pins or len(pins) < MAX_STATES):
+                        pins[made[0]] = list(made[1])  # (a new component's pin: its fields for the ops after it)
+                        continue
                     whole = _whole_ref(op)
                     if whole is not None and (whole[0] in pins or len(pins) < MAX_STATES):
                         pins[whole[0]] = list(whole[1])  # (a whole pin: its fields for the ops after it)
@@ -109,6 +113,16 @@ def field_pins(obj, current: Callable[[str], Ref | None], after: dict | None = N
     if after is not None:
         after.update({cid: (p[0], p[1]) for cid, p in pins.items()})
     return list(out)[:MAX_STATES]
+
+
+def _inserted_ref(op) -> tuple[str, tuple] | None:
+    """(component id, (document, seq)) of an op inserting a top-level component with a `ref`, else None."""
+    if not isinstance(op, dict) or op.get("op") != "insert" or op.get("list") != ["components"]:
+        return None
+    item = op.get("item")
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("ref"), dict):
+        return None
+    return item["id"], (item["ref"].get("document"), item["ref"].get("seq"))
 
 
 def _whole_ref(op) -> tuple[str, tuple] | None:

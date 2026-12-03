@@ -306,7 +306,7 @@ class AsmClient(D.DocClient):
             if not isinstance(changes, list) or not changes:
                 return
             msg = {"changes": changes}
-        elif kind not in ("change", None):
+        elif kind not in ("change", "change.revert.result", None):  # (a revert's ops: the reverting client's own)
             return
         now: dict[str, asmform.Ref] | None = None
         live_seq = 0
@@ -329,8 +329,12 @@ class AsmClient(D.DocClient):
 
         after: dict = {}
         found = dict.fromkeys([*asmform.refs_in(msg), *asmform.field_pins(msg, current, after)])
-        frame_seq = msg.get("seq") if kind == "change" else _last_seq(msg)
+        frame_seq = _last_seq(msg) if kind == "welcome" or kind is None else msg.get("seq")
         if isinstance(frame_seq, int) and not isinstance(frame_seq, bool):
+            with self.mu:
+                shown = self.engine.seq if self.engine is not None else 0
+            for cid in [k for k, v in self._net_pins.items() if v[0] <= shown]:
+                del self._net_pins[cid]  # (shown by now: the component's own pin is used)
             for cid, pin in after.items():
                 if cid in self._net_pins or len(self._net_pins) < asmform.MAX_STATES:
                     self._net_pins[cid] = (frame_seq, pin)

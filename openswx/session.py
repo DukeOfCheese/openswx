@@ -596,6 +596,9 @@ class _PreviewCloud:
     def __init__(self, client):
         self.doc_id, self.server, self.cache = client.doc_id, client.server, client.cache
 
+    def view_only(self) -> None:
+        return None  # (the preview copy: the real assembly's view-only gate ran before the preview)
+
 
 def _preview_locked(name: str, args: dict) -> dict:
     with APP.lock:

@@ -345,10 +345,23 @@ class AssemblyDocument:
                 **getattr(self, "_extra", {})}  # (keys of the file this version does not use: written back)
 
     def _written_mates(self) -> list:
-        """The mates as saved, with the mates openswx cannot use back where they came."""
+        """The mates as saved, with each mate openswx cannot use back where it came: right after the nearest mate
+        before it (at load) that is still there (a usable one found by its id), else first. So a local command
+        that removes or adds other mates never moves it, nor its neighbours."""
         out = self._all_mates(base=True)
+        order = getattr(self, "_mate_order", [])
         for i, m in sorted(getattr(self, "_bad_mates", []), key=lambda e: e[0]):
-            out.insert(min(i, len(out)), m)
+            at = 0
+            for prev in reversed(order[:i]):
+                if usable_mate(prev):
+                    j = next((k for k, x in enumerate(out) if isinstance(x, dict) and x.get("id") == prev.get("id")),
+                             None)
+                else:
+                    j = next((k for k, x in enumerate(out) if x is prev), None)
+                if j is not None:
+                    at = j + 1
+                    break
+            out.insert(at, m)
         return out
 
     def _written_configurations(self):
@@ -463,6 +476,7 @@ class AssemblyDocument:
         mates = d.get("mates", [])
         mates = mates if isinstance(mates, list) else []
         self._bad_mates = [(i, m) for i, m in enumerate(mates) if not usable_mate(m)]
+        self._mate_order = list(mates)  # (where each mate came: `_written_mates`)
         self.mates = [m for m in mates if usable_mate(m)]
         self.features = d.get("features", [])
         self.explode = d.get("explode", {"steps": [], "active": False})
@@ -1126,7 +1140,7 @@ class AssemblyDocument:
             for k in range(frames):
                 m["value"] = start + (end - start) * k / (frames - 1)
                 st = self.solve()
-                out.append({"value": m["value"], "ok": not st["failing"],
+                out.append({"value": m["value"], "ok": not set(st["failing"]) - set(st.get("malformed", ())),
                             "poses": {c.name: c.x.tolist() for c in self.components}})
         finally:
             m["value"] = saved[0]
@@ -1180,7 +1194,7 @@ class AssemblyDocument:
         self.mate_counter = max(counter, int(name[len(label):]))  # (kept for older openswx reading the file)
         self.mates.append(mate)
         st = self.solve()
-        if mate["name"] in st["failing"]:
+        if mate["name"] in st["failing"] and mate["name"] not in st.get("malformed", ()):  # (the solver's verdict)
             self.mates.pop()
             self._undo.pop()
             self.mate_counter = counter
@@ -1192,7 +1206,8 @@ class AssemblyDocument:
         """A new mate's name: `label` and one past the highest number among mate names `label<digits>` (parked
         mates included), as feature names are made: two users offline do not share a counter."""
         pat = re.compile(re.escape(label) + r"([0-9]+)")
-        used = [int(g.group(1)) for m in self._all_mates() if isinstance(m.get("name"), str)
+        mates = [*self._all_mates(), *(m for _, m in getattr(self, "_bad_mates", []))]  # (a kept one's name too)
+        used = [int(g.group(1)) for m in mates if isinstance(m, dict) and isinstance(m.get("name"), str)
                 for g in [pat.fullmatch(m["name"])] if g]
         return f"{label}{max(used, default=0) + 1}"
 
@@ -1331,8 +1346,8 @@ class AssemblyDocument:
             m.pop("_pending", None)
         failing = sorted({owners[i] for i, r in enumerate(res) if abs(r) > 1e-6 and owners[i] != "(held)"})
         failing += [m["name"] for m, ea, eb, _x in ents if ea is None]
-        failing += [self.bad_mate_name(i, m) for i, m in getattr(self, "_bad_mates", [])]  # (never solved)
-        return {"failing": failing, "dof": dof,
+        bad = [self.bad_mate_name(i, m) for i, m in getattr(self, "_bad_mates", [])]  # (never solved)
+        return {"failing": failing + bad, "malformed": bad, "dof": dof,
                 "state": "over_defined" if failing else ("fully_defined" if not any(dof.values()) else "under_defined")}
 
     def evaluate(self) -> dict:

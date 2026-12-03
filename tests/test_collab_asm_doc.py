@@ -1247,6 +1247,49 @@ def test_a_reconnect_reads_no_cached_state_on_the_network_thread(net, fetch, mon
     assert doc.component("Bracket-1").state_key == (BASE, 3)
 
 
+def test_a_revert_result_s_new_pins_are_fetched_on_the_network_thread(net, fetch):
+    """The reverting client gets no `change` for its own revert: it applies `change.revert.result`'s ops itself, so
+    the states they pin are fetched before that answer reaches it, as for a change."""
+    import msgpack
+    fetch.states[(NEW, 1)] = _box_state("Older", 6)
+    doc, c = open_asm(net)
+    asked = len(fetch.calls)
+    frame = msgpack.packb({"t": "change.revert.result", "request_id": "r1", "ok": True, "seq": 5,
+                           "ops": [{"op": "set", "path": ["components", cid(doc, "Bracket-1"), "ref"],
+                                    "value": {"document": NEW, "seq": 1}}]})
+    _through_network(c, frame)
+    assert fetch.calls[asked:] == [(NEW, 1)] and not any(fetch.locked)
+    assert c.cache.has(NEW, 1)
+
+
+def test_remembered_pins_of_frames_already_shown_are_dropped(net, fetch):
+    doc, c = open_asm(net)
+    from openswx_collab_core import decode_server
+    b1 = cid(doc, "Bracket-1")
+    c.prefetch_states(decode_server(remote(5, [{"op": "set", "path": ["components", b1, "ref", "seq"], "value": 9}])))
+    assert b1 in c._net_pins
+    c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, "ref", "seq"], "value": 9}]))
+    settle(c)
+    b2 = cid(doc, "Bracket-2")
+    c.prefetch_states(decode_server(remote(6, [{"op": "set", "path": ["components", b2, "ref", "seq"], "value": 9}])))
+    assert b1 not in c._net_pins and b2 in c._net_pins  # (the cap counts only frames not shown yet)
+
+
+def test_a_component_inserted_by_a_frame_not_shown_yet_then_repinned_by_field_fetches_the_right_state(net, fetch):
+    fetch.states[(NEW, 1)] = _box_state("Wider", 9)
+    fetch.states[(NEW, 2)] = _box_state("Widest", 10)
+    doc, c = open_asm(net)
+    from openswx_collab_core import decode_server
+    item = {"id": "u2.zyxwvuts99.40", "name": "Wide-1", "x": [0.0, 0.0, 0.0, 0.0, 90.0, 0.0], "fixed": False,
+            "ref": {"document": NEW, "seq": 1}}
+    first = remote(5, [{"op": "insert", "list": ["components"], "pos": "zzzV", "item": item}])
+    second = remote(6, [{"op": "set", "path": ["components", item["id"], "ref", "seq"], "value": 2}])
+    asked = len(fetch.calls)
+    c.prefetch_states(decode_server(first))
+    c.prefetch_states(decode_server(second))  # (the first is not shown yet)
+    assert fetch.calls[asked:] == [(NEW, 1), (NEW, 2)]
+
+
 def test_a_repin_by_field_behind_a_replace_not_shown_yet_fetches_the_replaced_document(net, fetch):
     """A replace (`ref/document` + `ref/seq`) and an update right after it (`ref/seq` alone) both pass the network
     before the applier has shown the first: the second is fetched for the replaced document, never the old one."""
@@ -1331,8 +1374,8 @@ def _mate_id(doc, name):
 HOSTILE = {
     "component name not text": lambda d: [{"op": "set", "path": ["components", cid(d, "Bracket-1"), "name"],
                                            "value": 5}],
-    "mate without a name": lambda d: [{"op": "unset", "path": ["mates", _mate_id(d, "Coincident1"), "name"]}],
-    "unknown mate type": lambda d: [{"op": "set", "path": ["mates", _mate_id(d, "Coincident1"), "type"],
+    "mate without a name": lambda d: [{"op": "unset", "path": ["mates", _mate_id(d, "Coincident2"), "name"]}],
+    "unknown mate type": lambda d: [{"op": "set", "path": ["mates", _mate_id(d, "Coincident2"), "type"],
                                      "value": "teleport"}],
     "derived not a map": lambda d: [{"op": "set", "path": ["components", cid(d, "Bracket-1"), "derived"],
                                      "value": 7}],
@@ -1358,6 +1401,10 @@ def test_a_shape_the_server_accepts_keeps_the_assembly_editable(net, fetch, shap
     if shape.startswith("mate") or shape.startswith("unknown mate"):
         bad = [m for m in s["mates"] if m.get("malformed")]
         assert len(bad) == 1 and bad[0]["error"] and bad[0]["name"] in doc.status["failing"]
+        names = {m["name"] for m in s["mates"]}
+        added = S.add_mate("coincident", "Base-1/Top Plane", "Bracket-2/Top Plane")["mate"]  # (never refused for it)
+        assert added not in names and added.startswith("Coincident")
+        settle(c)
     if shape == "component name not text":
         assert doc.component(b1).id == b1 and {m["name"] for m in s["components"]} == {"Base-1", b1, "Bracket-2"}
     n = len(net.changes(ASM))
@@ -1403,3 +1450,22 @@ def test_one_state_cache_per_host_so_no_save_drops_what_another_wrote(net, fetch
     other.put(NEW, 1, PartDocument("New").to_dict(), {})
     on_disk = json.loads((c.cache.root / "index.json").read_text(encoding="utf-8"))
     assert on_disk[f"{BASE}/3"]["used"] == used and f"{NEW}/1" in on_disk
+
+
+def test_a_local_delete_never_moves_a_malformed_mate_or_its_neighbours(net, fetch):
+    """Mates [Coincident1, Coincident2 (malformed), Parallel1]: deleting Coincident1 sends only its removal."""
+    doc, c = open_asm(net)
+    auto_accept(net, start=5)
+    S.add_mate("parallel", "Base-1/Top Plane", "Bracket-1/Top Plane")
+    settle(c)
+    c.on_frame(remote(6, [{"op": "set", "path": ["mates", _mate_id(doc, "Coincident2"), "type"], "value": "teleport"}]))
+    settle(c)
+    auto_accept(net, start=7)
+    n = len(net.changes(ASM))
+    S.delete_mate("Coincident1")
+    settle(c)
+    sent = net.changes(ASM)[n:]
+    assert [op["op"] for ch in sent for op in ch["ops"]] == ["remove"]
+    with c.mu:
+        names = [m.get("name") for m in c.engine.live()["mates"]]
+    assert names == ["Coincident2", "Parallel1"]

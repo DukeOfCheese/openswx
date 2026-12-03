@@ -217,6 +217,7 @@ def test_placing_a_cloud_component_previews_it_from_the_state_cache(world):
     assert len(fetched(world)) == fetches and len(world.net.changes(ASM)) == sent
     assert [x.name for x in asm.components] == ["Base-1", "Bracket-1", "Bracket-2"] and S.APP.asm is asm
     assert D.client_for(asm) is c and c.status()["pending"] == 0
+    assert S._PreviewCloud(c).view_only() is None  # (the copy is never view only of itself)
     missing = S.preview("insert_component", {"document_id": "1" * 32, "seq": 1, "position": [0, 60, 0]})
     assert not missing["ok"] and "not on this computer" in missing["error"]
 
@@ -239,9 +240,9 @@ def test_insert_is_refused_for_a_local_file_in_a_cloud_assembly_and_the_reverse(
     _, asm, _ = open_rig(world)
     before = len(world.fake.requests)
     for source in ("Plate", str(path)):
-        with pytest.raises(FAILS, match="a local file cannot go into a cloud assembly: move it to the Cloud first"):
+        with pytest.raises(FAILS, match="a local part cannot go into a cloud assembly: move it to the Cloud first"):
             S.insert_component(source)
-        with pytest.raises(FAILS, match="a local file cannot go into a cloud assembly"):
+        with pytest.raises(FAILS, match="a local part cannot go into a cloud assembly"):
             S.replace_component("Bracket-1", source)
     assert len(asm.components) == 3 and world.fake.requests[before:] == []
 

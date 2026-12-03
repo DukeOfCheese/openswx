@@ -18,7 +18,7 @@ const UPDATE_TITLE = { version: "A newer named version of this part is available
 const OFFLINE_TIP = "Updating needs the collaboration server: it is not reachable now";
 const VIEWER_TIP = "You can only view this assembly: ask a project owner for edit access";
 const initials = (n) => String(n || "").trim().split(/\s+/).map((w) => w[0]).join("").slice(0, 3).toUpperCase();
-const LOCAL_REFUSAL = "a local file cannot go into a cloud assembly: move it to the Cloud first";
+const LOCAL_REFUSAL = "a local part cannot go into a cloud assembly: move it to the Cloud first";
 const NOTE_TIME = (t) => { const d = new Date(t * 1000); return isNaN(d) ? "" : d.toLocaleString(); };
 const ago = (t) => {
   if (typeof t !== "number") return "";
@@ -179,7 +179,7 @@ const MIXIN = {
   // ---------------------------------------------------------------- Insert (or Replace) Component from the Cloud
   // replace: the name of the component Replace Component swaps (the chosen document's state, in the same place)
   async asmCloudInsertDialog({ replace } = {}) {
-    this.modal(replace ? `Replace ${esc(replace)} from the Cloud` : "Insert Component from the Cloud", "<p>Loading the Cloud…</p>", null, "insert_comp");
+    this.modal(replace ? `Replace ${replace} from the Cloud` : "Insert Component from the Cloud", "<p>Loading the Cloud…</p>", null, "insert_comp");
     const body = $("#modal-box .mb-body");
     let res;
     try { res = await this.asmCommand("collab_insertable", {}); }
