@@ -136,6 +136,8 @@ def redefine_mate(name: str, type: str, entity1: str | dict, entity2: str | dict
     asm._undo.pop()  # (one undo step: the checkpoint before the old mate came out)
     new = asm.mates.pop()
     new["name"], asm.mate_counter = name, counter
+    if isinstance(old.get("id"), str):  # (the same mate, edited: it keeps its id)
+        new["id"] = old["id"]
     asm.mates.insert(at, new)
     asm.solve()
     return {"mate": name, "assembly": asm.summary()}

@@ -2283,10 +2283,10 @@ Alternate Position: remember where every component is now under a name (for draw
 ### `show_alternate_position`
 
 ```
-show_alternate_position(name: str)
+show_alternate_position(name: str | None = None)
 ```
 
-Put the components back where an alternate position has them (the mates are then re-solved).
+Show a saved alternate position by name. In a local assembly the components are put back where it has them (the mates are then re-solved). In a cloud assembly it is this user's view only: the components are shown where it has them and nobody's positions change. name=None stops showing one (the components are shown where they are). Returns the assembly.
 
 ### `delete_alternate_position`
 

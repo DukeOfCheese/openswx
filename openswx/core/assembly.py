@@ -11,6 +11,7 @@ import collections
 import copy
 import json
 import math
+import re
 import time
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from build123d import Compound, Location, Vector
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
+from openswx.collab.ids import new_id  # (stdlib only: core does not need the collaboration extra)
 from openswx.core.document import FORMAT as PART_FORMAT
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
@@ -47,9 +49,28 @@ MATES = {"coincident", "parallel", "perpendicular", "distance", "angle", "concen
 MOTION_MATES = {"rack_pinion", "screw", "universal_joint", "linear_coupler"}  # measured from the poses when the mate was added
 
 
+def _pose_of(v) -> list[float] | None:
+    """`v` as a pose openswx can show (6 finite numbers), or None."""
+    if not isinstance(v, (list, tuple)) or len(v) != 6:
+        return None
+    if not all(isinstance(e, (int, float)) and not isinstance(e, bool) and math.isfinite(e) for e in v):
+        return None
+    return [float(e) for e in v]
+
+
+# a component's keys that openswx reads; others are kept in `raw` and written back as they came
+_COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
+
+
 class Component:
-    def __init__(self, name: str, part: dict, link: str | None, x: list[float], fixed: bool, derived: dict | None = None):
+    def __init__(self, name: str, part: dict, link: str | None, x: list[float], fixed: bool, derived: dict | None = None,
+                 id: str | None = None):
         self.name, self.part, self.link, self.fixed = name, part, link, fixed
+        self.id: str = id if id is not None else new_id()  # (the 2a id form: `<user id>.<client id>.<n>`)
+        self.ref: dict | None = None  # {"document", "seq", "version"?}: the state a cloud component is pinned to
+        self.placeholder: str | None = None  # "no_access" / "not_here": its state cannot be had (shown as a marker)
+        self.deleted = False  # its document is deleted (shown from the state cache, marked)
+        self.raw: dict = {}  # fields that came in a shape openswx cannot show: written back unchanged
         self.envelope = False  # an envelope: shown, but not in mass properties, the BOM or interference
         self.speedpak = False  # SpeedPak: shown simplified (small holes and fillets removed)
         self.x = np.array(x, float)  # rotation vector (rad) + translation (mm)
@@ -57,26 +78,52 @@ class Component:
         self.file: str | None = None  # the part's own file (.oswprt / .oswasm), when it has one; `part` is its copy
         self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self._doc = None
+        self._share: Component | None = None  # (share_state_docs: the component whose document this one uses)
+
+    @property
+    def unplaced(self) -> bool:
+        """Its position came in a shape openswx cannot show (kept in raw["x"]): it sits at the origin, mates on it
+        fail, and the solver leaves it. A local command that moves it (`x` no longer the origin) places it."""
+        if "x" in self.raw and self.x.any():
+            del self.raw["x"]
+        return "x" in self.raw
+
+    @property
+    def state_key(self) -> tuple | None:
+        """(document, seq) of the state it is pinned to, or None."""
+        r = self.ref
+        if isinstance(r, dict) and isinstance(r.get("document"), str) and isinstance(r.get("seq"), int):
+            return r["document"], r["seq"]
+        return None
 
     @property
     def is_subassembly(self) -> bool:
-        return self.part.get("format") == FORMAT
+        return isinstance(self.part, dict) and self.part.get("format") == FORMAT
 
     def doc(self, live_docs: dict | None = None):
         if live_docs and self.link in live_docs and getattr(live_docs[self.link], "body", None) is not None \
                 and getattr(live_docs[self.link], "kind", "part") == ("assembly" if self.is_subassembly else "part"):
             return live_docs[self.link]  # follow the open document, like SOLIDWORKS updates assemblies
+        if self._doc is None and self._share is not None and self._share is not self:
+            self._doc = self._share.doc(live_docs)  # (one document for every component on one state)
         if self._doc is None:
             from openswx.exchange import migrate
+            part = self.part if isinstance(self.part, dict) else {}
+            if self.placeholder or not part:  # nothing to show: a part with no body
+                self._doc = PartDocument(part.get("name", self.name))
+                return self._doc
             if self.is_subassembly:  # subassembly: a rigid group of its components
-                self._doc = AssemblyDocument(self.part.get("name", "SubAssem"))
+                self._doc = AssemblyDocument(part.get("name", "SubAssem"))
                 self._doc.live_docs = live_docs or {}
             else:
-                self._doc = PartDocument(self.part.get("name", "Part"))
+                self._doc = PartDocument(part.get("name", "Part"))
             # a part (or subassembly) of a newer format is read as it is, not refused: the assembly holding it opens
             # view only (has_newer_parts), and Edit Part in context shows it view only (session.view_only)
-            self._doc.newer_format = migrate.newer(self.part, FORMAT if self.is_subassembly else PART_FORMAT)
-            self._doc.load_dict(self.part)
+            self._doc.newer_format = migrate.newer(part, FORMAT if self.is_subassembly else PART_FORMAT)
+            if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
+                self._doc.load_dict(part, solve=False)
+            else:
+                self._doc.load_dict(part)
         return self._doc
 
     def matrix(self, x=None):
@@ -91,9 +138,10 @@ class Component:
         R, _ = self.matrix(x)
         return R @ np.asarray(d, float)
 
-    def location(self) -> Location:
-        R, t = self.matrix()
-        rv = self.x[:3]
+    def location(self, x=None) -> Location:
+        x = self.x if x is None else np.asarray(x, float)
+        R, t = self.matrix(x)
+        rv = x[:3]
         ang = float(np.linalg.norm(rv))
         loc = Location(Vector(*t))
         if ang > 1e-12:
@@ -109,7 +157,7 @@ class _AssemblyFrame(Component):
     """The assembly's own frame as a mate entity owner: fixed at the origin (its Front / Top / Right planes)."""
 
     def __init__(self):
-        super().__init__(ASSEMBLY, {}, None, [0.0] * 6, True)
+        super().__init__(ASSEMBLY, {}, None, [0.0] * 6, True, id="")
 
 
 # The assembly files this process wrote lately, as (time.time(), resolved path): moving parts into the Cloud looks
@@ -180,13 +228,38 @@ class AssemblyDocument:
         self.explode: dict = {"steps": [], "active": False}
         self.drawing: dict = {}
         self.study: dict = {"fixtures": [], "loads": [], "element_size": None}
+        # the alternate position this user is looking at (a per-user key): its poses are shown, no `x` changes
+        self.active_alternate_position: str | None = None
 
-    def to_dict(self) -> dict:
+    @property
+    def cloud(self) -> bool:
+        """Whether this is a cloud assembly (a live collaboration client holds it)."""
+        c = getattr(self, "_collab", None)
+        return c is not None and getattr(c, "closed", True) is False
+
+    def _component_dict(self, c: Component, cloud: bool, refs: dict) -> dict:
+        ref = c.ref
+        if c.derived and c.derived.get("seed") in refs:  # (an instance is of its seed's state)
+            ref = refs[c.derived["seed"]]
+        extra = {**({"derived": c.derived} if c.derived else {}), **({"envelope": True} if c.envelope else {})}
+        if cloud:
+            out = {"id": c.id, "name": c.name, "ref": ref, "x": c.x.tolist(), "fixed": c.fixed, **extra,
+                   **({"speedpak": True} if c.speedpak else {})}
+        else:
+            out = {"name": c.name, "part": c.part, "link": c.link, "x": c.x.tolist(), "fixed": c.fixed, **extra,
+                   **({"file": c.file} if c.file else {}), **({"speedpak": True} if c.speedpak else {}),
+                   "id": c.id, **({"ref": ref} if ref is not None else {})}
+        c.unplaced  # noqa: B018 (drops raw["x"] once a local command has placed it)
+        return {**out, **c.raw}
+
+    def to_dict(self, cloud: bool = False) -> dict:
+        """The assembly as saved. The file form (.oswasm) keeps each component's part copy, link and file; the
+        cloud form (`cloud=True`) gives each component only {"id", "name", "ref", "x", "fixed"} (and `derived`,
+        `envelope`, `speedpak` when set, and fields kept as they came)."""
+        comps = self._all_components()
+        refs = {c.name: c.ref for c in comps if not c.derived}
         return {"format": FORMAT, "version": 1, "name": self.name, "mate_counter": self.mate_counter,
-                "components": [{"name": c.name, "part": c.part, "link": c.link, "x": c.x.tolist(), "fixed": c.fixed,
-                                **({"derived": c.derived} if c.derived else {}), **({"envelope": True} if c.envelope else {}),
-                                **({"file": c.file} if c.file else {}),
-                                **({"speedpak": True} if c.speedpak else {})} for c in self._all_components()],
+                "components": [self._component_dict(c, cloud, refs) for c in comps],
                 "mates": self._all_mates(base=True), "features": self.features,
                 "configurations": self.configurations, "active_config": self.active_config,
                 "display_states": self.display_states, "display_state": self.display_state, "explode": self.explode, "drawing": self.drawing, "study": self.study,
@@ -196,9 +269,38 @@ class AssemblyDocument:
                 "electrical": getattr(self, "electrical", {}), "composer": getattr(self, "composer", {}),
                 "requirements": getattr(self, "requirements", []),
                 **({"journal": self.journal} if getattr(self, "journal", None) is not None else {}),
+                **({"active_alternate_position": self.active_alternate_position}
+                   if getattr(self, "active_alternate_position", None) is not None else {}),
                 **getattr(self, "_extra", {})}  # (keys of the file this version does not use: written back)
 
-    def load_dict(self, d: dict) -> None:
+    def _ensure_ids(self) -> None:
+        """Give every component, mate and assembly feature an id where it has none (files from before ids)."""
+        for c in self._all_components():
+            if not isinstance(c.id, str) or not c.id:
+                c.id = new_id()
+        for item in [*self._all_mates(), *self.features]:
+            if isinstance(item, dict) and (not isinstance(item.get("id"), str) or not item["id"]):
+                item["id"] = new_id()
+
+    def _component_from(self, cd: dict) -> Component:
+        pose = _pose_of(cd.get("x"))
+        cid = cd.get("id")
+        c = Component(cd["name"], cd.get("part") if isinstance(cd.get("part"), dict) else {}, cd.get("link"),
+                      pose if pose is not None else [0.0] * 6, cd.get("fixed", False), cd.get("derived"),
+                      id=cid if isinstance(cid, str) and cid else None)
+        c.envelope, c.speedpak, c.file = bool(cd.get("envelope")), bool(cd.get("speedpak")), cd.get("file")
+        c.ref = cd.get("ref") if isinstance(cd.get("ref"), dict) else None
+        ph = cd.get("~placeholder")  # (put there by asmform.fill; never written)
+        c.placeholder = ph if ph in ("no_access", "not_here") else None
+        c.deleted = cd.get("~deleted") is True
+        c.raw = {k: v for k, v in cd.items() if k not in _COMPONENT_KEYS and not k.startswith("~")}
+        if pose is None and "x" in cd:  # (placed at the origin; the value is written back as it came)
+            c.raw["x"] = cd["x"]
+        return c
+
+    def load_dict(self, d: dict, solve: bool = True) -> None:
+        """Read the assembly from its file or cloud form. solve=False: positions stay as given (a cloud assembly
+        shows what the change that wrote them solved) and the mate status is evaluated at them."""
         from openswx.exchange import migrate
         newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         try:
@@ -208,7 +310,8 @@ class AssemblyDocument:
         self._extra = migrate.extras(d, {"format", "version", "name", "mate_counter", "components", "mates", "features",
                                          "explode", "drawing", "study", "named_views", "alternate_positions",
                                          "large_assembly_mode", "render", "electrical", "composer", "journal", "requirements",
-                                         "configurations", "active_config", "display_states", "display_state"})
+                                         "configurations", "active_config", "display_states", "display_state",
+                                         "active_alternate_position"})
         if newer and migrate.newer(d, FORMAT):
             self._extra["version"] = d["version"]
         self._parked, self._parked_mates = [], []
@@ -220,11 +323,10 @@ class AssemblyDocument:
         self.journal = d.get("journal")
         self.name = d.get("name", self.name)
         self.mate_counter = d.get("mate_counter", len(d.get("mates", [])))
-        self.components = [Component(c["name"], c["part"], c.get("link"), c["x"], c.get("fixed", False), c.get("derived"))
-                           for c in d.get("components", [])]
-        for c, cd in zip(self.components, d.get("components", [])):
-            c.envelope, c.speedpak, c.file = bool(cd.get("envelope")), bool(cd.get("speedpak")), cd.get("file")
+        self.components = [self._component_from(cd) for cd in d.get("components", [])]
         self.alternate_positions = d.get("alternate_positions", {})
+        aap = d.get("active_alternate_position")
+        self.active_alternate_position = aap if isinstance(aap, str) else None
         self.large_assembly_mode = bool(d.get("large_assembly_mode", False))
         self.mates = d.get("mates", [])
         self.features = d.get("features", [])
@@ -235,8 +337,27 @@ class AssemblyDocument:
         self.render = d.get("render", {})
         self.electrical = d.get("electrical", {})
         self.composer = d.get("composer", {})
+        self._ensure_ids()
         self._park()
-        self.solve()
+        if solve:
+            self.solve()
+        else:
+            self.evaluate()
+
+    def share_state_docs(self) -> None:
+        """Components pinned to the same state (document, seq) use one document: the first already loaded among
+        them, else the first of them when one is needed. Loads nothing itself."""
+        groups: dict[tuple, list[Component]] = {}
+        for c in self._all_components():
+            k = c.state_key
+            if k is not None and not c.placeholder:
+                groups.setdefault(k, []).append(c)
+        for group in groups.values():
+            lead = next((c for c in group if c._doc is not None), group[0])
+            for c in group:
+                c._share = None if c is lead else lead
+                if c is not lead and c._doc is not lead._doc:
+                    c._doc = lead._doc  # (None while the lead's is not loaded: doc() then asks the lead)
 
     def save_copy(self, path: str) -> str:
         """Write the assembly to `path` (.oswasm) as a copy, as it was read (each component's stored copy and file
@@ -321,7 +442,7 @@ class AssemblyDocument:
                 continue
             f = Path(c.file)
             f = (f if f.is_absolute() else base / f).resolve()
-            c.file, c.missing, c._doc = str(f), False, None
+            c.file, c.missing, c._doc, c._share = str(f), False, None, None
             if str(f).lower() in open_files:
                 c.link = open_files[str(f).lower()]
             elif f.exists():
@@ -522,6 +643,7 @@ class AssemblyDocument:
     def move(self, name: str, position=None, rotation=None) -> None:
         c = self.component(name)
         self._checkpoint()
+        c.raw.pop("x", None)  # (placed by this move: an unshowable position given before is replaced)
         if position is not None:
             c.x[3:] = position
         if rotation is not None:
@@ -543,7 +665,7 @@ class AssemblyDocument:
         targets = [x for x in self.components if x.part is c.part] if all_instances else [c]
         data = part.to_dict() if hasattr(part, "to_dict") else part
         for x in targets:
-            x.part, x.link, x._doc = data, link, None
+            x.part, x.link, x._doc, x._share = data, link, None, None
             f = getattr(part, "path", None) if link is None else None  # (a native file it came from: referred to)
             x.file = str(Path(f).resolve()) if f and Path(f).suffix.lower() in (".oswprt", ".oswasm") else None
         self.__dict__.pop("_ent_cache", None)
@@ -579,7 +701,7 @@ class AssemblyDocument:
         n = self._instance_number(base)
         comp = Component(f"{base}-{n}", seed.part, seed.link, seed.x.tolist(), False,
                          {"feature": feature, "seed": seed.name, **extra})
-        comp.file = seed.file
+        comp.file, comp.ref = seed.file, copy.deepcopy(seed.ref)
         self.components.append(comp)
         return comp
 
@@ -596,7 +718,7 @@ class AssemblyDocument:
                 raise DocumentError(f"{sname} is itself a pattern/mirror instance")
         self._checkpoint()
         name = self._feature_name("LocalLPattern" if kind == "linear" else "LocalCirPattern")
-        feat = {"name": name, "type": kind, "seeds": seeds, "count": int(count), "spacing": float(spacing),
+        feat = {"id": new_id(), "name": name, "type": kind, "seeds": seeds, "count": int(count), "spacing": float(spacing),
                 "direction": list(direction), "axis_origin": list(axis_origin), "axis_dir": list(axis_dir), "angle": float(angle)}
         self.features.append(feat)
         for sname in seeds:
@@ -613,7 +735,7 @@ class AssemblyDocument:
             raise DocumentError("mirror plane normal is zero")
         self._checkpoint()
         name = self._feature_name("MirrorComponent")
-        feat = {"name": name, "type": "mirror", "seeds": seeds, "origin": list(plane_origin), "normal": list(plane_normal)}
+        feat = {"id": new_id(), "name": name, "type": "mirror", "seeds": seeds, "origin": list(plane_origin), "normal": list(plane_normal)}
         self.features.append(feat)
         for sname in seeds:
             c = self._new_instance(self.component(sname), name, mirror=True)
@@ -696,7 +818,7 @@ class AssemblyDocument:
         for name in components or []:
             self.component(name)
         self._checkpoint()
-        feat = {"name": self._feature_name("Hole" if kind == "hole" else "Cut-Extrude"), "type": "cut", "kind": kind,
+        feat = {"id": new_id(), "name": self._feature_name("Hole" if kind == "hole" else "Cut-Extrude"), "type": "cut", "kind": kind,
                 "components": list(components or []), **p}
         _cut_tool(feat, self)  # validate
         self.features.append(feat)
@@ -774,14 +896,15 @@ class AssemblyDocument:
             if value is None or value2 is None or value2 < value:
                 raise DocumentError("limit mates need value (minimum) <= value2 (maximum)")
         self._checkpoint()
-        self.mate_counter += 1
+        counter = self.mate_counter
         label = {"coincident": "Coincident", "parallel": "Parallel", "perpendicular": "Perpendicular",
                  "distance": "Distance", "angle": "Angle", "concentric": "Concentric", "tangent": "Tangent",
                  "lock": "Lock", "width": "Width", "gear": "Gear", "symmetric": "Symmetric", "slot": "Slot",
                  "limit_distance": "LimitDistance", "limit_angle": "LimitAngle", "cam": "CamMateTangent", "path": "PathMate",
                  "rack_pinion": "RackPinion", "screw": "Screw", "hinge": "Hinge", "universal_joint": "UniversalJoint",
                  "linear_coupler": "LinearCoupler", "connection": "Magnetic"}[mtype]
-        mate = {"name": f"{label}{self.mate_counter}", "type": mtype, "a": a, "b": b, "value": value, "aligned": aligned}
+        name = self._mate_name(label)
+        mate = {"id": new_id(), "name": name, "type": mtype, "a": a, "b": b, "value": value, "aligned": aligned}
         if a2 is not None:
             mate.update(a2=a2, b2=b2)
         if value2 is not None:
@@ -797,15 +920,24 @@ class AssemblyDocument:
             Ra, ta = ca.matrix()
             Rb, tb = cb.matrix()
             mate["rel"] = [*Rotation.from_matrix(Ra.T @ Rb).as_rotvec(), *(Ra.T @ (tb - ta))]
+        self.mate_counter = max(counter, int(name[len(label):]))  # (kept for older openswx reading the file)
         self.mates.append(mate)
         st = self.solve()
         if mate["name"] in st["failing"]:
             self.mates.pop()
             self._undo.pop()
-            self.mate_counter -= 1
+            self.mate_counter = counter
             self.solve()
             raise DocumentError(f"{mate['name']} cannot be satisfied with the existing mates (over-defined)")
         return mate
+
+    def _mate_name(self, label: str) -> str:
+        """A new mate's name: `label` and one past the highest number among mate names `label<digits>` (parked
+        mates included), as feature names are made: two users offline do not share a counter."""
+        pat = re.compile(re.escape(label) + r"([0-9]+)")
+        used = [int(g.group(1)) for m in self._all_mates() if isinstance(m.get("name"), str)
+                for g in [pat.fullmatch(m["name"])] if g]
+        return f"{label}{max(used, default=0) + 1}"
 
     def edit_mate(self, name: str, value: float | None = None, aligned: bool | None = None) -> None:
         m = next((m for m in self.mates if m["name"] == name), None)
@@ -874,17 +1006,19 @@ class AssemblyDocument:
                 return comp, "axis", np.array([c.X, c.Y, c.Z]), np.array([d.X, d.Y, d.Z]), float(e.radius)
         raise DocumentError("mate faces must be planar or cylindrical")
 
-    def solve(self, hold: dict | None = None, hold_pose: dict | None = None) -> dict:
-        """Solve the mates. hold: {component: rotvec} orientations kept while the rest solves (Rotate
-        Component drives mechanical mates this way: the turned part may still slide); hold_pose:
-        {component: x} whole poses kept (a dragged part leading)."""
-        hold = hold or {}
-        hold_pose = hold_pose or {}
-        free = [c for c in self.components if not c.fixed and not c.derived]
+    def _mate_system(self, hold: dict, hold_pose: dict):
+        """The mates as equations in the free components' poses: (free, idx, x0, ents, comp_x, residuals). A
+        component that cannot be shown (an unshowable position, a placeholder) is not free, and its mates fail."""
+        held = {c.name for c in self.components if c.unplaced or c.placeholder}
+        free = [c for c in self.components if not c.fixed and not c.derived and c.name not in held]
         idx = {c.name: i for i, c in enumerate(free)}
         x0 = np.concatenate([c.x for c in free]) if free else np.zeros(0)
         ents = []
         for m in self.mates:
+            on = {m[k].get("component") for k in ("a", "b", "a2", "b2") if isinstance(m.get(k), dict)}
+            if on & held:
+                ents.append((m, None, "a component it names cannot be shown", None))
+                continue
             try:
                 extra = (self._local_entity(m["a2"]), self._local_entity(m["b2"]) if m.get("b2") else None) if m.get("a2") else None
                 ents.append((m, self._local_entity(m["a"]), self._local_entity(m["b"]), extra))
@@ -913,6 +1047,49 @@ class AssemblyDocument:
                     owners += ["(held)"] * 6
             return np.array(out, float), owners
 
+        return free, idx, x0, ents, comp_x, residuals
+
+    def _mate_status(self, X, free, idx, ents, residuals) -> dict:
+        """The status {failing, dof, state} at poses X (the free components' poses, concatenated); moves nothing
+        and commits no unwrapped angle."""
+        res, owners = residuals(X)
+        # degrees of freedom per component (6 minus constrained directions)
+        dof = {}
+        if len(X):
+            J = np.zeros((len(res), len(X)))
+            for j in range(len(X)):
+                Xp = X.copy(); Xp[j] += 1e-7
+                J[:, j] = (residuals(Xp)[0] - res) / 1e-7
+            if len(res):
+                s = np.linalg.svd(J, compute_uv=False)
+                rank = int((s > 1e-6 * max(1.0, s[0])).sum())
+                _, _, vt = np.linalg.svd(J)
+                null = vt[rank:]
+            else:
+                null = np.eye(len(X))
+            for c in free:
+                cols = slice(6 * idx[c.name], 6 * idx[c.name] + 6)
+                dof[c.name] = int(np.linalg.matrix_rank(null[:, cols], tol=1e-6)) if null.size else 0
+        for m in self.mates:  # (trial evaluations: nothing to commit)
+            m.pop("_pending", None)
+        failing = sorted({owners[i] for i, r in enumerate(res) if abs(r) > 1e-6 and owners[i] != "(held)"})
+        failing += [m["name"] for m, ea, eb, _x in ents if ea is None]
+        return {"failing": failing, "dof": dof,
+                "state": "over_defined" if failing else ("fully_defined" if not any(dof.values()) else "under_defined")}
+
+    def evaluate(self) -> dict:
+        """The mate status at the current positions, as solve() reports it, moving nothing: positions, pattern
+        instances and mates' unwrapped angles stay as they are (a cloud assembly shows positions as given)."""
+        free, idx, x0, ents, _comp_x, residuals = self._mate_system({}, {})
+        self.status = self._mate_status(x0, free, idx, ents, residuals)
+        self.revision += 1
+        return self.status
+
+    def solve(self, hold: dict | None = None, hold_pose: dict | None = None) -> dict:
+        """Solve the mates. hold: {component: rotvec} orientations kept while the rest solves (Rotate
+        Component drives mechanical mates this way: the turned part may still slide); hold_pose:
+        {component: x} whole poses kept (a dragged part leading)."""
+        free, idx, x0, ents, comp_x, residuals = self._mate_system(hold or {}, hold_pose or {})
         res0, owners = residuals(x0)
 
         def run(start):
@@ -941,37 +1118,28 @@ class AssemblyDocument:
             X = x0
         for m in self.mates:  # trial evaluations must not move the unwrapped angles
             m.pop("_pending", None)
-        res, owners = residuals(X)
+        residuals(X)
         for m in self.mates:  # commit them from the solution
             if "_pending" in m:
                 m["unwrap"] = m.pop("_pending")
         for c in free:
             c.x = comp_x(c, X).copy()
         self._update_derived()
-        # degrees of freedom per component (6 minus constrained directions)
-        dof = {}
-        if len(X):
-            J = np.zeros((len(res), len(X)))
-            for j in range(len(X)):
-                Xp = X.copy(); Xp[j] += 1e-7
-                J[:, j] = (residuals(Xp)[0] - res) / 1e-7
-            if len(res):
-                s = np.linalg.svd(J, compute_uv=False)
-                rank = int((s > 1e-6 * max(1.0, s[0])).sum())
-                _, _, vt = np.linalg.svd(J)
-                null = vt[rank:]
-            else:
-                null = np.eye(len(X))
-            for c in free:
-                cols = slice(6 * idx[c.name], 6 * idx[c.name] + 6)
-                dof[c.name] = int(np.linalg.matrix_rank(null[:, cols], tol=1e-6)) if null.size else 0
-        failing = sorted({owners[i] for i, r in enumerate(res) if abs(r) > 1e-6 and owners[i] != "(held)"})
-        failing += [m["name"] for m, ea, eb, _x in ents if ea is None]
-        self.status = {"failing": failing, "dof": dof,
-                       "state": "over_defined" if failing else ("fully_defined" if not any(dof.values()) else "under_defined")}
+        self.status = self._mate_status(X, free, idx, ents, residuals)
         self.revision += 1
         self.dirty = True
         return self.status
+
+    def shown_pose(self, c: Component) -> np.ndarray:
+        """Where component `c` is shown: its pose in the active alternate position when one is active and has
+        it (this user's view: nothing moves), else `c.x`."""
+        name = getattr(self, "active_alternate_position", None)
+        if name:
+            alt = (getattr(self, "alternate_positions", None) or {}).get(name)
+            p = _pose_of(alt.get(c.name)) if isinstance(alt, dict) else None
+            if p is not None:
+                return np.array(p, float)
+        return c.x
 
     def world_shapes(self):
         out = []
@@ -979,7 +1147,7 @@ class AssemblyDocument:
             body = self._local_body(c)
             if body is None:
                 continue
-            shape = body.moved(c.location())
+            shape = body.moved(c.location(self.shown_pose(c)))
             off = self._explode_offset(c.name)
             if off.any():
                 shape = shape.moved(Location(Vector(*off)))
@@ -1016,12 +1184,13 @@ class AssemblyDocument:
                 "dirty": self.dirty, "can_undo": bool(self._undo), "can_redo": bool(self._redo),
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
                 "components": [{"name": c.name, "fixed": c.fixed, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
-                                "derived": c.derived, "subassembly": c.is_subassembly, "pose": c.x.tolist(),
-                                "position": [round(v, 6) for v in c.x[3:]],
-                                "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(c.x[:3]).as_euler("xyz", degrees=True)],
+                                "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
+                                "position": [round(v, 6) for v in x[3:]],
+                                "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak}
-                               for c in self.components],
+                               for c in self.components for x in [self.shown_pose(c)]],
                 "alternate_positions": {k: None for k in getattr(self, "alternate_positions", {})},
+                "active_alternate_position": getattr(self, "active_alternate_position", None),
                 "large_assembly_mode": getattr(self, "large_assembly_mode", False),
                 "mates": [{**m, "error": m["name"] in self.status.get("failing", [])} for m in self.mates],
                 "state": self.status.get("state"), "volume_mm3": round(mp["volume"], 6), "bodies": mp["bodies"],
@@ -1077,7 +1246,7 @@ class AssemblyDocument:
                "large_assembly_mode": lam}
         for c, shape in self.world_shapes():
             if c.speedpak:  # the simplified (defeatured) body stands in for the part on screen
-                shape = self.speedpak_body(c).moved(c.location())
+                shape = self.speedpak_body(c).moved(c.location(self.shown_pose(c)))
             # Large Assembly Mode: a coarser tessellation and no edges, for speed
             m = tessellate(shape, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2)
             for f in m["faces"]:
