@@ -598,3 +598,28 @@ def test_review_tries_exactly_the_pins_an_update_would_move(w, monkeypatch):
     assert tried[9] == ({(BRACKET, 5), (BRACKET, 8)}, {"Bracket-1", "Bracket-2", "Bracket-3"})
     S.collab_update(target="version")
     assert _seqs(asm) == [6, 6, 8]  # (what the review tried)
+
+
+def test_a_pin_moved_since_the_last_check_is_checked_again(w):
+    """The rows of a check are for the pins of that moment: after an update the server reports the new pin with
+    nothing newer, so an undo of the update (or a remote re-pin) asks again, and the banner comes back."""
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+    S.collab_update(components=["Bracket-1"])
+    w.fake.references[ASM] = [row(asm, "Base-1", BASE, 3, 3),  # (what the server says now: pinned at its latest)
+                              *(row(asm, n, BRACKET, 6, 6) for n in ("Bracket-1", "Bracket-2"))]
+    checked(c)
+    assert asm.summary()["cloud_updates"] is None
+    bracket_moved_on(w, asm)  # (pinned at 5 again, as the server will say after the undo)
+    n = w.fake.count("GET", REFS)
+    S.undo()
+    assert updates.CHECKER.settle()
+    assert w.fake.count("GET", REFS) == n + 1
+    assert asm.summary()["cloud_updates"]["text"] == "1 part has newer changes"
+    n = w.fake.count("GET", REFS)
+    S.move_component("Base-1", position=[1, 0, 0])  # (no pin moved: no check)
+    c.on_frame(remote(9, [{"op": "set", "path": ["components", asm.component("Bracket-2").id, "fixed"],
+                           "value": True}]))
+    settle(c)
+    assert updates.CHECKER.settle() and w.fake.count("GET", REFS) == n

@@ -135,6 +135,7 @@ class AsmClient(D.DocClient):
         self._refetch_thread: threading.Thread | None = None
         self._refetching = False  # a thread is fetching the states a reconnect found missing
         self.references: dict | None = None  # the last update check: {"time", "rows"} (updates.py)
+        self._pins: frozenset | None = None  # (component id, pin) as last shown or recorded (`_pins_moved`)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -279,6 +280,7 @@ class AsmClient(D.DocClient):
         self.not_here = not_here
         self.newer_parts = doc.has_newer_parts()  # (once per load, not at every status)
         self._set_tree(asked)
+        self._pins_moved()
 
     # ------------------------------------------------------------------------------- states a frame pins
 
@@ -561,6 +563,17 @@ class AsmClient(D.DocClient):
         super()._local(command)
         if self.doc is not None:
             self.newer_parts = self.doc.has_newer_parts()  # (what the command inserted)
+        self._pins_moved()
+
+    def _pins_moved(self) -> None:
+        """After a load or a local change: when a component's pin moved (an undo of an update, a remote re-pin, an
+        insert), the last update check's rows are about the old pins, so the assembly is checked again (throttled:
+        at most one check every updates.MIN_GAP seconds)."""
+        doc = self.doc
+        pins = frozenset((c.id, c.state_key) for c in doc._all_components()) if doc is not None else frozenset()
+        old, self._pins = self._pins, pins
+        if old is not None and pins != old and self.references is not None and not self.closed:
+            updates.poke(self, throttle=True)
 
     def status(self) -> dict:
         return {**super().status(), "loading": self.loading}
