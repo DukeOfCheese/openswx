@@ -534,3 +534,46 @@ def test_insert_and_replace_into_an_assembly_closed_meanwhile_change_nothing(wor
     with pytest.raises(FAILS, match="closed meanwhile"):
         S.replace_component("Bracket-1", document_id=BASE, seq=9)
     assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 5}
+
+
+def test_offline_a_newer_kept_state_wins_over_an_older_latest_pin(world):
+    _, asm, _ = open_rig(world)
+    assert S.collab_fetch_state(document_id=BASE)["seq"] == 3  # (the latest pin: 3)
+    assert S.collab_fetch_state(document_id=BRACKET)["seq"] == 5  # (the latest pin: 5)
+    keep_store(BASE, part_states()[(BASE, 3)], 7, name="Base", project_id="p1")  # (confirmed here since: 7)
+    keep_store(BRACKET, part_states()[(BRACKET, 5)], 1, name="Bracket", project_id="p2")  # (an older store)
+    world.fake.down = True
+    assert S.collab_fetch_state(document_id=BASE)["seq"] == 7
+    assert S.collab_fetch_state(document_id=BRACKET)["seq"] == 5
+    out = S.insert_component(document_id=BASE)
+    assert ref_of(asm, out["component"]) == {"document": BASE, "seq": 7}
+
+
+class _Minting:
+    def __init__(self, fail_enter=False, fail_exit=False):
+        self.fail_enter, self.fail_exit = fail_enter, fail_exit
+
+    def __enter__(self):
+        if self.fail_enter:
+            raise RuntimeError("minting failed")
+
+    def __exit__(self, *exc):
+        if self.fail_exit:
+            raise RuntimeError("minting failed at the end")
+
+
+@pytest.mark.parametrize("where", ["enter", "exit"])
+def test_the_busy_count_never_sticks_when_the_hook_fails(world, monkeypatch, where):
+    from collab_fakes import remote, settle
+    _, asm, c = open_rig(world)
+    bid = asm.component("Bracket-2").id
+    monkeypatch.setattr(c, "mint", object())  # (the active part still uses a kept client id: before mints)
+    monkeypatch.setattr(D.ids, "minting", lambda *a: _Minting(where == "enter", where == "exit"))
+    with pytest.raises(Exception, match="minting failed"):
+        S.move_component("Base-1", position=[1, 0, 0])
+    assert c.busy == 0
+    monkeypatch.setattr(c, "mint", None)
+    c.on_frame(remote(5, [{"op": "set", "path": ["components", bid, "fixed"], "value": True}]))
+    assert c.pump(wait=5) is False  # (nothing in flight: applied at once)
+    settle(c)
+    assert asm.component("Bracket-2").fixed is True

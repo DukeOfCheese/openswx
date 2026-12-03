@@ -2085,42 +2085,52 @@ class Hook:
         if name in self.SKIP or name.startswith("collab_"):
             return None
         cs = [c for c in list(CLIENTS.values()) if not c.closed and c._shown_here()]
-        for c in cs:
-            c.busy += 1
-            try:
-                c._catch_up()  # (a diverged part: brought up to date before the command edits it)
-                c._prime()
-            except Exception:  # noqa: BLE001 - reads then name every feature: a change still goes out
-                log.exception("could not note the features of %s", c.doc_id)
-                c._feature_json = {}
-        if not cs:
-            return None
-        mint = None  # (the active part still uses a kept client id: the ids this command makes carry it)
-        active = client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
-        if active is not None and active.mint is not None and active in cs:
-            mint = ids.minting(active.engine.client_id.partition(".")[0], active.mint)
-            mint.__enter__()
+        counted: list = []  # (the clients this call added to `busy`: taken back if it fails, so none stays busy)
+        try:
+            for c in cs:
+                c.busy += 1
+                counted.append(c)
+                try:
+                    c._catch_up()  # (a diverged part: brought up to date before the command edits it)
+                    c._prime()
+                except Exception:  # noqa: BLE001 - reads then name every feature: a change still goes out
+                    log.exception("could not note the features of %s", c.doc_id)
+                    c._feature_json = {}
+            if not cs:
+                return None
+            mint = None  # (the active part still uses a kept client id: the ids this command makes carry it)
+            active = client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
+            if active is not None and active.mint is not None and active in cs:
+                mint = ids.minting(active.engine.client_id.partition(".")[0], active.mint)
+                mint.__enter__()
+        except BaseException:
+            for c in counted:
+                c.busy = max(0, c.busy - 1)
+            APPLIER.poke()
+            raise
         return cs, name, mint
 
     def after(self, token, ok: bool) -> None:
         if token is None:
             return
         cs, name, mint = token
-        if mint is not None:
-            mint.__exit__(None, None, None)
         first: Exception | None = None
-        for c in cs:
-            try:
-                c._after_command(name, ok)
-            except DocumentError as exc:
-                first = first or exc
-            except Exception as exc:  # noqa: BLE001 - never leave an edit on screen that is not on its way
-                log.exception("could not record a change to %s", c.doc_id)
-                first = first or DocumentError(f"the change could not be recorded for the collaboration server "
-                                               f"({type(exc).__name__}: {exc})")
-            finally:
-                c.busy = max(0, c.busy - 1)
-        APPLIER.poke()
+        try:
+            if mint is not None:
+                mint.__exit__(None, None, None)
+        finally:  # (every client's command is recorded and its `busy` taken back, whatever the minting did)
+            for c in cs:
+                try:
+                    c._after_command(name, ok)
+                except DocumentError as exc:
+                    first = first or exc
+                except Exception as exc:  # noqa: BLE001 - never leave an edit on screen that is not on its way
+                    log.exception("could not record a change to %s", c.doc_id)
+                    first = first or DocumentError(f"the change could not be recorded for the collaboration server "
+                                                   f"({type(exc).__name__}: {exc})")
+                finally:
+                    c.busy = max(0, c.busy - 1)
+            APPLIER.poke()
         if first is not None and ok:
             raise first
 

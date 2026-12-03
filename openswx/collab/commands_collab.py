@@ -771,8 +771,8 @@ def _fetch_online(url: str, cache, doc: str, seq: int | None, version: str | Non
 
 def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None, free: bool) -> dict:
     """The state from this computer (the command lock held, or the server out of reach): the seq given; for a
-    version, the seq last fetched for it; for the latest, the open document's confirmed seq, else the one last
-    fetched as the latest, else (offline) its store's. The content from the state cache, else from its store at
+    version, the seq last fetched for it; for the latest, the open document's confirmed seq, else the newer of the
+    one last fetched as the latest and (offline) its store's confirmed seq. The content from the state cache, else from its store at
     that seq (then kept in the cache)."""
     from openswx.collab import blobs as B
     from openswx.collab import ids
@@ -786,10 +786,12 @@ def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None,
         open_c = client.CLIENTS.get(doc)
         seq = open_c.seq if open_c is not None and not open_c.closed else None
         if seq is None:
-            seq = _PINS.get((host, doc, None))
-        if seq is None and free:  # (offline: the confirmed state kept here)
-            stored = ST.from_store(host, doc)
-            seq = stored[0] if stored is not None else None
+            known = [_PINS.get((host, doc, None))]
+            if free:  # (offline: the confirmed state kept here too; the newer of it and the remembered latest wins)
+                stored = ST.from_store(host, doc)
+                known.append(stored[0] if stored is not None else None)
+            known = [k for k in known if k is not None]
+            seq = max(known) if known else None
     words = _NO_CACHE if not free else (f"cannot reach {url}, and that state is not on this computer (a document "
                                         f"opened here before can be used offline)")
     if seq is None:
