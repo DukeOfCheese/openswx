@@ -1,0 +1,212 @@
+"""Tests: filling a cloud assembly from pinned states, renaming components and mates inside our own changes,
+and the engine's operations on a dict."""
+import copy
+
+import pytest
+
+from openswx.collab import asmform
+from openswx.collab.patch import PatchError
+from openswx.core.assembly import AssemblyDocument
+from openswx.core.document import PartDocument
+
+A, B, C = "a" * 32, "b" * 32, "c" * 32
+
+
+def ref(doc, seq=1, **kw):
+    return {"document": doc, "seq": seq, **kw}
+
+
+def comp(cid, name, r):
+    return {"id": cid, "name": name, "ref": r, "x": [0, 0, 0, 0, 0, 0], "fixed": False}
+
+
+def content(*comps):
+    return {"format": "openswx-assembly", "version": 1, "name": "T", "components": list(comps), "mates": []}
+
+
+def part(name):
+    return PartDocument(name).to_dict()
+
+
+def recorder(states):
+    calls = []
+
+    def state(doc, seq):
+        calls.append((doc, seq))
+        return states.get((doc, seq))
+
+    return state, calls
+
+
+def test_fill_puts_each_state_in_its_components():
+    pa, pb = part("A"), part("B")
+    state, calls = recorder({(A, 1): pa, (B, 2): pb})
+    c = content(comp("c1", "A-1", ref(A)), comp("c2", "A-2", ref(A)), comp("c3", "B-1", ref(B, 2)))
+    out = asmform.fill(c, state, lambda d, s: "not_here")
+    assert [x["part"] for x in out["components"]] == [pa, pa, pb]
+    assert sorted(calls) == [(A, 1), (B, 2)]
+    assert all("~placeholder" not in x for x in out["components"])
+    assert "part" not in c["components"][0]  # (the input is left as it was)
+    asm = AssemblyDocument("T")
+    asm.load_dict(out, solve=False)
+    assert [x.name for x in asm.components] == ["A-1", "A-2", "B-1"]
+    assert all(x.placeholder is None for x in asm.components)
+
+
+def test_a_subassembly_is_filled_recursively():
+    pa = part("A")
+    sub = content(comp("s1", "A-1", ref(A)))
+    state, _ = recorder({(A, 1): pa, (B, 1): sub})
+    out = asmform.fill(content(comp("c1", "Sub-1", ref(B))), state, lambda d, s: "not_here")
+    inner = out["components"][0]["part"]
+    assert inner["components"][0]["part"] == pa
+    assert "part" not in sub["components"][0]
+    asm = AssemblyDocument("T")
+    asm.load_dict(out, solve=False)
+    assert asm.components[0].is_subassembly
+
+
+def test_unavailable_states_become_placeholders_with_the_reason():
+    state, calls = recorder({})
+    out = asmform.fill(content(comp("c1", "A-1", ref(A))), state, lambda d, s: "not_here")
+    c = out["components"][0]
+    assert c["~placeholder"] == "not_here" and c["part"] == asmform.placeholder_part()
+    assert calls == [(A, 1)]
+    asm = AssemblyDocument("T")
+    asm.load_dict(out, solve=False)
+    assert asm.components[0].placeholder == "not_here"
+
+
+@pytest.mark.parametrize("bad", [
+    {"document": "../x", "seq": 1}, {"document": "a" * 33, "seq": 1}, {"document": "", "seq": 1},
+    {"document": "a\0b", "seq": 1}, {"document": 5, "seq": 1},
+    {"document": A, "seq": -1}, {"document": A, "seq": True}, {"document": A, "seq": 1.5},
+    {"document": A, "seq": 2 ** 60}, {"document": A, "seq": "3"},
+    {"document": A, "seq": 1, "version": "v" * 201}, {"document": A, "seq": 1, "version": 5},
+])
+def test_hostile_refs_are_never_asked_for(bad):
+    state, calls = recorder({(A, 1): part("A")})
+    out = asmform.fill(content(comp("c1", "A-1", bad)), state, lambda d, s: "not_here")
+    assert calls == []
+    assert out["components"][0]["~placeholder"] == "no_access"
+    assert asmform.valid_ref(bad) is None
+    assert asmform.refs_of(content(comp("c1", "A-1", bad))) == []
+
+
+def test_valid_ref_gives_document_and_seq():
+    assert asmform.valid_ref(ref(A, 7, version="v1")) == (A, 7)
+    assert asmform.valid_ref(ref(A, 0, version=None)) == (A, 0)
+
+
+def test_a_state_that_contains_itself_stops_at_the_limit():
+    me = content(comp("c1", "Me-1", ref(A)))
+    state, calls = recorder({(A, 1): me})
+    out = asmform.fill(content(comp("c0", "Me-1", ref(A))), state, lambda d, s: "not_here")
+    assert calls == [(A, 1)]
+    node, depth = out["components"][0], 1
+    while node["part"].get("components"):
+        node, depth = node["part"]["components"][0], depth + 1
+    assert depth == asmform.MAX_NESTING
+    assert node["~placeholder"] == "no_access" and node["part"] == asmform.placeholder_part()
+
+
+def test_refs_in_finds_refs_in_any_frame_and_caps_them():
+    frame = {"t": "change", "ops": [{"op": "set", "path": ["components", "c1", "ref"], "value": ref(A, 3)},
+                                    {"op": "insert", "list": ["components"], "item": comp("c9", "X-1", ref(B))}]}
+    assert asmform.refs_in(frame) == [(A, 3), (B, 1)]
+    frame2 = {"ops": [{"item": {"id": str(i), "ref": ref(f"{i:032x}", i)}} for i in range(5000)]}
+    got = asmform.refs_in(frame2)
+    assert len(got) == asmform.MAX_STATES == 4096 and len(set(got)) == 4096
+    assert got[0] == (f"{0:032x}", 0)
+    assert asmform.refs_of(content(comp("1", "a", ref(A)), comp("2", "b", ref(B)), comp("3", "c", ref(A)))) == [(A, 1), (B, 1)]
+
+
+def _live():
+    return {"components": [comp("c1", "Bracket-1", ref(A)), comp("c2", "Bracket-2", ref(A))],
+            "mates": [], "features": [], "configurations": {"Default": {"suppressed": [], "mate_values": {}}},
+            "display_states": {}, "alternate_positions": {}, "explode": {"steps": [], "active": False}}
+
+
+def test_renaming_a_component_rewrites_every_reference_it_wrote():
+    live = _live()
+    d = copy.deepcopy(live)
+    d["mates"] = [{"id": "m1", "name": "M", "a": {"component": "Bracket-2"}, "b": {"component": "Other-1"},
+                   "a2": {"component": "Bracket-2"}, "b2": {"component": "Bracket-2"}}]
+    d["features"] = [{"id": "f1", "type": "linear", "seeds": ["Bracket-2", "X"], "components": ["Bracket-2"]}]
+    d["components"].append({**comp("c3", "Bracket-3", ref(A)), "derived": {"feature": "f1", "seed": "Bracket-2"}})
+    d["configurations"]["Cfg"] = {"suppressed": ["Bracket-2", "Y"], "mate_values": {}}
+    d["display_states"]["DS"] = {"hidden": ["Bracket-2"]}
+    d["explode"] = {"steps": [{"name": "S", "components": ["Bracket-2"]}], "active": True}
+    d["alternate_positions"]["Alt"] = {"Bracket-2": [1, 2, 3], "Z": [0, 0, 0]}
+    asmform.rename_component(d, live, "Bracket-2", "Bracket-9")
+    m = d["mates"][0]
+    assert [m[k]["component"] for k in ("a", "b", "a2", "b2")] == ["Bracket-9", "Other-1", "Bracket-9", "Bracket-9"]
+    assert d["features"][0]["seeds"] == ["Bracket-9", "X"] and d["features"][0]["components"] == ["Bracket-9"]
+    assert d["components"][2]["derived"]["seed"] == "Bracket-9"
+    assert d["configurations"]["Cfg"]["suppressed"] == ["Bracket-9", "Y"]
+    assert d["display_states"]["DS"]["hidden"] == ["Bracket-9"]
+    assert d["explode"]["steps"][0]["components"] == ["Bracket-9"]
+    assert d["alternate_positions"]["Alt"] == {"Bracket-9": [1, 2, 3], "Z": [0, 0, 0]}
+
+
+def test_references_written_by_others_keep_the_old_name():
+    live = _live()
+    live["mates"] = [{"id": "m1", "name": "M", "a": {"component": "Bracket-2"}, "b": {"component": "Bracket-1"}}]
+    live["features"] = [{"id": "f1", "type": "linear", "seeds": ["Bracket-2"]}]
+    live["configurations"]["Cfg"] = {"suppressed": ["Bracket-2"], "mate_values": {}}
+    live["display_states"]["DS"] = {"hidden": ["Bracket-2"]}
+    live["alternate_positions"]["Alt"] = {"Bracket-2": [1, 2, 3]}
+    live["explode"] = {"steps": [{"name": "S", "components": ["Bracket-2"]}], "active": True}
+    d = copy.deepcopy(live)
+    d["mates"].append({"id": "m2", "name": "N", "a": {"component": "Bracket-2"}, "b": {"component": "Bracket-1"}})
+    asmform.rename_component(d, live, "Bracket-2", "Bracket-9")
+    assert d["mates"][0] == live["mates"][0]  # (equal to live's: written by someone else)
+    assert d["mates"][1]["a"]["component"] == "Bracket-9"
+    assert d["features"] == live["features"] and d["configurations"] == live["configurations"]
+    assert d["display_states"] == live["display_states"] and d["explode"] == live["explode"]
+    assert d["alternate_positions"] == live["alternate_positions"]
+
+
+def test_renaming_a_mate_rewrites_mate_values():
+    live = _live()
+    live["configurations"]["Old"] = {"suppressed": [], "mate_values": {"Distance1": 5}}
+    d = copy.deepcopy(live)
+    d["configurations"]["Default"]["mate_values"] = {"Distance1": 3, "Angle1": 10}
+    d["configurations"]["New"] = {"suppressed": [], "mate_values": {"Distance1": 7}}
+    asmform.rename_mate(d, live, "Distance1", "Distance2")
+    assert d["configurations"]["Default"]["mate_values"] == {"Distance2": 3, "Angle1": 10}
+    assert d["configurations"]["New"]["mate_values"] == {"Distance2": 7}
+    assert d["configurations"]["Old"]["mate_values"] == {"Distance1": 5}  # (not ours)
+
+
+def test_apply_ops_on_a_dict():
+    d = {"name": "T", "mates": [{"id": "m1", "v": 1}, {"id": "m2", "v": 2}],
+         "configurations": {"Default": {"suppressed": []}}}
+    before = copy.deepcopy(d)
+    out = asmform.apply_ops(d, [
+        {"op": "set", "path": ["name"], "value": "U"},
+        {"op": "set", "path": ["configurations", "Cfg"], "value": {"suppressed": ["x"]}},
+        {"op": "set", "path": ["mates", "m2", "v"], "value": 20},
+        {"op": "insert", "list": ["mates"], "item": {"id": "m3", "v": 3}, "pos": "p", "index": 0},
+        {"op": "move", "list": ["mates"], "id": "m1", "pos": "q", "index": 2},
+        {"op": "remove", "list": ["mates"], "id": "m2"},
+        {"op": "unset", "path": ["configurations", "Default"]},
+    ])
+    assert d == before and out is not d
+    assert out["name"] == "U" and out["configurations"] == {"Cfg": {"suppressed": ["x"]}}
+    assert [m["id"] for m in out["mates"]] == ["m3", "m1"]
+    out2 = asmform.apply_ops(d, [{"op": "insert", "list": ["mates"], "item": {"id": "m4"}, "pos": "p"},
+                                 {"op": "unset", "path": ["mates", "m1"]}])
+    assert [m["id"] for m in out2["mates"]] == ["m2", "m4"]
+    for bad in ({"op": "remove", "list": ["mates"], "id": "zz"},
+                {"op": "move", "list": ["mates"], "id": "zz", "pos": "p"},
+                {"op": "set", "path": ["mates", "zz", "v"], "value": 1},
+                {"op": "unset", "path": ["nothing"]},
+                {"op": "insert", "list": ["mates"], "item": {"id": "m1"}, "pos": "p"},
+                {"op": "insert", "list": ["mates"], "item": {"id": "n"}, "pos": "p", "index": 9},
+                {"op": "insert", "list": ["name"], "item": {"id": "n"}, "pos": "p"},
+                {"op": "set", "path": ["name", "deeper"], "value": 1},
+                {"op": "frob", "path": ["name"]}):
+        with pytest.raises(PatchError):
+            asmform.apply_ops(d, [bad])
+    assert d == before
