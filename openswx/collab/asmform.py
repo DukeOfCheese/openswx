@@ -11,11 +11,11 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable
 
-from openswx.collab.patch import PatchError
+from openswx.collab.patch import PatchError, _walk, edit_list, edit_node
 from openswx.core.assembly import valid_ref as _valid
 from openswx.core.document import PartDocument
 
-MAX_NESTING = 16  # levels of subassemblies: a component at this level is a placeholder
+MAX_NESTING = 16  # assembly levels (the top one is level 1); a subassembly past it is a placeholder
 MAX_STATES = 4096  # refs `refs_in` reports
 PLACEHOLDER = "Not available"
 WHY = {"no_access": "This part is not available to you", "not_here": "Not on this computer"}
@@ -81,20 +81,24 @@ def fill(content: dict, state: Callable[[str, int], dict | None], why: Callable[
         return asked[key]
 
     def one(c, level: int):
+        """A component of the assembly at `level` (the top one is 1)."""
         if not isinstance(c, dict):
             return c
         c = dict(c)
         key = valid_ref(c.get("ref"))
-        if key is None or level >= MAX_NESTING:
+        if key is None or (key not in asked and len(asked) >= MAX_STATES):
             c["part"], c["~placeholder"] = placeholder_part(), "no_access"
             return c
         s = get(key)
         if s is None:
             c["part"], c["~placeholder"] = placeholder_part(), why(*key)
         elif _is_assembly(s):
-            if (key, level) not in filled:
-                filled[(key, level)] = level_of(s, level + 1)
-            c["part"] = filled[(key, level)]
+            if level >= MAX_NESTING:  # (it would be assembly level 17)
+                c["part"], c["~placeholder"] = placeholder_part(), "no_access"
+            else:
+                if (key, level) not in filled:
+                    filled[(key, level)] = level_of(s, level + 1)
+                c["part"] = filled[(key, level)]
         else:
             c["part"] = s
         return c
@@ -109,17 +113,14 @@ def fill(content: dict, state: Callable[[str, int], dict | None], why: Callable[
 
 # ---- renaming inside our own changes ----
 
-def _item(items, item_id):
-    for x in items if isinstance(items, list) else ():
-        if isinstance(x, dict) and x.get("id") == item_id:
-            return x
-    return None
-
-
 def _ours(items, live_items):
     """The items of a keyed list that our changes wrote (not in `live`, or different from its item)."""
+    by_id = {}
+    for x in live_items if isinstance(live_items, list) else ():
+        if isinstance(x, dict) and isinstance(x.get("id"), str):
+            by_id[x["id"]] = x
     for x in items if isinstance(items, list) else ():
-        if isinstance(x, dict) and _item(live_items, x.get("id")) != x:
+        if isinstance(x, dict) and by_id.get(x.get("id")) != x:
             yield x
 
 
@@ -133,6 +134,9 @@ def _ours_keys(m, live_m):
             yield k, v
 
 
+# `_swap` and `_rekey` work on one value of a configuration, display state, explode step list or alternate
+# position that our changes wrote. The engine sets these as a whole value, so a value that differs from
+# `live` is wholly ours: it is rewritten all through, never value by value against `live`.
 def _swap(lst, old, new):
     if isinstance(lst, list):
         lst[:] = [new if x == old else x for x in lst]
@@ -181,37 +185,6 @@ def rename_mate(d: dict, live: dict, old: str, new: str) -> None:
             _rekey(cfg.get("mate_values"), old, new)
 
 
-# ---- the engine's operations on a dict ----
-
-def _find(lst, item_id) -> int:
-    if not isinstance(lst, list):
-        raise PatchError(f"no list to find {item_id!r} in")
-    for i, x in enumerate(lst):
-        if isinstance(x, dict) and x.get("id") == item_id:
-            return i
-    raise PatchError(f"no item {item_id!r} in the list")
-
-
-def _walk(node, segments):
-    for seg in segments:
-        if isinstance(node, dict):
-            if seg not in node:
-                raise PatchError(f"no {seg!r} here")
-            node = node[seg]
-        elif isinstance(node, list):
-            node = node[_find(node, seg)]
-        else:
-            raise PatchError(f"cannot go into a {type(node).__name__} at {seg!r}")
-    return node
-
-
-def _landing(op, size) -> int:
-    at = op.get("index")
-    if at is None:
-        return size
-    if isinstance(at, bool) or not isinstance(at, int) or not 0 <= at <= size:
-        raise PatchError(f"{op['op']}: index {at!r} is outside the list (0 to {size})")
-    return at
 
 
 def apply_ops(d: dict, ops: list[dict]) -> dict:
@@ -235,35 +208,9 @@ def _apply(d: dict, op: dict) -> None:
     if not path or not all(isinstance(s, str) for s in path):
         raise PatchError(f"{kind}: bad path {path!r}")
     if kind in ("set", "unset"):
-        parent, last = _walk(d, path[:-1]), path[-1]
-        if isinstance(parent, dict):
-            if kind == "set":
-                parent[last] = copy.deepcopy(op["value"])
-            elif last in parent:
-                del parent[last]
-            else:
-                raise PatchError(f"unset: no {last!r} to remove")
-        elif isinstance(parent, list):
-            i = _find(parent, last)
-            if kind == "set":
-                parent[i] = copy.deepcopy(op["value"])
-            else:
-                del parent[i]
-        else:
-            raise PatchError(f"{kind}: {path[:-1]!r} holds no map or keyed list")
+        edit_node(_walk(d, path[:-1]), path[-1], op)
         return
     lst = _walk(d, path)
     if not isinstance(lst, list):
         raise PatchError(f"{kind}: {path!r} is not a list")
-    if kind == "insert":
-        item = copy.deepcopy(op["item"])
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            raise PatchError("insert: the item has no id")
-        if any(isinstance(x, dict) and x.get("id") == item["id"] for x in lst):
-            raise PatchError(f"insert: {item['id']!r} is already in the list")
-        lst.insert(_landing(op, len(lst)), item)
-    elif kind == "remove":
-        del lst[_find(lst, op["id"])]
-    else:
-        item = lst.pop(_find(lst, op["id"]))
-        lst.insert(_landing(op, len(lst)), item)
+    edit_list(lst, op)

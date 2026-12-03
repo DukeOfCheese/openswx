@@ -106,7 +106,7 @@ def test_a_state_that_contains_itself_stops_at_the_limit():
     node, depth = out["components"][0], 1
     while node["part"].get("components"):
         node, depth = node["part"]["components"][0], depth + 1
-    assert depth == asmform.MAX_NESTING
+    assert depth == asmform.MAX_NESTING  # (assembly levels; the 17th is the placeholder)
     assert node["~placeholder"] == "no_access" and node["part"] == asmform.placeholder_part()
 
 
@@ -210,3 +210,80 @@ def test_apply_ops_on_a_dict():
         with pytest.raises(PatchError):
             asmform.apply_ops(d, [bad])
     assert d == before
+
+
+def test_parts_in_the_last_assembly_level_are_filled():
+    state, _ = recorder({(A, 1): content(comp("c1", "Me-1", ref(A)), comp("p", "P-1", ref(B))), (B, 1): part("B")})
+    out = asmform.fill(content(comp("c0", "Me-1", ref(A))), state, lambda d, s: "not_here")
+    node = out["components"][0]
+    for _ in range(asmform.MAX_NESTING - 2):
+        node = node["part"]["components"][0]
+    last = node["part"]  # (the 16th assembly)
+    assert last["components"][0]["~placeholder"] == "no_access"
+    assert last["components"][1]["part"] == part("B") and "~placeholder" not in last["components"][1]
+
+
+def test_fill_asks_for_at_most_max_states():
+    comps = [comp(str(i), f"P-{i}", ref(f"{i:032x}", i)) for i in range(asmform.MAX_STATES + 10)]
+    state, calls = recorder({(f"{i:032x}", i): part("P") for i in range(len(comps))})
+    out = asmform.fill(content(*comps), state, lambda d, s: "not_here")
+    assert len(calls) == asmform.MAX_STATES
+    ph = [c for c in out["components"] if c.get("~placeholder")]
+    assert len(ph) == 10 and all(c["~placeholder"] == "no_access" for c in ph)
+
+
+def test_renames_skip_malformed_shapes():
+    live = _live()
+    for bad in (None, 5, "x", [], {}):
+        d = {"mates": bad, "features": bad, "components": bad, "configurations": bad, "display_states": bad,
+             "alternate_positions": bad, "explode": bad}
+        asmform.rename_component(d, live, "A", "B")
+        asmform.rename_mate(d, live, "A", "B")
+    d = {"mates": [5, None, {"id": "m", "a": 7, "b": {"component": "A"}}, {"a": {"component": "A"}}],
+         "features": [{"id": "f", "seeds": "A", "components": 3}, []],
+         "components": [{"id": "c", "derived": 4}, {"id": "e", "derived": {"seed": "A"}}],
+         "configurations": {"K": 5, "L": {"suppressed": "A", "mate_values": [1]}},
+         "display_states": {"D": {"hidden": None}}, "alternate_positions": {"P": "x"},
+         "explode": {"steps": [7, {"components": None}]}}
+    asmform.rename_component(d, {}, "A", "B")
+    asmform.rename_mate(d, {}, "A", "B")
+    assert d["mates"][2]["b"]["component"] == "B" and d["mates"][3]["a"]["component"] == "B"
+    assert d["components"][1]["derived"]["seed"] == "B"
+
+
+def test_a_rename_that_collides_keeps_both_keys():
+    d = {"alternate_positions": {"Alt": {"A": [1], "B": [2]}},
+         "configurations": {"C": {"mate_values": {"M1": 1, "M2": 2}}}}
+    asmform.rename_component(d, {}, "A", "B")
+    asmform.rename_mate(d, {}, "M1", "M2")
+    assert d["alternate_positions"]["Alt"] == {"A": [1], "B": [2]}
+    assert d["configurations"]["C"]["mate_values"] == {"M1": 1, "M2": 2}
+
+
+@pytest.mark.parametrize("op", [
+    {"op": "set", "path": ["mates", 3, "v"], "value": 1},
+    {"op": "set", "path": [], "value": 1},
+    {"op": "set", "path": ["name"]},
+    {"op": "insert", "list": ["mates"], "item": 5, "pos": "p"},
+    {"op": "insert", "list": ["mates"], "item": {"id": "n"}, "pos": "p", "index": True},
+    {"op": "insert", "list": ["mates"], "item": {"id": "n"}, "pos": "p", "index": -1},
+    {"op": "insert", "list": ["mates"], "item": {"id": "n"}, "pos": "p", "index": "1"},
+    {"op": "move", "list": ["mates"], "id": "m1", "pos": "p", "index": -1},
+    {"op": "move", "list": ["mates"], "id": "m1", "pos": "p", "index": True},
+    {"op": "remove", "list": ["mates"]},
+    {"op": "remove", "list": ["nope"], "id": "m1"},
+    {"op": "unset", "path": ["mates", "m1", "nope"]},
+    {"op": "insert", "list": ["bad"], "item": {"id": "n"}, "pos": "p"},
+    {"op": "set", "path": ["bad", "x"], "value": 1},
+    {},
+])
+def test_apply_ops_refuses_hostile_ops(op):
+    d = {"name": "T", "mates": [{"id": "m1"}, 7], "bad": 5}
+    before = copy.deepcopy(d)
+    with pytest.raises(PatchError):
+        asmform.apply_ops(d, [op])
+    assert d == before
+    with pytest.raises(PatchError):
+        asmform.apply_ops({"mates": "no"}, [{"op": "insert", "list": ["mates"], "item": {"id": "n"}, "pos": "p"}])
+    with pytest.raises(PatchError):
+        asmform.apply_ops(d, [{"op": "set", "path": "name", "value": 1}])
