@@ -910,11 +910,15 @@ def test_opening_inside_a_command_that_keeps_the_lock_uses_the_cache_only(net, f
     ST.StateCache(HOST).drop(BASE)
     fetched = len(fetch.calls)
     gate = threading.Event()
+    looked: list = []  # (each resolve's thread and whether it held the command lock, recorded before any wait)
 
-    def held(doc_id, seq):
-        assert gate.wait(10)
-        return fetch(doc_id, seq)
-    monkeypatch.setattr(A, "fetch_for", lambda server, cache: held)
+    def held(server, cache):
+        me = threading.current_thread()
+        looked.append((me.name, S.lock_held()))
+        if me.name == "openswx-collab-states":  # (only the refetch thread waits; a resolve elsewhere is seen at once)
+            assert gate.wait(10)
+        return fetch
+    monkeypatch.setattr(A, "fetch_for", held)
     with S.APP.lock:
         S._TL.depth = 2
         try:
@@ -927,6 +931,7 @@ def test_opening_inside_a_command_that_keeps_the_lock_uses_the_cache_only(net, f
             assert doc.component("Bracket-1").x[4] == pytest.approx(5)
             assert doc.component("Base-1").placeholder == "not_here"
             assert len(fetch.calls) == fetched
+            assert all(name == "openswx-collab-states" and not locked for name, locked in looked), looked
         finally:
             S._TL.depth = 0
             gate.set()  # (the command is over: the held fetch goes on)
@@ -1507,3 +1512,19 @@ def test_many_malformed_mates_go_back_in_linear_time():
     assert [m["id"] for m in got] == [m["id"] for m in mates]
     asm.mates = [m for m in asm.mates if m["id"] != "g1"]  # (a usable one goes: the rest keep their order)
     assert [m["id"] for m in asm.to_dict(cloud=True)["mates"]] == [m["id"] for m in mates if m["id"] != "g1"]
+
+
+def test_a_malformed_mate_between_two_mates_of_one_id_is_written_once():
+    """Two usable mates with the same id (a hand-edited file): the malformed mate after the first is written once,
+    after that first one, and a second save and open keeps the list as it is."""
+    def mate(name):
+        return {"id": "dup", "name": name, "type": "coincident", "a": {"component": "A"}, "b": {"component": "B"}}
+    mates = [mate("Coincident1"), {"id": "b1", "type": "teleport"}, mate("Coincident2")]
+    asm = AssemblyDocument("Dup")
+    asm.load_dict({"format": "openswx-assembly", "version": 1, "name": "Dup", "components": [], "mates": mates},
+                  solve=False, cloud=True)
+    got = asm.to_dict(cloud=True)
+    assert [m["id"] for m in got["mates"]] == ["dup", "b1", "dup"]
+    again = AssemblyDocument("Dup")
+    again.load_dict(got, solve=False, cloud=True)
+    assert again.to_dict(cloud=True)["mates"] == got["mates"]

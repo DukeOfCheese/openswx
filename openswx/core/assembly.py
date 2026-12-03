@@ -347,8 +347,9 @@ class AssemblyDocument:
     def _written_mates(self) -> list:
         """The mates as saved, with each mate openswx cannot use back where it came: right after the nearest mate
         before it (at load) that is still there (a usable one found by its id), else first. So a local command
-        that removes or adds other mates never moves it, nor its neighbours. Linear in the number of mates (a peer
-        decides how many malformed ones there are)."""
+        that removes or adds other mates never moves it, nor its neighbours. Each is written once (after the first
+        mate of an id that a hand-edited file repeats). Linear in the number of mates (a peer decides how many
+        malformed ones there are)."""
         out = self._all_mates(base=True)
         bad = getattr(self, "_bad_mates", [])
         if not bad:
@@ -366,11 +367,11 @@ class AssemblyDocument:
         result: list = []
 
         def emit(key: tuple) -> None:
-            stack = list(reversed(after.get(key, ())))
+            stack = list(reversed(after.pop(key, ())))
             while stack:
                 m = stack.pop()
                 result.append(m)
-                stack.extend(reversed(after.get(("bad", id(m)), ())))
+                stack.extend(reversed(after.pop(("bad", id(m)), ())))
 
         emit(("start",))
         for x in out:
