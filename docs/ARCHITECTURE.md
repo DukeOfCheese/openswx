@@ -224,10 +224,18 @@ and the server live in the separate `openswx-collab` repository (`docs/protocol.
 - The web server exposes `GET /api/collab` and `POST /api/collab/presence`; presence is handled without the
   command lock so moving a pointer does not wait for a rebuild. The SSE stream carries a `collab` revision and
   the status fields that changed.
+- Cloud assemblies: `asmdoc.py` (`AsmClient`, the `DocClient` of an assembly) pins each component to a state of
+  another document instead of holding a copy. `resolve.py` fetches the pinned tree off the command lock into the
+  state cache (`states.py`, `<home>/collab/docs/<host>/states/`, trimmed to `state_cache_mb`), and the network thread
+  fetches the states a frame pins before the applier shows it; `asmform.py` fills the assembly's content with
+  those states and shows remote changes as given (positions as solved by their author, nothing sent back).
+  `updates.py` is the update check (`GET .../references`, one thread for every open assembly), the banner,
+  Review and Update.
 - `auth.py` handles accounts and tokens, `backup.py` local copies.
 - Tests: `tests/test_collab_live.py`, `test_collab_cloud_home.py` and `test_collab_e2e.py` run two openswx
   processes (`tests/collab_peer.py`) against the built Rust server (`tests/collab_server.py`), the e2e ones
-  through relays the test cuts (offline, restart, kept copies, 20 drops in a row); `test_collab_speed.py`
+  through relays the test cuts (offline, restart, kept copies, 20 drops in a row), and
+  `test_collab_assembly_live.py` three (an owner, an editor, a viewer) on one cloud assembly; `test_collab_speed.py`
   times a 5 MB part (marker `collab_speed`, deselected by default: `pytest -m collab_speed
   tests/test_collab_speed.py -s`).
 

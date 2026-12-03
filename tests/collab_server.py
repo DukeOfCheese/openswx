@@ -1,6 +1,7 @@
 """The collaboration server for the live tests (test_collab_live.py, test_collab_cloud_home.py, test_collab_e2e.py,
-test_collab_speed.py, tests/ui/test_ui_collab.py), the openswx processes that use it (Peer), a relay a test can
-cut to take a peer offline (Proxy), and the checks they share (agree: both peers equal each other and the server).
+test_collab_assembly_live.py, test_collab_speed.py, tests/ui/test_ui_collab.py), the openswx processes that use it
+(Peer), a relay a test can cut to take a peer offline (Proxy), and the checks they share (agree: both peers equal each
+other and the server).
 
 The server is the Rust openswx-collab server (protocol 2), as a built program: OPENSWX_COLLAB_SERVER_BIN, else
 ../openswx-collab/target/{release,debug}/openswx-collab-server(.exe) beside this repository (build it there with

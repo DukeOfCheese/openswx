@@ -83,7 +83,9 @@ parts, each part with its sync state); files_open, files_mkdir, files_rename, fi
 files_delete act on them ('document' toolset). Moving a local part into the Cloud makes it a cloud part and sends
 the local file to the recycle bin; copying a cloud part out saves an .oswprt. Problems syncing a cloud part are
 in collab_issues, with collab_issue_open, collab_issue_apply (make a refused change again) and
-collab_issue_dismiss ('collab' toolset).
+collab_issue_dismiss ('collab' toolset). A cloud assembly pins each component to a state of a cloud part or
+subassembly: insert_component(document_id=...) puts one in (collab_insertable lists what can go in), and
+collab_updates / collab_update review and take its parts' newer changes.
 Every change appears live in the openswx window.
 """
 
@@ -123,7 +125,8 @@ TOOLSETS = {
                   ("pdm", "render", "composer", "file", "tools")),
     "collab": ("Live collaboration: sign in to an openswx-collab server, share or open cloud parts and assemblies, "
                "new cloud assemblies (collab_new_assembly) and what can go into them (collab_insertable, "
-               "collab_fetch_state; then insert_component(document_id=...)), the Sync issues list (collab_issues, "
+               "collab_fetch_state; then insert_component(document_id=...)), their parts' newer changes "
+               "(collab_updates to review, collab_update to re-pin), the Sync issues list (collab_issues, "
                "collab_issue_open, collab_issue_apply, collab_issue_dismiss), locks, history, named versions, "
                "presence. Folders, and moving parts into and out of the Cloud, are the files_* tools of the "
                "'document' toolset", ("collab",)),
