@@ -26,10 +26,12 @@ import logging
 import threading
 
 from openswx import session as S
-from openswx.collab import asmform
+from openswx.collab import asmform, issues
+from openswx.collab import blobs as B
 from openswx.collab import doc as D
 from openswx.collab import resolve as R
 from openswx.collab import states as ST
+from openswx.collab.patch import PatchError
 from openswx.core.assembly import FORMAT as ASM_FORMAT
 from openswx.core.assembly import AssemblyDocument
 from openswx.core.document import DocumentError
@@ -114,6 +116,7 @@ class AsmClient(D.DocClient):
     """One open cloud assembly. Made by `DocClient.open` for a document whose kind is "assembly"."""
 
     KIND = "assembly"
+    NOUN = "assembly"
     FORMAT = ASM_FORMAT
 
     def __init__(self, server: str, doc_id: str, meta: dict, network=None):
@@ -123,6 +126,8 @@ class AsmClient(D.DocClient):
         self.loading: dict | None = None  # {"done", "total"} while the tree is resolved
         self.tree: list[list] | None = None  # every [document, seq] of the tree shown (kept in the cache)
         self.deleted: set[str] = set()  # documents deleted but pinned: shown from the cache, marked
+        self.not_here: set = set()  # (document, seq) of the states shown as "not_here" placeholders
+        self.newer_parts = False  # a part shown (anywhere in the tree) was made with a newer openswx
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -227,7 +232,15 @@ class AsmClient(D.DocClient):
                 used[key] = got
             return got
 
-        filled = bound_expansion(asmform.fill(target, state, lambda d, s: missing.get((d, s), "not_here")))
+        not_here: set = set()
+
+        def why(d: str, s: int) -> str:
+            reason = missing.get((d, s), "not_here")
+            if reason == "not_here":
+                not_here.add((d, s))
+            return reason
+
+        filled = bound_expansion(asmform.fill(target, state, why))
         if self.deleted:
             filled = {**filled, "components": [
                 {**c, "~deleted": True} if isinstance(c, dict) and "~placeholder" not in c
@@ -238,35 +251,32 @@ class AsmClient(D.DocClient):
         if self.resolved is None:
             self.resolved = R.Resolved()
         self.resolved.states = used  # (only the states the tree shows stay in memory)
+        self.not_here = not_here
+        self.newer_parts = doc.has_newer_parts()  # (once per load, not at every status)
         self._set_tree(asked)
 
     @staticmethod
     def _load(doc: AssemblyDocument, filled: dict) -> None:
         """`doc.load_dict(filled, solve=False)`, giving each component pinned to a state shown before the document
         made for it then (a part: its state never changes; a subassembly: when its filled content is the same), so
-        a load builds only the states it did not show yet. The documents go in just before the load shares them out
-        and evaluates the mates (`share_state_docs`, which load_dict calls first)."""
+        a load builds only the states it did not show yet (load_dict's `docs`)."""
         prev: dict = {}
         for c in doc._all_components():
             key = c.state_key
             made = c._doc if c._doc is not None else (c._share._doc if c._share is not None else None)
             if key is not None and not c.placeholder and made is not None:
                 prev.setdefault(key, (c.part, c.is_subassembly, made))
-        real = type(doc).share_state_docs
-
-        def share() -> None:
-            for c in doc._all_components():
-                old = prev.get(c.state_key) if c.state_key is not None and not c.placeholder else None
-                if old is not None and c._doc is None and old[1] == c.is_subassembly \
-                        and (not old[1] or old[0] == c.part):
-                    c._doc = old[2]
-            real(doc)
-
-        doc.share_state_docs = share
-        try:
-            doc.load_dict(filled, solve=False)
-        finally:
-            doc.__dict__.pop("share_state_docs", None)
+        docs: dict = {}
+        for cd in filled.get("components") or []:
+            key = asmform.valid_ref(cd.get("ref")) if isinstance(cd, dict) and "~placeholder" not in cd else None
+            old = prev.get(key) if key is not None else None
+            if old is None or key in docs:
+                continue
+            part = cd.get("part")
+            sub = isinstance(part, dict) and part.get("format") == ASM_FORMAT
+            if old[1] == sub and (not sub or old[0] == part):
+                docs[key] = old[2]
+        doc.load_dict(filled, solve=False, docs=docs)
 
     def _patch(self, ops: list[dict]) -> bool:
         """A remote change, an undo or a rollback: show `live()` whole, as given (never solved). No rebuild."""
@@ -333,7 +343,7 @@ class AsmClient(D.DocClient):
         elif list_name == "mates":
             asmform.rename_mate(d, live, name, new)
         else:  # (an assembly feature: the instances our changes made name it)
-            for c in asmform._ours(d.get("components"), live.get("components")):
+            for c in asmform.ours(d.get("components"), live.get("components")):
                 der = c.get("derived")
                 if isinstance(der, dict) and der.get("feature") == name:
                     der["feature"] = new
@@ -341,6 +351,54 @@ class AsmClient(D.DocClient):
 
     def _fix_labels(self, fids: set[str]) -> bool:
         return False  # (sketch labels: parts only)
+
+    def _item_word(self, list_name: str) -> str:
+        return {"components": "component", "mates": "mate"}.get(list_name, "assembly feature")
+
+    def apply_again(self, base: dict, yours: dict) -> dict:
+        """A refused change made again on top of the assembly as it is now (the Sync issues list's Apply again;
+        APP.lock held): the operations from `base` to `yours` (without each person's own view) applied to the open
+        assembly's cloud form (`asmform.apply_ops`), shown (`_show`: states from memory or the cache) and sent as
+        one local change. When they no longer fit (what they edit is gone), DocumentError and nothing is applied.
+        Returns {applied, changed (False: the assembly had your edit already), pending}."""
+        from openswx_collab_core import diff
+        doc = self.doc
+        if self.closed or not self._shown_here():
+            raise DocumentError("this cloud assembly is not open here")
+        with self.mu:
+            held = issues._held_client(self)
+        if self.read_only or held:
+            raise DocumentError(f"{doc.name} is view only for you now ({held or 'read only'}): your edit cannot be "
+                                f"applied again")
+        if not self._catch_up():
+            raise DocumentError(f"{doc.name} could not be brought up to date with the collaboration server, so your "
+                                f"edit was not applied again; close and open the assembly again")
+        try:
+            ops = [op for op in diff(base, yours) if (op.get("path") or op.get("list") or [""])[0] not in self.VIEW_KEYS]
+        except ValueError as exc:
+            raise DocumentError(f"the versions saved with this issue cannot be compared ({exc})") from exc
+        with self.mu:
+            before = self.engine.pending_count
+        if ops:
+            self._prime()
+            try:
+                target = asmform.apply_ops(doc.to_dict(cloud=True), self.blobs.internalize(ops))
+            except (PatchError, B.MissingBlob) as exc:
+                log.info("Apply again on %s does not fit: %s", self.doc_id, exc)
+                raise DocumentError(f"your edit cannot be applied again: what it changed is no longer in {doc.name} "
+                                    f"as it was (someone deleted or replaced it since). Nothing was applied; the "
+                                    f"issue stays, and Open shows your version") from exc
+            try:
+                self._show(target)
+            except Exception as exc:  # noqa: BLE001 - never leave a half-loaded assembly: the engine's document again
+                log.exception("showing %s after Apply again failed", self.doc_id)
+                self._reload()
+                raise DocumentError(f"your edit could not be applied again: {doc.name} could not be shown with it "
+                                    f"({type(exc).__name__}). Nothing was applied") from exc
+            self._local("apply again")  # (one change, judged by the engine; undone with the assembly on failure)
+        with self.mu:
+            after = self.engine.pending_count
+        return {"applied": True, "changed": after > before, "pending": after}
 
     def _report(self) -> None:
         """Assemblies have no rebuild report."""
@@ -397,6 +455,25 @@ class AsmClient(D.DocClient):
 
     def backup_snapshot(self):
         return None  # (an assembly's backup would hold no parts: its parts' own backups do)
+
+    def view_only(self) -> dict | None:
+        """The part's reasons in the part's order (a viewer's banner says "assembly"), then a part (anywhere in the
+        tree) made with a newer openswx ("newer_parts")."""
+        vo = super().view_only()
+        words = S.VIEW_ONLY_WORDS
+        if vo is not None:
+            return {**vo, "message": words["viewer_assembly"]} if vo["reason"] == "viewer" else vo
+        if self.newer_parts:
+            return {"reason": "newer_parts", "message": words["newer_parts"]}
+        return None
+
+    def _partly(self) -> bool:
+        return bool(self.not_here)
+
+    def _local(self, command: str) -> None:
+        super()._local(command)
+        if self.doc is not None:
+            self.newer_parts = self.doc.has_newer_parts()  # (what the command inserted)
 
     def status(self) -> dict:
         return {**super().status(), "loading": self.loading}

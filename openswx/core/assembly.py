@@ -139,10 +139,18 @@ class Component:
             # a part (or subassembly) of a newer format is read as it is, not refused: the assembly holding it opens
             # view only (has_newer_parts), and Edit Part in context shows it view only (session.view_only)
             self._doc.newer_format = migrate.newer(part, FORMAT if self.is_subassembly else PART_FORMAT)
-            if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
-                self._doc.load_dict(part, solve=False)
-            else:
-                self._doc.load_dict(part)
+            try:
+                if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
+                    self._doc.load_dict(part, solve=False)
+                else:
+                    self._doc.load_dict(part)
+            except (DocumentError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
+                if self.ref is None:
+                    raise
+                # a pinned state that cannot be read (the server's answer, whatever it holds): a placeholder, as for a
+                # state that cannot be had; the component and its pin are kept as they are
+                name = part.get("name")
+                self.placeholder, self._doc = "no_access", PartDocument(name if isinstance(name, str) else self.name)
         return self._doc
 
     def matrix(self, x=None):
@@ -323,9 +331,11 @@ class AssemblyDocument:
             c.raw["ref"] = cd["ref"]
         return c
 
-    def load_dict(self, d: dict, solve: bool = True) -> None:
+    def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None) -> None:
         """Read the assembly from its file or cloud form. solve=False: positions stay as given (a cloud assembly
-        shows what the change that wrote them solved) and the mate status is evaluated at them."""
+        shows what the change that wrote them solved) and the mate status is evaluated at them. docs: documents
+        already made for pinned states, by (document, seq), that the components pinned to them use instead of
+        loading their state again (`share_state_docs`)."""
         from openswx.exchange import migrate
         newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         try:
@@ -364,7 +374,7 @@ class AssemblyDocument:
         self.composer = d.get("composer", {})
         self._ensure_ids()
         self._park()
-        self.share_state_docs()  # (before the mates load any component's document)
+        self.share_state_docs(docs)  # (before the mates load any component's document)
         if solve:
             self.solve()
         else:
@@ -389,14 +399,19 @@ class AssemblyDocument:
                     if c._doc is None:
                         c._doc = lead._doc
 
-    def share_state_docs(self) -> None:
+    def share_state_docs(self, docs: dict | None = None) -> None:
         """Components pinned to the same state (document, seq) use one document: the first already loaded among
-        them, else the first of them when one is needed. Loads nothing itself."""
+        them, else the first of them when one is needed. Loads nothing itself. docs: documents already made, by
+        (document, seq): a component pinned to one of them that has no document yet takes it (a part document for a
+        part, an assembly document for a subassembly)."""
         groups: dict[tuple, list[Component]] = {}
         for c in self._all_components():
             k = c.state_key
             if k is not None and not c.placeholder:
                 groups.setdefault(k, []).append(c)
+                made = docs.get(k) if docs else None
+                if made is not None and c._doc is None and isinstance(made, AssemblyDocument) == c.is_subassembly:
+                    c._doc = made
         for group in groups.values():
             lead = next((c for c in group if c._doc is not None), group[0])
             for c in group:

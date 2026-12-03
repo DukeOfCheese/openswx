@@ -113,7 +113,7 @@ def fill(content: dict, state: Callable[[str, int], dict | None], why: Callable[
 
 # ---- renaming inside our own changes ----
 
-def _ours(items, live_items):
+def ours(items, live_items):
     """The items of a keyed list that our changes wrote (not in `live`, or different from its item)."""
     by_id = {}
     for x in live_items if isinstance(live_items, list) else ():
@@ -152,14 +152,14 @@ def _rekey(m, old, new):
 def rename_component(d: dict, live: dict, old: str, new: str) -> None:
     """Rewrite component name `old` to `new` in `d`, in place, wherever our changes (what differs from `live`)
     wrote a reference to it."""
-    for m in _ours(d.get("mates"), live.get("mates")):
+    for m in ours(d.get("mates"), live.get("mates")):
         for k in ("a", "b", "a2", "b2"):
             if isinstance(m.get(k), dict) and m[k].get("component") == old:
                 m[k]["component"] = new
-    for f in _ours(d.get("features"), live.get("features")):
+    for f in ours(d.get("features"), live.get("features")):
         _swap(f.get("seeds"), old, new)
         _swap(f.get("components"), old, new)
-    for c in _ours(d.get("components"), live.get("components")):
+    for c in ours(d.get("components"), live.get("components")):
         der = c.get("derived")
         if isinstance(der, dict) and der.get("seed") == old:
             der["seed"] = new
@@ -183,8 +183,6 @@ def rename_mate(d: dict, live: dict, old: str, new: str) -> None:
     for _, cfg in _ours_keys(d.get("configurations"), live.get("configurations")):
         if isinstance(cfg, dict):
             _rekey(cfg.get("mate_values"), old, new)
-
-
 
 
 def apply_ops(d: dict, ops: list[dict]) -> dict:

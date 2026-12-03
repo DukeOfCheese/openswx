@@ -239,6 +239,10 @@ def explode_step(components: list[str], direction: Vec3, distance: float) -> dic
 @command(category="assembly")
 def set_exploded(exploded: bool, clear: bool = False) -> dict:
     """Explode / collapse the assembly view; clear=True deletes all explode steps."""
+    if clear:  # (deleting the steps is an edit; exploding or collapsing changes only what this user sees)
+        vo = _S.view_only(APP.asm)
+        if vo is not None:
+            raise DocumentError(f"{APP.asm.name} is view only: {vo['message']}")
     APP.asm.set_exploded(exploded, clear)
     return APP.asm.summary()
 

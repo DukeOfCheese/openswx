@@ -40,7 +40,7 @@ function stateOf(sync) {
   const w = sync.state;
   if (!w) return null;
   const s = w === "Up to date" ? "up" : /^\d+ waiting$/.test(w) ? "waiting" : /^Offline/.test(w) ? "offline"
-    : w === "Not on this computer" ? "nothere" : w === "View only" ? "view" : w === "Sync issue" ? "issue" : w === "Out of date" ? "stale" : "other";
+    : w === "Not on this computer" || w === "Partly on this computer" ? "nothere" : w === "View only" ? "view" : w === "Sync issue" ? "issue" : w === "Out of date" ? "stale" : "other";
   return { words: w, s };
 }
 

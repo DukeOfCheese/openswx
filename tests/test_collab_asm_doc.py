@@ -131,9 +131,9 @@ def a_command():
             S._TL.depth = 0
 
 
-def open_asm(net, cont=None, seq=4, doc_id=ASM, meta=META):
+def open_asm(net, cont=None, seq=4, doc_id=ASM, meta=META, read_only=False):
     cont = content() if cont is None else cont
-    net.on_attach = lambda client: net.connect(client.doc_id, welcome(seq, content=wire(cont)))
+    net.on_attach = lambda client: net.connect(client.doc_id, welcome(seq, content=wire(cont), read_only=read_only))
     doc = D.DocClient.open(SERVER, doc_id, meta, network=net, timeout=5)
     S.APP.documents[doc.name] = doc
     S.APP.active = doc.name
@@ -421,3 +421,360 @@ def test_a_taken_component_name_is_given_the_next_free_one_with_its_references(n
     assert out["mates"][-1]["b"]["component"] == "Bracket-4"  # (our mate follows our component)
     assert c._renamed(before, "features", "Nothing", live) is None
     assert c._written_vs(out, live) == {("components", "u1.mine.1"), ("mates", "u1.mine.2")}
+
+
+# ----------------------------------------------------------------------------------------------- name clashes
+
+
+def taken(change_id, name, list_name=None):
+    """The server's `name_taken` refusal (with its `list`, as protocol 2 names it, unless None)."""
+    import msgpack
+    m = {"t": "change.rejected", "change_id": change_id, "code": "name_taken", "message": f"the name {name} is taken",
+         "conflicts": []}
+    if list_name is not None:
+        m["list"] = list_name
+    return msgpack.packb(m)
+
+
+def two_parts():
+    """The assembly with Base-1 and Bracket-1 only (Coincident1 between them)."""
+    cont = content()
+    cont["components"] = cont["components"][:2]
+    cont["mates"] = cont["mates"][:1]
+    return cont
+
+
+def insert(list_name, item, seq, pos="zzzz"):
+    return remote(seq, [{"op": "insert", "list": [list_name], "item": wire(item), "pos": pos}])
+
+
+def stored_issues():
+    from openswx.collab import issues
+    return [r for r in issues.stored(HOST) if r["doc_id"] == ASM]
+
+
+def test_name_taken_on_components_renames_and_rewrites_my_references(net, fetch):
+    doc, c = open_asm(net, two_parts())
+    S.component_pattern(["Bracket-1"], "linear", 2, spacing=40, direction=[0, 1, 0])  # (my Bracket-2)
+    mine = doc.component("Bracket-2")
+    S.add_mate("parallel", "Base-1/Top Plane", "Bracket-2/Top Plane")  # (my mate naming it)
+    first = net.changes(ASM)[0]["change_id"]
+    sent = len(net.changes(ASM))
+    with c.mu:
+        live = c.engine.live()
+    theirs = {**copy.deepcopy(live["components"][1]), "id": "u2.carol.1", "name": "Bracket-2",
+              "x": [0.0, 0.0, 0.0, 20.0, 80.0, 0.0]}
+    their_mate = {**copy.deepcopy(live["mates"][0]), "id": "u2.carol.2", "name": "Coincident7",
+                  "a": {"component": "Base-1", "plane": plane_ref("Front")},
+                  "b": {"component": "Bracket-2", "plane": plane_ref("Front")}}
+    c.on_frame(remote(5, [{"op": "insert", "list": ["components"], "item": wire(theirs), "pos": "zzzz"},
+                          {"op": "insert", "list": ["mates"], "item": wire(their_mate), "pos": "zzzz"}]))
+    c.on_frame(taken(first, "Bracket-2", "components"))
+    settle(c)
+    names = {x.id: x.name for x in doc.components}
+    assert names["u2.carol.1"] == "Bracket-2" and names[mine.id] == "Bracket-3"
+    mates = {m["id"]: m for m in doc.mates}
+    assert mates["u2.carol.2"]["b"]["component"] == "Bracket-2"  # (theirs is not rewritten)
+    ours = [m for m in doc.mates if m["type"] == "parallel"]
+    assert [m["b"]["component"] for m in ours] == ["Bracket-3"]
+    assert doc.component("Bracket-3").derived["feature"] == "LocalLPattern1"
+    again = net.changes(ASM)[sent:]
+    assert len(again) == 1 and again[0]["change_id"] != first
+    inserted = [op["item"]["name"] for op in again[0]["ops"]
+                if op.get("op") == "insert" and op["list"] == ["components"]]
+    assert inserted == ["Bracket-3"]
+    assert all(n["kind"] != "refused" for n in c.status()["notices"]) and stored_issues() == []
+    assert c.status()["pending"] == 1
+
+
+def test_name_taken_on_mates_renames_and_rewrites_mate_values(net, fetch):
+    doc, c = open_asm(net)
+    auto_accept(net)
+    S.add_configuration("Alt")
+    S.activate_configuration("Alt")
+    settle(c)
+    net.answer = None
+    S.add_mate("distance", "Base-1/Right Plane", "Bracket-1/Right Plane", value=20)
+    assert doc.mates[-1]["name"] == "Distance1"
+    mine = doc.mates[-1]["id"]
+    S.edit_mate("Distance1", value=25)  # (Alt's own value)
+    assert doc.configurations["Alt"]["mate_values"] == {"Distance1": 25}
+    added = net.changes(ASM)[-2]["change_id"]
+    sent = len(net.changes(ASM))
+    seq = c.seq
+    theirs = {**copy.deepcopy(doc.mates[0]), "id": "u2.carol.3", "name": "Distance1", "type": "distance",
+              "value": 0.0, "aligned": False}
+    theirs.pop("_base", None)
+    c.on_frame(insert("mates", theirs, seq + 1))
+    c.on_frame(taken(added, "Distance1", "mates"))
+    settle(c)
+    names = {m["id"]: m["name"] for m in doc.mates}
+    assert names["u2.carol.3"] == "Distance1" and names[mine] == "Distance2"
+    assert doc.configurations["Alt"]["mate_values"] == {"Distance2": 25}
+    assert len(net.changes(ASM)[sent:]) == 1 and stored_issues() == []
+
+
+def test_name_taken_on_assembly_features(net, fetch):
+    doc, c = open_asm(net)
+    S.component_pattern(["Bracket-2"], "linear", 2, spacing=40, direction=[0, 1, 0])
+    mine = next(f for f in doc.features if f["name"] == "LocalLPattern1")
+    change = net.changes(ASM)[-1]["change_id"]
+    sent = len(net.changes(ASM))
+    theirs = {**copy.deepcopy(mine), "id": "u2.carol.4", "seeds": ["Bracket-1"]}
+    c.on_frame(insert("features", theirs, 5))
+    c.on_frame(taken(change, "LocalLPattern1", "features"))
+    settle(c)
+    names = {f["id"]: f["name"] for f in doc.features}
+    assert names["u2.carol.4"] == "LocalLPattern1" and names[mine["id"]] == "LocalLPattern2"
+    assert [x.derived["feature"] for x in doc.components if x.derived] == ["LocalLPattern2"]  # (my instance follows)
+    assert len(net.changes(ASM)[sent:]) == 1 and stored_issues() == []
+
+
+def test_a_name_taken_event_without_list_is_a_feature_clash(net, fetch):
+    """Hostile: a refusal naming no list is a feature clash (the engine's fallback); one naming a list openswx does
+    not have ("parts") is a refusal with its message: rolled back, a Sync issue, nothing sent again."""
+    doc, c = open_asm(net)
+    S.component_pattern(["Bracket-2"], "linear", 2, spacing=40, direction=[0, 1, 0])
+    mine = next(f for f in doc.features if f["name"] == "LocalLPattern1")
+    sent = len(net.changes(ASM))
+    c.on_frame(taken(net.changes(ASM)[-1]["change_id"], "LocalLPattern1"))  # (no list; nothing clashes here)
+    settle(c)
+    assert {f["id"]: f["name"] for f in doc.features}[mine["id"]] == "LocalLPattern2"
+    assert len(net.changes(ASM)[sent:]) == 1 and stored_issues() == []
+
+    S.move_component("Bracket-1", position=[35, 0, 0])
+    moved = net.changes(ASM)[-1]["change_id"]
+    sent = len(net.changes(ASM))
+    c.on_frame(taken(moved, "Bracket-1", "parts"))
+    settle(c)
+    assert doc.component("Bracket-1").x[3] == pytest.approx(20)  # (rolled back)
+    assert net.changes(ASM)[sent:] == []
+    [it] = stored_issues()
+    assert it["kind"] == "refused" and "Bracket-1 is taken" in it["why"]
+    assert c.status()["notices"][-1]["kind"] == "refused"
+
+
+def test_a_refused_undo_that_restores_someone_elses_component_is_a_sync_issue(net, fetch):
+    """The Known case, option (b): we remove Bob's Bracket-2 and undo that; Carol has since added a Bracket-2, so the
+    undo is refused name_taken. Remade as a plain change it would carry Bob's id, which only an undo may bring back:
+    it is not remade; it is rolled back and a Sync issue names the component."""
+    cont = content()
+    cont["components"][2]["id"] = bob = "u3.bob1234567.1"  # (Bob's: not an id this client made)
+    doc, c = open_asm(net, cont)
+    assert not bob.startswith(c.engine.client_id + ".")
+    auto_accept(net)
+    S.delete_component("Bracket-2")
+    settle(c)
+    net.answer = None
+    S.undo()
+    assert cid(doc, "Bracket-2") == bob
+    undo = net.changes(ASM)[-1]
+    assert undo.get("undo_of")
+    sent = len(net.changes(ASM))
+    carol = {**copy.deepcopy(next(x for x in cont["components"] if x["id"] == bob)), "id": "u2.carol.5",
+             "x": [0.0, 0.0, 0.0, 60.0, 0.0, 0.0]}
+    c.on_frame(insert("components", carol, c.seq + 1))
+    c.on_frame(taken(undo["change_id"], "Bracket-2", "components"))
+    settle(c)
+    assert net.changes(ASM)[sent:] == []  # (no plain remake)
+    assert c.status()["pending"] == 0
+    assert [(x.id, x.name) for x in doc.components] == [(cid(doc, "Base-1"), "Base-1"),
+                                                        (cid(doc, "Bracket-1"), "Bracket-1"),
+                                                        ("u2.carol.5", "Bracket-2")]
+    [it] = stored_issues()
+    assert it["kind"] == "refused" and "undo" in it["why"] and "Bracket-2" in it["why"]
+    note = c.status()["notices"][-1]
+    assert note["kind"] == "refused" and note["issue"] == it["id"] and note["text"] == it["why"]
+
+
+# ------------------------------------------------------------------------------------------------- Apply again
+
+
+def refuse_move(net, c, doc):
+    """Ada moved Bracket-1 first; our move is refused stale and undone."""
+    b1 = cid(doc, "Bracket-1")
+    S.move_component("Bracket-1", position=[20, 10, 0])
+    change = net.changes(ASM)[-1]["change_id"]
+    c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, "x"], "value": [0.0, 0.0, 0.0, 20.0, 5.0, 0.0]}]))
+    c.on_frame(rejected(change, "stale", [{"path": ["components", b1, "x"], "seq": 5, "by": "u2.zyxwvuts99",
+                                           "kind": "written"}]))
+    settle(c)
+    return b1
+
+
+def test_apply_again_after_the_component_was_removed_says_so(net, fetch):
+    doc, c = open_asm(net)
+    b1 = refuse_move(net, c, doc)
+    [it] = stored_issues()
+    c.on_frame(remote(6, [{"op": "remove", "list": ["components"], "id": b1}]))
+    settle(c)
+    from openswx.collab import issues
+    base, yours = issues.versions(HOST, it["id"])
+    names = [x.name for x in doc.components]
+    sent = len(net.changes(ASM))
+    with pytest.raises(DocumentError, match="cannot be applied again: what it changed is no longer in Rig"):
+        c.apply_again(base, yours)
+    assert [x.name for x in doc.components] == names and net.changes(ASM)[sent:] == []
+    assert c.status()["pending"] == 0
+
+
+def test_apply_again_makes_the_move_again_as_one_change(net, fetch):
+    doc, c = open_asm(net)
+    b1 = refuse_move(net, c, doc)
+    [it] = stored_issues()
+    from openswx.collab import issues
+    base, yours = issues.versions(HOST, it["id"])
+    sent = len(net.changes(ASM))
+    out = c.apply_again(base, yours)
+    assert out["applied"] and out["changed"] and out["pending"] == 1
+    assert doc.component("Bracket-1").x[4] == pytest.approx(10)
+    [change] = net.changes(ASM)[sent:]
+    assert change["command"] == "apply again" and ("components", b1, "x") in paths(change)
+    assert all(x.placeholder is None for x in doc.components)
+
+
+# --------------------------------------------------------------------------------------- view only, sync state
+
+
+def test_view_only_for_a_newer_part_inside_a_subassembly(net, fetch):
+    """Review Focus 3: a part state of a newer format two levels down makes the assembly view only."""
+    from openswx.exchange import migrate
+    sub, leaf = "e" * 32, "f" * 32
+    newer = part_states()[(BASE, 3)]
+    newer["version"] = migrate.CURRENT["openswx-part"] + 1
+    fetch.states[(leaf, 1)] = newer
+    fetch.states[(sub, 1)] = {"format": "openswx-assembly", "version": 1, "name": "Sub", "mates": [],
+                              "components": [{"id": "s.1", "name": "Leaf-1", "x": [0.0] * 6, "fixed": True,
+                                              "ref": {"document": leaf, "seq": 1}}]}
+    cont = content()
+    cont["components"].append({"id": "t.sub", "name": "Sub-1", "x": [0.0, 0.0, 0.0, 0.0, 50.0, 0.0], "fixed": False,
+                               "ref": {"document": sub, "seq": 1}})
+    doc, c = open_asm(net, cont)
+    vo = c.view_only()
+    assert vo == {"reason": "newer_parts", "message": S.VIEW_ONLY_WORDS["newer_parts"]}
+    assert S.VIEW_ONLY_WORDS["newer_parts"] == "Contains a part made with a newer openswx: update to edit"
+    with pytest.raises(S.CommandError, match="Contains a part made with a newer openswx: update to edit"):
+        S.move_component("Bracket-1", position=[35, 0, 0])
+    assert net.changes(ASM) == [] and c.status()["sync_state"] == "View only"
+
+
+def test_viewer_banner_says_assembly(net, fetch):
+    doc, c = open_asm(net, meta={**META, "role": "viewer"}, read_only=True)
+    assert S.VIEW_ONLY_WORDS["viewer_assembly"] == "You can view this assembly. Ask a project owner for edit access."
+    assert c.view_only() == {"reason": "viewer", "message": S.VIEW_ONLY_WORDS["viewer_assembly"]}
+    S.call("show_alternate_position", {"name": None})  # (this user's own view: allowed)
+    S.set_exploded(True)
+    with pytest.raises(S.CommandError, match="view only"):
+        S.set_exploded(False, clear=True)  # (deletes the explode steps: an edit)
+    with pytest.raises(S.CommandError, match="You can view this assembly"):
+        S.move_component("Bracket-1", position=[35, 0, 0])
+    assert net.changes(ASM) == []
+
+
+def test_partly_on_this_computer(net, fetch):
+    """Review Focus 5: a state shown is not on this computer (offline when it was needed): Partly on this computer;
+    once it is fetched, Up to date."""
+    from openswx.collab import syncstate
+    fetch.down = True
+    doc, c = open_asm(net)
+    assert doc.component("Bracket-1").placeholder == "not_here"
+    assert syncstate.PARTLY == "Partly on this computer"
+    assert c.sync_status()["sync_state"] == "Partly on this computer" == c.status()["sync_state"]
+    fetch.down = False
+    c._ready()
+    c._reload()
+    assert all(x.placeholder is None for x in doc.components)
+    assert c.sync_status()["sync_state"] == "Up to date"
+
+
+def test_the_sync_state_order_puts_partly_after_not_here():
+    from openswx.collab import syncstate as SS
+    assert SS.word(partly=True) == SS.PARTLY
+    assert SS.word(partly=True, view_only=True) == SS.PARTLY
+    assert SS.word(partly=True, here=False) == SS.NOT_HERE
+    assert SS.word(partly=True, issues=1) == SS.SYNC_ISSUE
+    assert SS.word(partly=True, pending=2) == SS.PARTLY
+    assert SS.word() == SS.UP_TO_DATE
+
+
+# --------------------------------------------------------------------------------------- carried from Task 5
+
+
+def test_a_refused_assembly_change_is_a_sync_issue(net, fetch):
+    doc, c = open_asm(net)
+    refuse_move(net, c, doc)
+    [it] = stored_issues()
+    assert it["kind"] == "refused" and it["why"] == "Ada changed Bracket-1 first; your change was undone"
+    assert c.status()["sync_state"] == "Sync issue"
+
+
+def test_client_class_refuses_an_unknown_kind():
+    assert D.client_class("assembly") is A.AsmClient and D.client_class("part") is D.DocClient
+    for bad in ("drawing", "", None, "Assembly"):
+        with pytest.raises(DocumentError, match="cannot open a cloud document of kind"):
+            D.client_class(bad)
+
+
+def test_messages_shown_for_an_assembly_say_assembly(net, fetch):
+    doc, c = open_asm(net)
+    with pytest.raises(DocumentError, match="nothing of yours to undo in this cloud assembly"):
+        c.undo_redo("undo")
+    c.read_only, c.read_only_reason = True, None
+    assert c.view_only()["message"] == "View only: the collaboration server lets you only look at this assembly."
+
+
+def test_opening_inside_a_command_that_keeps_the_lock_uses_the_cache_only(net, fetch):
+    """Inside a command nested in another (session.unlocked cannot let go of the lock), states come from the cache
+    only: nothing is fetched, the rest are placeholders; a refill (a remote change) fetches nothing either."""
+    doc, c = open_asm(net)
+    c.close()
+    S.APP.documents.clear()
+    ST.StateCache(HOST).drop(BASE)
+    fetched = len(fetch.calls)
+    with S.APP.lock:
+        S._TL.depth = 2
+        try:
+            doc, c = open_asm(net)
+            assert doc.component("Bracket-1").placeholder is None and doc.component("Base-1").placeholder == "not_here"
+            b1 = cid(doc, "Bracket-1")
+            c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, "x"],
+                                   "value": [0.0, 0.0, 0.0, 20.0, 5.0, 0.0]}]))
+            settle(c)
+            assert doc.component("Bracket-1").x[4] == pytest.approx(5)
+            assert doc.component("Base-1").placeholder == "not_here"
+        finally:
+            S._TL.depth = 0
+    assert len(fetch.calls) == fetched
+
+
+def test_a_hostile_remote_frame_and_answer_write_nothing_back(net, fetch):
+    """A remote change with a bad `x` and a bad `ref`, and a state fetched as garbage: no exception, the components
+    concerned are unplaced or placeholders, and the next local command writes none of it back."""
+    junk, junk2 = "9" * 32, "8" * 32
+    fetch.states[(junk, 1)] = {"features": "nonsense", "bodies": [1, {"x": None}], "format": 7}
+    fetch.states[(junk2, 1)] = {"format": "openswx-part", "version": 1, "name": "J", "features": [{"type": 5}],
+                                "configurations": "x"}
+    doc, c = open_asm(net)
+    b1, b2 = cid(doc, "Bracket-1"), cid(doc, "Bracket-2")
+    base = cid(doc, "Base-1")
+    c.on_frame(remote(5, [{"op": "set", "path": ["components", b1, "x"], "value": ["a", 1, None]},
+                          {"op": "set", "path": ["components", b2, "ref"], "value": {"document": "../x", "seq": -1}}]))
+    settle(c)
+    assert doc.component("Bracket-1").unplaced and doc.component("Bracket-2").placeholder == "no_access"
+    c._resolve([(junk, 1), (junk2, 1)])  # (what fetching a new pin does)
+    c.on_frame(remote(6, [{"op": "set", "path": ["components", base, "ref"], "value": {"document": junk, "seq": 1}}]))
+    settle(c)
+    doc.summary()
+    assert doc.component("Base-1").placeholder == "no_access"
+    c.on_frame(remote(7, [{"op": "set", "path": ["components", base, "ref"], "value": {"document": junk2, "seq": 1}}]))
+    settle(c)
+    doc.summary()
+    assert doc.component("Base-1").placeholder == "no_access"
+    S.save_display_state("Few", ["Bracket-2"])  # (a local command)
+    theirs = {("components", b1, "x"), ("components", b2, "ref"), ("components", base, "ref")}
+    for change in net.changes(ASM):
+        assert not theirs & set(paths(change))
+    with c.mu:
+        live = c.engine.live()
+    by_id = {x["id"]: x for x in live["components"]}
+    assert by_id[b1]["x"] == ["a", 1, None] and by_id[b2]["ref"] == {"document": "../x", "seq": -1}

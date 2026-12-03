@@ -210,6 +210,61 @@ def test_only_a_refused_change_can_be_applied_again(net):
         S.collab_issue_apply(id=listed()[0]["id"])
 
 
+def test_a_refused_assembly_change_is_a_sync_issue_and_applies_again(net, monkeypatch):
+    from test_collab_asm_doc import ASM, A, Fetch, R, open_asm, part_states, refuse_move
+    R._ONCE.clear()
+    A._TRIMMED.clear()
+    f = Fetch(part_states())
+    monkeypatch.setattr(A, "fetch_for", lambda server, cache: f)
+    doc, c = open_asm(net)
+    b1 = refuse_move(net, c, doc)
+    assert doc.component("Bracket-1").x[4] == pytest.approx(5)  # (Ada's)
+    [it] = listed()
+    assert it["kind"] == "refused" and it["doc_id"] == ASM and it["part"] == doc.name
+    assert it["why"] == "Ada changed Bracket-1 first; your change was undone" and it["actions"] == ["open", "apply",
+                                                                                                    "dismiss"]
+    assert c.status()["sync_state"] == "Sync issue"
+    sent = len(net.changes(ASM))
+    out = S.collab_issue_apply(id=it["id"])
+    assert out["applied"] and out["changed"] and out["pending"] == 1
+    assert doc.component("Bracket-1").x[4] == pytest.approx(10)
+    [change] = net.changes(ASM)[sent:]
+    assert change["command"] == "apply again"
+    assert [op["path"] for op in change["ops"] if op.get("path")][:1] == [["components", b1, "x"]]
+    assert listed() == [] and c.status()["sync_state"] == "1 waiting"
+
+
+def test_a_refused_undo_that_restores_someone_elses_feature_is_a_sync_issue(net):
+    """The Known case in a part: we delete Bob's Boss-Extrude2 and undo that; Ada has since made a Boss-Extrude2, so
+    the undo is refused name_taken. It is not made again as a plain change (Bob's id is not ours to create): it
+    stays rolled back and a Sync issue names the feature."""
+    doc = three_features()
+    feature(doc, "Boss-Extrude2")["id"] = bob = "u3.bob1234567.9"
+    c = share(net, doc)
+    seqs = iter(range(1, 100))
+    net.answer = lambda m: accepted(m["change_id"], next(seqs)) if m["t"] == "change" else None
+    S.delete_feature("Boss-Extrude2", delete_absorbed_sketch=False)
+    settle(c)
+    net.answer = None
+    S.undo()
+    assert feature(doc, "Boss-Extrude2")["id"] == bob
+    undo = net.changes("doc1")[-1]
+    sent = len(net.changes("doc1"))
+    theirs = json.loads(json.dumps(feature(doc, "Boss-Extrude1")))
+    theirs.update(id=f"{OTHER}.7", name="Boss-Extrude2")
+    from collab_fakes import wire
+    c.on_frame(remote(c.seq + 1, [{"op": "insert", "list": ["features"], "item": wire(theirs), "pos": "zzzz"}]))
+    c.on_frame(rejected(undo["change_id"], "name_taken", message="the name Boss-Extrude2 is taken"))
+    settle(c)
+    assert net.changes("doc1")[sent:] == [] and c.status()["pending"] == 0
+    assert [f["id"] for f in doc.features if f["name"] == "Boss-Extrude2"] == [f"{OTHER}.7"]
+    assert bob not in [f["id"] for f in doc.features]
+    [it] = listed()
+    assert it["kind"] == "refused" and it["why"] == (
+        "Your undo could not be applied: it would bring back the feature Boss-Extrude2, a name someone has since "
+        "given to another feature; nothing was brought back")
+
+
 # ------------------------------------------------------------------------------------- held, kept, moves
 
 

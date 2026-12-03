@@ -177,6 +177,8 @@ def _hooks_after(tokens: list, ok: bool) -> None:
 # a local file's from open_part (a newer format, or a file this user cannot write).
 VIEW_ONLY_WORDS = {
     "viewer": "You can view this part. Ask a project owner for edit access.",
+    "viewer_assembly": "You can view this assembly. Ask a project owner for edit access.",
+    "newer_parts": "Contains a part made with a newer openswx: update to edit",
     "newer_format": "Made with a newer openswx: update to edit.",
     "held": "Changes held from another account: Sync issues",
     "read_only_file": "This file is read only on this computer: save a copy to edit it.",
@@ -188,7 +190,8 @@ _VIEW_ONLY_HINTS = {
     "held": " (collab_issues lists them; collab_discard_held gives them up and keeps a copy)",
 }
 # Mutating commands a view-only document still allows: other documents and files, what you look at (the rollback
-# bar, the active configuration and display state are each person's own, never sent; not edit_in_context, whose
+# bar, the active configuration, display state and alternate position and whether the view is exploded are each
+# person's own, never sent (set_exploded refuses clear=True itself); not edit_in_context, whose
 # edits would land in the view-only assembly), Save a copy (save_part
 # refuses a Save itself), copying out to the libraries, and the collaboration commands (that is how a hold ends).
 # batch checks each of its commands. Every other mutating command on a view-only active document is refused before
@@ -196,7 +199,8 @@ _VIEW_ONLY_HINTS = {
 VIEW_ONLY_ALLOWED = frozenset({
     "new_part", "new_assembly", "open_part", "save_part", "activate_document", "close_document", "recover_document",
     "discard_recovered", "save_custom_material", "delete_custom_material", "rollback", "activate_configuration",
-    "activate_display_state", "return_to_assembly", "save_library_feature",
+    "activate_display_state", "show_alternate_position", "set_exploded", "return_to_assembly",
+    "save_library_feature",
     "add_part_to_design_library", "delete_library_item", "batch",
 })
 VIEW_ONLY_REFUSED = frozenset({"collab_restore"})  # (a collab_ command that changes the part: refused like an edit)

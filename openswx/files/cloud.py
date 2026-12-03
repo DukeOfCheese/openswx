@@ -35,10 +35,10 @@ and syncing. The server does not announce renames, so a rename made elsewhere sh
 listing or lookup.
 
 Every document entry's `sync` is its sync state, by document id (collab/syncstate.py: {"state" in the exact words
-"Up to date", "N waiting", "Offline, N waiting", "Not on this computer", "View only", "Sync issue" or "Out of
-date", "pending", "issues", "here", "open"}), read from the open part's client or else from its store on this
-computer without opening it; a listing served offline adds the "offline" and "saved_at" marks to it. A row the
-server says is gone keeps {"gone": True} only.
+"Up to date", "N waiting", "Offline, N waiting", "Not on this computer", "Partly on this computer", "View only",
+"Sync issue" or "Out of date", "pending", "issues", "here", "open"}), read from the open part's client or else from
+its store on this computer without opening it; a listing served offline adds the "offline" and "saved_at" marks to
+it. A row the server says is gone keeps {"gone": True} only.
 
 Network calls run without the command lock (`collab/commands_collab._server` lets go of it inside a
 command); only the part that renames an open document's tab takes `APP.lock`, waiting for it at most
