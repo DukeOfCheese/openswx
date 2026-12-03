@@ -3792,7 +3792,7 @@ Fetch a state of a cloud part or assembly into this computer's state cache (with
 collab_insertable()
 ```
 
-What can go into the active cloud assembly (Insert Component from the Cloud): the parts and assemblies of its organisation, from every project of it you can open, without the assembly itself and without assemblies whose latest state (as kept on this computer) uses it (the server has the last word). Each: {id, name, kind ('part' or 'assembly'), project_id, project, path (where it is: 'Project › Folder'), seq (its latest state, which insert_component(document_id=id) pins to), kept (kept on this computer: usable offline)}. Offline, only the documents kept on this computer, at their last confirmed state, with offline: true. Returns {documents, offline}.
+What can go into the active cloud assembly (Insert Component from the Cloud): the parts and assemblies of its organisation, from every project of it you can open, without the assembly itself and without assemblies whose latest state (as kept on this computer) uses it (the server has the last word). Each: {id, name, kind ('part' or 'assembly'), project_id, project, path (where it is: 'Project › Folder'), seq (its latest state, which insert_component(document_id=id) pins to), kept (kept on this computer: usable offline)}. A project whose listing is refused is left out and named in failed ([{project_id, project, error}]). Offline, or inside a batch (which cannot wait for the server), only the documents kept on this computer, at their last confirmed state: here_only true, offline true when the server could not be reached, and note says why. Returns {documents, offline, here_only, failed, note?}.
 
 ### `collab_create_org` *(read-only)*
 

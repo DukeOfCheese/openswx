@@ -182,6 +182,7 @@ def collab_sign_out() -> dict:
     for c in list(client.CLIENTS.values()):
         c.close()
     tok, url = auth.forget()  # (with the clients closed, under the command lock: nothing opens in between)
+    _PINS.clear()  # (what was fetched for that account)
     with unlocked():  # (ending the session on the server: other commands run meanwhile)
         auth.logout(url, tok)
     return {"signed_out": tok is not None, "stopped": stopped}
@@ -650,10 +651,29 @@ def collab_new_assembly(project: str, name: str = "Assem1", folder: str | None =
 
 # ------------------------------------------------------------------------------- states of other documents
 
-# (server host, document, version or None) -> the seq collab_fetch_state (or an insert) last fetched for it: what a
-# command that cannot let go of the command lock (inside a batch) pins to without asking the server
+# (server host, document, version name or None for the latest) -> the seq a fetch of the latest state (or of that
+# version) last found: what a command that cannot let go of the command lock (inside a batch) pins to without asking
+# the server. A fetch of an explicit seq records nothing. At most MAX_PINS, the oldest forgotten first; cleared at
+# sign-out.
 _PINS: dict[tuple[str, str, str | None], int] = {}
+MAX_PINS = 1024
 _NO_CACHE = "this part is not on this computer yet: collab_fetch_state first"
+_NESTED = "inside another command (a batch): from what is on this computer only"
+
+
+def _pin(host: str, doc: str, version: str | None, seq: int) -> None:
+    key = (host, doc, version)
+    _PINS.pop(key, None)
+    _PINS[key] = seq
+    while len(_PINS) > MAX_PINS:
+        _PINS.pop(next(iter(_PINS)))
+
+
+def _can_let_go() -> bool:
+    """Whether this command can let go of the command lock to wait for the server (not inside another command or
+    a preview). Lets go of it for a moment to find out."""
+    with unlocked():
+        return not lock_held()
 
 
 def check_pin(document_id, seq=None, version=None) -> None:
@@ -703,9 +723,12 @@ def _seq_of(v) -> int:
 
 def _fetch_online(url: str, cache, doc: str, seq: int | None, version: str | None) -> dict | None:
     """With the command lock let go: the state's seq (given; a version's; else the open document's confirmed seq,
-    or the server's latest) and its tree fetched into the cache. None when the server cannot be reached."""
+    or the server's latest) and its tree fetched into the cache. None when the server cannot be reached.
+    RuntimeError under the command lock (never a network call there)."""
     from openswx.collab import asmdoc
     from openswx.collab import resolve as R
+    if lock_held():
+        raise RuntimeError(R.LOCK_MESSAGE)
     _, client = _need()
     row = None
     try:
@@ -747,20 +770,23 @@ def _fetch_online(url: str, cache, doc: str, seq: int | None, version: str | Non
 
 
 def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None, free: bool) -> dict:
-    """The state from this computer (the command lock held, or the server out of reach): the seq given, or the one
-    last fetched, or the open document's confirmed one, or its store's; the content from the state cache, else
-    from its store at that seq (then kept in the cache)."""
+    """The state from this computer (the command lock held, or the server out of reach): the seq given; for a
+    version, the seq last fetched for it; for the latest, the open document's confirmed seq, else the one last
+    fetched as the latest, else (offline) its store's. The content from the state cache, else from its store at
+    that seq (then kept in the cache)."""
     from openswx.collab import blobs as B
     from openswx.collab import ids
     from openswx.collab import states as ST
     _, client = _need()
     host = ids.host_of(url)
     stored = None
-    if seq is None:
+    if seq is None and version is not None:
         seq = _PINS.get((host, doc, version))
-    if seq is None and version is None:
+    elif seq is None:
         open_c = client.CLIENTS.get(doc)
         seq = open_c.seq if open_c is not None and not open_c.closed else None
+        if seq is None:
+            seq = _PINS.get((host, doc, None))
         if seq is None and free:  # (offline: the confirmed state kept here)
             stored = ST.from_store(host, doc)
             seq = stored[0] if stored is not None else None
@@ -805,7 +831,8 @@ def fetch_state(document_id: str, seq: int | None = None, version: str | None = 
             got = _fetch_online(url, cache, document_id, seq, version)
     if got is None:
         got = _fetch_here(url, cache, document_id, seq, version, free)
-    _PINS[(ids.host_of(url), document_id, version)] = got["seq"]
+    if seq is None:  # (the latest, or a version: an explicit seq is never taken for either)
+        _pin(ids.host_of(url), document_id, version, got["seq"])
     return got
 
 
@@ -877,26 +904,29 @@ def collab_insertable() -> dict:
     its organisation, from every project of it you can open, without the assembly itself and without assemblies
     whose latest state (as kept on this computer) uses it (the server has the last word). Each: {id, name, kind
     ('part' or 'assembly'), project_id, project, path (where it is: 'Project › Folder'), seq (its latest state,
-    which insert_component(document_id=id) pins to), kept (kept on this computer: usable offline)}. Offline, only
-    the documents kept on this computer, at their last confirmed state, with offline: true. Returns {documents,
-    offline}."""
+    which insert_component(document_id=id) pins to), kept (kept on this computer: usable offline)}. A project
+    whose listing is refused is left out and named in failed ([{project_id, project, error}]). Offline, or inside
+    a batch (which cannot wait for the server), only the documents kept on this computer, at their last confirmed
+    state: here_only true, offline true when the server could not be reached, and note says why. Returns
+    {documents, offline, here_only, failed, note?}."""
     from openswx.collab import store
     _, client = _need()
     c = client.client_for(APP.documents.get(APP.active)) if APP.active else None
     if c is None or c.KIND != "assembly":
         raise DocumentError("the active document is not a cloud assembly: open one with collab_open")
-    url, host = c.server, c.host
     project_id = c.project_id or c.meta.get("project_id")
-    try:
-        out = _insertable_online(c, url, project_id)
-        offline = False
-    except DocumentError as exc:
-        if not _unreachable(exc):
-            raise
-        out, offline = _insertable_here(c, host, project_id), True
-    here = store.kept_documents(host)
+    got, failed, offline, note = None, [], False, None
+    if not _can_let_go():
+        note = _NESTED
+    else:
+        got = _insertable_online(c, project_id, failed)
+        if got is None:
+            offline, note = True, f"cannot reach {c.server}: from what is on this computer only"
+    if got is None:
+        got = _insertable_here(c, project_id)
+    here = store.kept_documents(c.host)
     docs = []
-    for d in out:
+    for d in got:
         if d["id"] == c.doc_id:
             continue
         if d["kind"] == "assembly" and isinstance(d["seq"], int) and c.cache.has(d["id"], d["seq"]):
@@ -904,58 +934,65 @@ def collab_insertable() -> dict:
             if uses and c.doc_id in uses:
                 continue
         docs.append({**d, "kept": d["id"] in here})
-    return {"documents": docs, "offline": offline}
-
-
-def _org_projects(orgs, project_id) -> list[dict]:
-    """The projects of the organisation that holds `project_id` ([{id, name, ...}])."""
-    for o in orgs if isinstance(orgs, list) else ():
-        ps = [p for p in o.get("projects") or [] if isinstance(p, dict)] if isinstance(o, dict) else []
-        if any(p.get("id") == project_id for p in ps):
-            return ps
-    return []
-
-
-def _place(p: dict, folder_id, folders: dict) -> str:
-    from openswx.files.cloud import _SEP, _folder_path
-    return _SEP.join((str(p.get("name") or p.get("id")), *_folder_path(folder_id, folders)))
+    return {"documents": docs, "offline": offline, "here_only": note is not None, "failed": failed,
+            **({"note": note} if note is not None else {})}
 
 
 def _row(d: dict, p: dict, folders: dict) -> dict | None:
     """A listing's document as collab_insertable gives it (None: not a part or assembly, or a bad row)."""
+    from openswx.files import cloud
     if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d.get("kind", "part") not in KINDS:
         return None
     seq = d.get("seq")
     return {"id": d["id"], "name": str(d.get("name") or ""), "kind": d.get("kind", "part"), "project_id": p["id"],
-            "project": str(p.get("name") or p["id"]), "path": _place(p, d.get("folder_id"), folders),
+            "project": str(p.get("name") or p["id"]), "path": cloud.place(p, d.get("folder_id"), folders),
             "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else None}
 
 
-def _insertable_online(c, url: str, project_id) -> list[dict]:
-    """Every part and assembly of the assembly's organisation, from the Cloud listings (each saved on this computer
-    as it loads, as the file browser saves them). DocumentError when the server cannot be reached (_unreachable)."""
-    with _server(url) as s:
-        orgs = _fetch_orgs(s)
-    _save_listing("orgs", "", orgs)
-    out = []
-    for p in _org_projects(orgs, project_id):
-        with _server(url) as s:
-            fs = _ok(s.get(f"/api/projects/{p['id']}/folders"), "listing folders")
-            ds = _ok(s.get(f"/api/projects/{p['id']}/documents"), "listing documents")
-        _save_listing("folders", p["id"], fs)
-        _save_listing("documents", p["id"], ds)
-        by_id = {f["id"]: f for f in fs or [] if isinstance(f, dict) and isinstance(f.get("id"), str)}
-        out += [r for r in (_row(d, p, by_id) for d in ds or []) if r is not None]
-    return out
+def _insertable_online(c, project_id, failed: list) -> list[dict] | None:
+    """Every part and assembly of the assembly's organisation, from the Cloud listings (files/cloud.py: each saved on
+    this computer as it loads); a project whose listing is refused goes in `failed`. None when the server cannot be
+    reached (or a listing came from what was saved). Call able to let go of the command lock (`_can_let_go`): each
+    request lets go of it."""
+    from openswx.files import cloud
+    root = cloud.root()
+    if root.host != c.server:
+        raise DocumentError("signed in to another collaboration server than this assembly's")
+    try:
+        projects, extra = root.projects_of_org(project_id)
+        if extra.get("offline"):
+            return None
+        out = []
+        for p in projects:
+            if not isinstance(p.get("id"), str):
+                continue
+            try:
+                folders, f_extra = root.project_folders(p["id"])
+                docs, d_extra = root.project_documents(p["id"])
+            except cloud.OfflineError:
+                raise
+            except (DocumentError, FileNotFoundError, ValueError) as exc:
+                failed.append({"project_id": p["id"], "project": str(p.get("name") or p["id"]),
+                               "error": str(exc)[:300]})
+                continue
+            if f_extra.get("offline") or d_extra.get("offline"):
+                return None
+            out += [r for r in (_row(d, p, folders) for d in docs) if r is not None]
+        return out
+    except cloud.OfflineError:
+        return None
 
 
-def _insertable_here(c, host: str, project_id) -> list[dict]:
-    """Offline: the documents of the organisation kept on this computer, at their confirmed seq."""
+def _insertable_here(c, project_id) -> list[dict]:
+    """From this computer only (offline, or inside a batch): the documents of the organisation kept here (the saved
+    organisations listing says which projects; else the assembly's own), at their confirmed seq. No network."""
     from openswx.collab import states as ST
     from openswx.collab import store
+    from openswx.files import cloud
+    host = c.host
     kept = (store.cached_listing(host).get("orgs") or {}).get("")
     orgs = kept.get("data") if isinstance(kept, dict) and kept.get("user") == _me() else None
-    projects = {p.get("id"): p for p in _org_projects(orgs, project_id)} or (
+    projects = {p.get("id"): p for p in cloud.org_projects(orgs, project_id)} or (
         {project_id: {"id": project_id, "name": c.meta.get("project_name") or project_id}} if project_id else {})
     _, client = _need()
     out = []
@@ -971,7 +1008,7 @@ def _insertable_here(c, host: str, project_id) -> list[dict]:
             continue
         p = projects[meta["project_id"]]
         out.append({"id": doc_id, "name": str(meta.get("name") or ""), "kind": meta.get("kind") or "part",
-                    "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": _place(p, None, {}),
+                    "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": cloud.place(p, None, {}),
                     "seq": got[0]})
     return out
 
@@ -1174,11 +1211,15 @@ def collab_history(limit: int = 50, document_id: str | None = None, after: int |
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise DocumentError("limit: a whole number from 1 to 500")
     after, before = number(after, "after"), number(before, "before")
+    if document_id is not None:
+        check_pin(document_id)
+    if not _can_let_go():  # (never a network call under the command lock)
+        raise DocumentError("collab_history asks the collaboration server, so it cannot run inside a batch or another "
+                            "command: call it on its own")
     if document_id is None:
         c = _client()
         doc, url, seq = c.document_id, c.server, c.seq
     else:
-        check_pin(document_id)
         auth, client = _need()
         c = client.CLIENTS.get(document_id)
         open_c = c is not None and not c.closed

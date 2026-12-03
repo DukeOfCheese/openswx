@@ -66,7 +66,7 @@ from openswx.files import Entry, Listing
 ROOT = "cloud"
 _KEY = re.compile(r"(org|project|folder|doc):([A-Za-z0-9_-]{1,100})")
 _EDIT = ("owner", "editor")
-_SEP = " › "
+SEP = " › "
 _MAX_NAME = 200
 LOCK_WAIT = 5.0  # seconds _follow waits for APP.lock to rename an open document's tab
 log = logging.getLogger(__name__)
@@ -169,7 +169,7 @@ def root() -> Cloud:
     return Cloud(None, None)
 
 
-def _folder_path(fid: str | None, folders: dict[str, dict]) -> tuple[str, ...]:
+def folder_path(fid: str | None, folders: dict[str, dict]) -> tuple[str, ...]:
     """The names from the top of the project down to folder fid (itself included)."""
     out: list[str] = []
     seen: set[str] = set()
@@ -191,6 +191,22 @@ def _inside(fid: str, folders: dict[str, dict]) -> set[str]:
                 out.add(f["id"])
                 grew = True
     return out
+
+
+def org_projects(orgs, project_id: str | None) -> list[dict]:
+    """The projects of the organisation that holds `project_id`, from an organisations listing ([{..., projects}]
+    as `collab_projects` and the Cloud root list them); [] when none holds it."""
+    for o in orgs if isinstance(orgs, list) else ():
+        ps = [p for p in o.get("projects") or [] if isinstance(p, dict)] if isinstance(o, dict) else []
+        if any(p.get("id") == project_id for p in ps):
+            return ps
+    return []
+
+
+def place(project: dict, folder_id: str | None, folders: dict[str, dict]) -> str:
+    """Where a document of `project` is: "Project › Folder › Sub" (folder_id: its folder; folders: the project's
+    folders by id)."""
+    return SEP.join((str(project.get("name") or project.get("id")), *folder_path(folder_id, folders)))
 
 
 def cached_place(server: str | None, project_id: str | None, folder_id: str | None = None) -> str:
@@ -215,9 +231,9 @@ def cached_place(server: str | None, project_id: str | None, folder_id: str | No
             if isinstance(data, dict) and data.get("project_id") == project_id:
                 folders = {f["id"]: f for f in data.get("folders") or [] if isinstance(f, dict) and "id" in f}
                 if folder_id in folders:
-                    names += _folder_path(folder_id, folders)
+                    names += folder_path(folder_id, folders)
                     break
-    return _SEP.join(n for n in names if n)
+    return SEP.join(n for n in names if n)
 
 
 class Cloud:
@@ -359,6 +375,27 @@ class Cloud:
         self._folder_project.update({fid: pid for fid in folders})
         return folders, extra
 
+    # ------------------------------------------------------- whole-organisation listings (collab_insertable)
+    def projects_of_org(self, pid: str) -> tuple[list[dict], dict]:
+        """The projects of the organisation that holds project pid, fresh from the server (as saved when it cannot
+        be reached: the extra then has offline), and the listing's extra. OfflineError when never listed here."""
+        orgs, extra = self._orgs(True)
+        return org_projects(orgs, pid), extra
+
+    def project_folders(self, pid: str) -> tuple[dict[str, dict], dict]:
+        """Every folder of a project by id, and the listing's extra (offline: as saved)."""
+        return self._folders(pid)
+
+    def project_documents(self, pid: str) -> tuple[list[dict], dict]:
+        """Every document of a project, in any folder (saved as it loads, as collab_documents saves it), and the
+        listing's extra (offline: as saved). A refusal: FileNotFoundError (404), ValueError or DocumentError."""
+        def fetch():
+            with _cc()._server(self.host) as s:
+                return self._answer(s.get(f"/api/projects/{pid}/documents"), "listing documents")
+        data, extra = self._saved("documents", pid, fetch)
+        docs = [d for d in data if isinstance(d, dict) and isinstance(d.get("id"), str)] if isinstance(data, list) else []
+        return docs, extra
+
     def _all_contents(self) -> list[dict]:
         from openswx.collab import store
         me = _cc()._me()
@@ -394,7 +431,7 @@ class Cloud:
         base = (str(o.get("name") or o.get("id")), str(p.get("name") or p.get("id")))
         can = frozenset({"open"}) if extra else _can_folder(p.get("role"))
         return Entry(ROOT, key_of("folder", f["id"]), str(f.get("name") or ""), "folder",
-                     base + _folder_path(f["id"], folders), None, _time(f.get("created_at")), role=p.get("role"),
+                     base + folder_path(f["id"], folders), None, _time(f.get("created_at")), role=p.get("role"),
                      sync=self._offline(extra), can=can)
 
     def _doc_entry(self, d: dict, folders: dict, extra: dict) -> Entry:
@@ -404,7 +441,7 @@ class Cloud:
         online = tuple(str(x.get("name") or "") for x in d.get("online") or [] if isinstance(x, dict))
         can = frozenset({"open"}) if extra else _can_doc(p.get("role"))
         return Entry(ROOT, key_of("doc", d["id"]), name, "assembly" if d.get("kind") == "assembly" else "part",
-                     base + _folder_path(d.get("folder_id"), folders) + (name,), None, _time(d.get("updated_at")),
+                     base + folder_path(d.get("folder_id"), folders) + (name,), None, _time(d.get("updated_at")),
                      doc_id=d["id"], role=p.get("role"), online=online, sync=self._doc_sync(d["id"], p.get("role"), extra),
                      can=can)
 
@@ -546,8 +583,8 @@ class Cloud:
             return
         try:
             o, p = self._project(d.get("project_id"))
-            place = _SEP.join([str(o.get("name") or ""), str(p.get("name") or ""),
-                               *_folder_path(d.get("folder_id"), folders)])
+            place = SEP.join([str(o.get("name") or ""), str(p.get("name") or ""),
+                               *folder_path(d.get("folder_id"), folders)])
         except (FileNotFoundError, DocumentError):
             place = None
         recent.follow(doc_id, name=name, folder=place, server=self.host)

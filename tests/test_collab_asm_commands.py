@@ -10,6 +10,7 @@ to Bracket (Arm, folder Mounts) at seq 5. Bracket's seq 2 is named "Rev A" and i
 import contextlib
 import copy
 import functools
+import threading
 from dataclasses import dataclass
 
 import pytest
@@ -362,6 +363,7 @@ def test_history_of_another_document_with_after_and_before(world):
 
 @pytest.mark.parametrize("kw", [{"document_id": "../x"}, {"document_id": BRACKET, "seq": -1},
                                 {"document_id": BRACKET, "seq": True}, {"document_id": BRACKET, "version": "v" * 201},
+                                {"document_id": BRACKET, "version": ""}, {"document_id": BRACKET, "version": "Rev\0A"},
                                 {"document_id": BRACKET, "seq": 2, "version": "Rev A"}, {"seq": 2}])
 def test_hostile_pins_are_refused_before_anything_is_fetched(world, kw):
     _, asm, _ = open_rig(world)
@@ -375,4 +377,160 @@ def test_hostile_pins_are_refused_before_anything_is_fetched(world, kw):
             S.collab_fetch_state(**kw)
     assert world.fake.requests[before:] == [] and len(world.net.changes(ASM)) == sent
     assert [x.name for x in asm.components] == ["Base-1", "Bracket-1", "Bracket-2"]
+    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 5}
+
+
+# ------------------------------------------------------------------------------- pins, the lock, refusals
+
+
+def test_an_explicit_seq_never_becomes_the_latest_pin(world):
+    _, asm, _ = open_rig(world)
+    assert S.collab_fetch_state(document_id=BRACKET)["seq"] == 5  # (the latest)
+    assert S.collab_fetch_state(document_id=BRACKET, seq=2)["seq"] == 2
+    out = S.batch([{"name": "insert_component", "args": {"document_id": BRACKET}}])
+    assert ref_of(asm, out["results"][0]["component"]) == {"document": BRACKET, "seq": 5}  # (latest, not 2)
+
+
+def test_a_version_pin_is_kept_apart_from_the_latest(world):
+    _, asm, _ = open_rig(world)
+    assert S.collab_fetch_state(document_id=BRACKET, version="Rev A")["seq"] == 2
+    with pytest.raises(FAILS, match=NOT_HERE):  # (the latest was never fetched: a version is not it)
+        S.batch([{"name": "insert_component", "args": {"document_id": BRACKET}}])
+    out = S.batch([{"name": "insert_component", "args": {"document_id": BRACKET, "version": "Rev A"}}])
+    assert ref_of(asm, out["results"][0]["component"]) == {"document": BRACKET, "seq": 2, "version": "Rev A"}
+
+
+def test_an_open_document_s_newer_confirmed_seq_is_its_latest(world):
+    _, asm, _ = open_rig(world)
+    assert S.collab_fetch_state(document_id=BASE)["seq"] == 3  # (the latest pin: 3)
+    world.fake.docs[BASE]["seq"] = 6
+    world.fake.states[(BASE, 6)] = part_states()[(BASE, 3)]
+    S.collab_open(document_id=BASE)  # (open here at seq 6)
+    S.activate_document(name="Rig")
+    S.collab_fetch_state(document_id=BASE, seq=6)  # (on this computer, so the batch can use it)
+    out = S.batch([{"name": "insert_component", "args": {"document_id": BASE}}])
+    assert ref_of(asm, out["results"][0]["component"]) == {"document": BASE, "seq": 6}
+
+
+def test_pins_are_forgotten_at_sign_out_and_bounded(world, monkeypatch):
+    open_rig(world)
+    S.collab_fetch_state(document_id=BRACKET)
+    assert cc._PINS
+    for i in range(cc.MAX_PINS + 50):
+        cc._pin("h", f"{i:032x}", None, i)
+    assert len(cc._PINS) == cc.MAX_PINS and ("h", f"{cc.MAX_PINS + 49:032x}", None) in cc._PINS
+    assert ("h", f"{0:032x}", None) not in cc._PINS  # (the oldest went first)
+    monkeypatch.setattr(auth, "forget", lambda: ("tok", SERVER))
+    monkeypatch.setattr(auth, "logout", lambda url, tok: None)
+    S.collab_sign_out()
+    assert cc._PINS == {}
+
+
+def test_insertable_inside_a_batch_answers_from_this_computer(world):
+    _more_documents(world)
+    keep_store(BASE, part_states()[(BASE, 3)], 3, name="Base", project_id="p1")
+    open_rig(world)
+    S.collab_insertable()  # (online once: the organisations are known here)
+    before = len(world.fake.requests)
+    got = S.batch([{"name": "collab_insertable", "args": {}}])["results"][0]
+    assert world.fake.requests[before:] == []  # (nothing asked of the server under the command lock)
+    assert got["offline"] is False and got["here_only"] is True and "inside another command" in got["note"]
+    assert [d["id"] for d in got["documents"]] == [BASE]
+
+
+def test_insertable_goes_on_when_one_project_cannot_be_listed(world):
+    _more_documents(world)
+    open_rig(world)
+    world.fake.fail["/api/projects/p2/documents"] = 403
+    got = S.collab_insertable()
+    assert {d["id"] for d in got["documents"]} == {BASE, SPARE, UNSEEN}
+    assert [f["project"] for f in got["failed"]] == ["Arm"] and got["failed"][0]["error"]
+
+
+def test_history_inside_a_batch_is_refused_without_asking_the_server(world):
+    before = len(world.fake.requests)
+    with pytest.raises(FAILS, match="cannot run inside a batch"):
+        S.batch([{"name": "collab_history", "args": {"document_id": BRACKET}}])
+    assert world.fake.requests[before:] == []
+
+
+def test_fetching_under_the_command_lock_raises(world):
+    with S.APP.lock:
+        with pytest.raises(RuntimeError, match="network call under the command lock"):
+            cc._fetch_online(SERVER, ST.StateCache(HOST), BRACKET, None, None)
+    assert world.fake.requests == []
+
+
+def _during_fetch(monkeypatch, doc, seq, action):
+    """Run `action()` once, while the command lock is let go, when the state (doc, seq) is fetched."""
+    real = A.fetch_for
+    done = []
+
+    def fetch_for(server, cache):
+        inner = real(server, cache)
+
+        def fetch(d, s):
+            if (d, s) == (doc, seq) and not done:
+                done.append(True)
+                action()
+            return inner(d, s)
+        return fetch
+    monkeypatch.setattr(A, "fetch_for", fetch_for)
+
+
+def test_a_remote_change_and_another_command_during_the_fetch_stay_out_of_the_insert(world, monkeypatch):
+    from collab_fakes import remote, settle
+    _, asm, c = open_rig(world)
+    bid = asm.component("Bracket-2").id
+    seen = {}
+
+    def meanwhile():
+        other = threading.Thread(target=lambda: S.move_component("Base-1", position=[1, 0, 0]))
+        other.start()  # (another command runs while the insert waits for the server)
+        other.join(30)
+        c.on_frame(remote(5, [{"op": "set", "path": ["components", bid, "fixed"], "value": True}]))
+        seen["left"] = c.pump(wait=5)  # (the insert is in flight: the remote change waits)
+        seen["fixed"] = asm.component("Bracket-2").fixed
+    _during_fetch(monkeypatch, BRACKET, 2, meanwhile)
+    out = S.insert_component(document_id=BRACKET, seq=2)
+    assert seen == {"left": True, "fixed": False}
+    commands = [f["command"] for f in world.net.changes(ASM)]
+    assert commands == ["move_component", "insert_component"]
+    insert = world.net.changes(ASM)[-1]
+    assert [op["item"]["name"] for op in insert["ops"] if op["op"] == "insert"] == [out["component"]]
+    assert all("fixed" not in (op.get("path") or []) for op in insert["ops"])  # (the remote change is not in it)
+    settle(c)
+    assert asm.component("Bracket-2").fixed is True and asm.component(out["component"]).ref["seq"] == 2
+
+
+def test_insert_and_replace_refuse_a_state_that_uses_this_assembly(world):
+    world.fake.doc("p1", "Outer", kind="assembly", doc_id=OUTER)
+    world.fake.docs[OUTER]["seq"] = 2
+    world.fake.states[(OUTER, 2)] = assembly_of((BASE, 3), (ASM, 4))
+    _, asm, _ = open_rig(world)
+    with pytest.raises(FAILS, match="uses this assembly"):
+        S.insert_component(document_id=OUTER)
+    with pytest.raises(FAILS, match="uses this assembly"):
+        S.replace_component("Bracket-1", document_id=OUTER)
+    assert [x.name for x in asm.components] == ["Base-1", "Bracket-1", "Bracket-2"]
+    assert world.net.changes(ASM) == []
+
+
+def test_insert_and_replace_into_an_assembly_closed_meanwhile_change_nothing(world, monkeypatch):
+    _, asm, _ = open_rig(world)
+    name = S.APP.active
+
+    def close():
+        with S.APP.lock:
+            S.APP.documents.pop(name, None)
+    _during_fetch(monkeypatch, BRACKET, 2, close)
+    with pytest.raises(FAILS, match="closed meanwhile"):
+        S.insert_component(document_id=BRACKET, seq=2)
+    assert len(asm.components) == 3
+    S.APP.documents[name] = asm
+    S.APP.active = name
+    world.fake.states[(BASE, 9)] = part_states()[(BASE, 3)]
+    _during_fetch(monkeypatch, BASE, 9, close)
+    with pytest.raises(FAILS, match="closed meanwhile"):
+        S.replace_component("Bracket-1", document_id=BASE, seq=9)
     assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 5}

@@ -22,8 +22,9 @@ The engine contract's same-lock rule (`after` must be `live()` plus this command
 lock that guards `receive` and applying its operations) is kept with `APP.lock`: frames are received only by
 the applier holding `APP.lock`, and the hook calls `local_change` holding it too, so a remote change is never
 between reading the document and diffing it. The applier also stays away while a hooked command is between
-`before` and `after` (`busy`: it may have let go of the lock in `session.unlocked()`), and a preview holds
-`APP.lock` for as long as its clone is in `APP.documents`, so a remote change never lands on the clone.
+`before` and `after` (`busy`, a count: it may have let go of the lock in `session.unlocked()`, and another hooked
+command may run and end meanwhile), and a preview holds `APP.lock` for as long as its clone is in `APP.documents`,
+so a remote change never lands on the clone.
 
 `DocClient.mu` guards every engine call (calls must not overlap) and the client's own state; it is taken
 inside `APP.lock`, never the other way round, and is never held during a rebuild. The network thread takes
@@ -259,7 +260,9 @@ class DocClient:
         self.doc: PartDocument | None = None
         self.inbox: collections.deque = collections.deque()  # (connection generation, frame)
         self.gen = 0  # goes up when a connection drops: frames of an older one are dropped
-        self.busy = False  # a hooked command is between before and after
+        # hooked commands between before and after (a count: one that let go of the lock in `session.unlocked()`
+        # may have another run meanwhile, and that one's end must not let the applier in before the first's)
+        self.busy = 0
         self.closed = False
         self.shown = False  # the part has been seen in APP.documents (only then does leaving it close us)
         self.state, self.error = "connecting", None
@@ -2083,7 +2086,7 @@ class Hook:
             return None
         cs = [c for c in list(CLIENTS.values()) if not c.closed and c._shown_here()]
         for c in cs:
-            c.busy = True
+            c.busy += 1
             try:
                 c._catch_up()  # (a diverged part: brought up to date before the command edits it)
                 c._prime()
@@ -2116,7 +2119,7 @@ class Hook:
                 first = first or DocumentError(f"the change could not be recorded for the collaboration server "
                                                f"({type(exc).__name__}: {exc})")
             finally:
-                c.busy = False
+                c.busy = max(0, c.busy - 1)
         APPLIER.poke()
         if first is not None and ok:
             raise first
