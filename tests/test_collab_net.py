@@ -715,3 +715,101 @@ def test_a_connection_report_never_replaces_a_stop_state(server, make_net, signe
     c.on_state("offline", "dropped")
     c.on_state("connecting")
     assert (c.state, c.error) == ("server_too_old", "too old")
+
+
+# ------------------------------------------------------------------------------ states pinned by a frame (cloud assemblies)
+
+PINNED = "d" * 32
+
+
+def repin(seq, doc=PINNED):
+    return msgpack.packb({"t": "change", "seq": seq, "client_id": "u2.zyxwvuts99", "author": "u2",
+                          "author_name": "Ada", "change_id": f"o{seq}", "command": "Edit",
+                          "ops": [{"op": "set", "path": ["components", "c1", "ref"],
+                                   "value": {"document": doc, "seq": 2}}]})
+
+
+class AsmFake(FakeClient):
+    """A client with `prefetch_states` (as AsmClient has): what it did, in order, and the failures to give first."""
+
+    def __init__(self, server, **kw):
+        super().__init__(server, **kw)
+        self.log: list = []
+        self.fail: list = []  # (exceptions raised by the next calls)
+        self.transfers: list = []
+        self.threads_of_prefetch: set = set()
+
+    def prefetch_states(self, msg):
+        self.threads_of_prefetch.add(threading.current_thread().name)
+        self.log.append(("fetch", msg["seq"]))
+        if self.fail:
+            raise self.fail.pop(0)
+
+    def on_frame(self, frame):
+        super().on_frame(frame)
+        self.log.append(("frame", msgpack.unpackb(frame).get("seq")))
+
+    def on_transfer(self, kind, message=None):
+        self.transfers.append((kind, message))
+
+
+def test_a_repin_is_fetched_before_the_frame_is_handed_over(server, make_net):
+    net = make_net()
+    c = AsmFake(server.url)
+    net.attach(c)
+    connected(server, 0, c)
+    server.send(0, welcome(0))
+    wait_for(lambda: c.welcomed, what="the welcome")
+    server.send(0, repin(1))
+    server.send(0, msgpack.packb({"t": "change", "seq": 2, "client_id": "u2.zyxwvuts99", "author": "u2",
+                                  "author_name": "Ada", "change_id": "o2", "command": "Edit", "ops": []}))
+    wait_for(lambda: ("frame", 2) in c.log, what="the frame after it")
+    assert c.log.index(("fetch", 1)) < c.log.index(("frame", 1)) < c.log.index(("frame", 2))
+    assert ("fetch", 2) not in c.log  # (no ref in it: not decoded for this)
+    assert not (c.threads_of_prefetch & {threading.main_thread().name})
+
+
+def test_a_failed_fetch_is_retried_and_shown_as_downloading(server, make_net):
+    from openswx.collab.blobs import TransferError
+    net = make_net()
+    c = AsmFake(server.url)
+    c.fail = [TransferError("no network"), TransferError("no network")]
+    net.attach(c)
+    connected(server, 0, c)
+    server.send(0, welcome(0))
+    wait_for(lambda: c.welcomed, what="the welcome")
+    server.send(0, repin(1))
+    wait_for(lambda: ("frame", 1) in c.log, what="the frame")
+    assert c.log.count(("fetch", 1)) == 3 and c.log.index(("frame", 1)) == len(c.log) - 1
+    assert ("downloading", "no network") in c.transfers and c.transfers[-1] == (None, None)
+
+
+def test_a_404_lets_the_frame_through(server, make_net):
+    from openswx.collab.blobs import TransferError
+    net = make_net()
+    c = AsmFake(server.url)
+    net.attach(c)
+    connected(server, 0, c)
+    server.send(0, welcome(0))
+    wait_for(lambda: c.welcomed, what="the welcome")
+    server.send(0, repin(1))  # (prefetch_states answers a 404 by recording it: no error)
+    wait_for(lambda: ("frame", 1) in c.log, what="the frame")
+    c.fail = [TransferError("refused", final=True)]  # (and a refusal for good lets it through too)
+    server.send(0, repin(2))
+    wait_for(lambda: ("frame", 2) in c.log, what="the frame refused for good")
+    assert ("downloading", "refused") not in c.transfers and c.log.count(("fetch", 2)) == 1  # (not tried again)
+
+
+def test_part_frames_are_not_decoded_for_refs(server, make_net, monkeypatch):
+    import openswx_collab_core as core
+    real, calls = core.decode_server, []
+    net = make_net()
+    c = FakeClient(server.url)  # (no prefetch_states: a part)
+    net.attach(c)
+    connected(server, 0, c)
+    server.send(0, welcome(0))
+    wait_for(lambda: c.welcomed, what="the welcome")
+    monkeypatch.setattr(core, "decode_server", lambda frame: calls.append(1) or real(frame))  # (after the first frame)
+    server.send(0, repin(1))
+    wait_for(lambda: len(c.frames) == 2, what="the frame")
+    assert calls == []

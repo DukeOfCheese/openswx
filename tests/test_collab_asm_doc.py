@@ -948,3 +948,110 @@ def test_a_hostile_remote_frame_and_answer_write_nothing_back(net, fetch):
         live = c.engine.live()
     by_id = {x["id"]: x for x in live["components"]}
     assert by_id[b1]["x"] == ["a", 1, None] and by_id[b2]["ref"] == {"document": "../x", "seq": -1}
+
+
+# ------------------------------------------------------------------------- states pinned by a frame (the network's prefetch)
+
+NEW = "7" * 32
+
+
+def repin_frame(seq, comp, doc, state=1):
+    return remote(seq, [{"op": "set", "path": ["components", comp, "ref"], "value": {"document": doc, "seq": state}}])
+
+
+def arrive(c, frame):
+    """What the network thread does with a frame, then the applier."""
+    from openswx_collab_core import decode_server
+    c.prefetch_states(decode_server(frame))
+    c.on_frame(frame)
+    settle(c)
+
+
+def test_a_remote_repin_fetches_the_new_state_before_it_is_shown(net, fetch):
+    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
+    doc, c = open_asm(net)
+    b1 = cid(doc, "Bracket-1")
+    asked = len(fetch.calls)
+    arrive(c, repin_frame(5, b1, NEW))
+    assert fetch.calls[asked:] == [(NEW, 1)] and not any(fetch.locked)
+    assert doc.component("Bracket-1").placeholder is None and doc.component("Bracket-1").part["name"] == "Taller"
+    assert net.changes(ASM) == []
+
+
+def _box_state(name, size):
+    S.new_part(name)
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [size, size])
+    S.extrude(sk, depth=size)
+    out = D.plain(S.APP.doc.to_dict())
+    S.APP.documents.clear()
+    return out
+
+
+def test_a_remote_repin_to_a_state_that_404s_is_a_placeholder(net, fetch):
+    doc, c = open_asm(net)
+    auto_accept(net)
+    b1 = cid(doc, "Bracket-1")
+    arrive(c, repin_frame(5, b1, NEW))  # (nothing at NEW: 404)
+    got = doc.component("Bracket-1")
+    assert got.placeholder == "no_access" and got.part["name"] == "Not available"
+    assert A.asmform.WHY["no_access"] == "This part is not available to you"
+    assert doc.component("Bracket-2").placeholder is None
+    assert "Coincident1" in doc.status["failing"] and {m["name"] for m in doc.summary()["mates"]} >= {
+        "Coincident1", "Coincident2"}
+    assert c.not_here == set()
+    n = len(net.changes(ASM))
+    S.move_component("Bracket-1", position=[20, 10, 0])
+    rename = S.command()(lambda old, new: setattr(S.APP.asm.component(old), "name", new))  # (no rename command yet)
+    S.COMMANDS.pop("<lambda>", None)
+    rename("Bracket-1", "Arm")
+    S.delete_component("Arm")
+    sent = net.changes(ASM)[n:]
+    assert len(sent) == 3 and ("components", b1, "x") in paths(sent[0])
+    assert ("components", b1, "name") in paths(sent[1]) and sent[2]["ops"][0]["op"] == "remove"
+
+
+def test_a_frame_with_thousands_of_refs_fetches_at_most_4096(net, fetch):
+    doc, c = open_asm(net)
+    b1 = cid(doc, "Bracket-1")
+    ops = [{"op": "set", "path": ["components", b1, "ref"], "value": {"document": f"{n:032x}", "seq": 1}}
+           for n in range(0x1000, 0x1000 + 6000)]
+    asked = len(fetch.calls)
+    from openswx_collab_core import decode_server
+    c.prefetch_states(decode_server(remote(5, ops)))
+    assert len(fetch.calls) - asked == A.asmform.MAX_STATES
+    assert len(c.gone) <= A.asmform.MAX_STATES
+
+
+def test_bad_refs_in_a_frame_are_not_fetched(net, fetch):
+    doc, c = open_asm(net)
+    b1 = cid(doc, "Bracket-1")
+    bad = [{"document": "../etc", "seq": 1}, {"document": NEW, "seq": -1}, {"document": NEW, "seq": "1"},
+           {"document": 5, "seq": 1}, {"document": NEW}, "x", None, {"document": NEW, "seq": 2 ** 63}]
+    asked = len(fetch.calls)
+    msg = {"t": "change", "ops": [{"op": "set", "path": ["components", b1, "ref"], "value": v} for v in bad]}
+    c.prefetch_states(msg)  # (the wire already refuses most of these: this is the second line)
+    c.prefetch_states({"t": "welcome", "content": {"ref": {"document": NEW, "seq": True}, "x": [{"ref": "../"}]}})
+    assert fetch.calls[asked:] == [] and c.gone == {}
+
+
+def test_a_reconnect_fetches_the_states_that_were_not_here_without_reopening(net, fetch):
+    """Opened with a state offline ("Partly on this computer"); the connection comes back (a welcome with nothing
+    new in it): the state is fetched off the lock and shown, with no reopen."""
+    fetch.down = True
+    doc, c = open_asm(net)
+    assert doc.component("Bracket-1").placeholder == "not_here" and c.sync_status()["sync_state"] == (
+        "Partly on this computer")
+    fetch.down = False
+    net.drop(ASM)
+    asked = len(fetch.calls)
+    net.connect(ASM, welcome(4))
+    settle(c)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not all(x.placeholder is None for x in doc.components):
+        time.sleep(0.02)
+        settle(c)
+    assert all(x.placeholder is None and x.doc().body is not None for x in doc.components)
+    assert c.sync_status()["sync_state"] == "Up to date" and not any(fetch.locked)
+    assert sorted(set(fetch.calls[asked:])) == [(BASE, 3), (BRACKET, 5)]
+    assert net.changes(ASM) == [] and c.status()["pending"] == 0

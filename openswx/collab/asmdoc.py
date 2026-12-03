@@ -127,6 +127,9 @@ class AsmClient(D.DocClient):
         self.deleted: set[str] = set()  # documents deleted but pinned: shown from the cache, marked
         self.not_here: set = set()  # (document, seq) of the states shown as "not_here" placeholders
         self.newer_parts = False  # a part shown (anywhere in the tree) was made with a newer openswx
+        self.gone: dict[tuple, str] = {}  # (document, seq) the server said 404 for while a frame was fetched for
+        self._fresh: R.Resolved | None = None  # a resolve made off the lock, adopted by the next `_show`
+        self._refetching = False  # a thread is fetching the states a reconnect found missing
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -160,9 +163,10 @@ class AsmClient(D.DocClient):
         except (OSError, ValueError):
             log.warning("could not trim the state cache of %s", self.host, exc_info=True)
 
-    def _resolve(self, refs: list) -> R.Resolved | None:
+    def _resolve(self, refs: list, adopt: bool = True) -> R.Resolved | None:
         """Resolve the tree under `refs` into the cache (never under the command lock: resolve refuses). A resolve
-        that adds more than resolve.TRIM_AFTER trims the cache to the setting, keeping kept_states and this tree."""
+        that adds more than resolve.TRIM_AFTER trims the cache to the setting, keeping kept_states and this tree.
+        `adopt=False`: the result is returned, not made the shown one (a thread other than the applier's)."""
         self.loading = {"done": 0, "total": len(refs)}
         D.changed()
 
@@ -180,7 +184,8 @@ class AsmClient(D.DocClient):
             self.loading = None
             D.changed()
         if res is not None:
-            self.resolved = res
+            if adopt:
+                self.resolved = res
             self._set_tree([list(k) for k in res.states] + [list(k) for k in res.missing])
         return res
 
@@ -216,8 +221,11 @@ class AsmClient(D.DocClient):
         status evaluated at them. States come from memory or the cache (never the network: this runs under the
         lock); each distinct state's document is made once and reused by the next load while its state is pinned."""
         doc = self.doc
+        fresh, self._fresh = self._fresh, None
+        if fresh is not None:  # (resolved off the lock after a reconnect)
+            self.resolved = fresh
         known = self.resolved.states if self.resolved is not None else {}
-        missing = self.resolved.missing if self.resolved is not None else {}
+        missing = {**self.gone, **(self.resolved.missing if self.resolved is not None else {})}
         used: dict = {}
         asked: list = []
 
@@ -253,6 +261,47 @@ class AsmClient(D.DocClient):
         self.not_here = not_here
         self.newer_parts = doc.has_newer_parts()  # (once per load, not at every status)
         self._set_tree(asked)
+
+    # ------------------------------------------------------------------------------- states a frame pins
+
+    def prefetch_states(self, msg: dict) -> None:
+        """Network thread, never under `APP.lock`, before a server message reaches the applier: fetch the states its
+        refs pin (and what they pin) that are not in the cache, so the applier shows them from the cache. A 404 is
+        remembered (a "no_access" placeholder, not an error); an unreachable server raises
+        `TransferError(final=False)` (the network tries again and tells the user it is downloading)."""
+        from openswx.collab.blobs import TransferError
+        refs = [r for r in asmform.refs_in(msg) if self.cache.get(*r) is None]
+        if not refs:
+            return
+        res = R.resolve(refs, self.cache, fetch_for(self.server, self.cache), keep_deleted=frozenset(self.deleted))
+        for key, why in res.missing.items():
+            if why == "no_access" and len(self.gone) < asmform.MAX_STATES:
+                self.gone[key] = why
+        if any(why == "not_here" for why in res.missing.values()):
+            raise TransferError("could not download a part this assembly uses")
+
+    def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
+        result = super()._after_receive(out)
+        if self.not_here and not self._refetching and any(ev.get("kind") == "welcome" for ev in out["events"]):
+            self._refetching = True  # (the connection is back: fetch what was missing, then show it)
+            threading.Thread(target=self._refetch, name="openswx-collab-states", daemon=True).start()
+        return result
+
+    def _refetch(self) -> None:
+        """Off the command lock: resolve the tree of `live()` again, fetching what is still missing, and have the
+        applier show it when a state that was "not here" came."""
+        try:
+            with self.mu:
+                live = self.engine.live()
+            res = self._resolve(asmform.refs_of(live), adopt=False)
+            if res is not None and any(k in res.states for k in list(self.not_here)):
+                self._fresh = res
+                self._reload_due = True
+                D.APPLIER.poke()
+        except Exception:  # noqa: BLE001 - the placeholders stay; the next reconnect tries again
+            log.exception("could not fetch the missing parts of %s", self.doc_id)
+        finally:
+            self._refetching = False
 
     @staticmethod
     def _load(doc: AssemblyDocument, filled: dict) -> None:

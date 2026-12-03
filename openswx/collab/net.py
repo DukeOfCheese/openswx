@@ -649,8 +649,28 @@ class Network:
         return None
 
     async def _incoming(self, conn: _Conn, frame: bytes) -> bytes | None:
-        """Before a frame reaches the client: fetch the blobs it refers to that are not here (the frame is decoded
-        first, so only real references are fetched). None: the socket went meanwhile."""
+        """Before a frame reaches the client: fetch the blobs it refers to that are not here, and (a cloud assembly)
+        the states it pins that are not here. None: the socket went meanwhile."""
+        frame = await self._incoming_blobs(conn, frame)
+        prefetch = getattr(conn.client, "prefetch_states", None)
+        if frame is None or prefetch is None or b"ref" not in frame:
+            return frame  # (a part's frames are not decoded for this)
+        from openswx_collab_core import decode_server
+        try:
+            m = await asyncio.to_thread(decode_server, frame)
+        except ValueError:
+            return frame  # (the client logs a frame that is not a server message)
+
+        async def fetch():
+            await asyncio.to_thread(prefetch, m)
+
+        got = await self._retrying(conn, "downloading", fetch)
+        if got is False:
+            return None
+        return frame  # (fetched, or refused for good: the applier shows a placeholder for what is missing)
+
+    async def _incoming_blobs(self, conn: _Conn, frame: bytes) -> bytes | None:
+        """The blobs of a frame (see `_incoming`; the frame is decoded first, so only real references are fetched)."""
         from openswx.collab.blobs import download_limit, frame_refs, ref_lengths
         blobs = getattr(conn.client, "blobs", None)
         if blobs is None:
