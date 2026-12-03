@@ -1,0 +1,402 @@
+"""The client of one cloud assembly on protocol 2: `DocClient` (doc.py) with the assembly's own hooks.
+
+A cloud assembly's content holds, for each component, a `ref` (the state of a part or subassembly it is pinned to)
+instead of a copy of the part. Opening one:
+
+1. its own content comes from the store or the welcome, as for a part (doc.py);
+2. with the command lock let go, the pinned tree of `live()` is resolved (resolve.py): every state it pins, read
+   from the state cache (states.py) or fetched into it, never under the lock (`status()["loading"]` while it runs);
+3. under the lock, `_fill` shows it: the content with each component's state filled in (`asmform.fill`), loaded
+   without solving (positions as given), each distinct state's document made once and kept across loads.
+
+Remote changes are shown as given: the open assembly is loaded again from `live()` (states from memory or the
+cache, never the network), positions as they came, nothing solved, no pattern instance made again, so the next diff
+sends nothing back. Only a local command solves, and its change carries what that solve moved.
+
+A state that cannot be had is a placeholder ("no_access": 404 or past a limit; "not_here": not on this computer).
+The tree's expansion is bounded too (`MAX_EXPANDED`): states are shared, so a few hundred of them can describe an
+assembly of astronomically many instances; past the bound the rest are placeholders.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import threading
+
+from openswx import session as S
+from openswx.collab import asmform
+from openswx.collab import doc as D
+from openswx.collab import resolve as R
+from openswx.collab import states as ST
+from openswx.core.assembly import FORMAT as ASM_FORMAT
+from openswx.core.assembly import AssemblyDocument
+from openswx.core.document import DocumentError
+from openswx.exchange import migrate
+
+log = logging.getLogger("openswx.collab")
+
+LISTS = ("components", "mates", "features")  # the keyed lists of an assembly
+# Components shown in the whole expanded tree (an instance inside a subassembly counts once per instance of that
+# subassembly). Each is a transformed copy of a body in the view, the mass properties and the BOM; a hundred thousand
+# is beyond what anyone assembles by hand (a large machine is tens of thousands) and still loads in seconds, while
+# shared states would otherwise let 16 levels of 10 components describe 10**16 of them.
+MAX_EXPANDED = 100_000
+SEED_TYPES = ("linear", "circular", "mirror")  # assembly features whose `seeds` name components
+
+_TRIMMED: set[str] = set()  # servers whose state cache was trimmed since this process started
+_TRIM_MU = threading.Lock()
+
+
+def fetch_for(server: str, cache: ST.StateCache):
+    """How the client fetches a state it lacks (tests put a fake here)."""
+    return R.http_fetch(server, cache)
+
+
+# ------------------------------------------------------------------------------------------- the expansion bound
+
+
+def _size(part, memo: dict) -> int:
+    """Components in the expanded tree below a filled state (placeholders not counted); shared states once."""
+    comps = part.get("components") if isinstance(part, dict) else None
+    if not isinstance(comps, list):
+        return 0
+    key = id(part)
+    if key not in memo:
+        memo[key] = sum(1 + _size(c.get("part"), memo) for c in comps
+                        if isinstance(c, dict) and "~placeholder" not in c)
+    return memo[key]
+
+
+def bound_expansion(content: dict, limit: int | None = None) -> dict:
+    """`content` (filled by `asmform.fill`) with at most `limit` (MAX_EXPANDED) components in its expanded tree: in
+    order, components that fit are kept; a subassembly that does not fit is kept as far as it fits (a copy: the
+    states are shared); the rest become "no_access" placeholders. The same object when it fits."""
+    limit = MAX_EXPANDED if limit is None else limit
+    memo: dict = {}
+    if _size(content, memo) <= limit:
+        return content
+    return _cut(content, limit, memo, asmform.placeholder_part())[0]
+
+
+def _cut(cont: dict, budget: int, memo: dict, placeholder: dict) -> tuple[dict, int]:
+    out, used = [], 0
+    for c in cont.get("components") or []:
+        if not isinstance(c, dict) or "~placeholder" in c:
+            out.append(c)
+            continue
+        below = _size(c.get("part"), memo)
+        if used + 1 + below <= budget:
+            out.append(c)
+            used += 1 + below
+        elif used < budget and below:  # (a subassembly: as much of it as fits)
+            sub, n = _cut(c["part"], budget - used - 1, memo, placeholder)
+            out.append({**c, "part": sub})
+            used += 1 + n
+        else:
+            out.append({**c, "part": dict(placeholder), "~placeholder": "no_access"})  # (each its own object)
+    return {**cont, "components": out}, used
+
+
+def _item_strings(d: dict) -> dict[tuple[str, str], str]:
+    """Each component, mate and assembly feature as JSON, by (list, id)."""
+    out = {}
+    for name in LISTS:
+        items = d.get(name)
+        for x in items if isinstance(items, list) else ():
+            if isinstance(x, dict) and isinstance(x.get("id"), str):
+                out[(name, x["id"])] = json.dumps(x, sort_keys=True, default=str)
+    return out
+
+
+class AsmClient(D.DocClient):
+    """One open cloud assembly. Made by `DocClient.open` for a document whose kind is "assembly"."""
+
+    KIND = "assembly"
+    FORMAT = ASM_FORMAT
+
+    def __init__(self, server: str, doc_id: str, meta: dict, network=None):
+        super().__init__(server, doc_id, meta, network)
+        self.cache = ST.StateCache(self.host)
+        self.resolved: R.Resolved | None = None  # (the last resolve; its `states`: those of the tree as shown)
+        self.loading: dict | None = None  # {"done", "total"} while the tree is resolved
+        self.tree: list[list] | None = None  # every [document, seq] of the tree shown (kept in the cache)
+        self.deleted: set[str] = set()  # documents deleted but pinned: shown from the cache, marked
+
+    # ------------------------------------------------------------------------------------------- opening
+
+    def _format_now(self) -> int:
+        return migrate.CURRENT[self.FORMAT]
+
+    def _new_doc(self) -> AssemblyDocument:
+        return AssemblyDocument(self.meta.get("name") or "Assembly")
+
+    def _ready(self) -> None:
+        """Resolve the pinned tree of `live()` with the command lock let go (inside another command it cannot be:
+        then only what is on this computer is shown)."""
+        with self.mu:
+            live = self.engine.live()
+        with S.unlocked():
+            if S.lock_held():
+                log.warning("opening %s inside another command: its parts come from this computer only", self.doc_id)
+                return
+            self._first_trim()
+            self._resolve(asmform.refs_of(live))
+
+    def _first_trim(self) -> None:
+        """The first assembly of a server opened in this process trims its state cache to the setting, keeping what
+        the assemblies on this computer use."""
+        with _TRIM_MU:
+            if self.host in _TRIMMED:
+                return
+            _TRIMMED.add(self.host)
+        try:
+            ST.trim_to_setting(self.cache)
+        except (OSError, ValueError):
+            log.warning("could not trim the state cache of %s", self.host, exc_info=True)
+
+    def _resolve(self, refs: list) -> R.Resolved | None:
+        """Resolve the tree under `refs` into the cache (never under the command lock: resolve refuses). A resolve
+        that adds more than resolve.TRIM_AFTER trims the cache to the setting, keeping kept_states and this tree."""
+        self.loading = {"done": 0, "total": len(refs)}
+        D.changed()
+
+        def progress(done: int, total: int) -> None:
+            self.loading = {"done": done, "total": total}
+            D.changed()
+
+        try:
+            res = R.resolve(refs, self.cache, fetch_for(self.server, self.cache), keep_deleted=frozenset(self.deleted),
+                            on_progress=progress)
+        except Exception:  # noqa: BLE001 - what the cache has is shown; the rest are placeholders
+            log.exception("could not resolve the parts of %s", self.doc_id)
+            res = None
+        finally:
+            self.loading = None
+            D.changed()
+        if res is not None:
+            self.resolved = res
+            self._set_tree([list(k) for k in res.states] + [list(k) for k in res.missing])
+        return res
+
+    def _set_tree(self, pairs: list) -> None:
+        """Keep the tree (every [document, seq]) where states.kept_states reads it: here and in the store's meta."""
+        tree = sorted({(d, s) for d, s in pairs if isinstance(d, str) and isinstance(s, int)})
+        tree = [list(k) for k in tree]
+        if tree == self.tree:
+            return
+        self.tree = tree
+        self.meta["tree"] = tree
+        if self.store is not None:
+            try:
+                self.store.write_meta(tree=tree)
+            except OSError:
+                log.exception("could not write the tree of %s", self.doc_id)
+
+    def _write_meta(self) -> None:
+        super()._write_meta()
+        if self.store is not None:
+            try:
+                self.store.write_meta(kind=self.KIND, **({"tree": self.tree} if self.tree is not None else {}))
+            except OSError:
+                log.exception("could not write the store meta of %s", self.doc_id)
+
+    # ------------------------------------------------------------------------------------------- showing
+
+    def _content(self) -> dict:
+        return D.plain(self.blobs.externalize(self.doc.to_dict(cloud=True), full=True))
+
+    def _show(self, target: dict) -> None:
+        """Load `target` with each component's pinned state filled in, positions as given (no solve), the mate
+        status evaluated at them. States come from memory or the cache (never the network: this runs under the
+        lock); each distinct state's document is made once and reused by the next load while its state is pinned."""
+        doc = self.doc
+        known = self.resolved.states if self.resolved is not None else {}
+        missing = self.resolved.missing if self.resolved is not None else {}
+        used: dict = {}
+        asked: list = []
+
+        def state(d: str, s: int):
+            key = (d, s)
+            asked.append(key)
+            got = known.get(key)
+            if got is None:
+                got = self.cache.get(d, s)
+            if got is not None:
+                used[key] = got
+            return got
+
+        filled = bound_expansion(asmform.fill(target, state, lambda d, s: missing.get((d, s), "not_here")))
+        if self.deleted:
+            filled = {**filled, "components": [
+                {**c, "~deleted": True} if isinstance(c, dict) and "~placeholder" not in c
+                and isinstance(c.get("ref"), dict) and c["ref"].get("document") in self.deleted else c
+                for c in filled.get("components") or []]}
+        doc.newer_format = migrate.newer(target, self.FORMAT)  # (a newer format: shown as it is, view only)
+        self._load(doc, filled)
+        if self.resolved is None:
+            self.resolved = R.Resolved()
+        self.resolved.states = used  # (only the states the tree shows stay in memory)
+        self._set_tree(asked)
+
+    @staticmethod
+    def _load(doc: AssemblyDocument, filled: dict) -> None:
+        """`doc.load_dict(filled, solve=False)`, giving each component pinned to a state shown before the document
+        made for it then (a part: its state never changes; a subassembly: when its filled content is the same), so
+        a load builds only the states it did not show yet. The documents go in just before the load shares them out
+        and evaluates the mates (`share_state_docs`, which load_dict calls first)."""
+        prev: dict = {}
+        for c in doc._all_components():
+            key = c.state_key
+            made = c._doc if c._doc is not None else (c._share._doc if c._share is not None else None)
+            if key is not None and not c.placeholder and made is not None:
+                prev.setdefault(key, (c.part, c.is_subassembly, made))
+        real = type(doc).share_state_docs
+
+        def share() -> None:
+            for c in doc._all_components():
+                old = prev.get(c.state_key) if c.state_key is not None and not c.placeholder else None
+                if old is not None and c._doc is None and old[1] == c.is_subassembly \
+                        and (not old[1] or old[0] == c.part):
+                    c._doc = old[2]
+            real(doc)
+
+        doc.share_state_docs = share
+        try:
+            doc.load_dict(filled, solve=False)
+        finally:
+            doc.__dict__.pop("share_state_docs", None)
+
+    def _patch(self, ops: list[dict]) -> bool:
+        """A remote change, an undo or a rollback: show `live()` whole, as given (never solved). No rebuild."""
+        self._reload()
+        return False
+
+    # ---------------------------------------------------------------------------------------- local changes
+
+    def _prime(self) -> None:
+        if self._feature_json is None:
+            self._feature_json = _item_strings(D.plain(self.blobs.externalize(self.doc.to_dict(cloud=True))))
+
+    def _written(self, after: dict) -> tuple[set, dict]:
+        """("components" | "mates" | "features", id) of every item whose JSON changed since `_prime`."""
+        now = _item_strings(after)
+        old = self._feature_json or {}
+        return {k for k, s in now.items() if old.get(k) != s}, now
+
+    def _written_vs(self, after: dict, base: dict) -> set:
+        a, b = _item_strings(after), _item_strings(base)
+        return {k for k, s in a.items() if b.get(k) != s}
+
+    def _reads(self, after: dict, written: set) -> list[list[str]]:
+        """The components a written item relies on without writing them: those a written mate names, a written
+        pattern's or mirror's seeds, and a written instance's seed."""
+        ids = {c.get("name"): c.get("id") for c in after.get("components") or [] if isinstance(c, dict)}
+        out: dict[str, list[str]] = {}
+
+        def need(name) -> None:
+            cid = ids.get(name) if isinstance(name, str) else None
+            if isinstance(cid, str) and ("components", cid) not in written:
+                out.setdefault(cid, ["components", cid])
+
+        for m in after.get("mates") or []:
+            if isinstance(m, dict) and ("mates", m.get("id")) in written:
+                for k in ("a", "b", "a2", "b2"):
+                    if isinstance(m.get(k), dict):
+                        need(m[k].get("component"))
+        for f in after.get("features") or []:
+            if isinstance(f, dict) and ("features", f.get("id")) in written and f.get("type") in SEED_TYPES:
+                for seed in f.get("seeds") if isinstance(f.get("seeds"), list) else ():
+                    need(seed)
+        for c in after.get("components") or []:
+            if isinstance(c, dict) and ("components", c.get("id")) in written and isinstance(c.get("derived"), dict):
+                need(c["derived"].get("seed"))
+        return list(out.values())[:D.MAX_READS]
+
+    def _renamed(self, before: dict, list_name: str, name: str, live: dict) -> dict | None:
+        if list_name not in LISTS:
+            return None
+        d = copy.deepcopy(before)
+        items = [x for x in d.get(list_name) or [] if isinstance(x, dict)]
+        theirs = {x.get("id"): x for x in live.get(list_name) or [] if isinstance(x, dict)}
+        mine = [x for x in items if x.get("name") == name and (theirs.get(x.get("id")) or {}).get("name") != name]
+        if not mine:
+            prefix = self.engine.client_id + "."
+            mine = [x for x in items if x.get("name") == name and str(x.get("id", "")).startswith(prefix)]
+        if not mine:
+            return None
+        new = D._next_free(name, {x.get("name") for x in items} | {x.get("name") for x in theirs.values()})
+        mine[-1]["name"] = new
+        if list_name == "components":
+            asmform.rename_component(d, live, name, new)
+        elif list_name == "mates":
+            asmform.rename_mate(d, live, name, new)
+        else:  # (an assembly feature: the instances our changes made name it)
+            for c in asmform._ours(d.get("components"), live.get("components")):
+                der = c.get("derived")
+                if isinstance(der, dict) and der.get("feature") == name:
+                    der["feature"] = new
+        return d
+
+    def _fix_labels(self, fids: set[str]) -> bool:
+        return False  # (sketch labels: parts only)
+
+    def _report(self) -> None:
+        """Assemblies have no rebuild report."""
+
+    # ---------------------------------------------------------------------------------- names and targets
+
+    def _items(self, list_name: str) -> list:
+        """(id, name) of the open assembly's components, mates or assembly features (parked ones too)."""
+        doc = self.doc
+        if doc is None:
+            return []
+        if list_name == "components":
+            return [(c.id, c.name) for c in doc._all_components()]
+        items = doc._all_mates() if list_name == "mates" else doc.features
+        return [(x.get("id"), x.get("name")) for x in items if isinstance(x, dict)]
+
+    def _what(self, path: list, before: dict | None) -> str:
+        if path[:1] and path[0] in LISTS:
+            if len(path) < 2:
+                return {"components": "the components", "mates": "the mates", "features": "the assembly features"}[
+                    path[0]]
+            for iid, name in self._items(path[0]):
+                if iid == path[1]:
+                    return str(name or iid)
+            for x in (before or {}).get(path[0]) or []:
+                if isinstance(x, dict) and x.get("id") == path[1]:
+                    return str(x.get("name") or path[1])
+            return str(path[1])
+        return f"the assembly's {path[0]}" if path else "the assembly"
+
+    def feature_target(self, name: str) -> list[str]:
+        """A lock path for a component, mate or assembly feature name or id ('structure': the components list)."""
+        if name == "structure":
+            return ["components"]
+        for list_name in LISTS:
+            for iid, n in self._items(list_name):
+                if isinstance(iid, str) and name in (n, iid):
+                    return [list_name, iid]
+        raise DocumentError(f"no component, mate or assembly feature named {name!r} (or 'structure' for the "
+                            f"components)")
+
+    def lock_target(self, path) -> str:
+        parts = path.split("/") if isinstance(path, str) else list(path or [])
+        if parts == ["components"]:
+            return "structure"
+        if len(parts) >= 2 and parts[0] in LISTS:
+            for iid, name in self._items(parts[0]):
+                if iid == parts[1]:
+                    return str(name or parts[1])
+            return str(parts[1])
+        return "/".join(str(x) for x in parts)
+
+    # ---------------------------------------------------------------------------------------- the rest
+
+    def backup_snapshot(self):
+        return None  # (an assembly's backup would hold no parts: its parts' own backups do)
+
+    def status(self) -> dict:
+        return {**super().status(), "loading": self.loading}

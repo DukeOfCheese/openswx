@@ -218,8 +218,25 @@ def _feature_strings(features) -> dict[str, str]:
     return {f.get("id"): json.dumps(f, sort_keys=True, default=str) for f in features if isinstance(f, dict)}
 
 
+def client_class(kind: str) -> type["DocClient"]:
+    """The client for a cloud document of `kind` ("part" or "assembly")."""
+    if kind == "assembly":
+        from openswx.collab.asmdoc import AsmClient
+        return AsmClient
+    if kind == "part":
+        return DocClient
+    raise DocumentError(f"openswx cannot open a cloud document of kind {kind!r}")
+
+
 class DocClient:
-    """One open cloud part: its engine, store and connection. Make one with `DocClient.open`."""
+    """One open cloud part: its engine, store and connection. Make one with `DocClient.open`.
+
+    The part's own behaviour is in methods a client of another kind (asmdoc.AsmClient) overrides: `_format_now`,
+    `_new_doc`, `_ready`, `_content`, `_show`, `_patch`, `_prime`, `_written`, `_written_vs`, `_reads`, `_renamed`,
+    `_fix_labels`, `_what`, `feature_target`, `lock_target`, `_report`, `backup_snapshot` and `view_only`."""
+
+    KIND = "part"
+    FORMAT = FORMAT  # (the document format: what `_format_now` reads, and what upgrades move to)
 
     def __init__(self, server: str, doc_id: str, meta: dict, network: Network | None = None):
         self.server = server.rstrip("/")
@@ -286,14 +303,16 @@ class DocClient:
 
     @classmethod
     def open(cls, server: str, doc_id: str, meta: dict, network: Network | None = None, timeout: float = 30.0,
-             doc: PartDocument | None = None, content: dict | None = None, seq: int = 0,
-             blobs: dict[str, bytes] | None = None) -> PartDocument:
-        """Open a cloud part and return the PartDocument that shows it (the caller puts it in APP.documents).
+             doc=None, content: dict | None = None, seq: int = 0, blobs: dict[str, bytes] | None = None):
+        """Open a cloud document and return the document that shows it (the caller puts it in APP.documents): a
+        PartDocument, or for `meta["kind"]` "assembly" an AssemblyDocument (`client_class`).
 
         From its store when there is one (offline too: changes queue up); otherwise after the server's welcome
         (waiting at most `timeout` seconds, with the command lock let go). `content` and `doc`: a part just
         shared (collab_enable): the engine starts from `content` at `seq` (externalized, as it was sent), and
         `doc`, which shows it, stays; `blobs` (sha -> bytes) are the blobs `content` refers to."""
+        if cls is DocClient:
+            cls = client_class((meta or {}).get("kind") or "part")
         old = CLIENTS.get(doc_id)
         if old is not None:
             old.close()  # (its store is let go before this one opens it)
@@ -305,8 +324,7 @@ class DocClient:
             raise
         return c.doc
 
-    def _start(self, timeout: float, doc: PartDocument | None, content: dict | None, seq: int,
-               blobs: dict[str, bytes]) -> None:
+    def _start(self, timeout: float, doc, content: dict | None, seq: int, blobs: dict[str, bytes]) -> None:
         inst = ids.installation(self.server)
         want = self.want = f"{_user_id()}.{inst.client_id}"
         self._open_store()
@@ -342,13 +360,45 @@ class DocClient:
         if waiting:
             self._wait_welcome(timeout)
             self._snapshot()
+        self._ready()
         if self.doc is None:
-            self.doc = PartDocument(self.meta.get("name") or "Part")
+            self.doc = self._new_doc()
             self._fill(self.doc)
         self.doc._collab = self
         self.doc.dirty = False
         APPLIER.start()
         changed()
+
+    # ------------------------------------------------------------------------- what a kind of document overrides
+
+    def _format_now(self) -> int:
+        """The format version of this kind that this openswx reads and writes (sent in `hello`)."""
+        return part_version()
+
+    def _new_doc(self):
+        """An empty document of this kind, which `_fill` then shows."""
+        return PartDocument(self.meta.get("name") or "Part")
+
+    def _ready(self) -> None:
+        """The engine has the document (from the store or the welcome), before it is shown: what must be fetched
+        first. A part needs nothing."""
+
+    def _content(self) -> dict:
+        """The open document as it travels: JSON values, long strings as blob references (each new blob on disk
+        first: OSError)."""
+        return plain(self.blobs.externalize(self.doc.to_dict(), full=True))
+
+    def _show(self, target: dict) -> None:
+        """Load `target` (the engine's live document, blobs in, this user's own view carried) into the open part,
+        whole."""
+        doc = self.doc
+        if isinstance(target.get("rollback"), int):
+            target["rollback"] = min(target["rollback"], len(target.get("features") or []))
+        cfgs = target.get("configurations")
+        if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
+            target.pop("active_config")
+        doc.newer_format = migrate.newer(target, self.FORMAT)  # (a newer format: shown as it is, view only)
+        doc.load_dict(target)
 
     def _open_store(self) -> None:
         try:
@@ -444,8 +494,10 @@ class DocClient:
                 if out is not None:
                     self._after_receive(out)
 
-    def _fill(self, doc: PartDocument) -> None:
-        """Show the engine's live document in `doc` (whole: load_dict), keeping this user's own keys."""
+    def _fill(self, doc=None) -> None:
+        """Show the engine's live document in the open document (whole: `_show`), keeping this user's own keys:
+        live() -> blobs in -> this user's view carried -> `_show`."""
+        doc = self.doc if doc is None else doc
         with self.mu:
             live = self.engine.live()
         target = dict(self.blobs.internalize(live))  # (MissingBlob: nothing changed)
@@ -455,13 +507,7 @@ class DocClient:
         target = protected.carry(protected.strip(target, protected.OWN + (("journal",),)), protected.view(doc),
                                  protected.OWN)
         target["name"] = doc.name
-        if isinstance(target.get("rollback"), int):
-            target["rollback"] = min(target["rollback"], len(target.get("features") or []))
-        cfgs = target.get("configurations")
-        if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
-            target.pop("active_config")
-        doc.newer_format = migrate.newer(target, FORMAT)  # (a newer format: shown as it is, view only)
-        doc.load_dict(target)
+        self._show(target)
         doc.dirty = False
         self._feature_json = None
 
@@ -493,7 +539,7 @@ class DocClient:
             self._live_conn = True
             if self.want and self.engine.client_id != self.want and not self.engine.has_pending and not self.foreign:
                 self._switch_id()
-            return self.engine.hello(token, part_version(), app)
+            return self.engine.hello(token, self._format_now(), app)
 
     def _switch_id(self) -> None:
         """The queue made with a kept client id is empty: go on with this installation's id (call with mu held;
@@ -755,7 +801,7 @@ class DocClient:
 
     def _newer(self) -> bool:
         fv = self.format_version
-        return isinstance(fv, int) and not isinstance(fv, bool) and fv > part_version()
+        return isinstance(fv, int) and not isinstance(fv, bool) and fv > self._format_now()
 
     def _format_from(self, ops: list[dict]) -> None:
         """Someone else upgraded the part (their change sets its top-level version): newer than ours, it is view
@@ -765,14 +811,14 @@ class DocClient:
                 v = op.get("value")
                 if isinstance(v, int) and not isinstance(v, bool):
                     self.format_version = v
-                    if v > part_version():
+                    if v > self._format_now():
                         self._reload_due = True  # (shown as it is, view only: _fill)
 
     def _upgrade(self) -> None:
         """The welcome offered to move the part to our newer format (we are an editor or the owner): migrate the
         engine's document (exchange/migrate.py) and send it as the upgrade, once nothing of ours waits for an answer
         (call with mu held; CPU only: the frame is queued, never waited for). Not while the part is held."""
-        cur = part_version()
+        cur = self._format_now()
         fv = self.format_version
         if (self.foreign or self.held_reason is not None or self.role not in ("editor", "owner")
                 or not isinstance(fv, int) or isinstance(fv, bool) or fv >= cur
@@ -782,7 +828,7 @@ class DocClient:
             if not self.engine.can_upgrade:
                 return
             live = self.engine.live()
-            new = migrate.migrate(self.blobs.internalize(live, strict=False), FORMAT)
+            new = migrate.migrate(self.blobs.internalize(live, strict=False), self.FORMAT)
             new = plain(self.blobs.externalize(new))
             new = protected.carry(protected.strip(new), live)  # (each user's own keys: the engine never writes them)
             change_id = uuid.uuid4().hex
@@ -805,7 +851,7 @@ class DocClient:
         """Our upgrade is durable: the part is of our format and editable (call with mu held)."""
         self.upgrade_id, self._upgrade_tries, self._upgrade_gave_up = None, 0, False
         self.read_only = bool(self.engine.read_only)
-        self.format_version, self.read_only_reason = part_version(), None
+        self.format_version, self.read_only_reason = self._format_now(), None
         self._notice("upgraded", f"This part was updated to the part format of this openswx (format "
                                  f"{self.format_version}) and you can edit it; anyone on an older openswx can only "
                                  f"view it until they update", None)
@@ -1061,7 +1107,7 @@ class DocClient:
         try:
             with self.mu:
                 live = self.engine.live()
-            renamed = self._renamed(before, ev["name"], live)
+            renamed = self._renamed(before, ev.get("list") or "features", ev["name"], live)
         except (ValueError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
             log.exception("could not find a free name for %s's change", self.doc_id)
             renamed = None
@@ -1070,9 +1116,7 @@ class DocClient:
             offline = any(r.get("offline") for r in rolled) or not self.online
             at = min((int(r.get("at_ms") or 0) for r in rolled), default=_now_ms()) or _now_ms()
             command = (rolled[-1].get("command") if rolled else None) or "rename"
-            live_feats = live.get("features") or []
-            written = {f.get("id") for f in renamed.get("features") or [] if f not in live_feats}
-            reads = self._reads(renamed, written)
+            reads = self._reads(renamed, self._written_vs(renamed, live))
             try:
                 with self.mu:
                     made = self.engine.local_change(renamed, reads, uuid.uuid4().hex, command, offline, at)
@@ -1099,8 +1143,7 @@ class DocClient:
         command = (rolled[-1].get("command") if rolled else None) or "resend"
         with self.mu:
             live = self.engine.live()
-        live_feats = live.get("features") or []
-        written = {f.get("id") for f in before.get("features") or [] if f not in live_feats}
+        written = self._written_vs(before, live)
         forget = getattr(self.network, "forget_blobs", None)
         if forget is not None:
             forget(self.doc_id)
@@ -1118,7 +1161,11 @@ class DocClient:
             return False
         return True
 
-    def _renamed(self, before: dict, name: str, live: dict) -> dict | None:
+    def _renamed(self, before: dict, list_name: str, name: str, live: dict) -> dict | None:
+        """`before` with our item of `list_name` named `name` given the next free name (references to it in what our
+        changes wrote follow), or None when there is none. A part has only `features`."""
+        if list_name != "features":
+            return None
         d = copy.deepcopy(before)
         feats = d.get("features") or []
         theirs = {f.get("id"): f for f in live.get("features") or []}
@@ -1244,10 +1291,17 @@ class DocClient:
         if self._feature_json is None:
             self._feature_json = _feature_strings(self.blobs.externalize(self.doc.features))
 
-    def _written(self, after: dict) -> tuple[set[str], dict[str, str]]:
+    def _written(self, after: dict) -> tuple[set, dict]:
+        """What the command wrote (the ids of the features whose JSON changed since `_prime`), and each feature's JSON
+        now (the next command's `_prime`)."""
         now = _feature_strings(after.get("features") or [])
         old = self._feature_json or {}
         return {fid for fid, s in now.items() if old.get(fid) != s}, now
+
+    def _written_vs(self, after: dict, base: dict) -> set:
+        """What `after` wrote over `base` (both as they travel), in `_written`'s terms: feature ids."""
+        base_feats = base.get("features") or []
+        return {f.get("id") for f in after.get("features") or [] if f not in base_feats}
 
     def _reads(self, after: dict, written: set[str]) -> list[list[str]]:
         """For each feature written, the features it relies on without writing them: what it consumes and the
@@ -1279,7 +1333,7 @@ class DocClient:
             raise DocumentError(f"the cloud part {doc.name} could not be brought up to date with the collaboration "
                                 f"server, so this change was not sent; close and open the part again")
         try:  # (each new blob on disk before the record that refers to it)
-            after = plain(self.blobs.externalize(doc.to_dict(), full=True))
+            after = self._content()
         except OSError as exc:
             self._reload()
             raise DocumentError(f"this change to the cloud part {doc.name} could not be written to disk ({exc}); it "
@@ -1431,7 +1485,7 @@ class DocClient:
         with self.mu:  # (a failed command that left something changed: back to what the engine has)
             live = self.engine.live()
         try:
-            cur = plain(self.blobs.externalize(self.doc.to_dict(), full=True))
+            cur = self._content()
         except OSError:
             self._reload()
             return
@@ -1839,7 +1893,7 @@ class DocClient:
             if self.role == "viewer":
                 return {"reason": "viewer", "message": words["viewer"]}
             fv = self.format_version
-            newer = isinstance(fv, int) and not isinstance(fv, bool) and fv > part_version()
+            newer = isinstance(fv, int) and not isinstance(fv, bool) and fv > self._format_now()
             if newer or getattr(self.doc, "newer_format", None):
                 return {"reason": "newer_format", "message": words["newer_format"]}
             if self.foreign:
@@ -1894,7 +1948,8 @@ class DocClient:
                 summary = "Up to date"
             me = self.you.get("client_id")
             return {
-                "document_id": self.doc_id, "document": self.part_name(), "cloud_name": self.cloud_name,
+                "document_id": self.doc_id, "kind": self.KIND, "document": self.part_name(),
+                "cloud_name": self.cloud_name,
                 "project_id": self.project_id, "server": self.server, "state": self.state, "error": self.error,
                 "online": online, "connected": online, "seq": seq, "role": self.role, "read_only": self.read_only,
                 "read_only_reason": self.read_only_reason, "view_only": view_only, "you": dict(self.you),

@@ -6,7 +6,6 @@ document id, and an open cloud part following its rename."""
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 
 import pytest
@@ -21,132 +20,12 @@ from openswx.files import Entry, Provider  # noqa: E402
 from openswx.files import cloud as cloud_mod  # noqa: E402
 from openswx.files.cloud import Cloud, OfflineError, SignedOut  # noqa: E402
 from openswx.system import recent  # noqa: E402
-from test_collab_doc import SERVER, FakeNet, block_part, settle, share, welcome  # noqa: E402
+from collab_fakes import SERVER, FakeNet, FakeServer, settle, welcome  # noqa: E402
+from test_collab_doc import block_part, share  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home for every test here too)
 
 HOST = ids.host_of(SERVER)
 WRITES = {"rename", "move", "delete", "mkdir", "create"}
-
-
-class FakeServer:
-    """Just enough of the REST interface (docs/protocol.md) in memory. `down` makes every request fail to
-    connect; `requests` records (method, path, query)."""
-
-    def __init__(self):
-        self.down = False
-        self.fail: dict[str, int] = {}  # (path -> the status every request to it gets)
-        self.requests: list[tuple[str, str, str]] = []
-        self._ids = (f"{n:032x}" for n in itertools.count(1))
-        self.orgs = {"o1": {"id": "o1", "name": "Robotics", "role": "owner"},
-                     "o2": {"id": "o2", "name": "Lab", "role": "member"}}
-        self.projects = {"p1": {"id": "p1", "name": "Rover", "org_id": "o1", "role": "owner"},
-                         "p2": {"id": "p2", "name": "Arm", "org_id": "o1", "role": "editor"},
-                         "p3": {"id": "p3", "name": "Notes", "org_id": "o2", "role": "viewer"}}
-        self.folders: dict[str, dict] = {}
-        self.docs: dict[str, dict] = {}
-
-    def folder(self, project, name, parent=None):
-        fid = next(self._ids)
-        self.folders[fid] = {"id": fid, "project_id": project, "parent_id": parent, "name": name, "created_at": 1.0}
-        return fid
-
-    def doc(self, project, name, folder=None, kind="part", doc_id=None):
-        did = doc_id or next(self._ids)
-        self.docs[did] = {"id": did, "project_id": project, "folder_id": folder, "name": name, "kind": kind,
-                          "format_version": 1, "seq": 3, "created_by": "u1", "created_at": 1.0,
-                          "updated_at": 1700000000.0, "online": [{"name": "Bob", "colour": "#00f"}],
-                          "online_count": 1}
-        return did
-
-    def count(self, method, path):
-        return sum(1 for m, p, _ in self.requests if m == method and p == path)
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        if self.down:
-            raise httpx.ConnectError("refused", request=request)
-        m, path, q = request.method, request.url.path, request.url.params
-        self.requests.append((m, path, request.url.query.decode()))
-        if path in self.fail:
-            return httpx.Response(self.fail[path], json={"detail": "failed"})
-        body = json.loads(request.content) if request.content else {}
-        parts = path.strip("/").split("/")[1:]  # (without "api")
-        no = httpx.Response(404, json={"detail": "not found"})
-        if parts == ["orgs"] and m == "GET":
-            return httpx.Response(200, json=list(self.orgs.values()))
-        if len(parts) == 3 and parts[0] == "orgs" and parts[2] == "projects":
-            return httpx.Response(200, json=[p for p in self.projects.values() if p["org_id"] == parts[1]])
-        if len(parts) == 3 and parts[0] == "projects":
-            pid = parts[1]
-            if pid not in self.projects:
-                return no
-            role = self.projects[pid]["role"]
-            if parts[2] == "folders" and m == "GET":
-                return httpx.Response(200, json=sorted((f for f in self.folders.values() if f["project_id"] == pid),
-                                                       key=lambda f: f["name"]))
-            if parts[2] == "folders" and m == "POST":
-                if role == "viewer":
-                    return httpx.Response(403, json={"detail": "your role is too low"})
-                parent = body.get("parent_id")
-                if parent is not None and (parent not in self.folders or self.folders[parent]["project_id"] != pid):
-                    return httpx.Response(422, json={"detail": "no such folder in this project"})
-                fid = self.folder(pid, body["name"].strip(), parent)
-                return httpx.Response(201, json=self.folders[fid])
-            if parts[2] == "documents" and m == "GET":
-                where = q.get("folder")
-                out = [d for d in self.docs.values() if d["project_id"] == pid
-                       and (where is None or d["folder_id"] == (None if where == "root" else where))]
-                return httpx.Response(200, json=sorted(out, key=lambda d: d["name"]))
-        if len(parts) == 2 and parts[0] == "folders":
-            f = self.folders.get(parts[1])
-            if f is None:
-                return httpx.Response(404, json={"detail": "no such folder"})
-            if m == "PATCH":
-                if "name" in body:
-                    f["name"] = body["name"].strip()
-                if "parent_id" in body:
-                    p = body["parent_id"]
-                    walk = p
-                    while walk is not None:
-                        if walk == f["id"]:
-                            return httpx.Response(422, json={"detail": "a folder cannot go inside itself"})
-                        walk = self.folders[walk]["parent_id"]
-                    f["parent_id"] = p
-                return httpx.Response(200, json=f)
-            if m == "DELETE":
-                contents = q.get("contents", "move")
-                gone = {f["id"]}
-                changed = True
-                while changed:
-                    changed = False
-                    for g in self.folders.values():
-                        if g["parent_id"] in gone and g["id"] not in gone:
-                            gone.add(g["id"])
-                            changed = True
-                for d in list(self.docs.values()):
-                    if d["folder_id"] in gone:
-                        if contents == "delete":
-                            del self.docs[d["id"]]
-                        else:
-                            d["folder_id"] = f["parent_id"]
-                for g in gone:
-                    self.folders.pop(g)
-                return httpx.Response(204)
-        if len(parts) == 2 and parts[0] == "documents":
-            d = self.docs.get(parts[1])
-            if d is None:
-                return httpx.Response(404, json={"detail": "no such document"})
-            if m == "GET":
-                return httpx.Response(200, json={**d, "role": self.projects[d["project_id"]]["role"]})
-            if m == "PATCH":
-                if "name" in body:
-                    d["name"] = body["name"].strip()
-                if "folder_id" in body:
-                    d["folder_id"] = body["folder_id"]
-                return httpx.Response(200, json={**d, "role": self.projects[d["project_id"]]["role"]})
-            if m == "DELETE":
-                del self.docs[d["id"]]
-                return httpx.Response(204)
-        return no
 
 
 @pytest.fixture
