@@ -468,6 +468,11 @@ def _mark_dirty(doc) -> None:
         doc.dirty, doc._clean = True, None
 
 
+def lock_held() -> bool:
+    """Whether this thread holds the command lock (`APP.lock`): work that waits for the network must not run then."""
+    return APP.lock._is_owned()  # noqa: SLF001 - RLock has no public test for its owner
+
+
 @contextlib.contextmanager
 def unlocked():
     """Let other commands run during a long computation. Use inside a command, around work on data it has

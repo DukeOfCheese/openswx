@@ -945,7 +945,7 @@ const MIXIN = {
       else if (a.choices) input = `<select id="op_${k}">${a.choices.map((c) => `<option value="${escapeHtml(c)}"${c === v ? " selected" : ""}>${escapeHtml(c)}${a.choice_docs?.[c] ? ` (${escapeHtml(a.choice_docs[c])})` : ""}</option>`).join("")}</select>`;
       else if (typeof a.default === "number") input = `<input id="op_${k}" type="number" min="${a.min ?? ""}" max="${a.max ?? ""}" value="${v}" style="width:90px">`;
       else input = `<input id="op_${k}" value="${escapeHtml(String(v))}" style="width:180px">`;
-      return `<div class="field"><label>${escapeHtml(a.doc)}</label>${input}</div>`;
+      return `<div class="field"><label>${escapeHtml(a.label || a.doc)}</label>${input}</div>`;
     }).join("");
     // the file browser's extra Local folders (local_roots): added with Add folder… (a folder dialog in the desktop app,
     // a typed path in a browser), removed with Remove; saved with OK
