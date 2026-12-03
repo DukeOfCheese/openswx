@@ -174,6 +174,7 @@ def rotate_component(name: str, axis: Vec3, angle_deg: float) -> dict:
     import numpy as _np
     ax = _np.array(axis, float) / _np.linalg.norm(axis)
     asm._checkpoint()
+    c.place()  # (its own pose from now on)
     steps = max(1, int(_np.ceil(abs(angle_deg) / 30.0)))  # turn in small steps so driven mates follow (stay on branch)
     for _ in range(steps):
         c.x[:3] = (_R.from_rotvec(ax * _np.radians(angle_deg / steps)) * _R.from_rotvec(c.x[:3])).as_rotvec()

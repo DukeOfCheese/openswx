@@ -58,6 +58,23 @@ def _pose_of(v) -> list[float] | None:
     return [float(e) for e in v]
 
 
+_DOC_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def valid_ref(r) -> bool:
+    """Whether `r` is a component's pin openswx can use: {"document": 32 lowercase hex digits, "seq": an int in
+    0..2**53-1 (not a bool), "version": absent, None or a str of 1-200 characters without the zero character}
+    (also for collab.asmform). Anything else is kept as it came (raw) and never used."""
+    if not isinstance(r, dict) or set(r) - {"document", "seq", "version"}:
+        return False
+    doc, seq, ver = r.get("document"), r.get("seq"), r.get("version")
+    if not isinstance(doc, str) or not _DOC_ID.fullmatch(doc):
+        return False
+    if not isinstance(seq, int) or isinstance(seq, bool) or not 0 <= seq <= 2 ** 53 - 1:
+        return False
+    return ver is None or (isinstance(ver, str) and 1 <= len(ver) <= 200 and "\0" not in ver)
+
+
 # a component's keys that openswx reads; others are kept in `raw` and written back as they came
 _COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
 
@@ -83,10 +100,12 @@ class Component:
     @property
     def unplaced(self) -> bool:
         """Its position came in a shape openswx cannot show (kept in raw["x"]): it sits at the origin, mates on it
-        fail, and the solver leaves it. A local command that moves it (`x` no longer the origin) places it."""
-        if "x" in self.raw and self.x.any():
-            del self.raw["x"]
+        fail, and the solver leaves it, until a local command places it (`place()`)."""
         return "x" in self.raw
+
+    def place(self) -> None:
+        """A local command has put it somewhere: its own `x` from now on (an unshowable value given before goes)."""
+        self.raw.pop("x", None)
 
     @property
     def state_key(self) -> tuple | None:
@@ -243,13 +262,13 @@ class AssemblyDocument:
             ref = refs[c.derived["seed"]]
         extra = {**({"derived": c.derived} if c.derived else {}), **({"envelope": True} if c.envelope else {})}
         if cloud:
-            out = {"id": c.id, "name": c.name, "ref": ref, "x": c.x.tolist(), "fixed": c.fixed, **extra,
+            out = {"id": c.id, "name": c.name, **({"ref": ref} if ref is not None else {}), "x": c.x.tolist(),
+                   "fixed": c.fixed, **extra,
                    **({"speedpak": True} if c.speedpak else {})}
         else:
             out = {"name": c.name, "part": c.part, "link": c.link, "x": c.x.tolist(), "fixed": c.fixed, **extra,
                    **({"file": c.file} if c.file else {}), **({"speedpak": True} if c.speedpak else {}),
                    "id": c.id, **({"ref": ref} if ref is not None else {})}
-        c.unplaced  # noqa: B018 (drops raw["x"] once a local command has placed it)
         return {**out, **c.raw}
 
     def to_dict(self, cloud: bool = False) -> dict:
@@ -283,19 +302,25 @@ class AssemblyDocument:
                 item["id"] = new_id()
 
     def _component_from(self, cd: dict) -> Component:
+        if not isinstance(cd, dict) or not isinstance(cd.get("name"), str) or not cd["name"]:
+            raise DocumentError("a component of this assembly has no name")
+        if cd.get("derived") is not None and not isinstance(cd["derived"], dict):
+            raise DocumentError(f"component {cd['name']!r}: `derived` is not a map")
         pose = _pose_of(cd.get("x"))
         cid = cd.get("id")
         c = Component(cd["name"], cd.get("part") if isinstance(cd.get("part"), dict) else {}, cd.get("link"),
                       pose if pose is not None else [0.0] * 6, cd.get("fixed", False), cd.get("derived"),
                       id=cid if isinstance(cid, str) and cid else None)
         c.envelope, c.speedpak, c.file = bool(cd.get("envelope")), bool(cd.get("speedpak")), cd.get("file")
-        c.ref = cd.get("ref") if isinstance(cd.get("ref"), dict) else None
+        c.ref = cd["ref"] if valid_ref(cd.get("ref")) else None
         ph = cd.get("~placeholder")  # (put there by asmform.fill; never written)
         c.placeholder = ph if ph in ("no_access", "not_here") else None
         c.deleted = cd.get("~deleted") is True
         c.raw = {k: v for k, v in cd.items() if k not in _COMPONENT_KEYS and not k.startswith("~")}
         if pose is None and "x" in cd:  # (placed at the origin; the value is written back as it came)
             c.raw["x"] = cd["x"]
+        if c.ref is None and cd.get("ref") is not None:  # (a pin openswx cannot use: written back as it came)
+            c.raw["ref"] = cd["ref"]
         return c
 
     def load_dict(self, d: dict, solve: bool = True) -> None:
@@ -339,10 +364,30 @@ class AssemblyDocument:
         self.composer = d.get("composer", {})
         self._ensure_ids()
         self._park()
+        self.share_state_docs()  # (before the mates load any component's document)
         if solve:
             self.solve()
         else:
             self.evaluate()
+
+    def _unshare(self, changed: list) -> None:
+        """Components whose part was just changed stop sharing a document; the others that shared one of theirs
+        share among themselves (they keep the document they had, never the changed one's new part)."""
+        gone = {id(c) for c in changed}
+        orphans: dict[int, list[Component]] = {}
+        for o in self._all_components():
+            if id(o) in gone:
+                o._share = None
+            elif o._share is not None and id(o._share) in gone:
+                orphans.setdefault(id(o._share), []).append(o)
+                o._share = None
+        for group in orphans.values():
+            lead = next((c for c in group if c._doc is not None), group[0])
+            for c in group:
+                if c is not lead:
+                    c._share = lead
+                    if c._doc is None:
+                        c._doc = lead._doc
 
     def share_state_docs(self) -> None:
         """Components pinned to the same state (document, seq) use one document: the first already loaded among
@@ -442,7 +487,8 @@ class AssemblyDocument:
                 continue
             f = Path(c.file)
             f = (f if f.is_absolute() else base / f).resolve()
-            c.file, c.missing, c._doc, c._share = str(f), False, None, None
+            c.file, c.missing, c._doc = str(f), False, None
+            self._unshare([c])
             if str(f).lower() in open_files:
                 c.link = open_files[str(f).lower()]
             elif f.exists():
@@ -643,7 +689,7 @@ class AssemblyDocument:
     def move(self, name: str, position=None, rotation=None) -> None:
         c = self.component(name)
         self._checkpoint()
-        c.raw.pop("x", None)  # (placed by this move: an unshowable position given before is replaced)
+        c.place()  # (placed by this move: an unshowable position given before is replaced)
         if position is not None:
             c.x[3:] = position
         if rotation is not None:
@@ -665,9 +711,10 @@ class AssemblyDocument:
         targets = [x for x in self.components if x.part is c.part] if all_instances else [c]
         data = part.to_dict() if hasattr(part, "to_dict") else part
         for x in targets:
-            x.part, x.link, x._doc, x._share = data, link, None, None
+            x.part, x.link, x._doc = data, link, None
             f = getattr(part, "path", None) if link is None else None  # (a native file it came from: referred to)
             x.file = str(Path(f).resolve()) if f and Path(f).suffix.lower() in (".oswprt", ".oswasm") else None
+        self._unshare(targets)
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
         self.solve()
@@ -758,14 +805,15 @@ class AssemblyDocument:
         for c in self.components:
             if not c.derived:
                 continue
-            f = feats.get(c.derived["feature"])
+            f = feats.get(c.derived.get("feature"))
             try:
-                seed = self.component(c.derived["seed"])
+                seed = self.component(c.derived.get("seed"))
             except DocumentError:
                 continue
             if f is None or f["type"] == "mirror":
                 continue
             k = c.derived.get("index", 1)
+            c.place()  # (openswx makes an instance's pose from its seed's)
             Rs, ts = seed.matrix()
             if f["type"] == "linear":
                 d = np.array(f["direction"], float)
@@ -778,16 +826,18 @@ class AssemblyDocument:
                 o = np.array(f["axis_origin"], float)
                 c.x = np.array([*(R * Rotation.from_matrix(Rs)).as_rotvec(), *(R.apply(ts - o) + o)])
 
-    def _local_body(self, c: Component):
-        """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity)."""
+    def _local_body(self, c: Component, shown: bool = False):
+        """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity;
+        shown: of the seed where it is shown, see shown_pose - for display only, never for mates)."""
         if c.derived and c.derived.get("mirror"):
-            f = next((f for f in self.features if f["name"] == c.derived["feature"]), None)
-            seed = self.component(c.derived["seed"])
+            f = next((f for f in self.features if f["name"] == c.derived.get("feature")), None)
+            seed = self.component(c.derived.get("seed"))
             body = seed.doc(self.live_docs).body
             if f is None or body is None:
                 return None
             from build123d import Plane
-            return self._apply_cuts(c, body.moved(seed.location()).mirror(Plane(origin=f["origin"], z_dir=f["normal"])))
+            seed_at = seed.location(self.shown_pose(seed) if shown else None)
+            return self._apply_cuts(c, body.moved(seed_at).mirror(Plane(origin=f["origin"], z_dir=f["normal"])))
         return self._apply_cuts(c, c.doc(self.live_docs).body)
 
     def _apply_cuts(self, c: Component, body):
@@ -1144,7 +1194,7 @@ class AssemblyDocument:
     def world_shapes(self):
         out = []
         for c in self.components:
-            body = self._local_body(c)
+            body = self._local_body(c, shown=True)
             if body is None:
                 continue
             shape = body.moved(c.location(self.shown_pose(c)))
@@ -1246,7 +1296,7 @@ class AssemblyDocument:
                "large_assembly_mode": lam}
         for c, shape in self.world_shapes():
             if c.speedpak:  # the simplified (defeatured) body stands in for the part on screen
-                shape = self.speedpak_body(c).moved(c.location(self.shown_pose(c)))
+                shape = self.speedpak_body(c, shown=True).moved(c.location(self.shown_pose(c)))
             # Large Assembly Mode: a coarser tessellation and no edges, for speed
             m = tessellate(shape, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2)
             for f in m["faces"]:
@@ -1261,8 +1311,8 @@ class AssemblyDocument:
                 out["edges"] += m["edges"]
         return out
 
-    def speedpak_body(self, c):
-        body = self._local_body(c)
+    def speedpak_body(self, c, shown: bool = False):
+        body = self._local_body(c, shown)
         cache = self.__dict__.setdefault("_speedpak", {})
         if cache.get(c.name, (None,))[0] is not body:
             cache[c.name] = (body, defeature_shape(body, max_hole=None, max_fillet=None))

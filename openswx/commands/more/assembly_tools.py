@@ -200,6 +200,7 @@ def show_alternate_position(name: str | None = None) -> dict:
     for c in asm.components:
         if c.name in pos:
             c.x = np.array(pos[c.name], float)
+            c.place()
     asm.solve()
     asm.revision += 1
     return asm.summary()
