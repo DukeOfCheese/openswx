@@ -981,6 +981,24 @@ def test_a_remote_repin_fetches_the_new_state_before_it_is_shown(net, fetch):
     assert net.changes(ASM) == []
 
 
+def test_a_remote_repin_by_field_fetches_the_new_state_before_it_is_shown(net, fetch):
+    """An update or a replace re-pins by field (`ref/seq`, and `ref/document` when the document changes, as
+    collab_update and replace_component send them): the state is fetched as for a whole `ref`, the document taken
+    from the same change or else from the component as it is."""
+    fetch.states[(BRACKET, 9)] = _box_state("Taller", 8)
+    fetch.states[(NEW, 2)] = _box_state("Wider", 9)
+    doc, c = open_asm(net)
+    b1, b2 = cid(doc, "Bracket-1"), cid(doc, "Bracket-2")
+    asked = len(fetch.calls)
+    arrive(c, remote(5, [{"op": "set", "path": ["components", b1, "ref", "seq"], "value": 9},
+                         {"op": "set", "path": ["components", b2, "ref", "document"], "value": NEW},
+                         {"op": "set", "path": ["components", b2, "ref", "seq"], "value": 2}]))
+    assert sorted(set(fetch.calls[asked:])) == sorted([(BRACKET, 9), (NEW, 2)]) and not any(fetch.locked)
+    assert doc.component("Bracket-1").placeholder is None and doc.component("Bracket-1").part["name"] == "Taller"
+    assert doc.component("Bracket-2").placeholder is None and doc.component("Bracket-2").part["name"] == "Wider"
+    assert c.not_here == set() and net.changes(ASM) == []
+
+
 def _box_state(name, size):
     S.new_part(name)
     sk = S.create_sketch("Front")["sketch"]

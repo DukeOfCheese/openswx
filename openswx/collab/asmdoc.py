@@ -284,11 +284,26 @@ class AsmClient(D.DocClient):
 
     def prefetch_states(self, msg: dict) -> None:
         """Network thread, never under `APP.lock`, before a server message reaches the applier: fetch the states its
-        refs pin (and what they pin) that are not in the cache, so the applier shows them from the cache. A 404 is
-        remembered (a "no_access" placeholder, not an error); an unreachable server raises
+        refs pin, whole or field by field (and what they pin), that are not in the cache, so the applier shows them
+        from the cache. A 404 is remembered (a "no_access" placeholder, not an error); an unreachable server raises
         `TransferError(final=False)` (the network tries again and tells the user it is downloading)."""
         from openswx.collab.blobs import TransferError
-        refs = [r for r in asmform.refs_in(msg) if self.cache.get(*r) is None]
+        now: dict[str, asmform.Ref] | None = None
+
+        def current(cid: str) -> asmform.Ref | None:  # (the pin a component has before this frame)
+            nonlocal now
+            if now is None:
+                with self.mu:
+                    live = self.engine.live() if self.engine is not None else {}
+                comps = live.get("components") if isinstance(live, dict) else None
+                now = {}
+                for c in comps if isinstance(comps, list) else ():
+                    r = asmform.valid_ref(c.get("ref")) if isinstance(c, dict) else None
+                    if r is not None and isinstance(c.get("id"), str):
+                        now[c["id"]] = r
+            return now.get(cid)
+        found = dict.fromkeys([*asmform.refs_in(msg), *asmform.field_pins(msg, current)])
+        refs = [r for r in list(found)[:asmform.MAX_STATES] if self.cache.get(*r) is None]
         if not refs:
             return
         fetch = fetch_for(self.server, self.cache)

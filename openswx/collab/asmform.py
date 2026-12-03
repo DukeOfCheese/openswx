@@ -59,6 +59,51 @@ def refs_in(obj) -> list[Ref]:
     return list(out)[:MAX_STATES]
 
 
+def _ref_field(op) -> tuple[str, int, object] | None:
+    """(component id, 0 for "document" or 1 for "seq", the value) of an op setting one field of a top-level
+    component's `ref`, else None."""
+    if not isinstance(op, dict) or op.get("op") != "set":
+        return None
+    path = op.get("path")
+    if not (isinstance(path, list) and len(path) == 4 and path[0] == "components" and isinstance(path[1], str)
+            and path[2] == "ref" and path[3] in ("document", "seq")):
+        return None
+    return path[1], 0 if path[3] == "document" else 1, op.get("value")
+
+
+def field_pins(obj, current: Callable[[str], Ref | None]) -> list[Ref]:
+    """The pins a frame sets field by field (an update or a replace sets `ref/seq`, and `ref/document` when the
+    document changes): for each list of `ops` in `obj`, in order, every component whose `ref` fields it sets, with the
+    fields it does not set taken from earlier ops or from `current(component id)` (the pin as it is). Valid refs only,
+    first met first, without repeats, at most MAX_STATES."""
+    pins: dict[str, list] = {}
+    out: dict[Ref, None] = {}
+    stack = [obj]
+    while stack and len(out) < MAX_STATES:
+        node = stack.pop()
+        if isinstance(node, dict):
+            ops = node.get("ops")
+            if isinstance(ops, list):
+                touched: dict[str, None] = {}
+                for op in ops:
+                    hit = _ref_field(op)
+                    if hit is None or (hit[0] not in pins and len(pins) >= MAX_STATES):
+                        continue
+                    cid, field, value = hit
+                    if cid not in pins:
+                        pins[cid] = list(current(cid) or (None, None))
+                    pins[cid][field] = value
+                    touched.setdefault(cid)
+                for cid in touched:
+                    r = valid_ref({"document": pins[cid][0], "seq": pins[cid][1]})
+                    if r is not None:
+                        out.setdefault(r)
+            stack.extend(reversed(list(node.values())))
+        elif isinstance(node, list):
+            stack.extend(reversed(node))
+    return list(out)[:MAX_STATES]
+
+
 def placeholder_part() -> dict:
     return PartDocument(PLACEHOLDER).to_dict()
 
