@@ -84,12 +84,36 @@ def issue_count(server: str, doc_id: str, client=None) -> int:
     return issues.count(server, doc_id, client=client if client is not None else _client(server, doc_id))
 
 
-def file_state(server: str, doc_id, role: str | None = None, online: bool = True) -> dict:
+MAX_TREE = 5000  # (states of an assembly's `tree` looked for in the cache: a listing's row never costs more)
+
+
+def _missing_states(server: str, doc_id) -> bool:
+    """Whether the closed assembly doc_id keeps a `tree` (store meta, hostile input) with a valid state that the
+    state cache lacks. Never raises."""
+    try:
+        meta = store.DocStore.read_meta_of(ids.host_of(server), doc_id)
+        tree = meta.get("tree") if meta else None
+        if not isinstance(tree, list):
+            return False
+        from openswx.collab import asmform, states
+        cache = states.cache_for(ids.host_of(server))
+        for pair in tree[:MAX_TREE]:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                ref = asmform.valid_ref({"document": pair[0], "seq": pair[1]})
+                if ref is not None and not cache.has(*ref):
+                    return True
+    except Exception:  # (a listing's row: whatever the store or cache holds, it is not worth failing for)
+        return False
+    return False
+
+
+def file_state(server: str, doc_id, role: str | None = None, online: bool = True, kind: str = "part") -> dict:
     """The sync state of the cloud part doc_id on `server`: {"state" (the words), "pending" (changes of yours
     waiting), "issues" (issue_count), "here" (kept on this computer: it opens offline), "open" (open here)}.
     An open part's comes from its client; another's from its store, never opening it. `role`: the user's role
     on it ("viewer" is View only); `online`: whether the server can be reached now (else the waiting count is
-    "Offline, N waiting"). Never raises: an id that cannot be a document's is "Not on this computer"."""
+    "Offline, N waiting"). kind: "assembly" for a closed assembly with a state in its store's `tree` that is not
+    in the state cache ("Partly on this computer"). Never raises: an id that cannot be a document's is "Not on this computer"."""
     c = _client(server, doc_id)
     if c is not None:
         st = c.sync_status()
@@ -102,5 +126,6 @@ def file_state(server: str, doc_id, role: str | None = None, online: bool = True
     from openswx.collab import issues as I
     issues = I.count(server, doc_id, peeked=peeked)
     pending = peeked.pending if peeked is not None else 0
-    state = word(issues=issues, here=peeked is not None, view_only=role == "viewer", online=online, pending=pending)
+    state = word(issues=issues, here=peeked is not None, view_only=role == "viewer", online=online, pending=pending,
+                 partly=kind == "assembly" and peeked is not None and _missing_states(server, doc_id))
     return {"state": state, "pending": pending, "issues": issues, "here": peeked is not None, "open": False}

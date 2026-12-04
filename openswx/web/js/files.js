@@ -3,7 +3,7 @@
 // hides the page and draws Recent, collab.js the Cloud's sign-in, account and team parts.
 //   * the tree on the left: Recent, each Local root, the Cloud (organisation › project › folders) and Sync issues
 //     with its count; a caret opens a node, a click shows it;
-//   * on the right: breadcrumbs, New Part / New Assembly (Local only, until cloud assemblies) / New Folder / Open,
+//   * on the right: breadcrumbs, New Part / New Assembly (in the Cloud where New Part is) / New Folder / Open,
 //     and the folder: name, the sync state of each cloud part, who is in it now, last change;
 //   * double click opens; F2 renames, Del deletes (a cloud folder's confirmation names it and how many parts go),
 //     Enter opens, Backspace goes up; a context menu has these and Move to… (a folder in the same root, or the same
@@ -285,7 +285,7 @@ const MIXIN = {
     const inside = !cloud || kind === "project" || kind === "folder"; // (not in the Cloud's top or an organisation)
     bar.innerHTML = [
       inside ? btn("part", "part", "New Part", !cloud || can(cur, "create"), cloud ? "A new cloud part here" : "A new, empty part") : "",
-      cloud ? "" : btn("assembly", "assembly", "New Assembly", true, "Put parts together"),
+      inside && (!cloud || can(cur, "create")) ? btn("assembly", "assembly", "New Assembly", true, cloud ? "A new cloud assembly here" : "Put parts together") : "", // (a viewer does not see it)
       inside ? btn("folder", "folder", "New Folder", can(cur, "mkdir") || (!cloud && !fb.listing?.unreadable)) : "",
       kind === "" && cloud ? btn("org", "people", "New Organisation…", !offline) : "",
       kind === "org" ? btn("project", "folder", "New Project…", !offline) : "",
@@ -293,7 +293,7 @@ const MIXIN = {
     ].join("");
     const act = {
       part: () => (cloud ? this.fbNewCloudPart(cur) : this.run("new_part").then(() => { this.vp.setView("trimetric"); this.vp.zoomFit(); }).catch(() => {})),
-      assembly: () => this.newAssembly(), folder: () => this.fbNewFolder(cur), open: () => this.openFile(),
+      assembly: () => (cloud ? this.fbNewCloudAssembly(cur) : this.newAssembly()), folder: () => this.fbNewFolder(cur), open: () => this.openFile(),
       org: () => this.collabNewOrgDialog(), project: () => this.collabNewProjectDialog({ id: (cur.key || "").slice(4), name: cur.name }),
     };
     for (const b of bar.querySelectorAll(".fb-act")) b.onclick = () => act[b.dataset.act]();
@@ -577,6 +577,21 @@ const MIXIN = {
       this.fbChanged([at]);
       this.homeHide(); this.vp.setView("trimetric"); this.vp.zoomFit(); this.refreshCollab();
     }, "part");
+  },
+
+  // a new assembly in the Cloud, in the project or folder shown (the same name field and the same place as New Part)
+  fbNewCloudAssembly(at) {
+    const proj = this.fbState().trail.find((e) => (e.key || "").startsWith("project:"))?.key || ((at.key || "").startsWith("project:") ? at.key : "");
+    const pid = proj.slice(8);
+    if (!pid) return this.toast("Open the project first: a cloud assembly is made in a project", "err");
+    this.modal("New Cloud Assembly", `<div class="field"><label>Name</label><input id="cl-aname" value="Assem1" maxlength="200"></div>
+      <p class="muted">Made in <b>${esc(at.name)}</b> on the server: everyone in the project can open it and edit it with you. Put the project's cloud parts into it with Insert.</p>`, async () => {
+      const args = { project: pid, name: $("#cl-aname").value.trim() || "Assem1" };
+      if ((at.key || "").startsWith("folder:")) args.folder = at.key.slice(7);
+      await this.run("collab_new_assembly", args);
+      this.fbChanged([at]);
+      this.homeHide(); this.vp.setView("trimetric"); this.vp.zoomFit(); this.refreshCollab();
+    }, "assembly");
   },
 
   // after a change: the folders it touched are listed again (tree and list)
