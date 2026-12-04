@@ -660,9 +660,17 @@ def test_deleting_a_cloud_folder_names_it_and_how_many_parts_it_removes(cloud):
 
 def test_double_click_opens_a_cloud_part(cloud):
     page = cloud["page"]
-    page.dblclick(row("Brackets"))
-    page.dblclick(row("Plate"))
-    page.wait_for_function(HIDDEN, timeout=30000)
+    # (the open is waited for to its end: Home is hidden once the part's model arrives, and again as the open
+    # finishes, which would otherwise hide the Home the next test opens)
+    page.evaluate("""() => { window.OPENED = []; const open = window.app.fbOpenEntry.bind(window.app);
+      window.app.fbOpenEntry = async (x) => { try { return await open(x); } finally { window.OPENED.push(x.name); } }; }""")
+    try:
+        page.dblclick(row("Brackets"))
+        page.dblclick(row("Plate"))
+        page.wait_for_function("window.OPENED.includes('Plate')", timeout=30000)
+    finally:
+        page.evaluate("() => { delete window.app.fbOpenEntry; }")
+    assert page.evaluate(HIDDEN)
     page.wait_for_function("window.app.collabDoc()?.document === 'Plate'", timeout=30000)
 
 
