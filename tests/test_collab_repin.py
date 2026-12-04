@@ -338,8 +338,9 @@ def test_six_hundred_edits_are_re_pinned_and_survive_a_restart(w, monkeypatch):
             writes.append(len(fields["accepted"]))
         return real(self, **fields)
     monkeypatch.setattr(store.DocStore, "write_meta", counted)
-    for i, cid_ in enumerate(made):  # (a burst of 600 answers, handled in one pump)
-        pc.on_frame(accepted(cid_, 6 + i))
+    with S.APP.lock:  # (a burst of 600 answers, handled in one pump: the applier thread waits meanwhile)
+        for i, cid_ in enumerate(made):
+            pc.on_frame(accepted(cid_, 6 + i))
     settle(pc)
     assert len(writes) == 1 and writes[0] == D.ANSWERS_KEPT  # (one meta write for the batch, the last 500 kept)
     pc.close()
@@ -369,8 +370,9 @@ def test_a_burst_of_answers_writes_the_meta_once_per_pump(w, monkeypatch):
             writes.append(dict(fields["accepted"]))
         return real(self, **fields)
     monkeypatch.setattr(store.DocStore, "write_meta", counted)
-    for i, cid_ in enumerate(made):
-        pc.on_frame(accepted(cid_, 6 + i))
+    with S.APP.lock:  # (all five arrive before a pump: the applier thread waits meanwhile)
+        for i, cid_ in enumerate(made):
+            pc.on_frame(accepted(cid_, 6 + i))
     settle(pc)
     assert writes == [{c: 6 + i for i, c in enumerate(made)}]
     settle(pc)
@@ -450,3 +452,70 @@ def test_judge_follows_changes_made_again(answers, waits, verdict):
     rp = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": waits}
     assert A.judge(rp, answers) == verdict
     assert rp["waits"] == waits  # (judge leaves it as it is)
+
+
+# ------------------------------------------------------------------------------------------- fix round 2
+
+
+def test_six_hundred_edits_accepted_as_they_are_made_are_re_pinned(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    for i in range(600):  # (online: each answered at once; the part keeps the last 500 answers)
+        accept(pc, edit_property(pc, i), 6 + i)
+    sent = len(asm_changes(w))
+    out = S.return_to_assembly()
+    assert out["repin"] == {"made": ["Bracket-1", "Bracket-2"], "pending": False}
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 605), (asm.component("Bracket-2").id, 605)}
+    assert ac.repins == []
+
+
+def test_six_hundred_edits_accepted_as_they_are_made_survive_a_restart(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    made = []
+    for i in range(599):
+        made.append(edit_property(pc, i))
+        accept(pc, made[-1], 6 + i)
+    w.net.drop(BRACKET)
+    last = edit_property(pc, 599)  # (the last one waits for the server)
+    S.return_to_assembly()
+    assert ac.repins == [{"components": [asm.component("Bracket-1").id, asm.component("Bracket-2").id],
+                          "document": BRACKET, "from_seq": 5, "waits": [last], "seq": 604}]
+    ac.close()
+    S.APP.documents.pop(asm.name)
+    w.net.connect(BRACKET, welcome(604))
+    settle(pc)
+    accept(pc, last, 605)
+    pc.close()
+    S.APP.documents.clear()
+    S.APP.active = None
+    ids._forget()
+    ids.set_user("u1", SERVER)
+    sent = len(asm_changes(w))
+    _, asm, ac = open_rig(w)
+    settle(ac)
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 605), (asm.component("Bracket-2").id, 605)}
+
+
+def test_answers_older_than_the_part_keeps_count_as_answered():
+    rp = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": ["old1", "old2", "x", "y"]}
+    assert A.fold(rp, ({"x": 8}, [], {})) and rp == {**rp, "waits": ["y"], "seq": 8}  # (old1, old2 answered before x)
+    again = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": ["a", "b"]}
+    A.fold(again, ({"b": 9}, [], {"a": "a2"}))  # (a made again as a2: after b, so still waited for)
+    assert again["waits"] == ["a2"] and again["seq"] == 9
+
+
+def test_closing_the_part_tells_the_open_assembly(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    a = edit_part(pc)
+    S.return_to_assembly()
+    ac.cache.put(BRACKET, 6, w.fake.states[(BRACKET, 5)], {})  # (the state is here: nothing to fetch)
+    with pc.mu:
+        pc._answered(accepted={a: 6})  # (an answer recorded after the last pump)
+    sent = len(asm_changes(w))
+    pc.close()
+    assert store.DocStore.read_meta_of(HOST, BRACKET)["accepted"] == {a: 6}
+    settle(ac)
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
+    assert ac.repins == []

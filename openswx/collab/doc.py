@@ -556,7 +556,7 @@ class DocClient:
                     out = self._receive_locked(frame) if gen == self.gen else None
                 if out is not None:
                     self._after_receive(out)
-            self._flush_answers(notify=False)  # (the assemblies are given them by the first pump)
+            self._flush_answers()
 
     def _fill(self, doc=None) -> None:
         """Show the engine's live document in the open document (whole: `_show`), keeping this user's own keys:
@@ -1565,9 +1565,9 @@ class DocClient:
 
     def _flush_answers(self, notify: bool = True) -> None:
         """Write the answers received since the last flush to the store's meta (one write for the whole batch, with mu
-        let go), then (notify, APP.lock held) hand them to the open assemblies whose pending re-pins wait on this
-        document (`part_answered`). Called at the end of each pump, of the wait for the welcome, of a command that
-        gave changes up, and at close."""
+        let go), then (notify) hand them to the open assemblies whose pending re-pins wait on this document
+        (`part_answered`: queued for the applier, so any thread and lock may call this). Called at the end of each
+        pump, of the wait for the welcome, of a command that gave changes up, and at close."""
         with self.mu:
             snap = None
             if self._answers_dirty:
@@ -2234,7 +2234,7 @@ class DocClient:
                 self.network.detach(self.doc_id)
             except Exception:  # noqa: BLE001
                 log.exception("detach of %s failed", self.doc_id)
-        self._flush_answers(notify=False)  # (on disk before the store goes)
+        self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)
         with self.cond:
             if self.store is not None:
                 self._snapshot()

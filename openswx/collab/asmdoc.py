@@ -159,12 +159,16 @@ def _within(repins: list[dict]) -> list[dict]:
 def fold(rp: dict, answers: tuple[dict, list, dict]) -> bool:
     """Take `answers` (doc.read_answers: accepted, refused, replaced) into the pending re-pin `rp`, in place: an
     accepted change leaves its waits (its seq kept when higher), a change made again is waited for under its new id,
-    a refused one (or one rolled back and not made again) marks the re-pin refused. True when `rp` changed."""
+    a refused one (or one rolled back and not made again) marks the re-pin refused. Answers come in the order the
+    changes were made, so a wait older than one answered was answered too: when its answer is no longer kept (the part
+    keeps doc.ANSWERS_KEPT), it leaves the waits as well (never waited for forever). A change made again comes after
+    the others, so it is never taken as answered that way. True when `rp` changed."""
     accepted, refused, replaced = answers
     gone = set(refused)
-    keep: list[str] = []
+    keep: list[tuple[int, str, bool]] = []  # (position, id waited for, made again)
+    last = -1  # (the position of the newest wait answered)
     changed = False
-    for w in rp["waits"]:
+    for i, w in enumerate(rp["waits"]):
         now = w
         for _ in range(16):  # (made again, perhaps more than once: a bounded walk, never a loop)
             if now not in replaced:
@@ -172,14 +176,18 @@ def fold(rp: dict, answers: tuple[dict, list, dict]) -> bool:
             now = replaced[now]
         if now == "" or now in gone:
             rp["refused"] = changed = True
+            last = i
         elif now in accepted:
             if rp.get("seq") is None or accepted[now] > rp["seq"]:
                 rp["seq"] = accepted[now]
             changed = True
+            last = i
         else:
-            keep.append(now)
+            keep.append((i, now, now != w))
             changed = changed or now != w
-    rp["waits"] = list(dict.fromkeys(keep))[-WAITS_KEPT:]
+    left = [now for i, now, again in keep if again or i > last]
+    changed = changed or len(left) != len(keep)
+    rp["waits"] = list(dict.fromkeys(left))[-WAITS_KEPT:]
     return changed
 
 
@@ -245,6 +253,8 @@ class AsmClient(D.DocClient):
         self._repins_due = False  # (a part answered, a state came, or the assembly opened: the applier makes them)
         self._repin_thread: threading.Thread | None = None  # (fetches a re-pin's state off the lock, for the applier)
         self._repin_tried: set = set()  # (states that thread fetched once: not again until the next welcome)
+        self._answers_mu = threading.Lock()
+        self._answers_in: list[tuple[str, tuple]] = []  # (answers part clients handed over: `_take_answers`)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -776,18 +786,28 @@ class AsmClient(D.DocClient):
         return frozenset(c.id for c in doc._all_components() if c.id in want and c.state_key == want[c.id])
 
     def part_answered(self, document: str, answers: tuple[dict, list, dict]) -> None:
-        """A part client of this process received answers to changes of ours (APP.lock held, at the end of its batch
-        of frames): they are taken into the pending re-pins of that part at once (kept in the store's meta, so they
-        never depend on the part keeping them), which the applier then makes."""
-        if self.closed:
+        """A part client of this process received answers to changes of ours (at the end of a batch of frames, or as
+        it closes; any thread, any lock): they are queued for the applier, which takes them into the pending re-pins
+        of that part under the command lock (`_take_answers`: kept in the store's meta, so they never depend on the
+        part keeping them) and makes them."""
+        if self.closed or not any(rp["document"] == document for rp in list(self.repins)):
             return
-        mine = [rp for rp in self.repins if rp["document"] == document]
-        if not mine:
-            return
-        if any([fold(rp, answers) for rp in mine]):
-            self._write_repins()
+        with self._answers_mu:
+            self._answers_in.append((document, answers))
         self._repins_due = True
         D.APPLIER.poke()
+
+    def _take_answers(self) -> None:
+        """The answers part clients handed over (part_answered) taken into the pending re-pins (APP.lock held)."""
+        with self._answers_mu:
+            got, self._answers_in = self._answers_in, []
+        changed = False
+        for document, answers in got:
+            for rp in self.repins:
+                if rp["document"] == document:
+                    changed = fold(rp, answers) or changed
+        if changed:
+            self._write_repins()
 
     def _pump_locked(self) -> None:
         super()._pump_locked()
@@ -876,7 +896,7 @@ class AsmClient(D.DocClient):
         (its components and waits joined: the later state wins), kept in the store's meta, then made when it can be
         (make_repins). Returns make_repins's answer."""
         new = {"components": list(dict.fromkeys(rp["components"]))[:MAX_REPIN_COMPONENTS], "document": rp["document"],
-               "from_seq": rp["from_seq"], "waits": list(dict.fromkeys(rp["waits"]))}
+               "from_seq": rp["from_seq"], "waits": list(dict.fromkeys(rp["waits"]))[-WAITS_KEPT:]}  # (the newest)
         fold(new, self._answers(new["document"]))  # (what is answered already: its seq, or refused; at most WAITS_KEPT)
         same = next((x for x in self.repins if x["document"] == new["document"] and x["from_seq"] == new["from_seq"]),
                     None)
@@ -909,6 +929,7 @@ class AsmClient(D.DocClient):
         doc = self.doc
         if self.closed or doc is None or not self.repins:
             return out
+        self._take_answers()
         names = {c.id: c.name for c in doc._all_components()}
 
         def shown(rp: dict) -> list[str]:
