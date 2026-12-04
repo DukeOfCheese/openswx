@@ -669,10 +669,9 @@ def test_assemblies_are_listed_as_assemblies_with_a_sync_state(server, cloud):
     assert cloud.stat(f"doc:{asm}").kind == "assembly"
 
 
-def test_open_rename_move_delete_a_cloud_assembly(server, cloud):
+def test_rename_move_delete_a_cloud_assembly(server, cloud):  # (opening one: tests/test_files_cloud_assembly_live.py)
     f = server.folder("p1", "Chassis")
     asm = server.doc("p1", "Rover asm", kind="assembly")
-    assert "open" in cloud.stat(f"doc:{asm}").can
     e = cloud.rename(f"doc:{asm}", "Rover 2")
     assert e.kind == "assembly" and e.name == "Rover 2"
     e = cloud.move(f"doc:{asm}", f"folder:{f}")
@@ -683,7 +682,7 @@ def test_open_rename_move_delete_a_cloud_assembly(server, cloud):
         cloud.stat(f"doc:{asm}")
 
 
-def test_recent_reopens_a_cloud_assembly_by_id(server, cloud, monkeypatch):
+def test_recent_keeps_a_cloud_assembly_by_id_across_a_rename(server, cloud):  # (reopening it: the live test file)
     asm = server.doc("p1", "Rover asm", kind="assembly")
     recent.add(doc_id=asm, kind="assembly", name="Rover asm", server=SERVER)
     got = [e for e in recent.entries() if e.get("doc_id") == asm]
@@ -691,12 +690,6 @@ def test_recent_reopens_a_cloud_assembly_by_id(server, cloud, monkeypatch):
     cloud.rename(f"doc:{asm}", "Rover 2")
     recent.follow(asm, name="Rover 2", server=SERVER)
     assert [e["name"] for e in recent.entries() if e.get("doc_id") == asm] == ["Rover 2"]
-    from openswx.collab import commands_collab as CC
-    from openswx.commands import files as F
-    seen = []
-    monkeypatch.setattr(CC, "open_cloud_document", lambda d: seen.append(d) or {"kind": "assembly"})
-    r = F.files_open("cloud", f"doc:{asm}")
-    assert seen == [asm] and r["opened"] == asm
 
 
 def _assembly_store(doc, pairs):
@@ -734,7 +727,11 @@ def test_an_assembly_s_tree_meta_is_hostile_input(server):
                                     ["a" * 32, 1.5], [["a" * 32, 1, 2]]]):
         _assembly_store(asm, tree)
         assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Up to date"
-    _assembly_store(asm, [[f"{i:032x}", 1] for i in range(syncstate.MAX_TREE + 50)])  # (capped, not slow)
+    pairs = [[f"{i:032x}", 1] for i in range(syncstate.MAX_TREE + 50)]
+    _assembly_store(asm, pairs)
     assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Partly on this computer"
+    for d, q in pairs[:syncstate.MAX_TREE]:  # (all of the first MAX_TREE kept: the rest is not looked at)
+        _put_state(d, q)
+    assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Up to date"
     assert syncstate.file_state(SERVER, "../x", kind="assembly")["state"] == "Not on this computer"
     assert syncstate.file_state(SERVER, None, kind="assembly")["state"] == "Not on this computer"

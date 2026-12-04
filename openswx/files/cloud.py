@@ -475,9 +475,11 @@ class Cloud:
         name = str(d.get("name") or "")
         online = tuple(str(x.get("name") or "") for x in d.get("online") or [] if isinstance(x, dict))
         can = frozenset({"open"}) if extra else _can_doc(p.get("role"))
-        return Entry(ROOT, key_of("doc", d["id"]), name, "assembly" if d.get("kind") == "assembly" else "part",
+        kind = "assembly" if d.get("kind") == "assembly" else "part"
+        return Entry(ROOT, key_of("doc", d["id"]), name, kind,
                      base + folder_path(d.get("folder_id"), folders) + (name,), None, _time(d.get("updated_at")),
-                     doc_id=d["id"], role=p.get("role"), online=online, sync=self._doc_sync(d["id"], p.get("role"), extra, d.get("kind")), can=can)
+                     doc_id=d["id"], role=p.get("role"), online=online,
+                     sync=self._doc_sync(d["id"], p.get("role"), extra, kind), can=can)
 
     def _doc_sync(self, doc_id: str, role, extra: dict, kind=None) -> dict:
         """A document's sync state (collab/syncstate.py: the open part's, else its store's, by id), with the

@@ -495,7 +495,6 @@ def test_new_assembly_in_a_cloud_folder_for_an_editor_and_assemblies_listed_with
     page.wait_for_selector(row("Rover asm"))
     assert page.locator(f"{row('Rover asm')} .fb-sync").inner_text().strip() == "Partly on this computer"
     assert page.get_attribute(f"{row('Rover asm')} .fb-sync", "data-s") == "nothere"
-    assert page.locator(f"{row('Rover asm')} svg").count() >= 1
     page.dblclick(row("Sub"))
     page.wait_for_function("T.crumbs().join('/') === 'Cloud/Org/Proj/Sub'")
     page.click("#home .fb-bar [data-act='assembly']")
@@ -665,3 +664,23 @@ def test_double_click_opens_a_cloud_part(cloud):
     page.dblclick(row("Plate"))
     page.wait_for_function(HIDDEN, timeout=30000)
     page.wait_for_function("window.app.collabDoc()?.document === 'Plate'", timeout=30000)
+
+
+def test_new_assembly_in_a_live_cloud_folder_creates_it_there_and_opens_it(cloud):
+    page = cloud["page"]
+    go_rover(page)
+    page.dblclick(row("Brackets"))
+    page.wait_for_function("T.crumbs().join('/') === 'Cloud/Robotics/Rover/Brackets'")
+    page.click("#home .fb-bar [data-act='assembly']")
+    page.wait_for_function("T.open() && document.querySelector('#cl-aname')")
+    page.fill("#cl-aname", "Frame")
+    page.evaluate("T.ok()")
+    page.wait_for_function(HIDDEN, timeout=30000)
+    page.wait_for_function("window.app.collabDoc()?.document === 'Frame'", timeout=30000)
+    assert page.evaluate("(async () => (await T.run('get_model')).result.components)()") == []  # (an assembly: empty, not a part)
+    page.evaluate("window.app.homeShow('cloud')")
+    page.wait_for_function(SHOWN)
+    page.wait_for_function("T.crumbs().join('/') === 'Cloud/Robotics/Rover/Brackets' && T.rows().includes('Frame')", timeout=30000)
+    assert page.get_attribute(f"{row('Frame')} .fb-sync", "data-s") in ("up", "waiting")
+    svg = "e => e.closest('.fb-row').querySelector('svg').innerHTML"
+    assert page.eval_on_selector(f"{row('Frame')} .fb-name", svg) != page.eval_on_selector(f"{row('Plate')} .fb-name", svg)  # (the assembly's icon, not a part's)
