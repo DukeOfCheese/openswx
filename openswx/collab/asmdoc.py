@@ -53,8 +53,14 @@ LISTS = ("components", "mates", "features")  # the keyed lists of an assembly
 MAX_EXPANDED = 100_000
 SEED_TYPES = ("linear", "circular", "mirror")  # assembly features whose `seeds` name components
 MAX_REPINS = 100  # pending re-pins kept per assembly (the oldest goes first)
-MAX_REPIN_COMPONENTS = 1000  # components one pending re-pin names
+# components the pending re-pins of an assembly name in all (no more than it can show: the oldest re-pins go first)
+MAX_REPIN_COMPONENTS = MAX_EXPANDED
 ID_MAX = 200  # characters of a component id in a pending re-pin
+# changes a pending re-pin still waits for: the newest. Answers come in the order the changes were made, so those
+# before them are answered first; a refused one rolls back the ones that depend on it with it, and those are waited for.
+# Fewer than the answers a part keeps (doc.ANSWERS_KEPT), so a burst of answers while the assembly is closed still
+# finds every one it waits for in the part's meta.
+WAITS_KEPT = 100
 
 _TRIMMED: set[str] = set()  # servers whose state cache was trimmed since this process started
 _TRIM_MU = threading.Lock()
@@ -112,25 +118,81 @@ def _cut(cont: dict, budget: int, memo: dict, placeholder: dict) -> tuple[dict, 
 
 def read_repins(v) -> list[dict]:
     """The pending re-pins in a store's meta (hostile input: written by this program, but read back after a restart):
-    each {"components": [component ids], "document", "from_seq", "waits": [change ids]}, rebuilt from those fields;
-    an entry of another shape is left out, and at most the last MAX_REPINS are kept."""
+    each {"components": [component ids], "document", "from_seq", "waits": [change ids not answered yet], "seq"?: the
+    highest seq the server gave those already accepted, "refused"?: true}, rebuilt from those fields; an entry of
+    another shape is left out, and at most the last MAX_REPINS, naming at most MAX_REPIN_COMPONENTS, are kept (the
+    limits `add_repin` keeps to)."""
     if not isinstance(v, list):
         return []
     out = []
-    for rp in v:
+    for rp in v[-MAX_REPINS:]:
         if not isinstance(rp, dict):
             continue
         comps, doc, seq, waits = rp.get("components"), rp.get("document"), rp.get("from_seq"), rp.get("waits")
+        got, refused = rp.get("seq"), rp.get("refused", False)
         if not (isinstance(comps, list) and 0 < len(comps) <= MAX_REPIN_COMPONENTS
                 and all(isinstance(x, str) and 0 < len(x) <= ID_MAX for x in comps)):
             continue
         if not (isinstance(doc, str) and asmform.valid_ref({"document": doc, "seq": 0}) and D._seq_ok(seq)):
             continue
-        if not (isinstance(waits, list) and 0 < len(waits) <= D.ANSWERS_KEPT and all(D._change_id(x) for x in waits)):
+        if not (isinstance(waits, list) and len(waits) <= WAITS_KEPT and all(D._change_id(x) for x in waits)):
+            continue
+        if not (got is None or D._seq_ok(got)) or not isinstance(refused, bool) or not waits and got is None:
             continue
         out.append({"components": list(dict.fromkeys(comps)), "document": doc, "from_seq": seq,
-                    "waits": list(dict.fromkeys(waits))})
-    return out[-MAX_REPINS:]
+                    "waits": list(dict.fromkeys(waits)), **({"seq": got} if got is not None else {}),
+                    **({"refused": True} if refused else {})})
+    return _within(out)
+
+
+def _within(repins: list[dict]) -> list[dict]:
+    """The newest of `repins` that fit MAX_REPINS and MAX_REPIN_COMPONENTS (the oldest go first)."""
+    out, n = [], 0
+    for rp in reversed(repins[-MAX_REPINS:]):
+        n += len(rp["components"])
+        if n > MAX_REPIN_COMPONENTS:
+            break
+        out.append(rp)
+    return out[::-1]
+
+
+def fold(rp: dict, answers: tuple[dict, list, dict]) -> bool:
+    """Take `answers` (doc.read_answers: accepted, refused, replaced) into the pending re-pin `rp`, in place: an
+    accepted change leaves its waits (its seq kept when higher), a change made again is waited for under its new id,
+    a refused one (or one rolled back and not made again) marks the re-pin refused. True when `rp` changed."""
+    accepted, refused, replaced = answers
+    gone = set(refused)
+    keep: list[str] = []
+    changed = False
+    for w in rp["waits"]:
+        now = w
+        for _ in range(16):  # (made again, perhaps more than once: a bounded walk, never a loop)
+            if now not in replaced:
+                break
+            now = replaced[now]
+        if now == "" or now in gone:
+            rp["refused"] = changed = True
+        elif now in accepted:
+            if rp.get("seq") is None or accepted[now] > rp["seq"]:
+                rp["seq"] = accepted[now]
+            changed = True
+        else:
+            keep.append(now)
+            changed = changed or now != w
+    rp["waits"] = list(dict.fromkeys(keep))[-WAITS_KEPT:]
+    return changed
+
+
+def judge(rp: dict, answers: tuple[dict, list, dict]) -> tuple[str, int | None, int]:
+    """What `answers` say of the pending re-pin `rp` (left as it is): ("refused", None, 0); ("waiting", None, how many
+    changes still wait for their answer); or ("accepted", the seq to pin to, 0)."""
+    probe = {"waits": list(rp["waits"]), **{k: rp[k] for k in ("seq", "refused") if k in rp}}
+    fold(probe, answers)
+    if probe.get("refused"):
+        return "refused", None, 0
+    if probe["waits"] or probe.get("seq") is None:
+        return "waiting", None, len(probe["waits"])
+    return "accepted", probe["seq"], 0
 
 
 def _last_seq(msg: dict):
@@ -713,16 +775,23 @@ class AsmClient(D.DocClient):
         want = {i: (rp["document"], rp["from_seq"]) for rp in reversed(self.repins) for i in rp["components"]}
         return frozenset(c.id for c in doc._all_components() if c.id in want and c.state_key == want[c.id])
 
-    def part_answered(self, document: str, change_ids: set) -> None:
-        """A part client of this process received answers to changes of ours (its mu held: nothing here takes a
-        lock): a pending re-pin of that part is looked at by the applier."""
-        if not self.closed and any(rp["document"] == document for rp in self.repins):
-            self._repins_due = True
-            D.APPLIER.poke()
+    def part_answered(self, document: str, answers: tuple[dict, list, dict]) -> None:
+        """A part client of this process received answers to changes of ours (APP.lock held, at the end of its batch
+        of frames): they are taken into the pending re-pins of that part at once (kept in the store's meta, so they
+        never depend on the part keeping them), which the applier then makes."""
+        if self.closed:
+            return
+        mine = [rp for rp in self.repins if rp["document"] == document]
+        if not mine:
+            return
+        if any([fold(rp, answers) for rp in mine]):
+            self._write_repins()
+        self._repins_due = True
+        D.APPLIER.poke()
 
     def _pump_locked(self) -> None:
         super()._pump_locked()
-        if self._repins_due and not self.closed and self.repins:
+        if self._repins_due and not self.closed and self.repins and self.doc is not None:
             self._repins_due = False
             try:
                 got = self.make_repins(fetch=False)
@@ -752,7 +821,7 @@ class AsmClient(D.DocClient):
         """(re-pin, (document, seq)) of the pending re-pins whose changes are all accepted and newer than the pin."""
         out = []
         for rp in self.repins:
-            verdict, seq = D.judge(self._answers(rp["document"]), rp["waits"])
+            verdict, seq, _ = judge(rp, self._answers(rp["document"]))
             if verdict == "accepted" and seq > rp["from_seq"]:
                 out.append((rp, (rp["document"], seq)))
         return out
@@ -806,14 +875,22 @@ class AsmClient(D.DocClient):
         """A re-pin after Edit Part in context (APP.lock held): merged into a pending one of the same part and pin
         (its components and waits joined: the later state wins), kept in the store's meta, then made when it can be
         (make_repins). Returns make_repins's answer."""
-        same = next((x for x in self.repins if x["document"] == rp["document"] and x["from_seq"] == rp["from_seq"]),
+        new = {"components": list(dict.fromkeys(rp["components"]))[:MAX_REPIN_COMPONENTS], "document": rp["document"],
+               "from_seq": rp["from_seq"], "waits": list(dict.fromkeys(rp["waits"]))}
+        fold(new, self._answers(new["document"]))  # (what is answered already: its seq, or refused; at most WAITS_KEPT)
+        same = next((x for x in self.repins if x["document"] == new["document"] and x["from_seq"] == new["from_seq"]),
                     None)
         if same is not None:
-            same["components"] = list(dict.fromkeys(same["components"] + rp["components"]))[:MAX_REPIN_COMPONENTS]
-            same["waits"] = list(dict.fromkeys(same["waits"] + rp["waits"]))[-D.ANSWERS_KEPT:]
+            same["components"] = list(dict.fromkeys(same["components"] + new["components"]))[:MAX_REPIN_COMPONENTS]
+            same["waits"] = list(dict.fromkeys(same["waits"] + new["waits"]))[-WAITS_KEPT:]
+            if new.get("seq") is not None and (same.get("seq") is None or new["seq"] > same["seq"]):
+                same["seq"] = new["seq"]
+            if new.get("refused"):
+                same["refused"] = True
+            self.repins = [x for x in self.repins if x is not same] + [same]  # (the newest: kept the longest)
         else:
-            self.repins = [*self.repins, {k: rp[k] for k in ("components", "document", "from_seq", "waits")}]
-            self.repins = self.repins[-MAX_REPINS:]
+            self.repins = [*self.repins, new]
+        self.repins = _within(self.repins)
         self._write_repins()
         try:
             return self.make_repins(fetch=fetch, document=rp["document"], command="return_to_assembly")
@@ -838,24 +915,29 @@ class AsmClient(D.DocClient):
             return [names[i] for i in rp["components"] if i in names]
         gone: list[dict] = []
         ready: list[tuple[dict, tuple[str, int]]] = []
+        folded = False
         for rp in self.repins:
             if document is not None and rp["document"] != document:
                 continue
             answers = self._answers(rp["document"])
-            verdict, seq = D.judge(answers, rp["waits"])
+            folded = fold(rp, answers) or folded  # (kept: the part keeps its answers for a while only)
+            verdict, seq, left = judge(rp, answers)
             if verdict == "refused" or verdict == "accepted" and seq <= rp["from_seq"]:
                 gone.append(rp)
                 out["dropped"].append({"document": rp["document"], "components": shown(rp),
                                        "why": "refused" if verdict == "refused" else "older"})
             elif verdict == "waiting":
-                left = sum(1 for w in rp["waits"] if w not in answers[0] and w not in answers[2])
                 out["waiting"].append({"document": rp["document"], "components": shown(rp), "waits": left})
             elif not self._repin_targets(rp):  # (removed, or re-pinned by someone: no state is needed to drop it)
                 gone.append(rp)
                 out["dropped"].append({"document": rp["document"], "components": shown(rp), "why": "removed"})
             else:
                 ready.append((rp, (rp["document"], seq)))
-        missing =[k for _, k in ready if not self._state_here(k)]
+        if gone or folded:
+            self.repins = [rp for rp in self.repins if all(rp is not g for g in gone)]
+            self._write_repins()
+            gone = []
+        missing = [k for _, k in ready if not self._state_here(k)]
         if missing and fetch and S.can_unlock():
             with updates._held(self), S.unlocked():
                 self._fetch_repin_states(missing)
@@ -880,6 +962,12 @@ class AsmClient(D.DocClient):
         self.follow()
         return out
 
+    def repin_pending(self, document: str, from_seq: int, components) -> bool:
+        """Whether a pending re-pin still waits to move one of `components` from (document, from_seq)."""
+        ids = set(components or ())
+        return any(rp["document"] == document and rp["from_seq"] == from_seq and ids & set(rp["components"])
+                   for rp in self.repins)
+
     def _repin_targets(self, rp: dict) -> list:
         """The components a re-pin moves: those it names still pinned to the state they were edited at (a pattern or
         mirror instance follows its seed)."""
@@ -900,7 +988,7 @@ class AsmClient(D.DocClient):
         done: list[dict] = []
         try:
             for rp, (d, seq) in todo:
-                if all(rp is not x for x in self.repins) or D.judge(self._answers(d), rp["waits"]) != ("accepted", seq):
+                if all(rp is not x for x in self.repins) or judge(rp, self._answers(d)) != ("accepted", seq, 0):
                     continue  # (changed while the lock was let go: the next look makes it)
                 targets = self._repin_targets(rp)
                 done.append(rp)

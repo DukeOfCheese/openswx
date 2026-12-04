@@ -7,15 +7,18 @@ latest state: seq 5); both brackets follow it. Returning re-pins them to the seq
 change made in context, as one assembly change, or, while those changes wait for their answer, leaves a pending re-pin
 (kept in the assembly's store meta) that is made once they are accepted.
 """
+import contextlib
+
 import pytest
 
 pytest.importorskip("openswx_collab_core")
-pytest.importorskip("httpx")
+httpx = pytest.importorskip("httpx")
 msgpack = pytest.importorskip("msgpack")
 
 from openswx import session as S  # noqa: E402
 from openswx.collab import doc as D  # noqa: E402
-from openswx.collab import ids, store  # noqa: E402
+from openswx.collab import asmdoc as A  # noqa: E402
+from openswx.collab import auth, ids, store  # noqa: E402
 from collab_fakes import HOST, SERVER, accepted, rejected, remote, settle, welcome, wire  # noqa: E402
 from test_collab_asm_commands import FAILS, fetched, open_rig, ref_of, rev_a  # noqa: E402
 from test_collab_asm_commands import world  # noqa: E402, F401 (the fixture `w` uses)
@@ -27,7 +30,9 @@ PIN5 = {"document": BRACKET, "seq": 5}
 
 @pytest.fixture
 def w(world):  # noqa: F811
-    return world
+    D.OWN.clear()  # (this user's changes are counted per document in this process: none yet)
+    yield world
+    D.OWN.clear()
 
 
 def edit_bracket(w, name="Bracket-1"):
@@ -40,6 +45,12 @@ def edit_bracket(w, name="Bracket-1"):
 def edit_part(pc):
     """One change to the open part (a new sketch): its change id."""
     S.create_sketch("Top")
+    return pc.own_changes[-1]
+
+
+def edit_property(pc, i):
+    """One cheap change to the open part (a custom property: no rebuild): its change id."""
+    S.set_custom_property("Rev", str(i))
     return pc.own_changes[-1]
 
 
@@ -302,3 +313,140 @@ def test_damaged_repins_meta_is_ignored(w, damaged):
         assert ac.repins == []
     assert S.collab_apply_repins()["made"] == []
     assert asm_changes(w) == [] and ref_of(asm, "Bracket-1") == PIN5
+
+
+# ------------------------------------------------------------------------------------------- fix round 1
+
+
+def test_six_hundred_edits_are_re_pinned_and_survive_a_restart(w, monkeypatch):
+    asm, ac, pc, _ = edit_bracket(w)
+    w.net.drop(BRACKET)  # (offline: all 600 wait for the server)
+    made = [edit_property(pc, i) for i in range(600)]
+    S.return_to_assembly()
+    [rp] = ac.repins
+    assert rp["waits"] == made[-A.WAITS_KEPT:]  # (the newest: answers come in order)
+    assert store.DocStore.read_meta_of(HOST, ASM)["repins"] == ac.repins
+    ac.close()
+    S.APP.documents.pop(asm.name)
+    w.net.connect(BRACKET, welcome(5))  # (back: the engine sends all 600 again)
+    settle(pc)
+    writes = []
+    real = store.DocStore.write_meta
+
+    def counted(self, **fields):
+        if self.doc_id == BRACKET and "accepted" in fields:
+            writes.append(len(fields["accepted"]))
+        return real(self, **fields)
+    monkeypatch.setattr(store.DocStore, "write_meta", counted)
+    for i, cid_ in enumerate(made):  # (a burst of 600 answers, handled in one pump)
+        pc.on_frame(accepted(cid_, 6 + i))
+    settle(pc)
+    assert len(writes) == 1 and writes[0] == D.ANSWERS_KEPT  # (one meta write for the batch, the last 500 kept)
+    pc.close()
+    S.APP.documents.clear()
+    S.APP.active = None
+    ids._forget()
+    ids.set_user("u1", SERVER)
+    sent = len(asm_changes(w))
+    _, asm, ac = open_rig(w)
+    settle(ac)
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 605), (asm.component("Bracket-2").id, 605)}
+    assert ac.repins == []
+
+
+def test_a_burst_of_answers_writes_the_meta_once_per_pump(w, monkeypatch):
+    asm, ac, pc, _ = edit_bracket(w)
+    w.net.drop(BRACKET)
+    made = [edit_part(pc) for _ in range(5)]
+    w.net.connect(BRACKET, welcome(5))
+    settle(pc)
+    writes = []
+    real = store.DocStore.write_meta
+
+    def counted(self, **fields):
+        if self.doc_id == BRACKET and "accepted" in fields:
+            writes.append(dict(fields["accepted"]))
+        return real(self, **fields)
+    monkeypatch.setattr(store.DocStore, "write_meta", counted)
+    for i, cid_ in enumerate(made):
+        pc.on_frame(accepted(cid_, 6 + i))
+    settle(pc)
+    assert writes == [{c: 6 + i for i, c in enumerate(made)}]
+    settle(pc)
+    assert len(writes) == 1  # (nothing new: nothing written)
+
+
+def test_the_part_closed_and_opened_again_while_in_context_still_counts(w):
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    pc.close()
+    S.APP.documents.pop(out["editing"])
+    S.collab_open(document_id=BRACKET)  # (opened again: a new client)
+    pc2 = D.CLIENTS[BRACKET]
+    assert pc2 is not pc and pc2.own_changes[-1] == a
+    S.APP.context["part"] = S.APP.active
+    b = edit_part(pc2)
+    accept(pc2, a, 6)
+    accept(pc2, b, 7)
+    out = S.return_to_assembly()
+    assert out["repin"] == {"made": ["Bracket-1", "Bracket-2"], "pending": False}
+    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 7}
+
+
+def test_a_too_old_answer_drops_the_repin(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    a = edit_part(pc)
+    S.return_to_assembly()
+    pc.on_frame(rejected(a, "too_old"))
+    settle(pc)
+    assert a in store.DocStore.read_meta_of(HOST, BRACKET)["refused"]  # (_refused handles too_old)
+    settle(ac)
+    assert ac.repins == [] and asm_changes(w) == [] and ref_of(asm, "Bracket-1") == PIN5
+
+
+def test_opening_the_part_lets_go_of_the_command_lock(w, monkeypatch):
+    seen = []
+    real = w.fake.handler
+
+    def handler(request):
+        if request.url.path == f"/api/documents/{BRACKET}":
+            seen.append(S.lock_held())
+        return real(request)
+    mock = httpx.MockTransport(handler)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    edit_bracket(w)
+    assert seen == [False]
+
+
+def test_the_pump_waits_for_the_assembly_to_be_shown(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    a = edit_part(pc)
+    S.return_to_assembly()
+    ac.close()
+    S.APP.documents.pop(asm.name)
+    accept(pc, a, 6)
+    sent = len(asm_changes(w))
+    doc = D.DocClient.open(SERVER, ASM, {"name": "Rig", "kind": "assembly", "project_id": "p1", "role": "editor"},
+                           network=w.net, timeout=5)
+    c = D.client_for(doc)
+    assert c.repins and c._repins_due
+    c.pump()  # (not in APP.documents yet: nothing is made, and the re-pin stays due)
+    assert c._repins_due and c.repins and asm_changes(w, sent) == []
+    S.APP.documents["Rig"] = doc
+    settle(c)
+    assert c.repins == [] and len(asm_changes(w, sent)) == 1
+
+
+@pytest.mark.parametrize("answers, waits, verdict", [
+    (({"y": 7}, [], {"x": "y"}), ["x"], ("accepted", 7, 0)),  # (made again as y, y accepted)
+    (({}, [], {"x": "y"}), ["x"], ("waiting", None, 1)),  # (made again as y, y not answered: still one)
+    (({}, [], {"x": ""}), ["x"], ("refused", None, 0)),  # (rolled back, not made again)
+    (({"x": 5}, ["y"], {}), ["x", "y"], ("refused", None, 0)),
+    (({}, [], {"x": "y", "y": "x"}), ["x"], ("waiting", None, 1)),  # (a loop in hostile meta: bounded)
+])
+def test_judge_follows_changes_made_again(answers, waits, verdict):
+    rp = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": waits}
+    assert A.judge(rp, answers) == verdict
+    assert rp["waits"] == waits  # (judge leaves it as it is)

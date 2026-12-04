@@ -982,7 +982,8 @@ def edit_cloud_in_context(asm, comp) -> dict:
 
 def return_cloud(asm, cl: dict) -> dict:
     """return_to_assembly from a cloud part edited in the context of the cloud assembly `asm` (made active again;
-    the command lock held). The part's changes made since (`own_since`): none, nothing changes; else they become a
+    the command lock held). The part's changes made since (`own_since`: counted per document in this process, so a
+    part closed and opened again while it was edited still counts the edits made before): none, nothing changes; else they become a
     re-pin of the components edited (asmdoc.AsmClient.add_repin), made now when they are all accepted (the state
     from the part's engine, else fetched with the lock let go), else kept pending."""
     _, client = _need()
@@ -998,8 +999,8 @@ def return_cloud(asm, cl: dict) -> dict:
                         "from_seq": cl["from_seq"], "waits": waits}, fetch=True)
     made = [n for m in got["made"] for n in m["components"]]
     asm.revision += 1
-    return {**asm.summary(), "repin": {"made": made,
-                                       "pending": any(rp["document"] == cl["document"] for rp in ac.repins)}}
+    return {**asm.summary(), "repin": {"made": made, "pending": ac.repin_pending(cl["document"], cl["from_seq"],
+                                                                               cl.get("components"))}}
 
 
 @command(category="collab")
