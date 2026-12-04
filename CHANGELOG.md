@@ -39,6 +39,15 @@ formats or commands; files are migrated automatically and the change is listed h
     `collab_history(document_id=..., after=..., before=...)`. A local part cannot go into a cloud assembly (move
     it to the Cloud first), nor a cloud part into a local one. Moving a local assembly to the Cloud is not
     available yet: make a new assembly in the Cloud and insert cloud parts.
+  - **Edit in context.** Edit Part in context on a cloud part opens the part in the assembly, and returning to
+    the assembly re-pins the components you edited to the state your last edit made (once the server has
+    answered every edit; one it refused is dropped and is the part's Sync issue). A pin never moves back, so a
+    component someone re-pinned meanwhile is left as it is. Agents: `edit_in_context`, `return_to_assembly`,
+    `collab_apply_repins`.
+  - **In the drive.** New Assembly in a cloud folder makes a cloud assembly there; assemblies are a kind in the
+    Cloud listing, open from it and from Recent, and a viewer's assembly says "You can view this assembly. Ask a
+    project owner for edit access." Deleting a part or assembly that assemblies use is refused, and the message
+    lists the assemblies that use it (and says so when some are in projects you cannot open).
 - View > Document Tabs shows or hides the tab strip over the 3D view; hidden, the view takes the space back. The
   choice is kept in User Settings (`show_document_tabs`), and the Window menu and Ctrl+Tab still switch documents.
 - Windows desktop app: hovering the app's taskbar button shows one preview per open document, as SOLIDWORKS and

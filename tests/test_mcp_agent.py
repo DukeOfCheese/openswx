@@ -148,3 +148,22 @@ def test_mcp_sketch_tools_accept_labels():
     assert rect["entities"][:4] == ["Line5", "Line6", "Line7", "Line8"] and rect["points"][0] == "P1"
     assert dim["result"]["dimension"] == "D1@Sketch1" and line["points"] == ["P3", "P15"]  # (R13: the coincident relation)
     assert S.get_mass_properties()["volume"] == pytest.approx(45 * 20 * 10)
+
+
+CLOUD_ASSEMBLY_COMMANDS = ("collab_new_assembly", "collab_insertable", "collab_fetch_state", "collab_updates",
+                           "collab_update", "collab_apply_repins")
+
+
+def test_cloud_assembly_commands_are_in_the_collab_toolset_and_named_to_agents():
+    covered = set(M.toolset_commands("collab"))
+    for name in CLOUD_ASSEMBLY_COMMANDS:
+        assert name in S.COMMANDS and S.COMMANDS[name]["mcp"], name
+        assert name in covered, f"{name} is not in the collab toolset"
+        assert len((S.COMMANDS[name]["doc"] or "").strip()) > 100, f"{name}: a docstring an agent can use"
+    # the toolset's own text names every command a cloud assembly needs, and edit in context on a cloud part
+    for name in CLOUD_ASSEMBLY_COMMANDS:
+        assert name in M.TOOLSETS["collab"][0], f"the collab toolset text does not name {name}"
+    assert "edit_in_context" in M.TOOLSETS["collab"][0] and "collab_apply_repins" in M.INSTRUCTIONS
+    server = M.build_mcp("core,collab")
+    names = {t.name for t in run(server.list_tools())}
+    assert set(CLOUD_ASSEMBLY_COMMANDS) <= names

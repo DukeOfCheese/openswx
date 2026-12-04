@@ -85,7 +85,10 @@ the local file to the recycle bin; copying a cloud part out saves an .oswprt. Pr
 in collab_issues, with collab_issue_open, collab_issue_apply (make a refused change again) and
 collab_issue_dismiss ('collab' toolset). A cloud assembly pins each component to a state of a cloud part or
 subassembly: insert_component(document_id=...) puts one in (collab_insertable lists what can go in), and
-collab_updates / collab_update review and take its parts' newer changes.
+collab_updates / collab_update review and take its parts' newer changes; collab_fetch_state brings a part's state
+onto this computer first (to use it inside a batch). edit_in_context on a cloud part opens it for editing in the
+assembly, and return_to_assembly re-pins the component to what you made (collab_apply_repins does it at once
+when answers from the server were still awaited).
 Every change appears live in the openswx window.
 """
 
@@ -126,7 +129,8 @@ TOOLSETS = {
     "collab": ("Live collaboration: sign in to an openswx-collab server, share or open cloud parts and assemblies, "
                "new cloud assemblies (collab_new_assembly) and what can go into them (collab_insertable, "
                "collab_fetch_state; then insert_component(document_id=...)), their parts' newer changes "
-               "(collab_updates to review, collab_update to re-pin), the Sync issues list (collab_issues, "
+               "(collab_updates to review, collab_update to re-pin; edit_in_context on a cloud part, then "
+               "return_to_assembly re-pins it, collab_apply_repins at once), the Sync issues list (collab_issues, "
                "collab_issue_open, collab_issue_apply, collab_issue_dismiss), locks, history, named versions, "
                "presence. Folders, and moving parts into and out of the Cloud, are the files_* tools of the "
                "'document' toolset", ("collab",)),
