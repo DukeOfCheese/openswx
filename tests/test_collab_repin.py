@@ -810,6 +810,24 @@ def test_a_pending_re_pin_whose_state_is_gone_is_dropped_by_collab_apply_repins(
     assert ac.repins == [] and ref_of(asm, "Bracket-1") == PIN5
 
 
+def test_two_re_pins_whose_states_are_gone_each_name_their_components(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    a = edit_part(pc)
+    accept(pc, a, 6)
+    pc.on_frame(remote(7, [], command="Nothing"))
+    settle(pc)
+    with S.APP.lock:  # (two entries dropped in one call: the second must still be named)
+        ac.repins = [{"components": [asm.component("Bracket-1").id], "document": BRACKET, "from_seq": 5,
+                      "waits": [], "seq": 6},
+                     {"components": [asm.component("Bracket-2").id], "document": BRACKET, "from_seq": 5,
+                      "waits": [], "seq": 6}]
+        S.APP.context = None
+        S.APP.active = asm.name
+        got = S.collab_apply_repins()
+    assert got["dropped"] == [{"document": BRACKET, "components": ["Bracket-1"], "why": "no_access"},
+                              {"document": BRACKET, "components": ["Bracket-2"], "why": "no_access"}]
+
+
 def test_a_missing_blob_re_send_with_nothing_left_is_not_a_refusal():
     rp = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": ["x", "y"]}
     assert A.judge(rp, ({"y": 7}, [], {"x": ""})) == ("accepted", 7, 0)

@@ -1087,9 +1087,9 @@ class AsmClient(D.DocClient):
                 todo.append((rp, key))
             elif key in no_access:  # (the server answered 404 for it: it can never be had)
                 gone.append(rp)
-                names = shown(rp)
-                out["dropped"].append({"document": rp["document"], "components": names, "why": "no_access"})
-                self._notice("repin", f"{', '.join(names) or 'Components'} could not be re-pinned to your edits of "
+                lost = shown(rp)
+                out["dropped"].append({"document": rp["document"], "components": lost, "why": "no_access"})
+                self._notice("repin", f"{', '.join(lost) or 'Components'} could not be re-pinned to your edits of "
                              f"their part: the server no longer has that state for you (the part was deleted, or "
                              f"your access to it ended).", None)
             else:
