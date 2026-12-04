@@ -37,6 +37,11 @@ class Offline(Exception):
     """No answer from the server (network failure, 5xx, or an answer that makes no sense)."""
 
 
+class Unusable(Offline):
+    """An answer that can never be used as it is (not a document, nested too deeply, refused by the cache, not the
+    state asked for): asking again on this connection would get the same, so it is not retried until the next one."""
+
+
 _LOCKS: dict[str, threading.RLock] = {}  # (cache folder -> the lock every StateCache of it shares)
 _LOCKS_MU = threading.Lock()
 _FILE = re.compile(r"(0|[1-9][0-9]*)\.json", re.ASCII)

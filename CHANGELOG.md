@@ -48,6 +48,11 @@ formats or commands; files are migrated automatically and the change is listed h
     Cloud listing, open from it and from Recent, and a viewer's assembly says "You can view this assembly. Ask a
     project owner for edit access." Deleting a part or assembly that assemblies use is refused, and the message
     lists the assemblies that use it (and says so when some are in projects you cannot open).
+  - **When a part cannot be had.** A part the server keeps failing to send (tried 5 times, or an answer that can
+    never be used) no longer holds the assembly's later changes: it shows "Not on this computer" and is fetched
+    again when the connection comes back. Two components with the same name (a peer can write them) open with
+    their own positions; mates naming that name show failing and are never solved, and commands that name it are
+    refused rather than guessing. A `fixed` that is not true or false counts as not fixed and is kept as it came.
 - View > Document Tabs shows or hides the tab strip over the 3D view; hidden, the view takes the space back. The
   choice is kept in User Settings (`show_document_tabs`), and the Window menu and Ctrl+Tab still switch documents.
 - Windows desktop app: hovering the app's taskbar button shows one preview per open document, as SOLIDWORKS and

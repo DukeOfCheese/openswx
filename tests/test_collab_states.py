@@ -194,6 +194,7 @@ def test_offline_states_are_not_on_this_computer():
     c = ST.StateCache(HOST)
     got = R.resolve([(did(1), 1), (did(2), 1)], c, fake)
     assert got.missing == {(did(1), 1): "not_here"} and (did(2), 1) in got.states
+    assert got.unusable == set()  # (a network failure: worth another try)
     assert not c.has(did(1), 1)
     fake.states[(did(1), 1)] = part()  # (a failure is tried again next time)
     assert (did(1), 1) in R.resolve([(did(1), 1)], c, fake).states
@@ -247,10 +248,11 @@ def test_a_hostile_answer_is_not_trusted():
     bad = lambda doc, seq: ([1, 2], {})  # noqa: E731
     got = R.resolve([(did(1), 1), ("../x", 1), (did(2), -1)], ST.StateCache(HOST), bad)
     assert got.missing == {(did(1), 1): "not_here", ("../x", 1): "no_access", (did(2), -1): "no_access"}
-    assert not got.states
+    assert not got.states and got.unusable == {(did(1), 1)}  # (an answer that can never be used)
     sha, _ = blob_of("abc")
     wrong = lambda doc, seq: ({"b": {"$blob": sha}}, {sha: b"other"})  # noqa: E731
-    assert R.resolve([(did(1), 1)], ST.StateCache(HOST), wrong).missing == {(did(1), 1): "not_here"}
+    got = R.resolve([(did(1), 1)], ST.StateCache(HOST), wrong)
+    assert got.missing == {(did(1), 1): "not_here"} and got.unusable == {(did(1), 1)}
 
 
 def test_the_setting_exists():
@@ -295,6 +297,7 @@ def test_a_deeply_nested_answer_marks_only_its_state_not_here():
     fake = Fake({(did(1), 1): deep, (did(2), 1): part()})
     got = R.resolve([(did(1), 1), (did(2), 1)], ST.StateCache(HOST), fake)
     assert got.missing == {(did(1), 1): "not_here"} and (did(2), 1) in got.states
+    assert got.unusable == {(did(1), 1)}
 
 
 def test_two_instances_and_a_damaged_index_lose_nothing():
@@ -368,9 +371,9 @@ def test_http_fetch_friendly_and_blobs():
     (httpx.Response(503), ST.Offline),
     (httpx.Response(401), ST.Offline),
     (httpx.Response(200, content=b"not json"), ST.Offline),
-    (httpx.Response(200, json=answer(did(1), 9, {})), ST.Offline),  # (the wrong seq)
-    (httpx.Response(200, json=answer(did(1), 1, [1])), ST.Offline),  # (content that is no object)
-    (httpx.Response(200, json=[1]), ST.Offline),
+    (httpx.Response(200, json=answer(did(1), 9, {})), ST.Unusable),  # (the wrong seq)
+    (httpx.Response(200, json=answer(did(1), 1, [1])), ST.Unusable),  # (content that is no object)
+    (httpx.Response(200, json=[1]), ST.Unusable),
     (httpx.Response(200, content=b"[" * 100000), ST.Offline),  # (nested too deeply)
 ])
 def test_http_fetch_hostile_answers(response, error):
@@ -379,6 +382,7 @@ def test_http_fetch_hostile_answers(response, error):
         fetch(did(1), 1)
     got = R.resolve([(did(1), 1)], ST.StateCache(HOST), fetch)  # (a safe failure, never a crash)
     assert list(got.missing.values()) == ["no_access" if error is ST.Gone else "not_here"]
+    assert got.unusable == ({(did(1), 1)} if error is ST.Unusable else set())  # (only those are not tried again)
 
 
 def test_http_fetch_network_error_project_and_blob_failures():

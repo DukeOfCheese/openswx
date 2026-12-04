@@ -61,6 +61,9 @@ ID_MAX = 200  # characters of a component id in a pending re-pin
 # The part is told to keep their answers (`watch_changes`: past its window of doc.ANSWERS_KEPT, in its meta too), so no
 # burst of later answers, with the assembly open or closed, leaves a re-pin waiting for an answer no longer kept.
 WAITS_KEPT = 100
+# fetches of one state a frame waits for per connection (a network failure or a 5xx, with the network's back-off
+# between them); then the frame goes on with a "not_here" placeholder, and the next welcome (`_refetch`) tries again
+STATE_TRIES = 5
 
 _TRIMMED: set[str] = set()  # servers whose state cache was trimmed since this process started
 _TRIM_MU = threading.Lock()
@@ -250,6 +253,8 @@ class AsmClient(D.DocClient):
         # (network thread) component id -> (seq of the frame, (document, seq)): the pin a frame fetched for sets,
         # used for the field-by-field pins of the frames after it until the engine has applied it
         self._net_pins: dict[str, tuple[int, tuple]] = {}
+        # (network thread) (document, seq) -> fetches of it a frame waited for on this connection (STATE_TRIES)
+        self._state_tries: dict[tuple, int] = {}
         self.repins: list[dict] = []  # pending re-pins (read_repins), oldest first; kept in the store's meta
         self._repins_due = False  # (a part answered, a state came, or the assembly opened: the applier makes them)
         self._repin_thread: threading.Thread | None = None  # (fetches a re-pin's state off the lock, for the applier)
@@ -417,7 +422,8 @@ class AsmClient(D.DocClient):
         welcome's whole `content` goes to the applier at once, and the open or reconnect resolves its tree off the
         lock, with progress (`_ready`, `_refetch`). A 404 is remembered (a "no_access" placeholder, not an error); an
         unreachable server raises `TransferError(final=False)` (the network tries again and tells the user it is
-        downloading)."""
+        downloading), at most STATE_TRIES fetches of a state per connection: then, as at once for an answer that can
+        never be used, the frame goes on and the state is a "not_here" placeholder until the next welcome."""
         from openswx.collab.blobs import TransferError
         kind = msg.get("t") if isinstance(msg, dict) else None
         if kind == "welcome":
@@ -457,13 +463,17 @@ class AsmClient(D.DocClient):
             for cid, pin in after.items():
                 if cid in self._net_pins or len(self._net_pins) < asmform.MAX_STATES:
                     self._net_pins[cid] = (frame_seq, pin)
-        refs = [r for r in list(found)[:asmform.MAX_STATES] if not self.cache.has(*r)]
+        tries = self._state_tries
+        refs = [r for r in list(found)[:asmform.MAX_STATES]
+                if not self.cache.has(*r) and tries.get(r, 0) < STATE_TRIES]
         if not refs:
             return
         fetch = fetch_for(self.server, self.cache)
         sure: set = set()  # (what the server answered 404 for: the nesting and count cut-offs are not 404s)
 
         def watched(doc: str, seq: int):
+            if tries.get((doc, seq), 0) >= STATE_TRIES:  # (a state below one fetched: tried enough on this connection)
+                raise ST.Offline("tried enough on this connection")
             try:
                 return fetch(doc, seq)
             except ST.Gone:
@@ -474,8 +484,23 @@ class AsmClient(D.DocClient):
         for key, why in res.missing.items():
             if why == "no_access" and key in sure and len(self.gone) < asmform.MAX_STATES:
                 self.gone[key] = why
-        if any(why == "not_here" for why in res.missing.values()):
+        again = False
+        for key, why in res.missing.items():
+            if why != "not_here" or tries.get(key, 0) >= STATE_TRIES:
+                continue
+            if key not in tries and len(tries) >= asmform.MAX_STATES:
+                continue  # (no room to count it: it holds nothing)
+            tries[key] = STATE_TRIES if key in res.unusable else tries.get(key, 0) + 1
+            again = again or tries[key] < STATE_TRIES
+        if again:
             raise TransferError("could not download a part this assembly uses")
+        if any(why == "not_here" for why in res.missing.values()):
+            log.warning("could not download a part %s uses: shown as not on this computer", self.doc_id)
+
+    def hello(self, token: str, app: str = "openswx") -> bytes:
+        """A new connection (network thread): the states a frame waited for are tried again on it."""
+        self._state_tries = {}
+        return super().hello(token, app)
 
     def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
         result = super()._after_receive(out)
