@@ -58,8 +58,8 @@ MAX_REPIN_COMPONENTS = MAX_EXPANDED
 ID_MAX = 200  # characters of a component id in a pending re-pin
 # changes a pending re-pin still waits for: the newest. Answers come in the order the changes were made, so those
 # before them are answered first; a refused one rolls back the ones that depend on it with it, and those are waited for.
-# Fewer than the answers a part keeps (doc.ANSWERS_KEPT), so a burst of answers while the assembly is closed still
-# finds every one it waits for in the part's meta.
+# The part is told to keep their answers (`watch_changes`: past its window of doc.ANSWERS_KEPT, in its meta too), so no
+# burst of later answers, with the assembly open or closed, leaves a re-pin waiting for an answer no longer kept.
 WAITS_KEPT = 100
 
 _TRIMMED: set[str] = set()  # servers whose state cache was trimmed since this process started
@@ -255,8 +255,9 @@ class AsmClient(D.DocClient):
         self._repin_thread: threading.Thread | None = None  # (fetches a re-pin's state off the lock, for the applier)
         self._repin_tried: set = set()  # (states that thread fetched once: not again until the next welcome)
         self._answers_mu = threading.Lock()
-        # (answers part clients handed over, joined per part and capped like the part's own: `_take_answers`)
+        # (answers part clients handed over, joined per part, only those the re-pins wait for: `_take_answers`)
         self._answers_in: dict[str, tuple[dict, list, dict]] = {}
+        self._watched: dict[str, set] = {}  # (part -> the change ids its part client was told the re-pins wait for)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -274,6 +275,7 @@ class AsmClient(D.DocClient):
         if self.store is not None:
             self.repins = read_repins((self.store.read_meta() or {}).get("repins"))
             self._repins_due = bool(self.repins)  # (made by the first pump once the assembly is shown)
+            self._watched = self._waited()
         with self.mu:
             live = self.engine.live()
         with S.unlocked():
@@ -792,18 +794,24 @@ class AsmClient(D.DocClient):
         it closes; any thread, any lock): they are queued for the applier, which takes them into the pending re-pins
         of that part under the command lock (`_take_answers`: kept in the store's meta, so they never depend on the
         part keeping them) and makes them."""
-        if self.closed or not any(rp["document"] == document for rp in list(self.repins)):
+        repins = list(self.repins)
+        if self.closed or not any(rp["document"] == document for rp in repins):
             return
         acc, ref, rep = answers
         with self._answers_mu:
             q = self._answers_in.setdefault(document, ({}, [], {}))
-            q[0].update(acc)
-            q[1].extend(x for x in ref if x not in q[1])
-            q[2].update(rep)
-            for d in (q[0], q[2]):  # (the newest doc.ANSWERS_KEPT of each, while the assembly does not pump)
-                for k in list(d)[:max(0, len(d) - D.ANSWERS_KEPT)]:
-                    del d[k]
-            del q[1][:max(0, len(q[1]) - D.ANSWERS_KEPT)]
+            # only the answers the re-pins wait for (and the ids those were made again as): never more than they wait
+            # for, so none of them is pushed out however many answers come before the applier takes them
+            want = {w for rp in repins if rp["document"] == document for w in rp["waits"]} | set(q[2].values())
+            for _ in range(16):  # (made again, perhaps more than once: a bounded walk)
+                more = {v for k, v in rep.items() if k in want and v and v not in want}
+                if not more:
+                    break
+                want |= more
+            q[0].update((k, v) for k, v in acc.items() if k in want)
+            had = set(q[1])
+            q[1].extend(x for x in dict.fromkeys(ref) if x in want and x not in had)
+            q[2].update((k, v) for k, v in rep.items() if k in want)
         self._repins_due = True
         D.APPLIER.poke()
 
@@ -832,12 +840,33 @@ class AsmClient(D.DocClient):
                 S.APP.bump("collab_sync", {"document": self.doc.name, "seq": self.engine.seq}, True, "", "collab")
                 D.changed()
 
+    def _waited(self) -> dict[str, set]:
+        """part -> the change ids the pending re-pins wait for."""
+        out: dict[str, set] = {}
+        for rp in self.repins:
+            out.setdefault(rp["document"], set()).update(rp["waits"])
+        return out
+
+    def _part_client(self, document: str):
+        pc = D.CLIENTS.get(document)
+        return pc if pc is not None and not pc.closed and pc.host == self.host else None
+
     def _write_repins(self) -> None:
         if self.store is not None:
             try:
                 self.store.write_meta(repins=list(self.repins) or None)
             except OSError:
                 log.exception("could not write the pending re-pins of %s", self.doc_id)
+                return
+        # (kept here now: the part need not keep the answers of the changes no longer waited for. A part not open here
+        # is not told; what it keeps is bounded by doc.WATCH_KEPT)
+        now = self._waited()
+        for document, ids in self._watched.items():
+            left = ids - now.get(document, set())
+            pc = self._part_client(document) if left else None
+            if pc is not None:
+                pc.unwatch_changes(left, keep=now.get(document, set()))
+        self._watched = now
 
     def _answers(self, document: str) -> tuple[dict, list, dict]:
         """The answers to this user's changes of part `document`: its open client's, else its store's meta."""
@@ -907,6 +936,9 @@ class AsmClient(D.DocClient):
         (make_repins). Returns make_repins's answer."""
         new = {"components": list(dict.fromkeys(rp["components"]))[:MAX_REPIN_COMPONENTS], "document": rp["document"],
                "from_seq": rp["from_seq"], "waits": list(dict.fromkeys(rp["waits"]))[-WAITS_KEPT:]}  # (the newest)
+        pc = self._part_client(new["document"])
+        if pc is not None:  # (their answers kept by the part until they are taken in here: never pushed out)
+            self._watched.setdefault(new["document"], set()).update(pc.watch_changes(new["waits"]))
         fold(new, self._answers(new["document"]))  # (what is answered already: its seq, or refused; at most WAITS_KEPT)
         same = next((x for x in self.repins if x["document"] == new["document"] and x["from_seq"] == new["from_seq"]),
                     None)

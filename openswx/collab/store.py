@@ -63,10 +63,11 @@ _HEAD = struct.Struct(">II")  # (length, crc32 of the payload)
 MAX_RECORD = 64 * 1024 * 1024  # (a length above this is garbage, not a record)
 _DOC_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
-# (accepted, refused, replaced: a part's answers to this user's changes, the last 500 of each (doc.py); repins: an
-# assembly's pending re-pins after Edit Part in context (asmdoc.py). Read back after a restart: hostile input.)
+# (accepted, refused, replaced: a part's answers to this user's changes, the last 500 of each and those of the changes
+# in watch, which pending re-pins wait for (doc.py); repins: an assembly's pending re-pins after Edit Part in context
+# (asmdoc.py). Read back after a restart: hostile input.)
 _META_KEYS = ("name", "project_id", "project_name", "role", "client_id", "held_reason", "kind", "tree",
-              "references", "accepted", "refused", "replaced", "repins")
+              "references", "accepted", "refused", "replaced", "watch", "repins")
 
 
 def _fsync_dir(p: Path) -> None:
@@ -300,7 +301,7 @@ class DocStore:
 
     def write_meta(self, **fields) -> dict:
         """Merge `fields` (name, project_id, project_name, role, client_id, held_reason, kind, tree, references,
-        accepted, refused, replaced, repins) into meta.json; returns it. A field given as None is taken out."""
+        accepted, refused, replaced, watch, repins) into meta.json; returns it. A field given as None is taken out."""
         bad = set(fields) - set(_META_KEYS)
         if bad:
             raise ValueError(f"unknown meta fields: {sorted(bad)}")

@@ -106,9 +106,12 @@ UPGRADE_TRIES = 5  # reconnects after upgrades refused stale in a row (someone k
 # and opened again goes on counting), and in the store's meta the last ANSWERS_KEPT accepted ({change id: seq}),
 # refused ([change id]) and replaced ({rolled-back id: the id it was made again as, or "" when it was not made
 # again}, after name_taken or missing_blob) - read back after a restart, so hostile input (`read_answers`). The meta
-# is written once per batch of frames (`_flush_answers`), never once per answer.
+# is written once per batch of frames (`_flush_answers`), never once per answer. The answers to the changes a pending
+# re-pin waits for (`watch`, told by the assembly as the re-pin is made, and the ids those were made again as) are
+# kept past that window until the assembly no longer waits for them, so no burst of later answers can push them out.
 OWN_KEPT = 10_000
 ANSWERS_KEPT = 500
+WATCH_KEPT = 10_000  # (change ids watched for re-pins: asmdoc.WAITS_KEPT for each of asmdoc.MAX_REPINS)
 CHANGE_ID_MAX = 200  # (characters of a change id kept in the answers)
 _HEX64 = re.compile(rb"[0-9a-f]{64}")  # (a blob hash, as the engine's saved state holds it: `_collect_blobs`)
 _LABEL = re.compile(r"([A-Za-z]+)(\d+)")
@@ -255,16 +258,42 @@ OWN: dict[tuple[str, str], _Own] = {}  # (host, document id) -> its _Own, kept a
 _OWN_MU = threading.Lock()
 
 
+def read_watch(meta) -> list[str]:
+    """The change ids a store's meta says pending re-pins wait for (`watch`): change ids only, the last WATCH_KEPT."""
+    v = meta.get("watch") if isinstance(meta, dict) else None
+    return list(dict.fromkeys(x for x in v[-WATCH_KEPT:] if _change_id(x))) if isinstance(v, list) else []
+
+
+def _keep_answers(keys: list, watch) -> set:
+    """Of `keys` (oldest first), those kept: the newest ANSWERS_KEPT not in `watch`, and every one in it."""
+    out, n = set(), 0
+    for k in reversed(keys):
+        if k in watch:
+            out.add(k)
+        elif n < ANSWERS_KEPT:
+            out.add(k)
+            n += 1
+    return out
+
+
 def read_answers(meta) -> tuple[dict[str, int], list[str], dict[str, str]]:
     """(accepted {change id: seq}, refused [change id], replaced {old id: new id}) from a store's meta: whatever is
-    not of that shape is left out, and at most the last ANSWERS_KEPT of each are read."""
+    not of that shape is left out; of each, the last ANSWERS_KEPT are read, and those of the changes in `watch`."""
     m = meta if isinstance(meta, dict) else {}
+    watch = set(read_watch(m))
     acc, ref, rep = m.get("accepted"), m.get("refused"), m.get("replaced")
-    accepted = {k: v for k, v in list(acc.items())[-ANSWERS_KEPT:] if _change_id(k) and _seq_ok(v)} \
+    most = ANSWERS_KEPT + WATCH_KEPT
+    accepted = {k: v for k, v in list(acc.items())[-most:] if _change_id(k) and _seq_ok(v)} \
         if isinstance(acc, dict) else {}
-    refused = list(dict.fromkeys(x for x in ref[-ANSWERS_KEPT:] if _change_id(x))) if isinstance(ref, list) else []
-    replaced = {k: v for k, v in list(rep.items())[-ANSWERS_KEPT:] if _change_id(k) and (v == "" or _change_id(v))} \
+    refused = list(dict.fromkeys(x for x in ref[-most:] if _change_id(x))) if isinstance(ref, list) else []
+    replaced = {k: v for k, v in list(rep.items())[-most:] if _change_id(k) and (v == "" or _change_id(v))} \
         if isinstance(rep, dict) else {}
+    keep = _keep_answers(list(accepted), watch)
+    accepted = {k: v for k, v in accepted.items() if k in keep}
+    keep = _keep_answers(refused, watch)
+    refused = [x for x in refused if x in keep]
+    keep = _keep_answers(list(replaced), watch)
+    replaced = {k: v for k, v in replaced.items() if k in keep}
     return accepted, refused, replaced
 
 
@@ -358,6 +387,7 @@ class DocClient:
         self.answers: tuple[dict, list, dict] = ({}, [], {})  # (read_answers: from the store's meta, then received)
         self._answers_dirty = False  # (answers not written to the store's meta yet: `_flush_answers`)
         self._answers_new: tuple[dict, list, dict] = ({}, [], {})  # (answers the open assemblies were not given yet)
+        self.watch: dict[str, None] = {}  # (change ids pending re-pins wait for: their answers kept past the window)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -394,6 +424,7 @@ class DocClient:
             held = kept.get("held_reason")
             self.held_reason = held if isinstance(held, str) and held else None
             self.answers = read_answers(kept)
+            self.watch = dict.fromkeys(read_watch(kept))
         if content is not None:
             if doc is None:
                 raise ValueError("content without the document that shows it")
@@ -1555,13 +1586,67 @@ class DocClient:
                 rep.pop(k, None)
                 rep[k] = nrep[k] = v
                 got = True
+                if k in self.watch and v:  # (made again: its new id is waited for in its place)
+                    self.watch[v] = None
         if not got:
             return
-        for d in (acc, rep):
-            for k in list(d)[:max(0, len(d) - ANSWERS_KEPT)]:
-                del d[k]
-        del ref[:max(0, len(ref) - ANSWERS_KEPT)]
+        self._trim_answers()
         self._answers_dirty = True
+
+    def _trim_answers(self) -> None:
+        """Keep the newest ANSWERS_KEPT answers of each kind, and every answer to a watched change (mu held)."""
+        acc, ref, rep = self.answers
+        excess = len(self.watch) - WATCH_KEPT
+        if excess > 0:
+            for k in list(self.watch)[:excess]:
+                del self.watch[k]
+        for d in (acc, rep):
+            if len(d) > ANSWERS_KEPT:
+                keep = _keep_answers(list(d), self.watch)
+                for k in [k for k in d if k not in keep]:
+                    del d[k]
+        if len(ref) > ANSWERS_KEPT:
+            keep = _keep_answers(ref, self.watch)
+            ref[:] = [x for x in ref if x in keep]
+
+    def watch_changes(self, change_ids) -> list[str]:
+        """A pending re-pin waits for `change_ids` (APP.lock held, from the assembly): their answers, and those of the
+        ids they were made again as (now or later: `_answered`), are kept past the window (in the store's meta at once,
+        for a restart) until `unwatch_changes`. Returns the ids now watched for them."""
+        out: list[str] = []
+        with self.mu:
+            rep = self.answers[2]
+            for k in change_ids:
+                for _ in range(16):  # (made again, perhaps more than once: a bounded walk)
+                    if not _change_id(k):
+                        break
+                    self.watch.pop(k, None)
+                    self.watch[k] = None
+                    out.append(k)
+                    if k not in rep:
+                        break
+                    k = rep[k]
+            self._trim_answers()
+            self._answers_dirty = True
+        self._flush_answers(notify=False)
+        return out
+
+    def unwatch_changes(self, change_ids, keep=frozenset()) -> None:
+        """No pending re-pin waits for `change_ids` any more, nor for the ids they were made again as unless in `keep`
+        (still waited for): their answers go back to the window (written with the next batch of answers; no I/O)."""
+        with self.mu:
+            rep, n = self.answers[2], len(self.watch)
+            for k in change_ids:
+                for _ in range(16):  # (made again, perhaps more than once: a bounded walk)
+                    if k in keep:
+                        break
+                    self.watch.pop(k, None)
+                    if k not in rep:
+                        break
+                    k = rep[k]
+            if len(self.watch) != n:
+                self._trim_answers()
+                self._answers_dirty = True
 
     def _flush_answers(self, notify: bool = True) -> None:
         """Write the answers received since the last flush to the store's meta (one write for the whole batch, with mu
@@ -1572,7 +1657,8 @@ class DocClient:
             snap = None
             if self._answers_dirty:
                 acc, ref, rep = self.answers
-                snap = {"accepted": dict(acc), "refused": list(ref), "replaced": dict(rep) or None}
+                snap = {"accepted": dict(acc), "refused": list(ref), "replaced": dict(rep) or None,
+                        "watch": list(self.watch) or None}
                 self._answers_dirty = False
             new = None
             if notify and any(self._answers_new):

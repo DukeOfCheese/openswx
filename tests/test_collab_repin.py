@@ -342,7 +342,8 @@ def test_six_hundred_edits_are_re_pinned_and_survive_a_restart(w, monkeypatch):
         for i, cid_ in enumerate(made):
             pc.on_frame(accepted(cid_, 6 + i))
     settle(pc)
-    assert len(writes) == 1 and writes[0] == D.ANSWERS_KEPT  # (one meta write for the batch, the last 500 kept)
+    # (one meta write for the batch: the last 500, and the 100 the re-pin waits for, which are older)
+    assert len(writes) == 1 and writes[0] == D.ANSWERS_KEPT + A.WAITS_KEPT
     pc.close()
     S.APP.documents.clear()
     S.APP.active = None
@@ -540,13 +541,104 @@ def test_a_change_made_again_is_waited_for_across_folds(a2_answer, verdict):
     assert rp["waits"] == [] and A.judge(rp, ({}, [], {})) == verdict
 
 
-def test_answers_queued_for_an_assembly_that_does_not_pump_are_capped(w):
+def test_answers_queued_for_an_assembly_that_does_not_pump_are_only_those_waited_for(w):
     _, ac, pc, _ = edit_bracket(w)
-    edit_part(pc)
+    w.net.drop(BRACKET)
+    a, b = edit_part(pc), edit_part(pc)
     S.return_to_assembly()
     with S.APP.lock:  # (as many batches, while the assembly is not pumped: the applier thread waits)
+        ac.part_answered(BRACKET, ({a: 6}, [], {b: "b2"}))  # (b made again as b2)
         for i in range(3 * D.ANSWERS_KEPT):
             ac.part_answered(BRACKET, ({f"x{i}": 10 + i}, [f"r{i}"], {f"o{i}": f"n{i}"}))
+        ac.part_answered(BRACKET, ({"b2": 9}, [], {}))
         [(doc_id, (acc, ref, rep))] = ac._answers_in.items()
-    assert doc_id == BRACKET and len(acc) == len(ref) == len(rep) == D.ANSWERS_KEPT
-    assert list(acc)[-1] == f"x{3 * D.ANSWERS_KEPT - 1}"  # (the newest kept)
+    assert doc_id == BRACKET and acc == {a: 6, "b2": 9} and ref == [] and rep == {b: "b2"}  # (bounded by the waits)
+
+
+# ------------------------------------------------------------------------------------------- fix round 4
+
+
+def burst_after_return(w, close_assembly):
+    """50 edits made in context offline, return (a re-pin waiting on all 50), then 600 more edits of the part, still
+    offline; on reconnect one batch answers all 650 in send order (the waits first). (assembly, its client, the part's
+    client.)"""
+    asm, ac, pc, _ = edit_bracket(w)
+    w.net.drop(BRACKET)
+    waits = [edit_property(pc, i) for i in range(50)]
+    S.return_to_assembly()
+    [rp] = ac.repins
+    assert rp["waits"] == waits
+    S.activate_document(name=pc.doc.name)  # (the part again, outside any context)
+    later = [edit_property(pc, 50 + i) for i in range(600)]
+    w.fake.states[(BRACKET, 55)] = w.fake.states[(BRACKET, 5)]  # (the state the last wait made)
+    if close_assembly:
+        ac.close()
+        S.APP.documents.pop(asm.name)
+    else:
+        ac.cache.put(BRACKET, 55, w.fake.states[(BRACKET, 5)], {})  # (here already: nothing to fetch)
+    w.net.connect(BRACKET, welcome(5))  # (back: the engine sends all 650 again)
+    settle(pc)
+    with S.APP.lock:  # (one batch: the applier thread waits meanwhile)
+        for i, cid_ in enumerate(waits + later):
+            pc.on_frame(accepted(cid_, 6 + i))
+    settle(pc)
+    return asm, ac, pc
+
+
+def test_a_burst_that_starts_with_the_waits_re_pins_the_open_assembly(w):
+    asm, ac, pc = burst_after_return(w, close_assembly=False)
+    sent = len(asm_changes(w))
+    settle(ac)
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
+    assert ac.repins == [] and pending(asm) == set()
+    assert pc.watch == {} and len(pc.answers[0]) == D.ANSWERS_KEPT  # (no longer waited for: back to the window)
+    pc.close()
+    meta = store.DocStore.read_meta_of(HOST, BRACKET)
+    assert "watch" not in meta and len(meta["accepted"]) == D.ANSWERS_KEPT
+
+
+def test_a_burst_that_starts_with_the_waits_re_pins_after_a_restart(w):
+    _, _, pc = burst_after_return(w, close_assembly=True)  # (the assembly closed while the answers come)
+    pc.close()
+    S.APP.documents.clear()
+    S.APP.active = None
+    ids._forget()
+    ids.set_user("u1", SERVER)
+    sent = len(asm_changes(w))
+    _, asm, ac = open_rig(w)
+    settle(ac)
+    if ac.repins:  # (the state is fetched off the lock first: the applier makes it once it is here)
+        S.collab_apply_repins()
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
+    assert ac.repins == []
+
+
+def test_a_burst_with_the_assembly_closed_re_pins_when_it_opens_again(w):
+    _, _, pc = burst_after_return(w, close_assembly=True)  # (the part stays open: its answers, not its meta)
+    sent = len(asm_changes(w))
+    _, asm, ac = open_rig(w)
+    settle(ac)
+    if ac.repins:
+        S.collab_apply_repins()
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
+
+
+def test_answers_a_re_pin_waits_for_are_kept_past_the_window():
+    meta = {"watch": ["w1", "w2"], "accepted": {"w1": 6, **{f"x{i}": 7 + i for i in range(800)}},
+            "refused": ["w2", *(f"r{i}" for i in range(800))], "replaced": {f"o{i}": f"n{i}" for i in range(800)}}
+    acc, ref, rep = D.read_answers(meta)
+    assert acc["w1"] == 6 and len(acc) == D.ANSWERS_KEPT + 1 and "x799" in acc and "x0" not in acc
+    assert "w2" in ref and len(ref) == D.ANSWERS_KEPT + 1
+    assert len(rep) == D.ANSWERS_KEPT
+
+
+@pytest.mark.parametrize("watch", [
+    "w1", {"w1": 1}, [1, None, "", "x" * 500, ["w1"]], [f"w{i}" for i in range(3 * D.WATCH_KEPT)],
+])
+def test_damaged_watch_meta_is_ignored(watch):
+    got = D.read_watch({"watch": watch})
+    assert isinstance(got, list) and len(got) <= D.WATCH_KEPT and all(D._change_id(x) for x in got)
+    D.read_answers({"watch": watch, "accepted": {"w1": 6}})  # (no exception)
