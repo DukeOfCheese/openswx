@@ -484,12 +484,15 @@ class AsmClient(D.DocClient):
         for key, why in res.missing.items():
             if why == "no_access" and key in sure and len(self.gone) < asmform.MAX_STATES:
                 self.gone[key] = why
+        for key in res.states:
+            tries.pop(key, None)  # (kept now: its count goes, leaving room for others)
         again = False
         for key, why in res.missing.items():
             if why != "not_here" or tries.get(key, 0) >= STATE_TRIES:
                 continue
             if key not in tries and len(tries) >= asmform.MAX_STATES:
-                continue  # (no room to count it: it holds nothing)
+                again = again or key not in res.unusable  # (no room to count it: tried again, never given up early)
+                continue
             tries[key] = STATE_TRIES if key in res.unusable else tries.get(key, 0) + 1
             again = again or tries[key] < STATE_TRIES
         if again:

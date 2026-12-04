@@ -114,8 +114,12 @@ def _json(v) -> str:
 
 
 class Component:
+    # bumped by every rename of any component: an assembly's name index (`AssemblyDocument._names`) is made again then
+    names_changed = 0
+
     def __init__(self, name: str, part: dict, link: str | None, x: list[float], fixed: bool, derived: dict | None = None,
                  id: str | None = None):
+        self.given: dict | None = None  # the cloud form: fixed / envelope / speedpak / derived as they came
         self.name, self.part, self.link, self.fixed = name, part, link, fixed
         self.id: str = id if id is not None else new_id()  # (the 2a id form: `<user id>.<client id>.<n>`)
         self.ref: dict | None = None  # {"document", "seq", "version"?}: the state a cloud component is pinned to
@@ -125,7 +129,6 @@ class Component:
         # the cloud form only: a peer's fields openswx does not use there (link, file, part) and a name or `derived`
         # openswx cannot show, written back as they came (a name or `derived` only while no local command set one)
         self.kept: dict = {}
-        self.given: dict | None = None  # the cloud form: fixed / envelope / speedpak / derived as they came
         self.shown_name: str | None = None  # the name shown for a component whose own name cannot be shown
         self.envelope = False  # an envelope: shown, but not in mass properties, the BOM or interference
         self.speedpak = False  # SpeedPak: shown simplified (small holes and fillets removed)
@@ -135,6 +138,27 @@ class Component:
         self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self._doc = None
         self._share: Component | None = None  # (share_state_docs: the component whose document this one uses)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._name = value
+        Component.names_changed += 1
+
+    @property
+    def fixed(self) -> bool:
+        return self._fixed
+
+    @fixed.setter
+    def fixed(self, value) -> None:
+        """A local change: once made, a peer's `fixed` that is not a bool no longer goes back (this bool does)."""
+        self._fixed = value
+        g = self.given
+        if g is not None and "fixed" in g and not isinstance(g["fixed"], bool):
+            g["fixed"] = bool(value)
 
     @property
     def unplaced(self) -> bool:
@@ -849,27 +873,50 @@ class AssemblyDocument:
         self._undo.append(snapshots.pack(self.to_dict()))
         self.load_dict(snapshots.unpack(self._redo.pop()))
 
-    def duplicate_names(self) -> set[str]:
+    def duplicate_names(self) -> frozenset[str]:
         """Names (as shown) that more than one component has: a peer of a cloud assembly can write them (two equal
-        names, or a name equal to the id another component is shown under). Such a component is never addressed by
-        its name (`component` refuses), never solved, and the mates naming it fail; the names are written back as
-        they came."""
-        seen: set[str] = set()
+        names, or a name equal to the id another component is shown under), and so can a hand-edited file. Such a
+        component is never addressed by its name (`component` refuses), never solved, and the mates naming it fail;
+        the names are written back as they came."""
+        return self._names()[1]
+
+    def _names(self) -> tuple[dict, frozenset]:
+        """(name -> component of the active list, duplicated names over every component), made again only when the
+        component lists are replaced or change length, or a component is renamed."""
+        parked = getattr(self, "_parked", [])
+        stamp = (Component.names_changed, len(self.components), len(parked))
+        got = self.__dict__.get("_name_index")
+        if got is None or got[0] is not self.components or got[1] is not parked or got[2] != stamp:
+            index, dup = self._build_names()
+            got = self._name_index = (self.components, parked, stamp, index, dup)  # (the lists held: ids not reused)
+        return got[3], got[4]
+
+    def _build_names(self) -> tuple[dict, frozenset]:
+        index: dict[str, Component] = {}
         dup: set[str] = set()
-        for c in self._all_components():
-            (dup if c.name in seen else seen).add(c.name)
-        return dup
+        for c in self.components:
+            if c.name in index:
+                dup.add(c.name)
+            else:
+                index[c.name] = c
+        seen_parked: set[str] = set()
+        for _, c in getattr(self, "_parked", []):
+            if c.name in index or c.name in seen_parked:
+                dup.add(c.name)
+            seen_parked.add(c.name)
+        return index, frozenset(dup)
 
     def component(self, name: str) -> Component:
         if name == ASSEMBLY:
             return self.__dict__.setdefault("_frame", _AssemblyFrame())
-        found = [c for c in self.components if c.name == name]
-        if len(found) > 1 or found and any(p.name == name for _, p in getattr(self, "_parked", ())):
+        index, dup = self._names()
+        if name in dup:
             raise DocumentError(f"more than one component is named {name!r}: openswx does not guess which one is "
                                 f"meant")
-        if found:
-            return found[0]
-        raise DocumentError(f"no component {name!r}")
+        found = index.get(name)
+        if found is None:
+            raise DocumentError(f"no component {name!r}")
+        return found
 
     def insert(self, part, link: str | None, position=(0, 0, 0), rotation=(0, 0, 0), fixed=None) -> Component:
         if part is self:

@@ -1631,6 +1631,7 @@ def test_an_answer_that_can_never_be_used_lets_the_frame_through_at_once(net, fe
 @pytest.mark.parametrize("bad", ["nested", "unreadable"])
 def test_other_answers_that_can_never_be_used_are_final_too(net, fetch, monkeypatch, bad):
     """Nested too deeply (RecursionError) or refused by the cache (ValueError): final at once, never retried."""
+    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
     doc, c = open_asm(net)
     err = RecursionError if bad == "nested" else ValueError
     calls: list = []
@@ -1639,11 +1640,41 @@ def test_other_answers_that_can_never_be_used_are_final_too(net, fetch, monkeypa
         calls.append((d, s))
         raise err("hostile")
 
-    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
     monkeypatch.setattr(ST.StateCache, "put", put)
     from openswx_collab_core import decode_server
-    c.prefetch_states(decode_server(repin_frame(5, cid(doc, "Bracket-1"), NEW)))  # (no TransferError)
+    first = repin_frame(5, cid(doc, "Bracket-1"), NEW)
+    c.prefetch_states(decode_server(first))  # (no TransferError)
+    c.on_frame(first)
+    settle(c)
     assert calls == [(NEW, 1)]
+    assert doc.component("Bracket-1").placeholder == "not_here" and (NEW, 1) in c.not_here
+    second = repin_frame(6, cid(doc, "Bracket-2"), NEW)
+    c.prefetch_states(decode_server(second))  # (not asked again on this socket)
+    c.on_frame(second)
+    settle(c)
+    assert calls == [(NEW, 1)] and doc.component("Bracket-2").placeholder == "not_here"
+
+
+def test_a_state_tried_and_kept_is_forgotten_and_a_full_table_never_gives_up_early(net, fetch, flaky, monkeypatch):
+    """A state fetched after a failure leaves the count of tries; with no room left to count a failing state, the
+    frame is tried again (a momentary failure never becomes a placeholder for want of room)."""
+    from openswx.collab.blobs import TransferError
+    from openswx_collab_core import decode_server
+    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
+    flaky.fails[(NEW, 1)] = 1
+    doc, c = open_asm(net)
+    msg = decode_server(repin_frame(5, cid(doc, "Bracket-1"), NEW))
+    with pytest.raises(TransferError):
+        c.prefetch_states(msg)
+    assert c._state_tries == {(NEW, 1): 1}
+    c.prefetch_states(msg)
+    assert c._state_tries == {}  # (in the cache now: forgotten)
+    monkeypatch.setattr(A.asmform, "MAX_STATES", 1)
+    other = "8" * 32
+    c._state_tries = {("9" * 32, 1): 1}  # (the table is full)
+    flaky.fails[(other, 1)] = -1
+    with pytest.raises(TransferError):
+        c.prefetch_states(decode_server(repin_frame(6, cid(doc, "Bracket-2"), other)))
 
 
 def test_a_single_5xx_then_success_is_retried_and_shows_no_placeholder(net, fetch, flaky):
@@ -1744,4 +1775,34 @@ def test_a_non_bool_fixed_from_a_peer_is_not_fixed_and_goes_back_unchanged(net, 
     assert all(p != ("components", comp.id, "fixed") for ch in net.changes(ASM) for p in paths(ch))
     S.fix_component(comp.name)  # (a local change writes a bool)
     assert doc.to_dict(cloud=True)["components"][1]["fixed"] is True
+    S.fix_component(comp.name, False)  # (and undoing it locally writes False, never the peer's value again)
+    assert doc.to_dict(cloud=True)["components"][1]["fixed"] is False
+    last = net.changes(ASM)[-1]
+    assert [op["value"] for op in last["ops"] if tuple(op.get("path", ())) == ("components", comp.id, "fixed")] == [
+        False]
     assert net.changes(ASM)[-1]["ops"] and any(p == ("components", comp.id, "fixed") for p in paths(net.changes(ASM)[-1]))
+
+
+def test_component_lookup_by_name_stays_fast_on_a_large_assembly(monkeypatch):
+    """`component(name)` is called per mate entity and per seed: on 20,000 components, 20,000 lookups take well under
+    a second (one name index, built once while nothing changes), and a rename or a new component is seen at once."""
+    from openswx.core.assembly import Component
+    asm = AssemblyDocument("Big")
+    asm.components = [Component(f"P-{i}", {}, None, [0.0] * 6, False) for i in range(20_000)]
+    builds: list = []
+    real = AssemblyDocument._build_names
+    monkeypatch.setattr(AssemblyDocument, "_build_names", lambda self: builds.append(1) or real(self))
+    t0 = time.perf_counter()
+    for i in range(20_000):
+        assert asm.component(f"P-{i}").name == f"P-{i}"
+    assert time.perf_counter() - t0 < 1.0 and len(builds) == 1
+    asm.components[5].name = "P-6"  # (a rename makes a duplicate: refused at once)
+    with pytest.raises(DocumentError, match="more than one component"):
+        asm.component("P-6")
+    asm.components[5].name = "Renamed"
+    assert asm.component("Renamed") is asm.components[5]
+    asm.components.append(Component("New-1", {}, None, [0.0] * 6, False))
+    assert asm.component("New-1") is asm.components[-1]
+    asm.components = [c for c in asm.components if c.name != "New-1"]
+    with pytest.raises(DocumentError, match="no component"):
+        asm.component("New-1")
