@@ -304,7 +304,8 @@ Agents take part too. An agent connected to your openswx edits the cloud part yo
 so its changes reach everyone live, and the `collab` toolset gives it the same commands as the menus: open
 cloud parts and assemblies, see who is in them, read the history, name versions, make cloud assemblies and
 take their parts' newer changes (`collab_new_assembly`, `collab_insertable`, `collab_fetch_state`,
-`insert_component(document_id=...)`, `collab_updates`, `collab_update`, `collab_apply_repins`), and work through Sync issues (`collab_issues`, `collab_issue_apply`). The file browser's
+`insert_component(document_id=...)`, `collab_updates`, `collab_update`, `collab_apply_repins`), and work through
+Sync issues (`collab_issues`, `collab_issue_apply`). The file browser's
 operations are the `files_*` tools (`files_list`, `files_move`, `files_copy`, `files_delete`, ...).
 
 ## How it differs from SOLIDWORKS

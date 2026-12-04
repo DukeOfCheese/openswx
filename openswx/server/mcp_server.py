@@ -87,8 +87,8 @@ collab_issue_dismiss ('collab' toolset). A cloud assembly pins each component to
 subassembly: insert_component(document_id=...) puts one in (collab_insertable lists what can go in), and
 collab_updates / collab_update review and take its parts' newer changes; collab_fetch_state brings a part's state
 onto this computer first (to use it inside a batch). edit_in_context on a cloud part opens it for editing in the
-assembly, and return_to_assembly re-pins the component to what you made (collab_apply_repins does it at once
-when answers from the server were still awaited).
+assembly, and return_to_assembly re-pins the component to what you made. If it reports a re-pin pending (the
+server had not yet answered your edits), collab_apply_repins makes it as soon as they are accepted.
 Every change appears live in the openswx window.
 """
 

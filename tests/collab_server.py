@@ -174,6 +174,17 @@ class Peer:
         assert "error" not in out, f"{self.label} {command}: {out['error']}"
         return out["result"]
 
+    def mcp(self, tool: str, /, **args):
+        """Run a tool through the MCP server (what an agent calls); its JSON result (a tool error fails the test)."""
+        out = self.ask(mcp=tool, args=args)
+        assert "error" not in out, f"{self.label} {tool}: {out['error']}"
+        return out["result"]
+
+    def mcp_fails(self, tool: str, /, **args) -> str:
+        out = self.ask(mcp=tool, args=args)
+        assert "error" in out, f"{self.label} {tool} should have been refused: {out}"
+        return out["error"]
+
     def fails(self, command: str, /, **args) -> str:
         out = self.ask(call=command, args=args)
         assert "error" in out, f"{self.label} {command} should have been refused: {out}"

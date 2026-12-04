@@ -1,4 +1,4 @@
-"""An agent session on cloud assemblies, through the commands an MCP agent calls (the `collab` toolset), against the
+"""An agent session on cloud assemblies, through the MCP server (tools of the core, collab and assembly toolsets), against the
 Rust openswx-collab server: Ada (owner) makes a cloud assembly, inserts a cloud part by id pinned to a given `seq`,
 lists what moved on (`collab_updates`), takes it for all components (`collab_update`), edits a part in context and
 returns (`collab_apply_repins`); Cyd, a viewer, gets the view-only words. Skipped without the server program."""
@@ -45,47 +45,63 @@ def world():
         server.remove()
 
 
+def sent(peer, doc):
+    wait_for(lambda: next(d for d in peer.call("collab_status")["documents"] if d["document_id"] == doc)["pending"] == 0,
+             what="the edits sent")
+
+
+def pinned(peer, name):
+    return next(c for c in peer.mcp("get_model")["components"] if c["name"] == name)
+
+
 def test_an_agent_builds_updates_and_edits_in_context(world):
     a, cyd = world["ada"], world["cyd"]
     part = a.call("collab_new_part", project="Rover", name="Plate")["document_id"]
     sk = a.call("create_sketch", plane="Top")["sketch"]
     a.call("sketch_rectangle", sketch=sk, corner1=[-20, -10], corner2=[20, 10])
     a.call("extrude", sketch=sk, depth=5)
-    wait_for(lambda: next(d for d in a.call("collab_status")["documents"] if d["document_id"] == part)["pending"] == 0,
-             what="Plate sent")
-    rig = a.call("collab_new_assembly", project="Rover", name="Rig")
+    sent(a, part)
+    rig = a.mcp("collab_new_assembly", project="Rover", name="Rig")
     rig_id = rig["document_id"]
-    listed = a.call("collab_insertable")["documents"]
+    listed = a.mcp("collab_insertable")["documents"]
     plate = next(d for d in listed if d["id"] == part)
     assert plate["kind"] == "part" and isinstance(plate["seq"], int)
-    assert a.call("insert_component", document_id=part, seq=plate["seq"])["component"] == "Plate-1"
-    comp = next(c for c in a.call("get_model")["components"] if c["name"] == "Plate-1")
+    assert a.mcp("insert_component", document_id=part, seq=plate["seq"])["component"] == "Plate-1"
+    comp = pinned(a, "Plate-1")
     assert comp["cloud"]["document"] == part and comp["cloud"]["seq"] == plate["seq"]
-    assert a.call("collab_updates")["documents"] == []
+    assert a.mcp("collab_updates")["documents"] == []
 
-    # the part moves on: the assembly lists it, and updating all takes it
+    # the part moves on: the assembly lists it, and updating all (no components) takes it
     a.call("activate_document", name="Plate")
     sk2 = a.call("create_sketch", plane="Top")["sketch"]
     a.call("sketch_circle", sketch=sk2, center=[0, 0], radius=3)
     a.call("extrude", sketch=sk2, depth=4)
-    wait_for(lambda: next(d for d in a.call("collab_status")["documents"] if d["document_id"] == part)["pending"] == 0,
-             what="Plate edit sent")
+    sent(a, part)
     a.call("activate_document", name="Rig")
-    ups = wait_for(lambda: a.call("collab_updates")["documents"] or None, what="the part's newer changes")
+    ups = wait_for(lambda: a.mcp("collab_updates")["documents"] or None, what="the part's newer changes")
     assert [d["document"] for d in ups] == [part] and ups[0]["components"] == ["Plate-1"]
-    done = a.call("collab_update")
+    done = a.mcp("collab_update")  # (components omitted: every component with newer changes)
     assert done["updated"] == ["Plate-1"]
-    comp = next(c for c in a.call("get_model")["components"] if c["name"] == "Plate-1")
-    assert comp["cloud"]["seq"] == ups[0]["head_seq"]
-    assert a.call("collab_updates")["documents"] == []
+    assert pinned(a, "Plate-1")["cloud"]["seq"] == ups[0]["head_seq"]
+    assert a.mcp("collab_updates")["documents"] == []
 
-    # edit in context on a cloud part, then back: nothing is left waiting
-    a.call("edit_in_context", component="Plate-1")
-    a.call("return_to_assembly")
-    out = a.call("collab_apply_repins")
-    assert not out["waiting"] and not out["dropped"]
+    # edit in context on a cloud part: a real edit, then back; the component is re-pinned to the edit's state
+    before = pinned(a, "Plate-1")["cloud"]["seq"]
+    a.mcp("edit_in_context", component="Plate-1")
+    sk3 = a.call("create_sketch", plane="Top")["sketch"]
+    a.call("sketch_circle", sketch=sk3, center=[10, 0], radius=2)
+    a.call("extrude", sketch=sk3, depth=3)
+    sent(a, part)
+    accepted = next(d for d in a.call("collab_status")["documents"] if d["document_id"] == part)["seq"]
+    assert accepted > before
+    back = a.mcp("return_to_assembly")
+    if back["repin"]["pending"]:
+        a.mcp("collab_apply_repins")
+    assert pinned(a, "Plate-1")["cloud"]["seq"] == accepted
+    out = a.mcp("collab_apply_repins")
+    assert out == {"made": [], "dropped": [], "waiting": []}
 
     # a viewer gets the words, not a silent failure
     cyd.call("collab_open", document_id=rig_id)
-    assert WORDS in cyd.fails("collab_update")
-    assert WORDS in cyd.fails("insert_component", document_id=part)
+    assert WORDS in cyd.mcp_fails("collab_update")
+    assert WORDS in cyd.mcp_fails("insert_component", document_id=part)
