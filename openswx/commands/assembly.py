@@ -343,11 +343,18 @@ def motion_export(mate: str, start: float, end: float, path: str, frames: int = 
 def edit_in_context(component: str) -> dict:
     """Edit Part in the context of the assembly: make the component's part the active document, with the
     other components shown around it (ghosted, in the part's coordinates). Changes update the assembly.
-    return_to_assembly goes back."""
+    return_to_assembly goes back. In a cloud assembly the component's part opens as its cloud document (live, at
+    its latest state; view only when you may only view it), and every component pinned to the same state shows
+    the open part while you edit it; nothing is written to the assembly until return_to_assembly re-pins them.
+    Returns {editing: the part's document name, component, model, view_only (cloud: why it is view only, or
+    None), document_id (cloud)}."""
     asm = APP.asm
     c = asm.component(component)
     if c.is_subassembly:
         raise DocumentError("edit a subassembly's parts from the subassembly itself")
+    if asm.cloud:
+        from openswx.collab.commands_collab import edit_cloud_in_context
+        return edit_cloud_in_context(asm, c)
     if not (c.link and c.link in APP.documents):  # inserted from a file: open its part as a linked document
         doc = c.doc(asm.live_docs)
         name = c.link or c.name.rsplit("-", 1)[0]
@@ -365,13 +372,21 @@ def edit_in_context(component: str) -> dict:
 
 @command(category="assembly")
 def return_to_assembly() -> dict:
-    """Leave Edit Part (in context) and go back to the assembly, rebuilt with the part's changes."""
+    """Leave Edit Part (in context) and go back to the assembly, rebuilt with the part's changes. In a cloud
+    assembly the components edited in context are re-pinned, as one change (undo takes it back), to the state the
+    server gave your last edit of the part made in context; edits still waiting for the server (offline) leave a
+    pending re-pin, made once they are accepted (also after a restart) and dropped when one is refused, while those
+    components keep showing the live part. No edits: nothing changes. Returns the assembly's summary with repin
+    (cloud: {made: re-pinned component names, pending: waiting for the server}, or None when nothing was edited)."""
     ctx = APP.context
     if not ctx or ctx["assembly"] not in APP.documents:
         raise DocumentError("not editing a part in an assembly's context")
     APP.context = None
     APP.active = ctx["assembly"]
     asm = APP.asm
+    if isinstance(ctx.get("cloud"), dict):
+        from openswx.collab.commands_collab import return_cloud
+        return return_cloud(asm, ctx["cloud"])
     asm.revision += 1
     asm.solve()
     return asm.summary()

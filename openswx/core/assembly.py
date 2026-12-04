@@ -907,7 +907,16 @@ class AssemblyDocument:
         key = c.state_key
         targets = [x for x in self.components if x is c or all_instances and not x.derived and (
             x.state_key == key if key is not None else x.part is c.part)]
-        probe = Component(c.name, part, None, [0.0] * 6, False)
+        return self.pin_components(targets, part, ref, need_body)
+
+    def pin_components(self, targets: list, part: dict, ref: dict, need_body: bool = False) -> list[str]:
+        """Pin exactly the components `targets` (a cloud assembly's) to `ref`, showing `part`, keeping where they are,
+        then solve (replace_with_state; a re-pin after Edit Part in context). Returns their names."""
+        if not valid_ref(ref):
+            raise DocumentError("not a state a component can be pinned to")
+        if not targets:
+            return []
+        probe = Component(targets[0].name, part, None, [0.0] * 6, False)
         probe.ref = dict(ref)
         doc = self._pinned_doc(probe, need_body)
         self._checkpoint()
@@ -1472,6 +1481,7 @@ class AssemblyDocument:
         coll = getattr(self, "_collab", None) if self.cloud else None
         marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
+        pending = coll.pending_repin_ids() if marks is not None and hasattr(coll, "pending_repin_ids") else frozenset()
         return {**cloud, "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
                 "dirty": self.dirty, "can_undo": bool(self._undo), "can_redo": bool(self._redo),
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
@@ -1480,7 +1490,7 @@ class AssemblyDocument:
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,
-                                **({} if marks is None else {"cloud": self._cloud_of(self._seed_of(c), marks)})}
+                                **({} if marks is None else {"cloud": self._cloud_of(self._seed_of(c), marks, pending)})}
                                for c in self.components for x in [self.shown_pose(c)]],
                 "alternate_positions": {k: None for k in getattr(self, "alternate_positions", {})},
                 "active_alternate_position": getattr(self, "active_alternate_position", None),
@@ -1508,14 +1518,14 @@ class AssemblyDocument:
         return c
 
     @staticmethod
-    def _cloud_of(c: Component, marks: dict) -> dict:
+    def _cloud_of(c: Component, marks: dict, pending: frozenset = frozenset()) -> dict:
         """A cloud assembly's component in the summary: its pin, whether it can be shown (placeholder: "no_access" /
         "not_here"), whether its document is deleted, and whether that document has moved on ("version": a named
         version newer than the pin; "edits": newer edits; None)."""
         r = c.ref if isinstance(c.ref, dict) else {}
         return {"document": r.get("document"), "seq": r.get("seq"), "version": r.get("version"),
                 "placeholder": c.placeholder, "deleted": c.deleted, "update": marks.get(c.name),
-                "pending_repin": False}
+                "pending_repin": c.id in pending}
 
     def topology(self) -> dict:
         faces, edges = [], []

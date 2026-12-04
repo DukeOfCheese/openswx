@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->484 commands, 464 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->485 commands, 465 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
