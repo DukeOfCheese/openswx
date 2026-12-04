@@ -519,3 +519,34 @@ def test_closing_the_part_tells_the_open_assembly(w):
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
     assert ac.repins == []
+
+
+# ------------------------------------------------------------------------------------------- fix round 3
+
+
+@pytest.mark.parametrize("a2_answer, verdict", [("accepted", ("accepted", 9, 0)), ("refused", ("refused", None, 0))])
+def test_a_change_made_again_is_waited_for_across_folds(a2_answer, verdict):
+    rp = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": ["A", "B", "C"]}
+    A.fold(rp, ({"B": 6}, [], {"A": "A2"}))  # (A taken by name_taken, sent again as A2; B accepted)
+    assert rp["waits"] == ["C", "A2"]  # (A2 was sent after C)
+    stored = A.read_repins([rp])  # (kept in the store's meta between the folds)
+    assert stored == [rp]
+    rp = stored[0]
+    A.fold(rp, ({"C": 7}, [], {}))  # (C accepted: A2 is still waited for, never taken as answered)
+    assert rp["waits"] == ["A2"] and A.judge(rp, ({}, [], {})) == ("waiting", None, 1)
+    last = ({"A2": 9}, [], {}) if a2_answer == "accepted" else ({}, ["A2"], {})
+    assert A.judge(rp, last) == verdict
+    A.fold(rp, last)
+    assert rp["waits"] == [] and A.judge(rp, ({}, [], {})) == verdict
+
+
+def test_answers_queued_for_an_assembly_that_does_not_pump_are_capped(w):
+    _, ac, pc, _ = edit_bracket(w)
+    edit_part(pc)
+    S.return_to_assembly()
+    with S.APP.lock:  # (as many batches, while the assembly is not pumped: the applier thread waits)
+        for i in range(3 * D.ANSWERS_KEPT):
+            ac.part_answered(BRACKET, ({f"x{i}": 10 + i}, [f"r{i}"], {f"o{i}": f"n{i}"}))
+        [(doc_id, (acc, ref, rep))] = ac._answers_in.items()
+    assert doc_id == BRACKET and len(acc) == len(ref) == len(rep) == D.ANSWERS_KEPT
+    assert list(acc)[-1] == f"x{3 * D.ANSWERS_KEPT - 1}"  # (the newest kept)

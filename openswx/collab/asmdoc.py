@@ -161,8 +161,9 @@ def fold(rp: dict, answers: tuple[dict, list, dict]) -> bool:
     accepted change leaves its waits (its seq kept when higher), a change made again is waited for under its new id,
     a refused one (or one rolled back and not made again) marks the re-pin refused. Answers come in the order the
     changes were made, so a wait older than one answered was answered too: when its answer is no longer kept (the part
-    keeps doc.ANSWERS_KEPT), it leaves the waits as well (never waited for forever). A change made again comes after
-    the others, so it is never taken as answered that way. True when `rp` changed."""
+    keeps doc.ANSWERS_KEPT), it leaves the waits as well (never waited for forever). A change made again is sent after
+    the others, so its new id goes to the end of the waits (where a later fold keeps it until its own answer) and is
+    never taken as answered that way. True when `rp` changed."""
     accepted, refused, replaced = answers
     gone = set(refused)
     keep: list[tuple[int, str, bool]] = []  # (position, id waited for, made again)
@@ -185,7 +186,7 @@ def fold(rp: dict, answers: tuple[dict, list, dict]) -> bool:
         else:
             keep.append((i, now, now != w))
             changed = changed or now != w
-    left = [now for i, now, again in keep if again or i > last]
+    left = [now for i, now, again in keep if not again and i > last] + [now for _, now, again in keep if again]
     changed = changed or len(left) != len(keep)
     rp["waits"] = list(dict.fromkeys(left))[-WAITS_KEPT:]
     return changed
@@ -254,7 +255,8 @@ class AsmClient(D.DocClient):
         self._repin_thread: threading.Thread | None = None  # (fetches a re-pin's state off the lock, for the applier)
         self._repin_tried: set = set()  # (states that thread fetched once: not again until the next welcome)
         self._answers_mu = threading.Lock()
-        self._answers_in: list[tuple[str, tuple]] = []  # (answers part clients handed over: `_take_answers`)
+        # (answers part clients handed over, joined per part and capped like the part's own: `_take_answers`)
+        self._answers_in: dict[str, tuple[dict, list, dict]] = {}
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -792,17 +794,25 @@ class AsmClient(D.DocClient):
         part keeping them) and makes them."""
         if self.closed or not any(rp["document"] == document for rp in list(self.repins)):
             return
+        acc, ref, rep = answers
         with self._answers_mu:
-            self._answers_in.append((document, answers))
+            q = self._answers_in.setdefault(document, ({}, [], {}))
+            q[0].update(acc)
+            q[1].extend(x for x in ref if x not in q[1])
+            q[2].update(rep)
+            for d in (q[0], q[2]):  # (the newest doc.ANSWERS_KEPT of each, while the assembly does not pump)
+                for k in list(d)[:max(0, len(d) - D.ANSWERS_KEPT)]:
+                    del d[k]
+            del q[1][:max(0, len(q[1]) - D.ANSWERS_KEPT)]
         self._repins_due = True
         D.APPLIER.poke()
 
     def _take_answers(self) -> None:
         """The answers part clients handed over (part_answered) taken into the pending re-pins (APP.lock held)."""
         with self._answers_mu:
-            got, self._answers_in = self._answers_in, []
+            got, self._answers_in = self._answers_in, {}
         changed = False
-        for document, answers in got:
+        for document, answers in got.items():
             for rp in self.repins:
                 if rp["document"] == document:
                     changed = fold(rp, answers) or changed
