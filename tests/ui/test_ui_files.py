@@ -573,7 +573,8 @@ def test_dragging_a_cloud_part_onto_a_local_folder_copies_it(cloud):
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('Copied to this computer')", timeout=30000)
     assert page.evaluate("window.app.fb.hint") == "Copy to this computer"
     assert (docs / "Plate.oswprt").exists()
-    assert page.locator(row("Plate")).count() == 1  # (the cloud part stays)
+    # (the cloud part stays: the toast comes before the folder is listed again, so wait for that listing)
+    sync_api.expect(page.locator(row("Plate"))).to_have_count(1, timeout=30000)
 
 
 def test_moving_a_folder_shows_its_progress(cloud):
