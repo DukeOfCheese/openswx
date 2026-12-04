@@ -8,7 +8,7 @@ from pathlib import Path
 WEB = Path(__file__).resolve().parent.parent / "openswx" / "web"
 JS = WEB / "js"
 METHOD = re.compile(r"^  (?:async )?([A-Za-z_]\w*)\(", re.M)
-MIXINS = sorted((JS / "mixins").glob("*.js")) + [JS / n for n in ("more.js", "mfg.js", "home.js", "files.js", "collab.js")]
+MIXINS = sorted((JS / "mixins").glob("*.js")) + [JS / n for n in ("more.js", "mfg.js", "home.js", "files.js", "collab.js", "asmcloud.js")]
 
 
 def test_mixins_do_not_shadow_app_methods():

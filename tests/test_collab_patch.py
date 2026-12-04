@@ -11,12 +11,9 @@ from openswx_collab_core import Engine
 
 from openswx import session as S
 from openswx.collab import patch
+from openswx.collab import protected
 from openswx.core import document as D
 from openswx.core.document import PartDocument
-
-
-# top-level keys the server owns and the engine never writes (oswx-core's op::PROTECTED): per user
-PROTECTED = {"rollback", "active_config", "display_state", "journal", "name", "next_id", "counters"}
 
 
 def plain(d: dict) -> dict:
@@ -25,7 +22,7 @@ def plain(d: dict) -> dict:
 
 def shared(d: dict) -> dict:
     """The document without the keys operations never carry."""
-    return {k: v for k, v in plain(d).items() if k not in PROTECTED}
+    return protected.strip(plain(d))
 
 
 def ops_between(before: dict, after: dict) -> list[dict]:

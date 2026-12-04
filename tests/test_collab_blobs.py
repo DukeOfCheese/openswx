@@ -28,6 +28,7 @@ from openswx.collab import blobs as B  # noqa: E402
 from openswx.collab import doc as D  # noqa: E402
 from openswx.collab import ids  # noqa: E402
 from openswx.collab import net as N  # noqa: E402
+from openswx.collab import protected  # noqa: E402
 from openswx.collab.store import DocStore  # noqa: E402
 from openswx.core.document import PartDocument  # noqa: E402
 
@@ -236,8 +237,7 @@ def test_a_part_opened_from_a_welcome_shows_its_bodies(tmp_path):
     net = FakeNet()
     body = "W" * 40_000
     content = D.plain(PartDocument("Block").to_dict())
-    for k in D.PROTECTED:
-        content.pop(k, None)
+    content = protected.strip(content)
     content["features"] = [{"id": "u2.zyxwvuts99.1", "type": "import", "name": "Imported1", "suppressed": False,
                             "params": {"brep": {"$blob": sha(body), "len": len(body)}}}]
 

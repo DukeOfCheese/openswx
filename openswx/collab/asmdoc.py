@@ -1,0 +1,612 @@
+"""The client of one cloud assembly on protocol 2: `DocClient` (doc.py) with the assembly's own hooks.
+
+A cloud assembly's content holds, for each component, a `ref` (the state of a part or subassembly it is pinned to)
+instead of a copy of the part. Opening one:
+
+1. its own content comes from the store or the welcome, as for a part (doc.py);
+2. with the command lock let go, the pinned tree of `live()` is resolved (resolve.py): every state it pins, read
+   from the state cache (states.py) or fetched into it, never under the lock (`status()["loading"]` while it runs);
+3. under the lock, `_fill` shows it: the content with each component's state filled in (`asmform.fill`), loaded
+   without solving (positions as given), each distinct state's document made once and kept across loads.
+
+Remote changes are shown as given: the open assembly is loaded again from `live()` (states from memory or the
+cache, never the network), positions as they came, nothing solved, no pattern instance made again, so the next diff
+sends nothing back. Only a local command solves, and its change carries what that solve moved.
+
+A state that cannot be had is a placeholder ("no_access": 404 or past a limit; "not_here": not on this computer).
+The tree's expansion is bounded too (`MAX_EXPANDED`): states are shared, so a few hundred of them can describe an
+assembly of astronomically many instances; past the bound the rest are placeholders.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import threading
+
+from openswx import session as S
+from openswx.collab import asmform
+from openswx.collab import doc as D
+from openswx.collab import resolve as R
+from openswx.collab import states as ST
+from openswx.collab import updates
+from openswx.core.assembly import FORMAT as ASM_FORMAT
+from openswx.core.assembly import AssemblyDocument
+from openswx.core.document import DocumentError
+from openswx.exchange import migrate
+
+log = logging.getLogger("openswx.collab")
+
+LISTS = ("components", "mates", "features")  # the keyed lists of an assembly
+# Components shown in the whole expanded tree (an instance inside a subassembly counts once per instance of that
+# subassembly). Each is a transformed copy of a body in the view, the mass properties and the BOM; a hundred thousand
+# is beyond what anyone assembles by hand (a large machine is tens of thousands) and still loads in seconds, while
+# shared states would otherwise let 16 levels of 10 components describe 10**16 of them.
+MAX_EXPANDED = 100_000
+SEED_TYPES = ("linear", "circular", "mirror")  # assembly features whose `seeds` name components
+
+_TRIMMED: set[str] = set()  # servers whose state cache was trimmed since this process started
+_TRIM_MU = threading.Lock()
+
+
+def fetch_for(server: str, cache: ST.StateCache):
+    """How the client fetches a state it lacks (tests put a fake here)."""
+    return R.http_fetch(server, cache)
+
+
+# ------------------------------------------------------------------------------------------- the expansion bound
+
+
+def _size(part, memo: dict) -> int:
+    """Components in the expanded tree below a filled state (placeholders not counted); shared states once."""
+    comps = part.get("components") if isinstance(part, dict) else None
+    if not isinstance(comps, list):
+        return 0
+    key = id(part)
+    if key not in memo:
+        memo[key] = sum(1 + _size(c.get("part"), memo) for c in comps
+                        if isinstance(c, dict) and "~placeholder" not in c)
+    return memo[key]
+
+
+def bound_expansion(content: dict, limit: int | None = None) -> dict:
+    """`content` (filled by `asmform.fill`) with at most `limit` (MAX_EXPANDED) components in its expanded tree: in
+    order, components that fit are kept; a subassembly that does not fit is kept as far as it fits (a copy: the
+    states are shared); the rest become "no_access" placeholders. The same object when it fits."""
+    limit = MAX_EXPANDED if limit is None else limit
+    memo: dict = {}
+    if _size(content, memo) <= limit:
+        return content
+    return _cut(content, limit, memo, asmform.placeholder_part())[0]
+
+
+def _cut(cont: dict, budget: int, memo: dict, placeholder: dict) -> tuple[dict, int]:
+    out, used = [], 0
+    for c in cont.get("components") or []:
+        if not isinstance(c, dict) or "~placeholder" in c:
+            out.append(c)
+            continue
+        below = _size(c.get("part"), memo)
+        if used + 1 + below <= budget:
+            out.append(c)
+            used += 1 + below
+        elif used < budget and below:  # (a subassembly: as much of it as fits)
+            sub, n = _cut(c["part"], budget - used - 1, memo, placeholder)
+            out.append({**c, "part": sub})
+            used += 1 + n
+        else:
+            out.append({**c, "part": dict(placeholder), "~placeholder": "no_access"})  # (each its own object)
+    return {**cont, "components": out}, used
+
+
+def _last_seq(msg: dict):
+    """The highest `seq` of the changes in `msg` (a welcome's catch-up), or None."""
+    seqs = [c.get("seq") for c in msg.get("changes") or [] if isinstance(c, dict)]
+    seqs = [x for x in seqs if isinstance(x, int) and not isinstance(x, bool)]
+    return max(seqs) if seqs else None
+
+
+def _item_strings(d: dict) -> dict[tuple[str, str], str]:
+    """Each component, mate and assembly feature as JSON, by (list, id)."""
+    out = {}
+    for name in LISTS:
+        items = d.get(name)
+        for x in items if isinstance(items, list) else ():
+            if isinstance(x, dict) and isinstance(x.get("id"), str):
+                out[(name, x["id"])] = json.dumps(x, sort_keys=True, default=str)
+    return out
+
+
+class AsmClient(D.DocClient):
+    """One open cloud assembly. Made by `DocClient.open` for a document whose kind is "assembly"."""
+
+    KIND = "assembly"
+    NOUN = "assembly"
+    KEYED = LISTS
+    FORMAT = ASM_FORMAT
+
+    def __init__(self, server: str, doc_id: str, meta: dict, network=None):
+        super().__init__(server, doc_id, meta, network)
+        self.cache = ST.cache_for(self.host)
+        self.resolved: R.Resolved | None = None  # (the last resolve; its `states`: those of the tree as shown)
+        self.loading: dict | None = None  # {"done", "total"} while the tree is resolved
+        self.tree: list[list] | None = None  # every [document, seq] of the tree shown (kept in the cache)
+        self.deleted: set[str] = set()  # documents deleted but pinned: shown from the cache, marked
+        self.not_here: set = set()  # (document, seq) of the states shown as "not_here" placeholders
+        self.newer_parts = False  # a part shown (anywhere in the tree) was made with a newer openswx
+        self.gone: dict[tuple, str] = {}  # (document, seq) the server said 404 for while a frame was fetched for
+        self._fresh: R.Resolved | None = None  # a resolve made off the lock, adopted by the next `_show`
+        self._refetch_mu = threading.Lock()
+        self._refetch_again = False  # a welcome came while a refetch ran: run it once more afterwards
+        self._refetch_thread: threading.Thread | None = None
+        self._refetching = False  # a thread is fetching the states a reconnect found missing
+        self.references: dict | None = None  # the last update check: {"time", "rows"} (updates.py)
+        self._pins: frozenset | None = None  # (component id, pin) as last shown or recorded (`_pins_moved`)
+        # (network thread) component id -> (seq of the frame, (document, seq)): the pin a frame fetched for sets,
+        # used for the field-by-field pins of the frames after it until the engine has applied it
+        self._net_pins: dict[str, tuple[int, tuple]] = {}
+
+    # ------------------------------------------------------------------------------------------- opening
+
+    def _format_now(self) -> int:
+        return migrate.CURRENT[self.FORMAT]
+
+    def _new_doc(self) -> AssemblyDocument:
+        return AssemblyDocument(self.meta.get("name") or "Assembly")
+
+    def _ready(self) -> None:
+        """Resolve the pinned tree of `live()` with the command lock let go (inside another command it cannot be:
+        then only what is on this computer is shown)."""
+        updates.load_kept(self)  # (the last update check, for offline: a check after the welcome replaces it)
+        updates.CHECKER.add(self)
+        with self.mu:
+            live = self.engine.live()
+        with S.unlocked():
+            if S.lock_held():
+                log.warning("opening %s inside another command: its parts come from this computer only", self.doc_id)
+                return
+            self._first_trim()
+            self._resolve(asmform.refs_of(live))
+
+    def _first_trim(self) -> None:
+        """The first assembly of a server opened in this process trims its state cache to the setting, keeping what
+        the assemblies on this computer use."""
+        with _TRIM_MU:
+            if self.host in _TRIMMED:
+                return
+            _TRIMMED.add(self.host)
+        try:
+            ST.trim_to_setting(self.cache)
+        except (OSError, ValueError):
+            log.warning("could not trim the state cache of %s", self.host, exc_info=True)
+
+    def _resolve(self, refs: list, adopt: bool = True) -> R.Resolved | None:
+        """Resolve the tree under `refs` into the cache (never under the command lock: resolve refuses). A resolve
+        that adds more than resolve.TRIM_AFTER trims the cache to the setting, keeping kept_states and this tree.
+        `adopt=False`: the result is returned, not made the shown one, and the tree is not written (a thread other
+        than the applier's: the applier shows and records it). `loading` shows the progress either way."""
+        self.loading = {"done": 0, "total": len(refs)}
+        D.changed()
+
+        def progress(done: int, total: int) -> None:
+            self.loading = {"done": done, "total": total}
+            D.changed()
+
+        try:
+            fetch = fetch_for(self.server, self.cache)
+            if not adopt:
+                inner = fetch
+
+                def fetch(doc: str, seq: int):  # (a thread of ours that is not the applier's stops at close)
+                    if self.closed:
+                        raise ST.Offline("the assembly was closed")
+                    return inner(doc, seq)
+
+            res = R.resolve(refs, self.cache, fetch, keep_deleted=frozenset(self.deleted), on_progress=progress)
+        except Exception:  # noqa: BLE001 - what the cache has is shown; the rest are placeholders
+            log.exception("could not resolve the parts of %s", self.doc_id)
+            res = None
+        finally:
+            self.loading = None
+            D.changed()
+        if res is not None and adopt:
+            self.resolved = res
+            self._set_tree([list(k) for k in res.states] + [list(k) for k in res.missing])
+        return res
+
+    def _set_tree(self, pairs: list) -> None:
+        """Keep the tree (every [document, seq]) where states.kept_states reads it: here and in the store's meta."""
+        tree = sorted({(d, s) for d, s in pairs if isinstance(d, str) and isinstance(s, int)})
+        tree = [list(k) for k in tree]
+        if tree == self.tree:
+            return
+        self.tree = tree
+        self.meta["tree"] = tree
+        if self.store is not None:
+            try:
+                self.store.write_meta(tree=tree)
+            except OSError:
+                log.exception("could not write the tree of %s", self.doc_id)
+
+    def _write_meta(self) -> None:
+        super()._write_meta()
+        if self.store is not None:
+            try:
+                self.store.write_meta(kind=self.KIND, **({"tree": self.tree} if self.tree is not None else {}))
+            except OSError:
+                log.exception("could not write the store meta of %s", self.doc_id)
+
+    # ------------------------------------------------------------------------------------------- showing
+
+    def _content(self) -> dict:
+        return D.plain(self.blobs.externalize(self.doc.to_dict(cloud=True), full=True))
+
+    def _show(self, target: dict) -> None:
+        """Load `target` with each component's pinned state filled in, positions as given (no solve), the mate
+        status evaluated at them. States come from memory or the cache (never the network: this runs under the
+        lock); each distinct state's document is made once and reused by the next load while its state is pinned."""
+        doc = self.doc
+        fresh, self._fresh = self._fresh, None
+        if fresh is not None:  # (resolved off the lock after a reconnect)
+            self.resolved = fresh
+        known = self.resolved.states if self.resolved is not None else {}
+        missing = {**self.gone, **(self.resolved.missing if self.resolved is not None else {})}
+        used: dict = {}
+        asked: list = []
+
+        def state(d: str, s: int):
+            key = (d, s)
+            asked.append(key)
+            got = known.get(key)
+            if got is None:
+                got = self.cache.get(d, s)
+            if got is not None:
+                used[key] = got
+            return got
+
+        not_here: set = set()
+
+        def why(d: str, s: int) -> str:
+            reason = missing.get((d, s), "not_here")
+            if reason == "not_here":
+                not_here.add((d, s))
+            return reason
+
+        filled = bound_expansion(asmform.fill(target, state, why))
+        if self.deleted:
+            filled = {**filled, "components": [
+                {**c, "~deleted": True} if isinstance(c, dict) and "~placeholder" not in c
+                and isinstance(c.get("ref"), dict) and c["ref"].get("document") in self.deleted else c
+                for c in filled.get("components") or []]}
+        doc.newer_format = migrate.newer(target, self.FORMAT)  # (a newer format: shown as it is, view only)
+        self._load(doc, filled)
+        if self.resolved is None:
+            self.resolved = R.Resolved()
+        self.resolved.states = used  # (only the states the tree shows stay in memory)
+        self.not_here = not_here
+        self.newer_parts = doc.has_newer_parts()  # (once per load, not at every status)
+        self._set_tree(asked)
+        self._pins_moved()
+
+    # ------------------------------------------------------------------------------- states a frame pins
+
+    def prefetch_states(self, msg: dict) -> None:
+        """Network thread, never under `APP.lock`, before a server message reaches the applier: fetch the states that
+        its changes pin, whole or field by field (and what they pin), that are not in the cache, so the applier shows
+        them from the cache. Only changes are looked at (a `change`, and the catch-up `changes` of a welcome): a
+        welcome's whole `content` goes to the applier at once, and the open or reconnect resolves its tree off the
+        lock, with progress (`_ready`, `_refetch`). A 404 is remembered (a "no_access" placeholder, not an error); an
+        unreachable server raises `TransferError(final=False)` (the network tries again and tells the user it is
+        downloading)."""
+        from openswx.collab.blobs import TransferError
+        kind = msg.get("t") if isinstance(msg, dict) else None
+        if kind == "welcome":
+            changes = msg.get("changes")
+            if not isinstance(changes, list) or not changes:
+                return
+            msg = {"changes": changes}
+        elif kind not in ("change", "change.revert.result", None):  # (a revert's ops: the reverting client's own)
+            return
+        now: dict[str, asmform.Ref] | None = None
+        live_seq = 0
+
+        def current(cid: str):  # (the pin a component has before this frame)
+            nonlocal now, live_seq
+            if now is None:
+                with self.mu:
+                    live = self.engine.live() if self.engine is not None else {}
+                    live_seq = self.engine.seq if self.engine is not None else 0
+                comps = live.get("components") if isinstance(live, dict) else None
+                now = {}
+                for c in comps if isinstance(comps, list) else ():
+                    if isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("ref"), dict):
+                        now[c["id"]] = (c["ref"].get("document"), c["ref"].get("seq"))
+            seen = self._net_pins.get(cid)
+            if seen is not None and seen[0] > live_seq:  # (set by a frame fetched for but not shown yet)
+                return seen[1]
+            return now.get(cid)
+
+        after: dict = {}
+        found = dict.fromkeys([*asmform.refs_in(msg), *asmform.field_pins(msg, current, after)])
+        frame_seq = _last_seq(msg) if kind == "welcome" or kind is None else msg.get("seq")
+        if isinstance(frame_seq, int) and not isinstance(frame_seq, bool):
+            with self.mu:
+                shown = self.engine.seq if self.engine is not None else 0
+            for cid in [k for k, v in self._net_pins.items() if v[0] <= shown]:
+                del self._net_pins[cid]  # (shown by now: the component's own pin is used)
+            for cid, pin in after.items():
+                if cid in self._net_pins or len(self._net_pins) < asmform.MAX_STATES:
+                    self._net_pins[cid] = (frame_seq, pin)
+        refs = [r for r in list(found)[:asmform.MAX_STATES] if not self.cache.has(*r)]
+        if not refs:
+            return
+        fetch = fetch_for(self.server, self.cache)
+        sure: set = set()  # (what the server answered 404 for: the nesting and count cut-offs are not 404s)
+
+        def watched(doc: str, seq: int):
+            try:
+                return fetch(doc, seq)
+            except ST.Gone:
+                sure.add((doc, seq))
+                raise
+
+        res = R.resolve(refs, self.cache, watched, keep_deleted=frozenset(self.deleted))
+        for key, why in res.missing.items():
+            if why == "no_access" and key in sure and len(self.gone) < asmform.MAX_STATES:
+                self.gone[key] = why
+        if any(why == "not_here" for why in res.missing.values()):
+            raise TransferError("could not download a part this assembly uses")
+
+    def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
+        result = super()._after_receive(out)
+        if self.not_here and not self.closed and any(ev.get("kind") == "welcome" for ev in out["events"]):
+            with self._refetch_mu:
+                if self._refetching:
+                    self._refetch_again = True  # (the connection is back again: once more afterwards)
+                else:
+                    self._refetching = True  # (the connection is back: fetch what was missing, then show it)
+                    self._refetch_thread = threading.Thread(target=self._refetch, name="openswx-collab-states",
+                                                            daemon=True)
+                    self._refetch_thread.start()
+        return result
+
+    def _refetch(self) -> None:
+        """Off the command lock: resolve the tree of `live()` again, fetching what is still missing, and hand the
+        result to the applier (nothing shown or recorded from here) when a state that was "not here" came."""
+        while not self.closed:
+            try:
+                with self.mu:
+                    live = self.engine.live()
+                res = self._resolve(asmform.refs_of(live), adopt=False)
+                if self.closed:
+                    break  # (closed meanwhile: nothing of this thread's touches the client or the globals)
+                if res is not None and any(k in res.states for k in list(self.not_here)):
+                    self._fresh = res
+                    self._reload_due = True
+                    D.APPLIER.poke()
+            except Exception:  # noqa: BLE001 - the placeholders stay; the next reconnect tries again
+                log.exception("could not fetch the missing parts of %s", self.doc_id)
+            with self._refetch_mu:
+                if not (self._refetch_again and self.not_here and not self.closed):
+                    break
+                self._refetch_again = False
+        with self._refetch_mu:
+            self._refetch_again = self._refetching = False
+
+    def close(self) -> None:
+        """Stop syncing (doc.py), and let the thread that fetches missing states go: it stops fetching and is waited
+        for a little (a bounded join: it never blocks the close for long). The update checker forgets the assembly
+        (a check of it that is running is waited for, as briefly)."""
+        super().close()
+        updates.CHECKER.remove(self)
+        t = self._refetch_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(2.0)
+
+    def _abort(self) -> None:
+        super()._abort()
+        updates.CHECKER.remove(self)  # (a welcome while opening may have asked for a check)
+
+    @staticmethod
+    def _load(doc: AssemblyDocument, filled: dict) -> None:
+        """`doc.load_dict(filled, solve=False)`, giving each component pinned to a state shown before the document
+        made for it then (a part: its state never changes; a subassembly: when its filled content is the same), so
+        a load builds only the states it did not show yet (load_dict's `docs`: updates.reusable_docs)."""
+        doc.load_dict(filled, solve=False, docs=updates.reusable_docs(doc, filled), cloud=True)
+
+    def _patch(self, ops: list[dict]) -> bool:
+        """A remote change, an undo or a rollback: show `live()` whole, as given (never solved). No rebuild."""
+        self._reload()
+        return False
+
+    # ---------------------------------------------------------------------------------------- local changes
+
+    def _prime(self) -> None:
+        if self._feature_json is None:
+            self._feature_json = _item_strings(D.plain(self.blobs.externalize(self.doc.to_dict(cloud=True))))
+
+    def _written(self, after: dict) -> tuple[set, dict]:
+        """("components" | "mates" | "features", id) of every item whose JSON changed since `_prime`."""
+        now = _item_strings(after)
+        old = self._feature_json or {}
+        return {k for k, s in now.items() if old.get(k) != s}, now
+
+    def _written_vs(self, after: dict, base: dict) -> set:
+        a, b = _item_strings(after), _item_strings(base)
+        return {k for k, s in a.items() if b.get(k) != s}
+
+    def _reads(self, after: dict, written: set) -> list[list[str]]:
+        """The components a written item relies on without writing them: those a written mate names, a written
+        pattern's or mirror's seeds, and a written instance's seed."""
+        ids = {c.get("name"): c.get("id") for c in after.get("components") or [] if isinstance(c, dict)}
+        out: dict[str, list[str]] = {}
+
+        def need(name) -> None:
+            cid = ids.get(name) if isinstance(name, str) else None
+            if isinstance(cid, str) and ("components", cid) not in written:
+                out.setdefault(cid, ["components", cid])
+
+        for m in after.get("mates") or []:
+            if isinstance(m, dict) and ("mates", m.get("id")) in written:
+                for k in ("a", "b", "a2", "b2"):
+                    if isinstance(m.get(k), dict):
+                        need(m[k].get("component"))
+        for f in after.get("features") or []:
+            if isinstance(f, dict) and ("features", f.get("id")) in written and f.get("type") in SEED_TYPES:
+                for seed in f.get("seeds") if isinstance(f.get("seeds"), list) else ():
+                    need(seed)
+        for c in after.get("components") or []:
+            if isinstance(c, dict) and ("components", c.get("id")) in written and isinstance(c.get("derived"), dict):
+                need(c["derived"].get("seed"))
+        return list(out.values())[:D.MAX_READS]
+
+    def _renamed(self, before: dict, list_name: str, name: str, live: dict) -> dict | None:
+        if list_name not in LISTS:
+            return None
+        d = copy.deepcopy(before)
+        items = [x for x in d.get(list_name) or [] if isinstance(x, dict)]
+        theirs = {x.get("id"): x for x in live.get(list_name) or [] if isinstance(x, dict)}
+        mine = [x for x in items if x.get("name") == name and (theirs.get(x.get("id")) or {}).get("name") != name]
+        if not mine:
+            prefix = self.engine.client_id + "."
+            mine = [x for x in items if x.get("name") == name and str(x.get("id", "")).startswith(prefix)]
+        if not mine:
+            return None
+        new = D._next_free(name, {x.get("name") for x in items} | {x.get("name") for x in theirs.values()})
+        mine[-1]["name"] = new
+        if list_name == "components":
+            asmform.rename_component(d, live, name, new)
+        elif list_name == "mates":
+            asmform.rename_mate(d, live, name, new)
+        else:  # (an assembly feature: the instances our changes made name it)
+            for c in asmform.ours(d.get("components"), live.get("components")):
+                der = c.get("derived")
+                if isinstance(der, dict) and der.get("feature") == name:
+                    der["feature"] = new
+        return d
+
+    def _fix_labels(self, fids: set[str]) -> bool:
+        return False  # (sketch labels: parts only)
+
+    # ---------------------------------------------------------------------------------- the update check
+
+    def _other(self, m: dict) -> None:
+        """doc.py's, then an update check after every welcome (on open and after a reconnect) and at once on
+        `reference.update` (a document a component uses got a named version). The check runs on the checker's
+        thread, never here."""
+        super()._other(m)
+        if m.get("t") in ("welcome", "reference.update") and not self.closed:
+            updates.poke(self, throttle=m.get("t") == "reference.update")
+
+    def update_marks(self) -> dict[str, str]:
+        """Component name -> "version" | "edits": the components whose document moved on (the summary's markers)."""
+        return updates.marks(self)
+
+    def cloud_banner(self) -> dict | None:
+        """The update banner (updates.banner), or None."""
+        return updates.banner(self)
+
+    def _item_word(self, list_name: str) -> str:
+        return {"components": "component", "mates": "mate"}.get(list_name, "assembly feature")
+
+    def _apply_again_ops(self, ops: list[dict]) -> None:
+        """Apply Again's operations applied to the assembly's cloud form (`asmform.apply_ops`: PatchError when one
+        does not fit) and shown (`_show`: states from memory or the cache, never the network)."""
+        target = asmform.apply_ops(self.doc.to_dict(cloud=True), ops)
+        try:
+            self._show(target)
+        except Exception as exc:  # noqa: BLE001 - never leave a half-loaded assembly: the engine's document again
+            log.exception("showing %s after Apply again failed", self.doc_id)
+            self._reload()
+            raise DocumentError(f"your edit could not be applied again: {self.doc.name} could not be shown with it "
+                                f"({type(exc).__name__}). Nothing was applied") from exc
+
+    def _report(self) -> None:
+        """Assemblies have no rebuild report."""
+
+    # ---------------------------------------------------------------------------------- names and targets
+
+    def _items(self, list_name: str) -> list:
+        """(id, name) of the open assembly's components, mates or assembly features (parked ones too)."""
+        doc = self.doc
+        if doc is None:
+            return []
+        if list_name == "components":
+            return [(c.id, c.name) for c in doc._all_components()]
+        items = doc._all_mates() if list_name == "mates" else doc.features
+        return [(x.get("id"), x.get("name")) for x in items if isinstance(x, dict)]
+
+    def _what(self, path: list, before: dict | None) -> str:
+        if path[:1] and path[0] in LISTS:
+            if len(path) < 2:
+                return {"components": "the components", "mates": "the mates", "features": "the assembly features"}[
+                    path[0]]
+            for iid, name in self._items(path[0]):
+                if iid == path[1]:
+                    return str(name or iid)
+            for x in (before or {}).get(path[0]) or []:
+                if isinstance(x, dict) and x.get("id") == path[1]:
+                    return str(x.get("name") or path[1])
+            return str(path[1])
+        return f"the assembly's {path[0]}" if path else "the assembly"
+
+    def feature_target(self, name: str) -> list[str]:
+        """A lock path for a component, mate or assembly feature name or id ('structure': the components list)."""
+        if name == "structure":
+            return ["components"]
+        for list_name in LISTS:
+            for iid, n in self._items(list_name):
+                if isinstance(iid, str) and name in (n, iid):
+                    return [list_name, iid]
+        raise DocumentError(f"no component, mate or assembly feature named {name!r} (or 'structure' for the "
+                            f"components)")
+
+    def lock_target(self, path) -> str:
+        parts = path.split("/") if isinstance(path, str) else list(path or [])
+        if parts == ["components"]:
+            return "structure"
+        if len(parts) >= 2 and parts[0] in LISTS:
+            for iid, name in self._items(parts[0]):
+                if iid == parts[1]:
+                    return str(name or parts[1])
+            return str(parts[1])
+        return "/".join(str(x) for x in parts)
+
+    # ---------------------------------------------------------------------------------------- the rest
+
+    def backup_snapshot(self):
+        return None  # (an assembly's backup would hold no parts: its parts' own backups do)
+
+    def view_only(self) -> dict | None:
+        """The part's reasons in the part's order (a viewer's banner says "assembly"), then a part (anywhere in the
+        tree) made with a newer openswx ("newer_parts")."""
+        vo = super().view_only()
+        words = S.VIEW_ONLY_WORDS
+        if vo is not None:
+            return {**vo, "message": words["viewer_assembly"]} if vo["reason"] == "viewer" else vo
+        if self.newer_parts:
+            return {"reason": "newer_parts", "message": words["newer_parts"]}
+        return None
+
+    def _partly(self) -> bool:
+        return bool(self.not_here)
+
+    def _local(self, command: str) -> None:
+        super()._local(command)
+        if self.doc is not None:
+            self.newer_parts = self.doc.has_newer_parts()  # (what the command inserted)
+        self._pins_moved()
+
+    def _pins_moved(self) -> None:
+        """After a load or a local change: when a component's pin moved (an undo of an update, a remote re-pin, an
+        insert), the last update check's rows are about the old pins, so the assembly is checked again (throttled:
+        at most one check every updates.MIN_GAP seconds)."""
+        doc = self.doc
+        pins = frozenset((c.id, c.state_key) for c in doc._all_components()) if doc is not None else frozenset()
+        old, self._pins = self._pins, pins
+        if old is not None and pins != old and self.references is not None and not self.closed:
+            updates.poke(self, throttle=True)
+
+    def status(self) -> dict:
+        return {**super().status(), "loading": self.loading}

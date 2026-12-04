@@ -6,12 +6,13 @@ The states (exact words):
     N waiting              online, N changes of yours not yet answered by the server
     Offline, N waiting     the server cannot be reached (or the listing is the one saved here); N may be 0
     Not on this computer   never opened here: it opens only while online
+    Partly on this computer  an open assembly shows a part it could not fetch (it was offline then)
     View only              you can look, not change (the role is viewer, or the server says read only)
     Sync issue             something needs you (`issue_count`: an entry in the Sync issues list, issues.py)
     Out of date            an open part that could not be shown as the engine has it and could not reload
 
-The first that applies wins, in this order: Out of date, Sync issue, Not on this computer, View only, then
-the waiting ones, then Up to date.
+The first that applies wins, in this order: Out of date, Sync issue, Not on this computer, Partly on this
+computer, View only, then the waiting ones, then Up to date.
 A viewer's part with changes of yours waiting is a Sync issue, open or closed: those changes are held
 (issues.py), so View only is a part with nothing of yours waiting.
 
@@ -28,6 +29,7 @@ from openswx.collab import ids, store
 
 UP_TO_DATE = "Up to date"
 NOT_HERE = "Not on this computer"
+PARTLY = "Partly on this computer"
 VIEW_ONLY = "View only"
 SYNC_ISSUE = "Sync issue"
 OUT_OF_DATE = "Out of date"
@@ -42,14 +44,17 @@ def offline_waiting(n: int) -> str:
 
 
 def word(*, out_of_date: bool = False, issues: int = 0, here: bool = True, view_only: bool = False,
-         online: bool = True, pending: int = 0) -> str:
-    """The state's words from what is known of the part (see the module's docstring for the order)."""
+         online: bool = True, pending: int = 0, partly: bool = False) -> str:
+    """The state's words from what is known of the part (see the module's docstring for the order). partly: an
+    open assembly shows a state that is not on this computer."""
     if out_of_date:
         return OUT_OF_DATE
     if issues:
         return SYNC_ISSUE
     if not here:
         return NOT_HERE
+    if partly:
+        return PARTLY
     if view_only:
         return VIEW_ONLY
     if not online:

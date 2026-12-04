@@ -177,17 +177,30 @@ def save_alternate_position(name: str) -> dict:
 
 
 @command(category="assembly")
-def show_alternate_position(name: str) -> dict:
-    """Put the components back where an alternate position has them (the mates are then re-solved)."""
+def show_alternate_position(name: str | None = None) -> dict:
+    """Show a saved alternate position by name. In a local assembly the components are put back where it has
+    them (the mates are then re-solved). In a cloud assembly it is this user's view only: the components are
+    shown where it has them and nobody's positions change. name=None stops showing one (the components are
+    shown where they are). Returns the assembly."""
     import numpy as np
     asm = APP.asm
+    if name is None:
+        asm.active_alternate_position = None
+        asm.revision += 1
+        return asm.summary()
     pos = (getattr(asm, "alternate_positions", {}) or {}).get(name)
     if pos is None:
         raise DocumentError(f"no alternate position {name!r}")
+    if asm.cloud:  # (a per-user key: nothing shared is written)
+        asm.active_alternate_position = name
+        asm.revision += 1
+        return asm.summary()
+    asm.active_alternate_position = None
     asm._checkpoint()
     for c in asm.components:
         if c.name in pos:
             c.x = np.array(pos[c.name], float)
+            c.place()
     asm.solve()
     asm.revision += 1
     return asm.summary()

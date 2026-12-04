@@ -177,6 +177,8 @@ def _hooks_after(tokens: list, ok: bool) -> None:
 # a local file's from open_part (a newer format, or a file this user cannot write).
 VIEW_ONLY_WORDS = {
     "viewer": "You can view this part. Ask a project owner for edit access.",
+    "viewer_assembly": "You can view this assembly. Ask a project owner for edit access.",
+    "newer_parts": "Contains a part made with a newer openswx: update to edit",
     "newer_format": "Made with a newer openswx: update to edit.",
     "held": "Changes held from another account: Sync issues",
     "read_only_file": "This file is read only on this computer: save a copy to edit it.",
@@ -188,7 +190,8 @@ _VIEW_ONLY_HINTS = {
     "held": " (collab_issues lists them; collab_discard_held gives them up and keeps a copy)",
 }
 # Mutating commands a view-only document still allows: other documents and files, what you look at (the rollback
-# bar, the active configuration and display state are each person's own, never sent; not edit_in_context, whose
+# bar, the active configuration, display state and alternate position and whether the view is exploded are each
+# person's own, never sent (set_exploded refuses clear=True itself); not edit_in_context, whose
 # edits would land in the view-only assembly), Save a copy (save_part
 # refuses a Save itself), copying out to the libraries, and the collaboration commands (that is how a hold ends).
 # batch checks each of its commands. Every other mutating command on a view-only active document is refused before
@@ -196,7 +199,8 @@ _VIEW_ONLY_HINTS = {
 VIEW_ONLY_ALLOWED = frozenset({
     "new_part", "new_assembly", "open_part", "save_part", "activate_document", "close_document", "recover_document",
     "discard_recovered", "save_custom_material", "delete_custom_material", "rollback", "activate_configuration",
-    "activate_display_state", "return_to_assembly", "save_library_feature",
+    "activate_display_state", "show_alternate_position", "set_exploded", "return_to_assembly",
+    "save_library_feature",
     "add_part_to_design_library", "delete_library_item", "batch",
 })
 VIEW_ONLY_REFUSED = frozenset({"collab_restore"})  # (a collab_ command that changes the part: refused like an edit)
@@ -468,6 +472,17 @@ def _mark_dirty(doc) -> None:
         doc.dirty, doc._clean = True, None
 
 
+def lock_held() -> bool:
+    """Whether this thread holds the command lock (`APP.lock`): work that waits for the network must not run then."""
+    return APP.lock._is_owned()  # noqa: SLF001 - RLock has no public test for its owner
+
+
+def can_unlock() -> bool:
+    """Whether `unlocked()` would let go of the command lock here (the outermost command, not a preview), asked
+    without letting go of it."""
+    return lock_held() and not getattr(_TL, "preview", False) and getattr(_TL, "depth", 0) == 1
+
+
 @contextlib.contextmanager
 def unlocked():
     """Let other commands run during a long computation. Use inside a command, around work on data it has
@@ -546,8 +561,9 @@ def preview_refusal(name: str, args) -> str | None:
         return "a preview needs a command name and its arguments"
     if not (feature_command(name) or (name in PREVIEW_EXTRA and name in COMMANDS)):
         return f"{name!r} cannot be previewed (only commands that make or change a feature can)"
-    if name == "insert_component" and args.get("source") not in APP.documents:
-        return "a component preview takes an open document, not a file"
+    cloud_doc = isinstance(args.get("document_id"), str) and args.get("source") is None  # (from the state cache)
+    if name == "insert_component" and args.get("source") not in APP.documents and not cloud_doc:
+        return "a component preview takes an open document or a cloud document, not a file"
     if name == "redefine_feature" and not feature_command(str(args.get("command_name"))):
         return f"{args.get('command_name')!r} cannot be previewed (only commands that make or change a feature can)"
     return None
@@ -569,16 +585,36 @@ def preview(name: str, args: dict | None = None, wait: bool = True) -> dict:
         APP.lock.release()
 
 
+class _PreviewCloud:
+    """What the preview copy of a cloud assembly keeps of its collaboration client: enough for a cloud component to
+    be inserted into the copy from the state cache (its document, server and cache; the lock is never let go in a
+    preview, so nothing is fetched), and nothing that syncs (the copy is not a cloud document to the collaboration
+    commands: `collab.doc.client_for` gives None for it)."""
+
+    closed = False
+
+    def __init__(self, client):
+        self.doc_id, self.server, self.cache = client.doc_id, client.server, client.cache
+
+    def view_only(self) -> None:
+        return None  # (the preview copy: the real assembly's view-only gate ran before the preview)
+
+
 def _preview_locked(name: str, args: dict) -> dict:
     with APP.lock:
         key = APP.active
         real = APP.active_doc
         clone = type(real)(real.name)
+        docs = None
         if getattr(real, "kind", "part") == "assembly":
             clone.live_docs = APP.documents
+            if getattr(real, "cloud", False):  # (states never change: their documents are shared, not made again)
+                clone._collab = _PreviewCloud(real._collab)
+                docs = {c.state_key: c._doc for c in real._all_components()
+                        if c.state_key is not None and not c.placeholder and c._doc is not None}
         if "_rb_cache" in real.__dict__:  # (the rebuild picks up at the feature being previewed, not from scratch;
             clone.__dict__["_rb_cache"] = real.__dict__["_rb_cache"]  # entries are keyed by content, copied on read)
-        clone.load_dict(real.to_dict())
+        clone.load_dict(real.to_dict(), **({"docs": docs} if docs is not None else {}))
         APP.documents[key] = clone
         _TL.preview = True
         try:

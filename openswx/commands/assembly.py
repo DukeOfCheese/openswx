@@ -31,17 +31,54 @@ def new_assembly(name: str | None = None) -> dict:
     return APP.active_doc.summary()
 
 
+_LOCAL_IN_CLOUD = "a local part cannot go into a cloud assembly: move it to the Cloud first"
+
+
+def _cloud_pin(asm, source: str | None, document_id: str | None, seq, version) -> str | None:
+    """The cloud document an insert or replace takes (None: a local source), its pin checked before anything is
+    fetched; refuses a local source in a cloud assembly and a cloud document in a local one. In a cloud assembly,
+    `source` may name an open cloud document of its server (then its document id is used)."""
+    if document_id is None and (seq is not None or version is not None):
+        raise DocumentError("seq and version go with document_id (a cloud document)")
+    if document_id is not None:
+        if source is not None:
+            raise DocumentError("give source (a local part) or document_id (a cloud one), not both")
+        from openswx.collab.commands_collab import check_pin
+        check_pin(document_id, seq, version)
+        if not asm.cloud:
+            raise DocumentError("cloud parts go into cloud assemblies")
+        return document_id
+    if not asm.cloud:
+        return None
+    c = getattr(APP.documents.get(source), "_collab", None) if isinstance(source, str) else None
+    if c is not None and not c.closed and c.server == asm._collab.server:
+        return c.doc_id
+    raise DocumentError(_LOCAL_IN_CLOUD)
+
+
 @command(category="assembly")
-def insert_component(source: str, position: Vec3 | None = None, rotation_deg: Vec3 | None = None,
-                     fixed: bool | None = None) -> dict:
+def insert_component(source: str | None = None, position: Vec3 | None = None, rotation_deg: Vec3 | None = None,
+                     fixed: bool | None = None, document_id: str | None = None, seq: int | None = None,
+                     version: str | None = None) -> dict:
     """Insert a part into the active assembly. `source` is an open part document name (stays linked: edits
     to the part update the assembly; an open assembly goes in as a subassembly) or a file path
     (.oswprt/.oswasm, which the assembly then refers to, or .step/.x_t/.x_b/.sldprt, which it keeps a copy of).
     For a design made of several parts, make each part its own document (new_part), then insert each by name:
     saving the assembly writes each part to its own .oswprt file beside it. The first component is fixed.
-    position in mm, rotation_deg as XYZ Euler angles. Returns the component's name (e.g. 'Plate-1', for
-    add_mate) and the assembly."""
+    position in mm, rotation_deg as XYZ Euler angles. In a cloud assembly (collab_open, collab_new_assembly)
+    components come from the Cloud instead: document_id is a cloud part or assembly of its organisation
+    (collab_insertable lists them; source may name an open cloud part instead), pinned to its latest state, or to
+    `seq` (a change number) or `version` (a named version's name, e.g. 'Rev A'); a local file or part is refused
+    there (move it to the Cloud first), and document_id in a local assembly. Inside a batch the state must be
+    on this computer already (collab_fetch_state first). Returns the component's name (e.g. 'Plate-1', for
+    add_mate) and the assembly (and, from the Cloud, document_id, seq and version)."""
     asm = APP.asm
+    cloud = _cloud_pin(asm, source, document_id, seq, version)
+    if cloud is not None:
+        from openswx.collab.commands_collab import insert_cloud
+        return insert_cloud(asm, cloud, seq, version, position, rotation_deg, fixed)
+    if source is None:
+        raise DocumentError("give source: an open part's name or a file")
     file = None
     if source in APP.documents:  # an open part, or an open assembly inserted as a subassembly
         part, link = APP.documents[source], source
@@ -136,6 +173,8 @@ def redefine_mate(name: str, type: str, entity1: str | dict, entity2: str | dict
     asm._undo.pop()  # (one undo step: the checkpoint before the old mate came out)
     new = asm.mates.pop()
     new["name"], asm.mate_counter = name, counter
+    if isinstance(old.get("id"), str):  # (the same mate, edited: it keeps its id)
+        new["id"] = old["id"]
     asm.mates.insert(at, new)
     asm.solve()
     return {"mate": name, "assembly": asm.summary()}
@@ -172,6 +211,7 @@ def rotate_component(name: str, axis: Vec3, angle_deg: float) -> dict:
     import numpy as _np
     ax = _np.array(axis, float) / _np.linalg.norm(axis)
     asm._checkpoint()
+    c.place()  # (its own pose from now on)
     steps = max(1, int(_np.ceil(abs(angle_deg) / 30.0)))  # turn in small steps so driven mates follow (stay on branch)
     for _ in range(steps):
         c.x[:3] = (_R.from_rotvec(ax * _np.radians(angle_deg / steps)) * _R.from_rotvec(c.x[:3])).as_rotvec()
@@ -236,6 +276,10 @@ def explode_step(components: list[str], direction: Vec3, distance: float) -> dic
 @command(category="assembly")
 def set_exploded(exploded: bool, clear: bool = False) -> dict:
     """Explode / collapse the assembly view; clear=True deletes all explode steps."""
+    if clear:  # (deleting the steps is an edit; exploding or collapsing changes only what this user sees)
+        vo = _S.view_only(APP.asm)
+        if vo is not None:
+            raise DocumentError(f"{APP.asm.name} is view only: {vo['message']}")
     APP.asm.set_exploded(exploded, clear)
     return APP.asm.summary()
 
@@ -334,11 +378,21 @@ def return_to_assembly() -> dict:
 
 
 @command(category="assembly")
-def replace_component(name: str, source: str, all_instances: bool = False) -> dict:
+def replace_component(name: str, source: str | None = None, all_instances: bool = False,
+                      document_id: str | None = None, seq: int | None = None, version: str | None = None) -> dict:
     """Replace Components: swap a component's part for another (an open part document name or a file), in
     the same place; all_instances replaces every instance of that part. Mates whose faces the new part no
-    longer has show as failing."""
+    longer has show as failing. In a cloud assembly the new part comes from the Cloud: document_id (a part or
+    assembly of its organisation; collab_insertable), at its latest state, `seq` or `version` (a named version's
+    name), and all_instances takes every component pinned to the same state; a local file is refused there,
+    and document_id in a local assembly. Returns {replaced: names, failing_mates, assembly}."""
     asm = APP.asm
+    cloud = _cloud_pin(asm, source, document_id, seq, version)
+    if cloud is not None:
+        from openswx.collab.commands_collab import replace_cloud
+        return replace_cloud(asm, name, cloud, seq, version, all_instances)
+    if source is None:
+        raise DocumentError("give source: an open part's name or a file")
     if source in APP.documents:
         part, link = APP.documents[source], source
     else:

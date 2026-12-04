@@ -148,7 +148,7 @@ const MIXIN = {
     const d = this.collabDoc();
     this.collabRenderPeople(d);
     this.collabRenderSync(d);
-    if (this.model) { this.renderViewOnly(); this.renderQuickAccessState(); }
+    if (this.model) { this.renderViewOnly(); this.renderQuickAccessState(); this.asmCloudRender?.(); }
     const sig = d ? JSON.stringify([d.locks, d.broken, (d.peers || []).map((p) => [p.client_id, p.colour])]) : "";
     if (sig !== this.cl.treeSig) { this.cl.treeSig = sig; if (this.model) this.renderTree(); }
     this.collabConflicts(d);
@@ -1134,7 +1134,7 @@ const MIXIN = {
 
   async collabShareDialog() {
     if (this.collabDoc()) return this.toast(`${esc(this.model.name)} is already shared`);
-    if ((this.model?.kind || "part") !== "part") return this.toast("Only parts can be shared for now (assemblies come later)", "err");
+    if ((this.model?.kind || "part") !== "part") return this.toast("Moving a local assembly to the Cloud is not available yet: make a new assembly in the Cloud and insert cloud parts.", "err");
     const orgs = await this.collabProjects();
     if (!orgs) return;
     if (!orgs.length) return this.modal("Share This Part", "<p>Your account is not in any organisation on this server yet: ask its owner for an invitation.</p>", null, "help");

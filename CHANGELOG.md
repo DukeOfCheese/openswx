@@ -8,6 +8,37 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
+- **Cloud assemblies.** An assembly can live in the Cloud and be edited live by everyone in its project, as a
+  cloud part is. Each component is pinned to a state of a cloud part or subassembly of the same organisation, so
+  someone editing a part never moves anything in an assembly until it is updated.
+  - **Open and edit.** A cloud assembly opens from the Cloud in Home's file browser (or `collab_open`), and Open
+    Subassembly in the tree opens a component's subassembly. The parts it uses are fetched once and kept on this
+    computer (Tools > User Settings, `state_cache_mb`, "Space for parts of cloud assemblies", 1 GB by default),
+    with "Loading parts N of M" while that runs. Components, mates and assembly features are edited by several
+    people at once; a component someone drags is locked for the others while they drag it, and positions arrive
+    as they were solved, so nothing is sent back. Undo takes back only your own changes; a change the server
+    refuses is undone a moment later and becomes a Sync issue (Apply again makes it again on the assembly as it
+    is now). Two people inserting the same part at once get distinct names (`Bracket-2`, `Bracket-3`), and a
+    mate of the renamed one follows it.
+  - **Offline.** An assembly opened on this computer before opens and edits offline, its parts from what is kept
+    here; changes wait on disk and go when the server is back. A part that is not on this computer is shown as a
+    placeholder ("Not on this computer") and fetched when the connection is back ("Partly on this computer");
+    one you cannot open is "Not available", and a deleted one is shown as it was, marked.
+  - **Updates.** When a part or subassembly an assembly uses moves on, its components are marked in the tree and
+    a banner says how many parts have newer changes (at once when someone names a version; otherwise checked
+    every few minutes and after each reconnect). **Review** shows, for each, the states it can go to (the latest
+    and the latest named version), who changed it, its history, and which mates would fail; **Update** re-pins
+    the chosen components for everyone as one change (undo takes it back, offline too), never moving a component
+    back, and leaves failing mates in place. A viewer sees the banner without Review. Agents: `collab_updates`,
+    `collab_update`.
+  - **Insert from the Cloud.** Insert Component in a cloud assembly lists the parts and assemblies of its
+    organisation (offline: those kept here), without those that would contain the assembly itself, and pins the
+    new component to the latest state (agents: `collab_insertable`, `insert_component(document_id=..., seq=...,
+    version=...)`, `replace_component(..., document_id=...)`, `collab_fetch_state` to use one inside a batch).
+    Agents make a new cloud assembly with `collab_new_assembly`, and read another document's history with
+    `collab_history(document_id=..., after=..., before=...)`. A local part cannot go into a cloud assembly (move
+    it to the Cloud first), nor a cloud part into a local one. Moving a local assembly to the Cloud is not
+    available yet: make a new assembly in the Cloud and insert cloud parts.
 - View > Document Tabs shows or hides the tab strip over the 3D view; hidden, the view takes the space back. The
   choice is kept in User Settings (`show_document_tabs`), and the Window menu and Ctrl+Tab still switch documents.
 - Windows desktop app: hovering the app's taskbar button shows one preview per open document, as SOLIDWORKS and
@@ -15,6 +46,9 @@ formats or commands; files are migrated automatically and the change is listed h
   `taskbar_previews` turns this off.
 
 ### Changed
+
+- `collab_history` is refused inside a batch, for parts too (it asks the collaboration server, which a command
+  inside a batch cannot wait for): call it on its own.
 
 - **The synced drive: Home is a file browser.** Local files and cloud parts sit side by side in one browser:
   the documents folder (and folders added in Tools > User Settings, `local_roots`) as Local roots, and the

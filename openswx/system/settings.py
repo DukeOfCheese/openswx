@@ -49,6 +49,8 @@ SETTINGS = {
     "new_part_location": {"default": "local", "choices": ["local", "cloud"],
                           "doc": "Where New Part creates a part when there is a choice (the last one picked)"},
     "local_roots": {"default": [], "doc": "Extra folders shown beside the documents folder in the file browser (a list of paths)"},
+    "state_cache_mb": {"default": 1024, "min": 0, "max": 10_000_000, "label": "Space for parts of cloud assemblies (MB)",
+                       "doc": "Space for parts kept for cloud assemblies (MB)"},
     "autosave_local": {"default": False, "doc": "Save local parts automatically"},
     # window
     "show_document_tabs": {"default": True, "doc": "Show the document tabs over the graphics area (View > Document Tabs)"},

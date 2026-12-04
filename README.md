@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->479 commands, 459 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->484 commands, 464 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
@@ -283,15 +283,26 @@ someone took meanwhile gets the next free name, and two people drawing in one sk
 labels (`P4`, `Line3`, `D2`). Cloud parts and kept copies are in part format 2, which openswx 0.5 and earlier
 cannot open.
 
+**Assemblies** live in the Cloud too. A cloud assembly opens from the Cloud like a part and is edited live by
+everyone in the project, offline too once it has been opened on this computer. Each component is pinned to a
+state of a cloud part or subassembly of the same organisation, so someone editing a part never moves anything in
+your assembly: when a part moves on, its components are marked and a banner says how many parts have newer
+changes. **Review** shows what each would change (who changed it, and which mates would fail) and **Update**
+re-pins the components for everyone as one change, which Undo takes back. **Insert Component** offers the
+organisation's parts and assemblies; the parts an assembly uses are kept on this computer (Tools > User Settings,
+"Space for parts of cloud assemblies"), and one that is not here yet, or that you cannot open, is shown as a
+placeholder. A local part goes into a cloud assembly once it is moved to the Cloud.
+
 Roles decide who can do what: an organisation has owners, admins and members, and each project gives people
 the role of owner, editor or viewer (a viewer follows along but cannot change the part). Invitations go by
 email or by a code.
 
 Agents take part too. An agent connected to your openswx edits the cloud part you have open the way you do,
 so its changes reach everyone live, and the `collab` toolset gives it the same commands as the menus: open
-cloud parts, see who is in them, read the history, name versions, and work through Sync issues
-(`collab_issues`, `collab_issue_apply`). The file browser's operations are the `files_*` tools (`files_list`,
-`files_move`, `files_copy`, `files_delete`, ...).
+cloud parts and assemblies, see who is in them, read the history, name versions, make cloud assemblies and
+take their parts' newer changes (`collab_new_assembly`, `insert_component(document_id=...)`, `collab_updates`,
+`collab_update`), and work through Sync issues (`collab_issues`, `collab_issue_apply`). The file browser's
+operations are the `files_*` tools (`files_list`, `files_move`, `files_copy`, `files_delete`, ...).
 
 ## How it differs from SOLIDWORKS
 

@@ -1,6 +1,7 @@
 """The collaboration server for the live tests (test_collab_live.py, test_collab_cloud_home.py, test_collab_e2e.py,
-test_collab_speed.py, tests/ui/test_ui_collab.py), the openswx processes that use it (Peer), a relay a test can
-cut to take a peer offline (Proxy), and the checks they share (agree: both peers equal each other and the server).
+test_collab_assembly_live.py, test_collab_speed.py, tests/ui/test_ui_collab.py), the openswx processes that use it
+(Peer), a relay a test can cut to take a peer offline (Proxy), and the checks they share (agree: both peers equal each
+other and the server).
 
 The server is the Rust openswx-collab server (protocol 2), as a built program: OPENSWX_COLLAB_SERVER_BIN, else
 ../openswx-collab/target/{release,debug}/openswx-collab-server(.exe) beside this repository (build it there with
@@ -45,13 +46,10 @@ SKIP_REASON = (f"no openswx-collab server program: set OPENSWX_COLLAB_SERVER_BIN
                f"{ROOT.parent / 'openswx-collab'} (cargo build -p oswx-serverd)")
 
 
-# top-level keys each user keeps for themself, never on the server (openswx.collab.doc.PROTECTED)
-PROTECTED = ("rollback", "active_config", "display_state", "journal", "name", "next_id", "counters")
-
-
 def fingerprint(d: dict) -> str:
     """A document as the server keeps it, hashed: per-user keys left out, keys in order."""
-    shared = {k: v for k, v in d.items() if k not in PROTECTED}
+    from openswx.collab import protected
+    shared = protected.strip(d)
     return hashlib.sha256(json.dumps(shared, sort_keys=True, default=str).encode()).hexdigest()
 
 

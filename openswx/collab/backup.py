@@ -8,6 +8,7 @@ backups), each open cloud document that changed since its last backup is written
 
 and only the newest KEEP (OPENSWX_COLLAB_BACKUPS, default 20) are kept. A backup is the document as the
 server had it (changes not yet answered are not in it), and opens with open_part like any other file.
+Cloud assemblies are skipped: their content holds no parts, only the states they are pinned to.
 """
 
 from __future__ import annotations
@@ -48,7 +49,10 @@ def folder(server: str, document_id: str) -> Path:
 
 
 def save(client) -> str | None:
-    """Write a backup of one cloud document if it changed since the last one; returns the file written."""
+    """Write a backup of one cloud part if it changed since the last one; returns the file written (None for an
+    assembly)."""
+    if getattr(client, "KIND", "part") != "part":
+        return None
     snap = client.backup_snapshot()
     if snap is None:
         return None

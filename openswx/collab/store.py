@@ -63,7 +63,8 @@ _HEAD = struct.Struct(">II")  # (length, crc32 of the payload)
 MAX_RECORD = 64 * 1024 * 1024  # (a length above this is garbage, not a record)
 _DOC_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
-_META_KEYS = ("name", "project_id", "project_name", "role", "client_id", "held_reason")
+_META_KEYS = ("name", "project_id", "project_name", "role", "client_id", "held_reason", "kind", "tree",
+              "references")
 
 
 def _fsync_dir(p: Path) -> None:
@@ -285,7 +286,7 @@ class DocStore:
         return m if isinstance(m, dict) else None
 
     def write_meta(self, **fields) -> dict:
-        """Merge `fields` (name, project_id, project_name, role, client_id, held_reason) into meta.json; returns it. A
+        """Merge `fields` (name, project_id, project_name, role, client_id, held_reason, kind, tree, references) into meta.json; returns it. A
         field given as None is taken out."""
         bad = set(fields) - set(_META_KEYS)
         if bad:

@@ -128,4 +128,5 @@ jobs:
           test -x "$OPENSWX_COLLAB_SERVER_BIN"  # (without it every test here would skip, and the job pass)
           python -c "import playwright, openswx_collab_core, websockets"
           python -m pytest -q -rs tests/test_collab_live.py tests/test_collab_cloud_home.py \
-            tests/test_collab_e2e.py tests/test_collab_upgrade.py tests/ui/test_ui_collab.py tests/ui/test_ui_files.py
+            tests/test_collab_e2e.py tests/test_collab_upgrade.py tests/test_collab_assembly_live.py \
+            tests/ui/test_ui_collab.py tests/ui/test_ui_files.py

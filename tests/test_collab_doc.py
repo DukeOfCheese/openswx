@@ -19,128 +19,10 @@ from openswx.collab import copies, ids, patch  # noqa: E402
 from openswx.collab import doc as D  # noqa: E402
 from openswx.collab.store import DocStore  # noqa: E402
 from openswx.core.document import PartDocument  # noqa: E402
+from collab_fakes import (HOST, OTHER, SERVER, FakeNet, _pos, accepted, me, peer, rejected, remote,  # noqa: E402, F401
+                          settle, welcome, wire)
 
-SERVER = "http://collab.test:8787"
-HOST = ids.host_of(SERVER)
-OTHER = "u2.zyxwvuts99"
 META = {"name": "Block", "project_id": "p1", "role": "editor"}
-
-
-# ----------------------------------------------------------------------------------------- the fake network
-
-
-class FakeNet:
-    def __init__(self):
-        self.clients: dict[str, D.DocClient] = {}
-        self.sent: dict[str, list[dict]] = {}
-        self.up: set[str] = set()
-        self.reconnects = 0
-        self.on_attach = None  # (a function of the client: a server answering at once)
-        self.answer = None  # (a function of a sent message: the server's reply frame, or None)
-
-    def attach(self, client):
-        self.clients[client.doc_id] = client
-        if self.on_attach is not None:
-            self.on_attach(client)
-
-    def detach(self, doc_id):
-        self.clients.pop(doc_id, None)
-        self.up.discard(doc_id)
-
-    def send(self, doc_id, frame):
-        if doc_id in self.up:  # (a closed socket sends nothing: the engine resends after the welcome)
-            m = msgpack.unpackb(frame)
-            self.sent.setdefault(doc_id, []).append(m)
-            reply = self.answer(m) if self.answer else None
-            if reply is not None:
-                self.clients[doc_id].on_frame(reply)
-
-    def online(self, doc_id):
-        return doc_id in self.up
-
-    def reconnect(self, doc_id):
-        self.reconnects += 1
-
-    # what the test does as the server
-    def connect(self, doc_id, frame):
-        c = self.clients[doc_id]
-        hello = msgpack.unpackb(c.hello("tok3n", "openswx-test"))
-        assert hello["t"] == "hello"
-        self.up.add(doc_id)
-        c.on_frame(frame)
-        return hello
-
-    def drop(self, doc_id):
-        self.up.discard(doc_id)
-        self.clients[doc_id].on_disconnected()
-
-    def changes(self, doc_id):
-        return [m for m in self.sent.get(doc_id, []) if m["t"] == "change"]
-
-
-def me() -> str:
-    return f"u1.{ids.installation(SERVER).client_id}"
-
-
-def peer(client_id, name):
-    return {"client_id": client_id, "user_id": client_id.split(".")[0], "name": name, "colour": "#3366ff"}
-
-
-def welcome(seq, content=None, changes=None, read_only=False, role=None, reason=None, format_version=None):
-    m = {"t": "welcome", "seq": seq, "project_id": "p1", "role": role or ("viewer" if read_only else "editor"),
-         "read_only": read_only, "you": peer(me(), "Me"), "peers": [peer(OTHER, "Ada")], "locks": [],
-         "broken": {}}
-    if reason is not None:
-        m["read_only_reason"] = reason
-    if format_version is not None:
-        m["format_version"] = format_version
-    if content is not None:
-        m["content"] = content
-    if changes is not None:
-        m["changes"] = changes
-    return msgpack.packb(m)
-
-
-def accepted(change_id, seq):
-    return msgpack.packb({"t": "change.accepted", "change_id": change_id, "seq": seq})
-
-
-def rejected(change_id, code, conflicts=(), message="no"):
-    return msgpack.packb({"t": "change.rejected", "change_id": change_id, "code": code, "message": message,
-                          "conflicts": list(conflicts)})
-
-
-def remote(seq, ops, command="Edit", change_id=None):
-    return msgpack.packb({"t": "change", "seq": seq, "client_id": OTHER, "author": "u2", "author_name": "Ada",
-                          "change_id": change_id or f"other-{seq}", "ops": ops, "command": command})
-
-
-def _pos(i: int) -> str:
-    digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-    n, out = i + 1, ""
-    while n:
-        n, r = divmod(n, 62)
-        out = digits[r] + out
-    return out.rjust(3, "0") + "V"
-
-
-def wire(v):
-    """A value in its wire form: keyed lists (maps with distinct string ids) as {"$list": [[pos, item]]}."""
-    if isinstance(v, dict):
-        return {k: wire(x) for k, x in v.items()}
-    if isinstance(v, list):
-        if v and all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in v) and \
-                len({x["id"] for x in v}) == len(v):
-            return {"$list": [[_pos(i), wire(x)] for i, x in enumerate(v)]}
-        return [wire(x) for x in v]
-    return v
-
-
-def settle(c):
-    for _ in range(200):
-        if not c.pump():
-            return
-    raise AssertionError("the client kept finding work")
 
 
 # ----------------------------------------------------------------------------------------------- fixtures
@@ -1380,3 +1262,16 @@ def test_an_editor_s_part_is_not_view_only(net):
     assert c.status()["view_only"] is None and S.get_model()["view_only"] is None
     S.edit_feature("Boss-Extrude1", {"depth": 9})
     assert len(net.changes("doc1")) == 1
+
+
+def test_a_fill_keeps_this_users_view_and_takes_the_servers_counters(net):
+    doc = three_features()
+    doc.next_id, doc.counters = 77, {"Sketch": 5}  # (what the server holds: it is in the content shared)
+    doc.display_states = {"Shaded": {"hidden": []}}
+    c = share(net, doc)
+    doc.rollback, doc.display_state = 2, "Shaded"  # (this user's own view)
+    doc.next_id, doc.counters = 1, {"Sketch": 1}  # (stale)
+    c._fill(doc)
+    assert (doc.rollback, doc.display_state) == (2, "Shaded")
+    assert doc.next_id == 77 and doc.counters == {"Sketch": 5}
+    assert doc.journal is None  # (the commands that built it are not known for a part that changed under them)

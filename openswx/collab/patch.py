@@ -143,28 +143,49 @@ def _apply(doc: PartDocument, op: dict, batch: _Batch) -> int | None:
         feature_at = 0
 
     if kind in ("set", "unset"):
-        parent = _walk(_top(doc, key), path[1:-1])
-        last = path[-1]
-        if isinstance(parent, dict):
-            if kind == "set":
-                parent[last] = copy.deepcopy(op["value"])
-            elif last in parent:
-                del parent[last]
-            else:
-                raise PatchError(f"unset: no {last!r} to remove")
-        elif isinstance(parent, list):
-            i = _find(parent, last)
-            if kind == "set":
-                parent[i] = copy.deepcopy(op["value"])
-            else:
-                del parent[i]
-        else:
-            raise PatchError(f"{kind}: {path[:-1]!r} holds no map or keyed list")
+        edit_node(_walk(_top(doc, key), path[1:-1]), path[-1], op)
         return feature_at
 
     lst = _walk(_top(doc, key), path[1:])
     if not isinstance(lst, list):
         raise PatchError(f"{kind}: {path!r} is not a list")
+    was, at = edit_list(lst, op)
+    if on_feature_list:
+        if kind == "insert":
+            _bar(doc, inserted=at)
+            return at
+        if kind == "remove":
+            _bar(doc, removed=was)
+            return was
+        _bar(doc, removed=was, inserted=at)
+        return min(was, at)
+    return feature_at
+
+
+def edit_node(parent, last: str, op: dict) -> None:
+    """`set` / `unset` of `last` in `parent` (a map, or a keyed list by item id); shared with collab.asmform."""
+    kind = op["op"]
+    if isinstance(parent, dict):
+        if kind == "set":
+            parent[last] = copy.deepcopy(op["value"])
+        elif last in parent:
+            del parent[last]
+        else:
+            raise PatchError(f"unset: no {last!r} to remove")
+    elif isinstance(parent, list):
+        i = _find(parent, last)
+        if kind == "set":
+            parent[i] = copy.deepcopy(op["value"])
+        else:
+            del parent[i]
+    else:
+        raise PatchError(f"{kind}: no map or keyed list holds {last!r}")
+
+
+def edit_list(lst: list, op: dict) -> tuple[int | None, int | None]:
+    """`insert` / `remove` / `move` on a keyed list; returns (where the item was, where it is now), None where
+    it was not or is not there. Shared with collab.asmform."""
+    kind = op["op"]
     if kind == "insert":
         item = copy.deepcopy(op["item"])
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
@@ -173,25 +194,16 @@ def _apply(doc: PartDocument, op: dict, batch: _Batch) -> int | None:
             raise PatchError(f"insert: {item['id']!r} is already in the list")
         at = _landing(op, len(lst))
         lst.insert(at, item)
-        if on_feature_list:
-            _bar(doc, inserted=at)
-            return at
-        return feature_at
+        return None, at
     if kind == "remove":
-        at = _find(lst, op["id"])
-        del lst[at]
-        if on_feature_list:
-            _bar(doc, removed=at)
-            return at
-        return feature_at
+        was = _find(lst, op["id"])
+        del lst[was]
+        return was, None
     was = _find(lst, op["id"])  # (move)
     item = lst.pop(was)
     at = _landing(op, len(lst))
     lst.insert(at, item)
-    if on_feature_list:
-        _bar(doc, removed=was, inserted=at)
-        return min(was, at)
-    return feature_at
+    return was, at
 
 
 def _bar(doc: PartDocument, removed: int | None = None, inserted: int | None = None) -> None:

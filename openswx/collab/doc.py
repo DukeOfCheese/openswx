@@ -22,8 +22,9 @@ The engine contract's same-lock rule (`after` must be `live()` plus this command
 lock that guards `receive` and applying its operations) is kept with `APP.lock`: frames are received only by
 the applier holding `APP.lock`, and the hook calls `local_change` holding it too, so a remote change is never
 between reading the document and diffing it. The applier also stays away while a hooked command is between
-`before` and `after` (`busy`: it may have let go of the lock in `session.unlocked()`), and a preview holds
-`APP.lock` for as long as its clone is in `APP.documents`, so a remote change never lands on the clone.
+`before` and `after` (`busy`, a count: it may have let go of the lock in `session.unlocked()`, and another hooked
+command may run and end meanwhile), and a preview holds `APP.lock` for as long as its clone is in `APP.documents`,
+so a remote change never lands on the clone.
 
 `DocClient.mu` guards every engine call (calls must not overlap) and the client's own state; it is taken
 inside `APP.lock`, never the other way round, and is never held during a rebuild. The network thread takes
@@ -74,7 +75,7 @@ from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode
 
 from openswx import session as S
 from openswx.collab import blobs as B
-from openswx.collab import copies, ids, issues, patch, syncstate
+from openswx.collab import copies, ids, issues, patch, protected, syncstate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (FORMAT, DocumentError, PartDocument, consumed_sketches, feature_refs, part_version,
                                    rename_dimension_refs, rename_refs)
@@ -86,12 +87,10 @@ CLIENTS: dict[str, "DocClient"] = {}  # cloud document id -> its client
 _NOTICE_IDS = itertools.count(1)  # notice ids, unique for this run across every client (a reopened part's go on)
 REVISION = [0]  # goes up whenever anything a screen shows about collaboration changes
 
-# top-level keys the server owns and the engine never writes (oswx-core op::PROTECTED): this user's own
-PROTECTED = ("rollback", "active_config", "display_state", "journal", "name", "next_id", "counters")
 ROLLBACK_EVENTS = ("refused", "name_taken", "too_old")
 FATAL = ("signed_out", "gone", "server_too_old", "replaced", "error")  # (states the network stops in)
 DIRECT = frozenset({"peer.joined", "peer.left", "presence", "draft", "presence.batch", "peer.list", "lock.result",
-                    "lock.changed", "pong", "version.created"})  # (frames no document depends on)
+                    "lock.changed", "pong", "version.created", "reference.update"})  # (frames no document depends on)
 DIRECT_MAX = 256 * 1024  # (larger frames are never soft ones: not worth decoding twice)
 # The snapshot (engine.save(): the whole document) is rewritten after SNAPSHOT_EVERY records appended or changes
 # received since the last one, after a rollback (the engine contract), on close, and once the part has been
@@ -220,8 +219,27 @@ def _feature_strings(features) -> dict[str, str]:
     return {f.get("id"): json.dumps(f, sort_keys=True, default=str) for f in features if isinstance(f, dict)}
 
 
+def client_class(kind: str) -> type["DocClient"]:
+    """The client for a cloud document of `kind` ("part" or "assembly")."""
+    if kind == "assembly":
+        from openswx.collab.asmdoc import AsmClient
+        return AsmClient
+    if kind == "part":
+        return DocClient
+    raise DocumentError(f"openswx cannot open a cloud document of kind {kind!r}")
+
+
 class DocClient:
-    """One open cloud part: its engine, store and connection. Make one with `DocClient.open`."""
+    """One open cloud part: its engine, store and connection. Make one with `DocClient.open`.
+
+    The part's own behaviour is in methods a client of another kind (asmdoc.AsmClient) overrides: `_format_now`,
+    `_new_doc`, `_ready`, `_content`, `_show`, `_patch`, `_prime`, `_written`, `_written_vs`, `_reads`, `_renamed`,
+    `_fix_labels`, `_item_word`, `_what`, `feature_target`, `lock_target`, `_report`, `backup_snapshot`, `view_only`,
+    `_partly` and `apply_again`; `NOUN` names it in messages."""
+
+    KIND = "part"
+    NOUN = "part"  # (what the messages shown for it call it)
+    FORMAT = FORMAT  # (the document format: what `_format_now` reads, and what upgrades move to)
 
     def __init__(self, server: str, doc_id: str, meta: dict, network: Network | None = None):
         self.server = server.rstrip("/")
@@ -242,7 +260,9 @@ class DocClient:
         self.doc: PartDocument | None = None
         self.inbox: collections.deque = collections.deque()  # (connection generation, frame)
         self.gen = 0  # goes up when a connection drops: frames of an older one are dropped
-        self.busy = False  # a hooked command is between before and after
+        # hooked commands between before and after (a count: one that let go of the lock in `session.unlocked()`
+        # may have another run meanwhile, and that one's end must not let the applier in before the first's)
+        self.busy = 0
         self.closed = False
         self.shown = False  # the part has been seen in APP.documents (only then does leaving it close us)
         self.state, self.error = "connecting", None
@@ -288,14 +308,16 @@ class DocClient:
 
     @classmethod
     def open(cls, server: str, doc_id: str, meta: dict, network: Network | None = None, timeout: float = 30.0,
-             doc: PartDocument | None = None, content: dict | None = None, seq: int = 0,
-             blobs: dict[str, bytes] | None = None) -> PartDocument:
-        """Open a cloud part and return the PartDocument that shows it (the caller puts it in APP.documents).
+             doc=None, content: dict | None = None, seq: int = 0, blobs: dict[str, bytes] | None = None):
+        """Open a cloud document and return the document that shows it (the caller puts it in APP.documents): a
+        PartDocument, or for `meta["kind"]` "assembly" an AssemblyDocument (`client_class`).
 
         From its store when there is one (offline too: changes queue up); otherwise after the server's welcome
         (waiting at most `timeout` seconds, with the command lock let go). `content` and `doc`: a part just
         shared (collab_enable): the engine starts from `content` at `seq` (externalized, as it was sent), and
         `doc`, which shows it, stays; `blobs` (sha -> bytes) are the blobs `content` refers to."""
+        if cls is DocClient:
+            cls = client_class((meta or {}).get("kind") or "part")
         old = CLIENTS.get(doc_id)
         if old is not None:
             old.close()  # (its store is let go before this one opens it)
@@ -307,8 +329,7 @@ class DocClient:
             raise
         return c.doc
 
-    def _start(self, timeout: float, doc: PartDocument | None, content: dict | None, seq: int,
-               blobs: dict[str, bytes]) -> None:
+    def _start(self, timeout: float, doc, content: dict | None, seq: int, blobs: dict[str, bytes]) -> None:
         inst = ids.installation(self.server)
         want = self.want = f"{_user_id()}.{inst.client_id}"
         self._open_store()
@@ -334,7 +355,7 @@ class DocClient:
         waiting = self.engine is None
         if waiting:
             if self.network is None:
-                raise DocumentError("could not open the cloud part: no connection to the collaboration server")
+                raise DocumentError(f"could not open the cloud {self.NOUN}: no connection to the collaboration server")
             self.engine = Engine(want, {}, 0)
         self._write_meta()
         CLIENTS[self.doc_id] = self
@@ -344,21 +365,53 @@ class DocClient:
         if waiting:
             self._wait_welcome(timeout)
             self._snapshot()
+        self._ready()
         if self.doc is None:
-            self.doc = PartDocument(self.meta.get("name") or "Part")
+            self.doc = self._new_doc()
             self._fill(self.doc)
         self.doc._collab = self
         self.doc.dirty = False
         APPLIER.start()
         changed()
 
+    # ------------------------------------------------------------------------- what a kind of document overrides
+
+    def _format_now(self) -> int:
+        """The format version of this kind that this openswx reads and writes (sent in `hello`)."""
+        return part_version()
+
+    def _new_doc(self):
+        """An empty document of this kind, which `_fill` then shows."""
+        return PartDocument(self.meta.get("name") or "Part")
+
+    def _ready(self) -> None:
+        """The engine has the document (from the store or the welcome), before it is shown: what must be fetched
+        first. A part needs nothing."""
+
+    def _content(self) -> dict:
+        """The open document as it travels: JSON values, long strings as blob references (each new blob on disk
+        first: OSError)."""
+        return plain(self.blobs.externalize(self.doc.to_dict(), full=True))
+
+    def _show(self, target: dict) -> None:
+        """Load `target` (the engine's live document, blobs in, this user's own view carried) into the open part,
+        whole."""
+        doc = self.doc
+        if isinstance(target.get("rollback"), int):
+            target["rollback"] = min(target["rollback"], len(target.get("features") or []))
+        cfgs = target.get("configurations")
+        if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
+            target.pop("active_config")
+        doc.newer_format = migrate.newer(target, self.FORMAT)  # (a newer format: shown as it is, view only)
+        doc.load_dict(target)
+
     def _open_store(self) -> None:
         try:
             self.store = DocStore(self.host, self.doc_id)
         except StoreInUse:
             self.store = None
-            self.store_note = ("this part is open in another openswx window: here it is online only (no offline "
-                               "queue for this window)")
+            self.store_note = (f"this {self.NOUN} is open in another openswx window: here it is online only (no "
+                               "offline queue for this window)")
             log.info("store of %s in use elsewhere: online only", self.doc_id)
 
     def _load_store(self, want: str) -> Engine | None:
@@ -372,14 +425,14 @@ class DocClient:
         try:
             eng = Engine.load(*loaded)
         except StateVersionError as exc:  # (kept as it is: a newer openswx wrote it)
-            raise DocumentError("this cloud part was saved on this computer by a newer openswx; update openswx to "
-                                "open it") from exc
+            raise DocumentError(f"this cloud {self.NOUN} was saved on this computer by a newer openswx; update openswx "
+                                "to open it") from exc
         except RuntimeError as exc:  # (unreadable: never deleted; this window works without it)
             log.warning("store of %s unreadable: %s", self.doc_id, exc)
             self.store.close()
             self.store = None
-            self.store_note = ("the saved state of this part could not be read (it was left as it is); here it is "
-                               "online only")
+            self.store_note = (f"the saved state of this {self.NOUN} could not be read (it was left as it is); here it "
+                               "is online only")
             return None
         if eng.client_id != want and not eng.has_pending:  # (nothing queued under the old id: use ours)
             eng = Engine(want, eng.confirmed(), eng.seq)
@@ -390,11 +443,12 @@ class DocClient:
         return eng
 
     def _damaged(self, exc: StoreCorrupt) -> None:
-        self.store_note = (f"the saved changes of this part were damaged: what could be read was kept, and the "
+        self.store_note = (f"the saved changes of this {self.NOUN} were damaged: what could be read was kept, and the "
                            f"whole file was copied to {exc.copy}")
         log.warning("store of %s damaged; kept %s", self.doc_id, exc.copy)
-        self._notice("damaged", "The changes of this part saved on this computer were damaged: what could be read "
-                                f"was kept, and the whole file was copied to {exc.copy}", None)  # (not a part: no Open)
+        self._notice("damaged", f"The changes of this {self.NOUN} saved on this computer were damaged: what could be "
+                                f"read was kept, and the whole file was copied to {exc.copy}",
+                     None)  # (not a part: no Open)
 
     def _kept_id(self, eng: Engine) -> None:
         """The stored queue carries another client id. The same account's: it is used (new ids of this part come
@@ -429,12 +483,12 @@ class DocClient:
         with S.unlocked():
             while not self.welcomed:
                 if self.closed:  # (stopped meanwhile: signed out, or the part closed)
-                    raise DocumentError("could not open the cloud part: it was stopped (signed out?)")
+                    raise DocumentError(f"could not open the cloud {self.NOUN}: it was stopped (signed out?)")
                 if self.state in FATAL:
-                    raise DocumentError(f"could not open the cloud part: {self.error or self.state}")
+                    raise DocumentError(f"could not open the cloud {self.NOUN}: {self.error or self.state}")
                 left = end - time.monotonic()
                 if left <= 0:
-                    raise DocumentError("could not open the cloud part: the server did not answer")
+                    raise DocumentError(f"could not open the cloud {self.NOUN}: the server did not answer")
                 try:
                     gen, frame = self.inbox.popleft()
                 except IndexError:
@@ -446,25 +500,20 @@ class DocClient:
                 if out is not None:
                     self._after_receive(out)
 
-    def _fill(self, doc: PartDocument) -> None:
-        """Show the engine's live document in `doc` (whole: load_dict), keeping this user's own keys."""
+    def _fill(self, doc=None) -> None:
+        """Show the engine's live document in the open document (whole: `_show`), keeping this user's own keys:
+        live() -> blobs in -> this user's view carried -> `_show`."""
+        doc = self.doc if doc is None else doc
         with self.mu:
             live = self.engine.live()
         target = dict(self.blobs.internalize(live))  # (MissingBlob: nothing changed)
-        for k in PROTECTED:
-            target.pop(k, None)
+        # this user's own view is kept; next_id and counters are the server's, so they stay as `target` has them
+        # (never the open document's, which can be stale); the journal is dropped (what built the part is no longer
+        # known once others change it); the name is this user's own (name_taken renames it)
+        target = protected.carry(protected.strip(target, protected.OWN + (("journal",),)), protected.view(doc),
+                                 protected.OWN)
         target["name"] = doc.name
-        for k in ("rollback", "active_config", "display_state"):
-            v = getattr(doc, k, None)
-            if v is not None:
-                target[k] = v
-        if isinstance(target.get("rollback"), int):
-            target["rollback"] = min(target["rollback"], len(target.get("features") or []))
-        cfgs = target.get("configurations")
-        if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
-            target.pop("active_config")
-        doc.newer_format = migrate.newer(target, FORMAT)  # (a newer format: shown as it is, view only)
-        doc.load_dict(target)
+        self._show(target)
         doc.dirty = False
         self._feature_json = None
 
@@ -496,7 +545,7 @@ class DocClient:
             self._live_conn = True
             if self.want and self.engine.client_id != self.want and not self.engine.has_pending and not self.foreign:
                 self._switch_id()
-            return self.engine.hello(token, part_version(), app)
+            return self.engine.hello(token, self._format_now(), app)
 
     def _switch_id(self) -> None:
         """The queue made with a kept client id is empty: go on with this installation's id (call with mu held;
@@ -575,9 +624,9 @@ class DocClient:
             first = self.held_reason is None
             self._write_hold(reason)
             if first:
-                self._notice("held", f"The collaboration server refused an imported body of this part ({reason}): "
-                                     f"your changes are kept on this computer and not sent; give them up with "
-                                     f"collab_discard_held (a copy is kept)", None)
+                self._notice("held", f"The collaboration server refused an imported body of this {self.NOUN} "
+                                     f"({reason}): your changes are kept on this computer and not sent; give them up "
+                                     f"with collab_discard_held (a copy is kept)", None)
             self.held_reason = reason
         changed()
 
@@ -614,7 +663,7 @@ class DocClient:
             issues.forget(self.host, self.doc_id)  # (no longer yours: its issues go; copy files stay)
         except OSError:
             log.exception("could not remove the Sync issues of %s", self.doc_id)
-        text = ("This cloud part was deleted or you no longer have access to it; it stays open as a local copy"
+        text = (f"This cloud {self.NOUN} was deleted or you no longer have access to it; it stays open as a local copy"
                 + (f". Your unsent edits were kept: {path}" if path else ""))
         issue = self._issue(issues.KEPT_COPY, text, copy=path) if path else None
         self._notice("gone", text, path, issue)
@@ -710,8 +759,8 @@ class DocClient:
                 if ev["kind"] in ROLLBACK_EVENTS and self.blobs is not None:
                     self.blobs.touch(B.refs(ev.get("before")))
             if not self._snapshot():  # (the engine contract: on disk before the user is told, or a copy kept)
-                self._notice("disk", "This part's changes could not be saved on this computer after a change was "
-                                     "undone: if openswx closes now, the undone change may be sent again", None)
+                self._notice("disk", f"This {self.NOUN}'s changes could not be saved on this computer after a change "
+                                     "was undone: if openswx closes now, the undone change may be sent again", None)
         welcomed = False
         for ev in events:
             kind = ev["kind"]
@@ -758,7 +807,7 @@ class DocClient:
 
     def _newer(self) -> bool:
         fv = self.format_version
-        return isinstance(fv, int) and not isinstance(fv, bool) and fv > part_version()
+        return isinstance(fv, int) and not isinstance(fv, bool) and fv > self._format_now()
 
     def _format_from(self, ops: list[dict]) -> None:
         """Someone else upgraded the part (their change sets its top-level version): newer than ours, it is view
@@ -768,14 +817,14 @@ class DocClient:
                 v = op.get("value")
                 if isinstance(v, int) and not isinstance(v, bool):
                     self.format_version = v
-                    if v > part_version():
+                    if v > self._format_now():
                         self._reload_due = True  # (shown as it is, view only: _fill)
 
     def _upgrade(self) -> None:
         """The welcome offered to move the part to our newer format (we are an editor or the owner): migrate the
         engine's document (exchange/migrate.py) and send it as the upgrade, once nothing of ours waits for an answer
         (call with mu held; CPU only: the frame is queued, never waited for). Not while the part is held."""
-        cur = part_version()
+        cur = self._format_now()
         fv = self.format_version
         if (self.foreign or self.held_reason is not None or self.role not in ("editor", "owner")
                 or not isinstance(fv, int) or isinstance(fv, bool) or fv >= cur
@@ -785,24 +834,20 @@ class DocClient:
             if not self.engine.can_upgrade:
                 return
             live = self.engine.live()
-            new = migrate.migrate(self.blobs.internalize(live, strict=False), FORMAT)
+            new = migrate.migrate(self.blobs.internalize(live, strict=False), self.FORMAT)
             new = plain(self.blobs.externalize(new))
-            for k in PROTECTED:  # (each user's own keys: the engine never writes them)
-                if k in live:
-                    new[k] = live[k]
-                else:
-                    new.pop(k, None)
+            new = protected.carry(protected.strip(new), live)  # (each user's own keys: the engine never writes them)
             change_id = uuid.uuid4().hex
             self._snapshot()  # (a part opened from the server has none yet: its record needs one before it)
-            made = self.engine.upgrade(new, cur, change_id, f"update to part format {cur}")
+            made = self.engine.upgrade(new, cur, change_id, f"update to {self.NOUN} format {cur}")
         except EngineStopped:
             self._stopped()
             return
         except (ValueError, OSError, RecursionError, KeyError, TypeError) as exc:  # (FormatError is a ValueError)
             log.warning("could not upgrade %s to part format %s: %s", self.doc_id, cur, exc)
             self._upgrade_gave_up = True  # (it would fail the same way at every welcome: said once)
-            self._notice("upgrade_failed", f"This part could not be updated to the part format of this openswx "
-                                           f"({exc}); it stays view only", None)
+            self._notice("upgrade_failed", f"This {self.NOUN} could not be updated to the {self.NOUN} format of this "
+                                           f"openswx ({exc}); it stays view only", None)
             return
         self.upgrade_id = change_id
         self._record(made)
@@ -812,8 +857,8 @@ class DocClient:
         """Our upgrade is durable: the part is of our format and editable (call with mu held)."""
         self.upgrade_id, self._upgrade_tries, self._upgrade_gave_up = None, 0, False
         self.read_only = bool(self.engine.read_only)
-        self.format_version, self.read_only_reason = part_version(), None
-        self._notice("upgraded", f"This part was updated to the part format of this openswx (format "
+        self.format_version, self.read_only_reason = self._format_now(), None
+        self._notice("upgraded", f"This {self.NOUN} was updated to the {self.NOUN} format of this openswx (format "
                                  f"{self.format_version}) and you can edit it; anyone on an older openswx can only "
                                  f"view it until they update", None)
 
@@ -831,13 +876,13 @@ class DocClient:
                     log.exception("reconnect of %s failed", self.doc_id)
                 return
             self._upgrade_gave_up = True
-            self._notice("upgrade_failed", f"This part could not be updated to the part format of this openswx "
-                                           f"(others kept changing it: {why}); it stays view only until you open it "
-                                           f"again", None)
+            self._notice("upgrade_failed", f"This {self.NOUN} could not be updated to the {self.NOUN} format of this "
+                                           f"openswx (others kept changing it: {why}); it stays view only until you "
+                                           f"open it again", None)
             return
         self._upgrade_gave_up = True
-        self._notice("upgrade_failed", f"The server refused to update this part to the part format of this openswx "
-                                       f"({why}); it stays view only", None)
+        self._notice("upgrade_failed", f"The server refused to update this {self.NOUN} to the {self.NOUN} format of "
+                                       f"this openswx ({why}); it stays view only", None)
 
     def _give_up_newer(self) -> None:
         """The part is of a newer format now (someone upgraded it): our waiting changes were made on the old one
@@ -861,7 +906,7 @@ class DocClient:
         except OSError:
             log.exception("could not keep a copy of %s", self.doc_id)
         self._reload()
-        text = (f"{_n(n)} of yours could not be sent: someone updated this part with a newer openswx, so this "
+        text = (f"{_n(n)} of yours could not be sent: someone updated this {self.NOUN} with a newer openswx, so this "
                 f"openswx can only view it" + (f"; a copy of your edits was kept: {path}" if path else ""))
         issue = self._issue(issues.KEPT_COPY, text, copy=path) if path else None
         self._notice("discarded", text, path, issue)
@@ -996,17 +1041,18 @@ class DocClient:
             self.conflicts = self.conflicts[-50:]
         self._notice(ev["kind"], text, path, issue)
 
-    def _refused_issue(self, ev: dict, text: str, who, path) -> str | None:
-        """Every rollback of a refused change is a Sync issue (issues.py), with what Apply again needs: the
-        engine's live() right after the refusal (the base) and the event's `before` (yours). Its id, or None
-        when it could not be written (logged: the rollback stands either way)."""
+    def _refused_issue(self, ev: dict, text: str, who, path, apply: bool = True) -> str | None:
+        """Every rollback of a refused change is a Sync issue (issues.py), with what Apply again and Open need: the
+        engine's live() right after the refusal (the base) and the event's `before` (yours). apply=False: the issue
+        offers no Apply again. Its id, or None when it could not be written (logged: the rollback stands either
+        way)."""
         try:
             with self.mu:
                 base = self.engine.live()
         except (RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
             log.exception("could not read the document of %s for its Sync issue", self.doc_id)
             return None
-        return self._issue(issues.REFUSED, text, who=who, copy=path, base=base, yours=ev["before"])
+        return self._issue(issues.REFUSED, text, who=who, copy=path, base=base, yours=ev["before"], apply=apply)
 
     def _issue(self, kind: str, why: str, **kw) -> str | None:
         try:
@@ -1061,25 +1107,40 @@ class DocClient:
                 p.pop("draft", None)  # (the protocol: a peer's change clears its draft)
 
     def _name_taken(self, ev: dict, rollback_ops: list[dict]) -> bool | None:
-        """A rolled-back change would have repeated a feature name: make it again with the next free name, as an
-        ordinary local change (no toast). The open part shows `before` (the engine's live before the frame);
-        it is patched to `before` with the rename. Falls back to the rollback when that cannot be done."""
+        """A rolled-back change would have repeated a name (`list`: features; an assembly's components and mates
+        too): make it again with the next free name, as an ordinary local change (no toast). The open part shows
+        `before` (the engine's live before the frame); it is patched to `before` with the rename. Falls back to the
+        rollback when that cannot be done.
+
+        An undo (or redo) that brings back an item another client made (a foreign id) is never made again: as a
+        plain change that id is not ours to create, so the server could refuse it and the undo would be lost
+        unseen. It stays rolled back and a Sync issue names the item."""
         before = ev["before"]
+        list_name = ev.get("list") or "features"
+        restored = None
         try:
             with self.mu:
                 live = self.engine.live()
-            renamed = self._renamed(before, ev["name"], live)
+            restored = self._restored_foreign(ev, list_name, live)
+            renamed = None if restored is not None else self._renamed(before, list_name, ev["name"], live)
         except (ValueError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
             log.exception("could not find a free name for %s's change", self.doc_id)
             renamed = None
+        if restored is not None:
+            word = self._item_word(list_name)
+            where, item = restored
+            text = (f"Your undo could not be applied because the name {ev['name']} is now taken by another {word}; it "
+                    f"would have brought back the {self._item_word(where)} {item.get('name') or item['id']}, so "
+                    f"nothing was brought back")
+            # (no Apply again: it would bring back another client's item as a plain change, which only an undo may)
+            self._notice("refused", text, None, self._refused_issue(ev, text, [], None, apply=False))
+            return self._patch(rollback_ops)
         if renamed is not None:
             rolled = ev.get("rolled_back") or []
             offline = any(r.get("offline") for r in rolled) or not self.online
             at = min((int(r.get("at_ms") or 0) for r in rolled), default=_now_ms()) or _now_ms()
             command = (rolled[-1].get("command") if rolled else None) or "rename"
-            live_feats = live.get("features") or []
-            written = {f.get("id") for f in renamed.get("features") or [] if f not in live_feats}
-            reads = self._reads(renamed, written)
+            reads = self._reads(renamed, self._written_vs(renamed, live))
             try:
                 with self.mu:
                     made = self.engine.local_change(renamed, reads, uuid.uuid4().hex, command, offline, at)
@@ -1094,6 +1155,36 @@ class DocClient:
         self._notice("refused", text, None, self._refused_issue(ev, text, [], None))
         return self._patch(rollback_ops)
 
+    def _item_word(self, list_name: str) -> str:
+        """What the messages call an item of `list_name`."""
+        return "feature"
+
+    KEYED = ("features",)  # (the keyed lists whose items a remake could bring back: an assembly's are more)
+
+    def _restored_foreign(self, ev: dict, list_name: str, live: dict) -> tuple[str, dict] | None:
+        """(list, item) of an item that the rolled-back changes brought back although another client made it, or
+        None. Only an undo or a redo (the engine's own commands) can bring one back, so one must be among the
+        rolled-back changes, in any place (the refused one, or one rolled back with it). The item: in one of the
+        KEYED lists of `before` (live() before the rollback), not in `live` (after it), its id not starting with
+        ours: remade from `before` as a plain change, it would be a new item with an id that is not ours. The item
+        named in the clash comes first when it is one."""
+        rolled = ev.get("rolled_back") or []
+        if not any(isinstance(r, dict) and r.get("command") in ("undo", "redo") for r in rolled):
+            return None
+        before = ev.get("before") if isinstance(ev.get("before"), dict) else {}
+        prefix = self.engine.client_id + "."
+        found = []
+        for name in self.KEYED:
+            items = live.get(name)
+            here = {x.get("id") for x in items if isinstance(x, dict)} if isinstance(items, list) else set()
+            items = before.get(name)
+            for x in items if isinstance(items, list) else ():
+                if (isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"] not in here
+                        and not x["id"].startswith(prefix)):
+                    found.append((name, x))
+        found.sort(key=lambda f: not (f[0] == list_name and f[1].get("name") == ev.get("name")))
+        return found[0] if found else None
+
     def _lost_blob(self, ev: dict) -> bool:
         """`missing_blob`: the server lacks a blob the change refers to (it should not happen: blobs go before their
         change). The engine has rolled the change back (with those that depend on it); it is made again at once
@@ -1106,8 +1197,7 @@ class DocClient:
         command = (rolled[-1].get("command") if rolled else None) or "resend"
         with self.mu:
             live = self.engine.live()
-        live_feats = live.get("features") or []
-        written = {f.get("id") for f in before.get("features") or [] if f not in live_feats}
+        written = self._written_vs(before, live)
         forget = getattr(self.network, "forget_blobs", None)
         if forget is not None:
             forget(self.doc_id)
@@ -1125,7 +1215,11 @@ class DocClient:
             return False
         return True
 
-    def _renamed(self, before: dict, name: str, live: dict) -> dict | None:
+    def _renamed(self, before: dict, list_name: str, name: str, live: dict) -> dict | None:
+        """`before` with our item of `list_name` named `name` given the next free name (references to it in what our
+        changes wrote follow), or None when there is none. A part has only `features`."""
+        if list_name != "features":
+            return None
         d = copy.deepcopy(before)
         feats = d.get("features") or []
         theirs = {f.get("id"): f for f in live.get("features") or []}
@@ -1251,10 +1345,17 @@ class DocClient:
         if self._feature_json is None:
             self._feature_json = _feature_strings(self.blobs.externalize(self.doc.features))
 
-    def _written(self, after: dict) -> tuple[set[str], dict[str, str]]:
+    def _written(self, after: dict) -> tuple[set, dict]:
+        """What the command wrote (the ids of the features whose JSON changed since `_prime`), and each feature's JSON
+        now (the next command's `_prime`)."""
         now = _feature_strings(after.get("features") or [])
         old = self._feature_json or {}
         return {fid for fid, s in now.items() if old.get(fid) != s}, now
+
+    def _written_vs(self, after: dict, base: dict) -> set:
+        """What `after` wrote over `base` (both as they travel), in `_written`'s terms: feature ids."""
+        base_feats = base.get("features") or []
+        return {f.get("id") for f in after.get("features") or [] if f not in base_feats}
 
     def _reads(self, after: dict, written: set[str]) -> list[list[str]]:
         """For each feature written, the features it relies on without writing them: what it consumes and the
@@ -1281,25 +1382,25 @@ class DocClient:
         doc = self.doc
         if self.diverged:  # (the part lacks what the engine has: a diff would revert it; never diff it)
             if self._reload():
-                raise DocumentError(f"the cloud part {doc.name} was out of date; it was brought up to date and this "
-                                    f"change was undone: make it again")
-            raise DocumentError(f"the cloud part {doc.name} could not be brought up to date with the collaboration "
-                                f"server, so this change was not sent; close and open the part again")
+                raise DocumentError(f"the cloud {self.NOUN} {doc.name} was out of date; it was brought up to date and "
+                                    f"this change was undone: make it again")
+            raise DocumentError(f"the cloud {self.NOUN} {doc.name} could not be brought up to date with the "
+                                f"collaboration server, so this change was not sent; close and open the "
+                                f"{self.NOUN} again")
         try:  # (each new blob on disk before the record that refers to it)
-            after = plain(self.blobs.externalize(doc.to_dict(), full=True))
+            after = self._content()
         except OSError as exc:
             self._reload()
-            raise DocumentError(f"this change to the cloud part {doc.name} could not be written to disk ({exc}); it "
-                                f"was undone") from exc
+            raise DocumentError(f"this change to the cloud {self.NOUN} {doc.name} could not be written to disk "
+                                f"({exc}); it was undone") from exc
         written, strings = self._written(after)
         if self.foreign:
             with self.mu:
                 live = self.engine.live()
-            if {k: v for k, v in after.items() if k not in PROTECTED} != \
-                    {k: v for k, v in live.items() if k not in PROTECTED}:
+            if not protected.same(after, live):
                 self._reload()
-                raise DocumentError("this cloud part holds changes saved on this computer by another account: give "
-                                    "them up first (collab_discard_held; a copy is kept)")
+                raise DocumentError(f"this cloud {self.NOUN} holds changes saved on this computer by another account: "
+                                    "give them up first (collab_discard_held; a copy is kept)")
             return
         reads = self._reads(after, written)
         offline = not self.online
@@ -1320,7 +1421,7 @@ class DocClient:
                                           if f.get("id") in written and f.get("type") == "sketch"}
         if err is not None:
             self._reload()
-            raise DocumentError(f"this change to the cloud part {doc.name} cannot be sent to the collaboration "
+            raise DocumentError(f"this change to the cloud {self.NOUN} {doc.name} cannot be sent to the collaboration "
                                 f"server ({err}); it was undone") from err
         doc.dirty = False  # (kept by the server and the store: nothing to save, nothing to recover)
         changed()
@@ -1339,10 +1440,10 @@ class DocClient:
                 log.error("could not write the snapshot of %s either: %s", self.doc_id, exc2)
                 self.store.close()
                 self.store = None
-                self.store_note = f"the changes of this part could not be written to disk ({exc2}): online only"
-                self._notice("disk", "Changes to this part could not be written to disk: it is online only now, and "
-                                     "changes not yet sent are lost if openswx closes before they reach the server",
-                             None)
+                self.store_note = f"the changes of this {self.NOUN} could not be written to disk ({exc2}): online only"
+                self._notice("disk", f"Changes to this {self.NOUN} could not be written to disk: it is online only "
+                                     "now, and changes not yet sent are lost if openswx closes before they reach the "
+                                     "server", None)
         if frame is not None:
             self._send(frame, change=True)
         if not self._kept:
@@ -1439,11 +1540,11 @@ class DocClient:
         with self.mu:  # (a failed command that left something changed: back to what the engine has)
             live = self.engine.live()
         try:
-            cur = plain(self.blobs.externalize(self.doc.to_dict(), full=True))
+            cur = self._content()
         except OSError:
             self._reload()
             return
-        if {k: v for k, v in cur.items() if k not in PROTECTED} != {k: v for k, v in live.items() if k not in PROTECTED}:
+        if not protected.same(cur, live):
             self._reload()
 
     def undo_redo(self, which: str) -> dict:
@@ -1454,15 +1555,15 @@ class DocClient:
             try:
                 res = fn(uuid.uuid4().hex, offline, _now_ms())
             except (ValueError, RecursionError) as exc:
-                raise DocumentError(f"cannot {which} in this cloud part: {exc}") from exc
+                raise DocumentError(f"cannot {which} in this cloud {self.NOUN}: {exc}") from exc
             except EngineStopped as exc:
                 self._stopped()
-                raise DocumentError(f"cannot {which} in this cloud part: the sync engine stopped and was loaded "
+                raise DocumentError(f"cannot {which} in this cloud {self.NOUN}: the sync engine stopped and was loaded "
                                     f"again") from exc
             if res is None:
                 changed()
-                raise DocumentError("nothing of yours to undo in this cloud part" if which == "undo" else
-                                    "nothing to redo in this cloud part")
+                raise DocumentError(f"nothing of yours to undo in this cloud {self.NOUN}" if which == "undo" else
+                                    f"nothing to redo in this cloud {self.NOUN}")
             ops = res[0]
             self._record(res)
         if self._patch(ops):
@@ -1532,7 +1633,7 @@ class DocClient:
         from openswx_collab_core import diff
         doc = self.doc
         if self.closed or not self._shown_here():
-            raise DocumentError("this cloud part is not open here")
+            raise DocumentError(f"this cloud {self.NOUN} is not open here")
         with self.mu:
             held = issues._held_client(self)
         if self.read_only or held:
@@ -1540,7 +1641,7 @@ class DocClient:
                                 f"applied again")
         if not self._catch_up():
             raise DocumentError(f"{doc.name} could not be brought up to date with the collaboration server, so your "
-                                f"edit was not applied again; close and open the part again")
+                                f"edit was not applied again; close and open the {self.NOUN} again")
         try:
             ops = [op for op in diff(base, yours) if (op.get("path") or op.get("list") or [""])[0] not in self.VIEW_KEYS]
         except ValueError as exc:
@@ -1557,24 +1658,30 @@ class DocClient:
                                     "this computer. Nothing was applied; the issue stays, and Open shows your "
                                     "version as far as it can") from exc
             try:
-                first = patch.apply_ops(doc, ops)
+                self._apply_again_ops(ops)
             except patch.PatchError as exc:
                 log.info("Apply again on %s does not fit: %s", self.doc_id, exc)
                 raise DocumentError(f"your edit cannot be applied again: what it changed is no longer in {doc.name} "
                                     f"as it was (someone deleted or replaced it since). Nothing was applied; the "
                                     f"issue stays, and Open shows your version") from exc
-            if first is not None:
-                try:
-                    doc.rebuild()
-                except Exception as exc:  # noqa: BLE001 - never leave a half-built part: the engine's document again
-                    log.exception("rebuild of %s after Apply again failed", self.doc_id)
-                    self._reload()
-                    raise DocumentError(f"your edit could not be applied again: {doc.name} did not rebuild with it "
-                                        f"({type(exc).__name__}). Nothing was applied") from exc
-            self._local("apply again")  # (one change, judged by the engine; undone with the part on failure)
+            self._local("apply again")  # (one change, judged by the engine; undone with the document on failure)
         with self.mu:
             after = self.engine.pending_count
         return {"applied": True, "changed": after > before, "pending": after}
+
+    def _apply_again_ops(self, ops: list[dict]) -> None:
+        """Apply Apply again's operations (blobs in) to the open document and show it: patch.PatchError when one
+        does not fit (nothing changed then); DocumentError when it cannot be shown with them (the engine's
+        document shown again)."""
+        doc = self.doc
+        if patch.apply_ops(doc, ops) is not None:
+            try:
+                doc.rebuild()
+            except Exception as exc:  # noqa: BLE001 - never leave a half-built part: the engine's document again
+                log.exception("rebuild of %s after Apply again failed", self.doc_id)
+                self._reload()
+                raise DocumentError(f"your edit could not be applied again: {doc.name} did not rebuild with it "
+                                    f"({type(exc).__name__}). Nothing was applied") from exc
 
     def _stopped(self) -> None:
         """The engine stopped after an internal error: load it again from the store, show its document."""
@@ -1770,7 +1877,7 @@ class DocClient:
         if not self.online:
             raise DocumentError("reverting a change needs the collaboration server, which is not reachable now")
         if self.read_only:
-            raise DocumentError("this cloud part is read-only for you")
+            raise DocumentError(f"this cloud {self.NOUN} is read-only for you")
         rid = uuid.uuid4().hex[:16]
         frame = encode_client({"t": "change.revert", "request_id": rid, "seq": int(seq)})
         end = time.monotonic() + timeout
@@ -1847,15 +1954,19 @@ class DocClient:
             if self.role == "viewer":
                 return {"reason": "viewer", "message": words["viewer"]}
             fv = self.format_version
-            newer = isinstance(fv, int) and not isinstance(fv, bool) and fv > part_version()
+            newer = isinstance(fv, int) and not isinstance(fv, bool) and fv > self._format_now()
             if newer or getattr(self.doc, "newer_format", None):
                 return {"reason": "newer_format", "message": words["newer_format"]}
             if self.foreign:
                 return {"reason": "held", "message": words["held"]}
             if self.read_only:
-                why = str(self.read_only_reason or "the collaboration server lets you only look at this part")
+                why = str(self.read_only_reason or f"the collaboration server lets you only look at this {self.NOUN}")
                 return {"reason": "read_only", "message": f"View only: {why.rstrip('.')}."}
             return None
+
+    def _partly(self) -> bool:
+        """Whether something the document shows is not on this computer (an assembly's states: asmdoc)."""
+        return False
 
     def sync_status(self) -> dict:
         """The part's sync state (syncstate.py): {"sync_state" (the words), "sync_issues", "pending", "online"}."""
@@ -1864,7 +1975,7 @@ class DocClient:
             online = self.online
             issues = syncstate.issue_count(self.server, self.doc_id, client=self)
             words = syncstate.word(out_of_date=self.diverged, issues=issues, view_only=self.view_only() is not None,
-                                   online=online, pending=pending)
+                                   online=online, pending=pending, partly=self._partly())
             return {"sync_state": words, "sync_issues": issues, "pending": pending, "online": online}
 
     def status(self) -> dict:
@@ -1902,7 +2013,8 @@ class DocClient:
                 summary = "Up to date"
             me = self.you.get("client_id")
             return {
-                "document_id": self.doc_id, "document": self.part_name(), "cloud_name": self.cloud_name,
+                "document_id": self.doc_id, "kind": self.KIND, "document": self.part_name(),
+                "cloud_name": self.cloud_name,
                 "project_id": self.project_id, "server": self.server, "state": self.state, "error": self.error,
                 "online": online, "connected": online, "seq": seq, "role": self.role, "read_only": self.read_only,
                 "read_only_reason": self.read_only_reason, "view_only": view_only, "you": dict(self.you),
@@ -1973,42 +2085,52 @@ class Hook:
         if name in self.SKIP or name.startswith("collab_"):
             return None
         cs = [c for c in list(CLIENTS.values()) if not c.closed and c._shown_here()]
-        for c in cs:
-            c.busy = True
-            try:
-                c._catch_up()  # (a diverged part: brought up to date before the command edits it)
-                c._prime()
-            except Exception:  # noqa: BLE001 - reads then name every feature: a change still goes out
-                log.exception("could not note the features of %s", c.doc_id)
-                c._feature_json = {}
-        if not cs:
-            return None
-        mint = None  # (the active part still uses a kept client id: the ids this command makes carry it)
-        active = client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
-        if active is not None and active.mint is not None and active in cs:
-            mint = ids.minting(active.engine.client_id.partition(".")[0], active.mint)
-            mint.__enter__()
+        counted: list = []  # (the clients this call added to `busy`: taken back if it fails, so none stays busy)
+        try:
+            for c in cs:
+                c.busy += 1
+                counted.append(c)
+                try:
+                    c._catch_up()  # (a diverged part: brought up to date before the command edits it)
+                    c._prime()
+                except Exception:  # noqa: BLE001 - reads then name every feature: a change still goes out
+                    log.exception("could not note the features of %s", c.doc_id)
+                    c._feature_json = {}
+            if not cs:
+                return None
+            mint = None  # (the active part still uses a kept client id: the ids this command makes carry it)
+            active = client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
+            if active is not None and active.mint is not None and active in cs:
+                mint = ids.minting(active.engine.client_id.partition(".")[0], active.mint)
+                mint.__enter__()
+        except BaseException:
+            for c in counted:
+                c.busy = max(0, c.busy - 1)
+            APPLIER.poke()
+            raise
         return cs, name, mint
 
     def after(self, token, ok: bool) -> None:
         if token is None:
             return
         cs, name, mint = token
-        if mint is not None:
-            mint.__exit__(None, None, None)
         first: Exception | None = None
-        for c in cs:
-            try:
-                c._after_command(name, ok)
-            except DocumentError as exc:
-                first = first or exc
-            except Exception as exc:  # noqa: BLE001 - never leave an edit on screen that is not on its way
-                log.exception("could not record a change to %s", c.doc_id)
-                first = first or DocumentError(f"the change could not be recorded for the collaboration server "
-                                               f"({type(exc).__name__}: {exc})")
-            finally:
-                c.busy = False
-        APPLIER.poke()
+        try:
+            if mint is not None:
+                mint.__exit__(None, None, None)
+        finally:  # (every client's command is recorded and its `busy` taken back, whatever the minting did)
+            for c in cs:
+                try:
+                    c._after_command(name, ok)
+                except DocumentError as exc:
+                    first = first or exc
+                except Exception as exc:  # noqa: BLE001 - never leave an edit on screen that is not on its way
+                    log.exception("could not record a change to %s", c.doc_id)
+                    first = first or DocumentError(f"the change could not be recorded for the collaboration server "
+                                                   f"({type(exc).__name__}: {exc})")
+                finally:
+                    c.busy = max(0, c.busy - 1)
+            APPLIER.poke()
         if first is not None and ok:
             raise first
 

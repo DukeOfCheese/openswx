@@ -12,7 +12,8 @@ Requests are JSON lines:
     {"dump": true}                      -> {"live": the shown part, "confirmed": the engine's} as the server keeps them
     {"builds": true}                    -> {"builds": {feature name: times built}} since the last such request
                                         (features rebuilt from cache are not counted)
-Every answer is one JSON line.
+Every answer is one JSON line. The active document is the one these look at; a cloud assembly's digest has its
+components (name, pin, pose), failing mates and placeholders in place of a part's faces and features.
 
 OPENSWX_TEST_PART_FORMAT=3 in the environment makes this openswx one of part format 3, with a test-only 2 -> 3
 migration (migrate.use_test_format): the format upgrade tests run an old and a new openswx side by side.
@@ -67,11 +68,27 @@ def _client():
     return client.client_for(S.APP.documents.get(S.APP.active)) if S.APP.active else None
 
 
+def asm_digest(doc, c) -> dict:
+    """digest() of a cloud assembly: its document as the server keeps it, each component's name, pin and pose (as
+    shown), the failing mates, the placeholders and the volume."""
+    st = c.status()
+    with c.mu:
+        confirmed = c.engine.confirmed()
+    return {"seq": c.seq, "doc": fingerprint(c._content()), "confirmed": fingerprint(confirmed),
+            "components": [[x.name, x.ref, [round(float(v), 6) for v in doc.shown_pose(x)]] for x in doc.components],
+            "failing": sorted(doc.status.get("failing", [])), "volume": round(doc.summary()["volume_mm3"], 6),
+            "placeholders": sorted(x.name for x in doc.components if x.placeholder is not None),
+            "pending": st.get("pending"), "state": st.get("state")}
+
+
 def digest() -> dict:
     from openswx.collab import doc as client
+    from openswx.core.assembly import AssemblyDocument
     with S.APP.lock:
         doc = S.APP.active_doc
         c = client.client_for(doc)
+        if isinstance(doc, AssemblyDocument) and c is not None:
+            return asm_digest(doc, c)
         live = client.plain(c.blobs.externalize(doc.to_dict(), full=True)) if c else client.plain(doc.to_dict())
         topo = doc.topology()
         names = sorted(str(f.get("name")) for f in topo["faces"]) + sorted(str(e.get("name")) for e in topo["edges"])
@@ -94,10 +111,12 @@ def dump() -> dict:
     from openswx.collab import doc as client
     with S.APP.lock:
         c = _client()
-        live = client.plain(c.blobs.externalize(S.APP.active_doc.to_dict(), full=True))
+        live = c._content() if c.KIND == "assembly" else client.plain(
+            c.blobs.externalize(S.APP.active_doc.to_dict(), full=True))
         with c.mu:
             confirmed = c.engine.confirmed()
-    strip = lambda d: {k: v for k, v in d.items() if k not in client.PROTECTED}  # noqa: E731
+    from openswx.collab import protected
+    strip = protected.strip
     return {"live": strip(live), "confirmed": strip(confirmed)}
 
 

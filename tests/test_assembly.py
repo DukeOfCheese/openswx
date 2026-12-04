@@ -221,7 +221,7 @@ def test_assembly_mates(tmp_path):
     assert pin["position"][0] == pytest.approx(0, abs=1e-6) and pin["position"][2] == pytest.approx(0, abs=1e-6)
     assert pin["position"][1] == pytest.approx(25, abs=1e-6)  # pin bottom 5 mm above the block top (y=20)
     assert pin["dof"] == 1  # free to spin about its axis, as in SOLIDWORKS
-    S.edit_mate("Distance2", value=-15)  # sink the pin 15 mm into the hole
+    S.edit_mate("Distance1", value=-15)  # sink the pin 15 mm into the hole
     assert S.check_interference()["interferences"] == []
     pin = [c for c in S.get_model()["components"] if c["name"].startswith("Pin")][0]
     assert pin["position"][1] == pytest.approx(5, abs=1e-6)
@@ -558,6 +558,7 @@ def test_redefine_mate():
     S.redefine_mate(dist["name"], "coincident", dist["a"], dist["b"])
     mates = S.get_model()["mates"]
     assert [m["name"] for m in mates] == [mates[0]["name"], dist["name"]] and mates[1]["type"] == "coincident"
+    assert mates[1]["id"] == dist["id"]  # (the same mate, edited: its id stays)
     pin = [c for c in S.get_model()["components"] if c["name"].startswith("Pin2")][0]
     assert pin["position"][1] == pytest.approx(20, abs=1e-6)
     S.undo()
