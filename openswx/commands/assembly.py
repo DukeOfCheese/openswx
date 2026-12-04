@@ -352,6 +352,9 @@ def edit_in_context(component: str) -> dict:
     c = asm.component(component)
     if c.is_subassembly:
         raise DocumentError("edit a subassembly's parts from the subassembly itself")
+    if isinstance(APP.context, dict) and isinstance(APP.context.get("cloud"), dict):
+        from openswx.collab.commands_collab import end_cloud_context  # (another starts: the first ends as a return)
+        end_cloud_context(APP.context, "another edit in context")
     if asm.cloud:
         from openswx.collab.commands_collab import edit_cloud_in_context
         return edit_cloud_in_context(asm, c)
@@ -376,17 +379,19 @@ def return_to_assembly() -> dict:
     assembly the components edited in context are re-pinned, as one change (undo takes it back), to the state the
     server gave your last edit of the part made in context; edits still waiting for the server (offline) leave a
     pending re-pin, made once they are accepted (also after a restart) and dropped when one is refused, while those
-    components keep showing the live part. No edits: nothing changes. Returns the assembly's summary with repin
-    (cloud: {made: re-pinned component names, pending: waiting for the server}, or None when nothing was edited)."""
+    components keep showing the live part. No edits: nothing changes. Closing the cloud part's tab, or starting
+    another edit_in_context, returns the same way (the re-pin is made by itself once it can be). Returns the
+    assembly's summary with repin (cloud: {made: re-pinned component names, pending: waiting for the server}, or
+    None when nothing was edited)."""
     ctx = APP.context
+    if isinstance(ctx, dict) and isinstance(ctx.get("cloud"), dict):  # (held by the documents' ids, not tab names)
+        from openswx.collab.commands_collab import return_cloud
+        return return_cloud(ctx)
     if not ctx or ctx["assembly"] not in APP.documents:
         raise DocumentError("not editing a part in an assembly's context")
     APP.context = None
     APP.active = ctx["assembly"]
     asm = APP.asm
-    if isinstance(ctx.get("cloud"), dict):
-        from openswx.collab.commands_collab import return_cloud
-        return return_cloud(asm, ctx["cloud"])
     asm.revision += 1
     asm.solve()
     return asm.summary()

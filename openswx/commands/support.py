@@ -994,3 +994,19 @@ def _point_spec(doc: PartDocument, pt):
 
 # Imported after the definitions above so either module can be imported first (session imports this one).
 from openswx.session import APP, CommandError  # noqa: E402
+
+
+def _context_now() -> dict | None:
+    """APP.context (Edit Part in context) with the tab names of now, or None when there is none. A cloud one is held
+    by its documents' ids: its names are found again (a rename changes them), and it is None while its assembly or
+    part is not open here."""
+    ctx = APP.context
+    if not isinstance(ctx, dict):
+        return None
+    if isinstance(ctx.get("cloud"), dict):
+        from openswx.collab.commands_collab import cloud_context_names
+        names = cloud_context_names(ctx["cloud"])
+        if names is None:
+            return None
+        ctx["assembly"], ctx["part"], ctx["component"] = names
+    return ctx if ctx.get("assembly") in APP.documents else None

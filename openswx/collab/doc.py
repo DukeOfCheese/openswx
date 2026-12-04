@@ -258,6 +258,16 @@ OWN: dict[tuple[str, str], _Own] = {}  # (host, document id) -> its _Own, kept a
 _OWN_MU = threading.Lock()
 
 
+def own_since(host: str, doc_id: str, n) -> list[str]:
+    """The ids of this user's local changes to document `doc_id` on `host` made in this process after the first `n` (a
+    client's own_count then), whether a client of it is open or not."""
+    if isinstance(n, bool) or not isinstance(n, int):
+        return []
+    with _OWN_MU:
+        rec = OWN.get((host, doc_id))
+        return list(rec.ids[max(0, n - rec.base):]) if rec is not None else []
+
+
 def read_watch(meta) -> list[str]:
     """The change ids a store's meta says pending re-pins wait for (`watch`): change ids only, the last WATCH_KEPT."""
     v = meta.get("watch") if isinstance(meta, dict) else None
@@ -1560,11 +1570,7 @@ class DocClient:
 
     def own_since(self, n: int) -> list[str]:
         """The ids of this user's local changes to this document made after the first `n` (own_count then)."""
-        rec = self._own_rec
-        if isinstance(n, bool) or not isinstance(n, int):
-            return []
-        with _OWN_MU:
-            return list(rec.ids[max(0, n - rec.base):])
+        return own_since(self.host, self.doc_id, n)
 
     def _answered(self, accepted: dict | None = None, refused=(), replaced: dict | None = None) -> None:
         """Answers to changes of ours (call with mu held): kept (the last ANSWERS_KEPT of each), to be written to the

@@ -8,6 +8,7 @@ not it is installed; without it they say how to install it.
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 import threading
 import time
@@ -16,6 +17,8 @@ from typing import Any, Literal
 from openswx.core.document import DocumentError
 from openswx.session import APP, command, confine, lock_held, newer_format, unlocked
 from openswx.collab import MISSING, available
+
+log = logging.getLogger("openswx.collab")
 
 __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_status", "collab_projects", "collab_create_project",
            "collab_documents", "collab_enable", "collab_open", "collab_disable", "collab_lock", "collab_unlock",
@@ -953,7 +956,9 @@ def edit_cloud_in_context(asm, comp) -> dict:
     """edit_in_context on a component of the cloud assembly `asm` (the command lock held; let go while the part opens,
     when it must wait for the server). Its part's cloud document is opened (live, at its latest state) and made
     active; every component pinned to the same state follows it (asmdoc.AsmClient.follow: a local link, never
-    written); APP.context records what return_to_assembly re-pins."""
+    written); APP.context records what return_to_assembly re-pins, held by the documents' ids (`cloud`: host,
+    assembly, component, document, ...), never by tab names, which a rename changes: the tab names in it are those
+    of now (`cloud_context_names`)."""
     from openswx.session import view_only
     _, client = _need()
     key = comp.state_key
@@ -971,8 +976,8 @@ def edit_cloud_in_context(asm, comp) -> dict:
         APP.active = asm_name
         raise DocumentError(f"the document {comp.name} is pinned to is not a part: open it with collab_open")
     APP.context = {"assembly": asm_name, "component": comp.name, "part": part_name,
-                   "cloud": {"document": document, "components": [x.id for x in asm._all_components()
-                                                                  if x.state_key == key],
+                   "cloud": {"host": ac.host, "assembly": ac.doc_id, "component": comp.id, "document": document,
+                             "components": [x.id for x in asm._all_components() if x.state_key == key],
                              "from_seq": from_seq, "since": pc.own_count()}}
     ac.follow()
     APP.active = part_name
@@ -980,18 +985,103 @@ def edit_cloud_in_context(asm, comp) -> dict:
             "model": pc.doc.summary()}
 
 
-def return_cloud(asm, cl: dict) -> dict:
-    """return_to_assembly from a cloud part edited in the context of the cloud assembly `asm` (made active again;
-    the command lock held). The part's changes made since (`own_since`: counted per document in this process, so a
-    part closed and opened again while it was edited still counts the edits made before): none, nothing changes; else they become a
-    re-pin of the components edited (asmdoc.AsmClient.add_repin), made now when they are all accepted (the state
-    from the part's engine, else fetched with the lock let go), else kept pending."""
-    _, client = _need()
-    ac = client.client_for(asm)
-    if ac is None or getattr(ac, "KIND", None) != "assembly":
-        return {**asm.summary(), "repin": None}
-    pc = client.CLIENTS.get(cl.get("document"))
-    waits = pc.own_since(cl.get("since")) if pc is not None and not pc.closed else []
+def _open_client(host, document, kind: str):
+    """The open (not closed) client of cloud document `document` on `host` when it is of `kind`, else None."""
+    from openswx.collab import doc as D
+    c = D.CLIENTS.get(document) if isinstance(document, str) else None
+    if c is None or c.closed or c.host != host or getattr(c, "KIND", None) != kind or c.doc is None:
+        return None
+    return c
+
+
+def _tab_of(c) -> str | None:
+    """The tab name of client `c`'s document when it is open in the window, else None."""
+    doc = c.doc if c is not None else None
+    return next((n for n, d in APP.documents.items() if d is doc), None) if doc is not None else None
+
+
+def _context_tabs(cl: dict):
+    """(the assembly's client, its tab, the part's tab) of Edit Part in context on a cloud assembly
+    (APP.context["cloud"]), found by their ids, or None when the assembly or the cloud part is not open here."""
+    ac = _open_client(cl.get("host"), cl.get("assembly"), "assembly")
+    pc = _open_client(cl.get("host"), cl.get("document"), "part")
+    asm_name, part_name = _tab_of(ac), _tab_of(pc)
+    return None if asm_name is None or part_name is None else (ac, asm_name, part_name)
+
+
+def cloud_context_names(cl: dict) -> tuple[str, str, str] | None:
+    """(the assembly's tab, the part's tab, the component's name) of Edit Part in context on a cloud assembly
+    (APP.context["cloud"]), found by their ids: None when the assembly or the cloud part is not open here."""
+    got = _context_tabs(cl)
+    if got is None:
+        return None
+    ac, asm_name, part_name = got
+    comp = next((c.name for c in ac.doc._all_components() if c.id == cl.get("component")), None)
+    return asm_name, part_name, comp if comp is not None else str((APP.context or {}).get("component") or "")
+
+
+def end_cloud_context(ctx: dict, why: str = "closed") -> None:
+    """Edit Part in context on a cloud assembly (`ctx`, APP.context) ends without return_to_assembly: its part was
+    closed, or the assembly, or another Edit Part in context started (`why`). It ends as a return does (the command
+    lock held; nothing waits for the network): the part's edits made since (counted per document in this process,
+    so the part's client need not be open) become a pending re-pin of the assembly, made by the applier as soon as
+    the server has answered them and the state is here (or when the assembly opens again: kept in its store's meta),
+    and the components stop following. When the assembly is no longer open either, the edits cannot be re-pinned:
+    the part's notices say so (the assembly's Updates offers the newer state)."""
+    from openswx.collab import doc as D
+    if APP.context is ctx:
+        APP.context = None
+    cl = ctx.get("cloud") if isinstance(ctx, dict) else None
+    if not isinstance(cl, dict):
+        return
+    host, document = cl.get("host"), cl.get("document")
+    waits = D.own_since(host, document, cl.get("since")) if isinstance(host, str) and isinstance(document, str) else []
+    ac = _open_client(host, cl.get("assembly"), "assembly")
+    if ac is None:
+        if waits:
+            asm = str(ctx.get("assembly") or "the assembly")
+            log.warning("Edit Part in context on %s ended (%s) with the assembly closed: not re-pinned", document, why)
+            pc = _open_client(host, document, "part")
+            if pc is not None:
+                pc._notice("repin", f"Your edits of {pc.cloud_name} made in the context of {asm} were not re-pinned "
+                           f"there: {asm} was no longer open. Open it and use Updates to move its components on.",
+                           None)
+        return
+    if not waits:
+        ac.follow()
+        return
+    ac.add_repin({"components": list(cl.get("components") or []), "document": document,
+                  "from_seq": cl["from_seq"], "waits": waits}, fetch=False, make=False)
+
+
+def settle_cloud_context() -> None:
+    """End Edit Part in context on a cloud assembly whose part or assembly is no longer open here (closed in any way:
+    its tab, collab_disable, a sign-out), as a return (end_cloud_context). The command lock held."""
+    ctx = APP.context
+    cl = ctx.get("cloud") if isinstance(ctx, dict) else None
+    if isinstance(cl, dict) and _context_tabs(cl) is None:
+        end_cloud_context(ctx)
+
+
+def return_cloud(ctx: dict) -> dict:
+    """return_to_assembly from a cloud part edited in the context of a cloud assembly (`ctx`, APP.context; the
+    command lock held). The assembly (found by its document id) is made active again; the part need not be open any
+    more. The part's changes made since (`D.own_since`: counted per document in this process, so a part closed and
+    opened again while it was edited still counts the edits made before, and its answers are read from its store's
+    meta when it is closed): none, nothing changes; else they become a re-pin of the components edited
+    (asmdoc.AsmClient.add_repin), made now when they are all accepted (the state from the part's engine, else
+    fetched with the lock let go), else kept pending."""
+    from openswx.collab import doc as D
+    cl = ctx["cloud"]
+    ac = _open_client(cl.get("host"), cl.get("assembly"), "assembly")
+    asm_name = _tab_of(ac)
+    if asm_name is None:  # (the assembly is closed: ended as a return would, as far as it can be)
+        end_cloud_context(ctx)
+        raise DocumentError("not editing a part in an assembly's context")
+    APP.context = None
+    APP.active = asm_name
+    asm = ac.doc
+    waits = D.own_since(cl["host"], cl["document"], cl.get("since"))
     if not waits:
         ac.follow()
         return {**asm.summary(), "repin": None}
@@ -1012,7 +1102,8 @@ def collab_apply_repins(document: str | None = None) -> dict:
     issue); components removed meanwhile, or re-pinned elsewhere by someone, are left out (a pin never moves back).
     This happens on its own when the part's answers arrive and when the assembly opens; this command does it at
     once. document: only the re-pins of that part (its cloud document id); None: all. Returns {made: [{document,
-    components, seq}], dropped: [{document, components, why: 'refused' | 'removed' | 'older'}], waiting: [{document,
+    components, seq}], dropped: [{document, components, why: 'refused' | 'removed' | 'older' | 'no_access' (the
+    server no longer has that state for you: the part deleted, or your access ended)}], waiting: [{document,
     components, waits: how many edits still wait for the server}]}."""
     _, client = _need()
     if document is not None:

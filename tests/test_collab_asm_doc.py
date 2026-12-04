@@ -1655,9 +1655,9 @@ def test_other_answers_that_can_never_be_used_are_final_too(net, fetch, monkeypa
     assert calls == [(NEW, 1)] and doc.component("Bracket-2").placeholder == "not_here"
 
 
-def test_a_state_tried_and_kept_is_forgotten_and_a_full_table_never_gives_up_early(net, fetch, flaky, monkeypatch):
-    """A state fetched after a failure leaves the count of tries; with no room left to count a failing state, the
-    frame is tried again (a momentary failure never becomes a placeholder for want of room)."""
+def test_a_state_tried_and_kept_is_forgotten_and_a_full_table_gives_up(net, fetch, flaky, monkeypatch):
+    """A state fetched after a failure leaves the count of tries; with no room left to count a failing state, it
+    counts as given up (the frame goes on with a placeholder): never tried again without bound."""
     from openswx.collab.blobs import TransferError
     from openswx_collab_core import decode_server
     fetch.states[(NEW, 1)] = _box_state("Taller", 8)
@@ -1673,8 +1673,8 @@ def test_a_state_tried_and_kept_is_forgotten_and_a_full_table_never_gives_up_ear
     other = "8" * 32
     c._state_tries = {("9" * 32, 1): 1}  # (the table is full)
     flaky.fails[(other, 1)] = -1
-    with pytest.raises(TransferError):
-        c.prefetch_states(decode_server(repin_frame(6, cid(doc, "Bracket-2"), other)))
+    c.prefetch_states(decode_server(repin_frame(6, cid(doc, "Bracket-2"), other)))  # (no TransferError)
+    assert c._state_tries == {("9" * 32, 1): 1}
 
 
 def test_a_single_5xx_then_success_is_retried_and_shows_no_placeholder(net, fetch, flaky):

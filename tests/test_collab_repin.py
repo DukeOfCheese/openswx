@@ -80,10 +80,12 @@ def test_editing_in_context_opens_the_cloud_part_and_instances_follow_it(w):
     assert S.APP.active == out["editing"] and D.client_for(part) is pc and out["component"] == "Bracket-1"
     assert out["view_only"] is None
     ids_ = [asm.component("Bracket-1").id, asm.component("Bracket-2").id]
-    assert S.APP.context["cloud"] == {"document": BRACKET, "components": ids_, "from_seq": 5, "since": 0}
-    assert S.APP.context["part"] == out["editing"] and S.APP.context["assembly"] == asm.name
+    assert S.APP.context["cloud"] == {"host": HOST, "assembly": ASM, "component": ids_[0], "document": BRACKET,
+                                      "components": ids_, "from_seq": 5, "since": 0}
+    assert S.get_model()["in_context"] == {"assembly": asm.name, "component": "Bracket-1"}
     assert {c.name: c.link for c in asm.components} == {"Base-1": None, "Bracket-1": out["editing"],
                                                          "Bracket-2": out["editing"]}
+    assert {c.name: c.follows for c in asm.components} == {"Base-1": None, "Bracket-1": part, "Bracket-2": part}
     assert all(c.doc(asm.live_docs) is part for c in asm.components if c.name != "Base-1")
     assert all("link" not in cd for cd in asm.to_dict(cloud=True)["components"])  # (never written)
     assert asm_changes(w) == []
@@ -381,20 +383,24 @@ def test_a_burst_of_answers_writes_the_meta_once_per_pump(w, monkeypatch):
 
 
 def test_the_part_closed_and_opened_again_while_in_context_still_counts(w):
+    w.fake.states.update({(BRACKET, 6): rev_a(), (BRACKET, 7): rev_a()})
     asm, ac, pc, out = edit_bracket(w)
     a = edit_part(pc)
-    pc.close()
-    S.APP.documents.pop(out["editing"])
-    S.collab_open(document_id=BRACKET)  # (opened again: a new client)
+    with S.APP.lock:  # (closed here, not by the applier: a late close would take the socket of the part opened again)
+        S.close_document(name=out["editing"])  # (an implicit return: a re-pin waits for a)
+        pc.close()
+    S.activate_document(name=asm.name)
+    S.edit_in_context(component="Bracket-1")  # (opened again: a new client, the same pin)
     pc2 = D.CLIENTS[BRACKET]
     assert pc2 is not pc and pc2.own_changes[-1] == a
-    S.APP.context["part"] = S.APP.active
+    sent_again(w, pc2, a)
     b = edit_part(pc2)
-    accept(pc2, a, 6)
-    accept(pc2, b, 7)
-    out = S.return_to_assembly()
+    with S.APP.lock:  # (the applier would make the first re-pin (seq 6) before this return otherwise)
+        accept(pc2, a, 6)
+        accept(pc2, b, 7)
+        out = S.return_to_assembly()  # (merged into the pending one: one re-pin, to the last edit's seq)
     assert out["repin"] == {"made": ["Bracket-1", "Bracket-2"], "pending": False}
-    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 7}
+    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 7} and ac.repins == []
 
 
 def test_a_too_old_answer_drops_the_repin(w):
@@ -445,7 +451,7 @@ def test_the_pump_waits_for_the_assembly_to_be_shown(w):
 @pytest.mark.parametrize("answers, waits, verdict", [
     (({"y": 7}, [], {"x": "y"}), ["x"], ("accepted", 7, 0)),  # (made again as y, y accepted)
     (({}, [], {"x": "y"}), ["x"], ("waiting", None, 1)),  # (made again as y, y not answered: still one)
-    (({}, [], {"x": ""}), ["x"], ("refused", None, 0)),  # (rolled back, not made again)
+    (({}, [], {"x": ""}), ["x"], ("accepted", None, 0)),  # (rolled back, nothing left to make again: no state)
     (({"x": 5}, ["y"], {}), ["x", "y"], ("refused", None, 0)),
     (({}, [], {"x": "y", "y": "x"}), ["x"], ("waiting", None, 1)),  # (a loop in hostile meta: bounded)
 ])
@@ -642,3 +648,169 @@ def test_damaged_watch_meta_is_ignored(watch):
     got = D.read_watch({"watch": watch})
     assert isinstance(got, list) and len(got) <= D.WATCH_KEPT and all(D._change_id(x) for x in got)
     D.read_answers({"watch": watch, "accepted": {"w1": 6}})  # (no exception)
+
+
+# ------------------------------------------------------------------------- final review: the session by document
+
+
+def sent_again(w, pc, change_id):
+    """Wait until the part opened again has sent its queued change `change_id` again (after its welcome)."""
+    import time
+    deadline = time.monotonic() + 5
+    while [m["change_id"] for m in w.net.changes(BRACKET)].count(change_id) < 2:
+        assert time.monotonic() < deadline, "the queued change was not sent again"
+        settle(pc)
+        time.sleep(0.01)
+
+
+def rename_tab(old, new):
+    """A document's tab renamed in place, as a rename in the drive does (files/cloud.py)."""
+    doc = S.APP.documents[old]
+    items = [(new if k == old else k, v) for k, v in S.APP.documents.items()]
+    S.APP.documents.clear()
+    S.APP.documents.update(items)
+    doc.name = new
+    if S.APP.active == old:
+        S.APP.active = new
+
+
+def local_part(name):
+    """A local part with a body under the tab name `name`."""
+    from openswx.core.document import PartDocument
+    d = PartDocument(name)
+    d.load_dict(rev_a())
+    S.APP.documents[name] = d
+    return d
+
+
+def test_closing_the_part_tab_returns_to_the_assembly(w):
+    w.fake.states[(BRACKET, 6)] = rev_a()  # (the state the edit made, on the server: fetched if not read here)
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    accept(pc, a, 6)
+    sent = len(asm_changes(w))
+    S.close_document(name=out["editing"])
+    assert S.APP.context is None  # (an implicit return)
+    assert all(c.link is None and c.follows is None for c in asm.components)
+    settle(pc)
+    settle(ac)
+    if ac.repins:  # (the state is fetched off the lock first: the applier makes it once it is here)
+        S.collab_apply_repins()
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
+    assert ac.repins == []
+
+
+def test_closing_the_part_tab_with_edits_unanswered_leaves_a_pending_re_pin(w):
+    w.fake.states[(BRACKET, 6)] = rev_a()
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    with S.APP.lock:  # (closed here, not by the applier: a late close would take the socket of the part opened again)
+        S.close_document(name=out["editing"])
+        assert S.APP.context is None
+        assert ac.repins == [{"components": [asm.component("Bracket-1").id, asm.component("Bracket-2").id],
+                              "document": BRACKET, "from_seq": 5, "waits": [a]}]
+        pc.close()
+    assert store.DocStore.read_meta_of(HOST, ASM)["repins"] == ac.repins
+    # a local document under the part's old tab name: the cloud components never follow it, even with a stale link
+    local = local_part(out["editing"])
+    S.activate_document(name=asm.name)
+    ac.follow()
+    asm.component("Bracket-1").link = out["editing"]
+    assert all(c.doc(asm.live_docs) is not local for c in asm.components)
+    asm.component("Bracket-1").link = None
+    S.close_document(name=out["editing"])
+    S.collab_open(document_id=BRACKET)  # (opened again: its queued edit goes, and is accepted)
+    pc2 = D.CLIENTS[BRACKET]
+    sent_again(w, pc2, a)
+    sent = len(asm_changes(w))
+    accept(pc2, a, 6)
+    settle(ac)
+    if ac.repins:
+        S.collab_apply_repins()
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
+
+
+def test_return_reads_the_part_s_edits_when_its_client_is_gone(w):
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    accept(pc, a, 6)
+    sent = len(asm_changes(w))
+    with S.APP.lock:  # (the applier would end the session on its own meanwhile: the same re-pin, later)
+        pc.close()  # (stopped syncing without its tab closing: collab_disable, a sign-out)
+        S.APP.active = asm.name
+        got = S.return_to_assembly()
+    assert got["repin"] == {"made": ["Bracket-1", "Bracket-2"], "pending": False}
+    assert S.APP.context is None and ac.repins == []
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
+
+
+def test_renaming_the_assembly_and_the_part_keeps_the_session(w):
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    accept(pc, a, 6)
+    rename_tab(asm.name, "Rig (renamed)")
+    rename_tab(out["editing"], "Bracket (renamed)")
+    assert S.get_model()["in_context"] == {"assembly": "Rig (renamed)", "component": "Bracket-1"}
+    assert asm.component("Bracket-2").doc(asm.live_docs) is pc.doc  # (still following the part itself)
+    sent = len(asm_changes(w))
+    got = S.return_to_assembly()
+    assert got["repin"] == {"made": ["Bracket-1", "Bracket-2"], "pending": False}
+    assert S.APP.active == "Rig (renamed)" and S.APP.context is None
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
+
+
+def test_starting_another_edit_in_context_returns_from_the_first(w):
+    w.fake.states[(BRACKET, 6)] = rev_a()
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    accept(pc, a, 6)
+    S.activate_document(name=asm.name)
+    sent = len(asm_changes(w))
+    S.edit_in_context(component="Base-1")  # (another part: the first session ends as a return)
+    assert S.APP.context["cloud"]["document"] == BASE
+    settle(ac)
+    if ac.repins:
+        S.collab_apply_repins()
+    [change] = asm_changes(w, sent)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
+
+
+def test_a_re_pin_whose_state_is_gone_is_dropped_and_said(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    a = edit_part(pc)
+    accept(pc, a, 6)
+    pc.on_frame(remote(7, [], command="Nothing"))  # (the engine is past seq 6: the state must be fetched)
+    settle(pc)
+    assert (BRACKET, 6) not in w.fake.states  # (the server answers 404 for it: deleted, or access lost)
+    got = S.return_to_assembly()
+    assert got["repin"] == {"made": [], "pending": False}
+    assert ac.repins == [] and pending(asm) == set()
+    assert any(n["kind"] == "repin" and "Bracket-1" in n["text"] for n in ac.notices)
+    assert S.collab_apply_repins() == {"made": [], "dropped": [], "waiting": []}
+    assert ref_of(asm, "Bracket-1") == PIN5
+
+
+def test_a_pending_re_pin_whose_state_is_gone_is_dropped_by_collab_apply_repins(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    a = edit_part(pc)
+    accept(pc, a, 6)
+    pc.on_frame(remote(7, [], command="Nothing"))
+    settle(pc)
+    with S.APP.lock:  # (kept pending as if the state could not be had yet: the applier must not take it first)
+        ac.repins = [{"components": [asm.component("Bracket-1").id, asm.component("Bracket-2").id],
+                      "document": BRACKET, "from_seq": 5, "waits": [], "seq": 6}]
+        S.APP.context = None
+        S.APP.active = asm.name
+        got = S.collab_apply_repins()
+    assert got["dropped"] == [{"document": BRACKET, "components": ["Bracket-1", "Bracket-2"], "why": "no_access"}]
+    assert ac.repins == [] and ref_of(asm, "Bracket-1") == PIN5
+
+
+def test_a_missing_blob_re_send_with_nothing_left_is_not_a_refusal():
+    rp = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": ["x", "y"]}
+    assert A.judge(rp, ({"y": 7}, [], {"x": ""})) == ("accepted", 7, 0)
+    assert A.fold(rp, ({"y": 7}, [], {"x": ""})) and not rp.get("refused") and rp["seq"] == 7

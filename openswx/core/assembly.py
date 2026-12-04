@@ -138,6 +138,9 @@ class Component:
         self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self._doc = None
         self._share: Component | None = None  # (share_state_docs: the component whose document this one uses)
+        # a cloud component edited in context: the open cloud part document itself it shows (asmdoc follow); a cloud
+        # component follows only that document, never whatever document has the tab name in `link`
+        self.follows = None
 
     @property
     def name(self) -> str:
@@ -182,9 +185,16 @@ class Component:
     def is_subassembly(self) -> bool:
         return isinstance(self.part, dict) and self.part.get("format") == FORMAT
 
+    def _shows(self, d) -> bool:
+        return getattr(d, "body", None) is not None \
+            and getattr(d, "kind", "part") == ("assembly" if self.is_subassembly else "part")
+
     def doc(self, live_docs: dict | None = None):
-        if live_docs and self.link in live_docs and getattr(live_docs[self.link], "body", None) is not None \
-                and getattr(live_docs[self.link], "kind", "part") == ("assembly" if self.is_subassembly else "part"):
+        f = self.follows
+        if self.ref is not None or f is not None:  # (a cloud component: only the open cloud part it follows)
+            if f is not None and live_docs and any(d is f for d in live_docs.values()) and self._shows(f):
+                return f
+        elif live_docs and self.link in live_docs and self._shows(live_docs[self.link]):
             return live_docs[self.link]  # follow the open document, like SOLIDWORKS updates assemblies
         if self._doc is None and self._share is not None and self._share is not self:
             self._doc = self._share.doc(live_docs)  # (one document for every component on one state)
@@ -988,7 +998,7 @@ class AssemblyDocument:
         doc = self._pinned_doc(probe, need_body)
         self._checkpoint()
         for x in targets:
-            x.part, x.link, x.file, x.ref, x._doc = part, None, None, dict(ref), None
+            x.part, x.link, x.file, x.ref, x._doc, x.follows = part, None, None, dict(ref), None, None
             x.placeholder, x.deleted = None, False
             x.raw.pop("ref", None)
         self._unshare(targets)
@@ -1024,7 +1034,7 @@ class AssemblyDocument:
         targets = [x for x in self.components if x.part is c.part] if all_instances else [c]
         data = part.to_dict() if hasattr(part, "to_dict") else part
         for x in targets:
-            x.part, x.link, x._doc = data, link, None
+            x.part, x.link, x._doc, x.follows = data, link, None, None
             f = getattr(part, "path", None) if link is None else None  # (a native file it came from: referred to)
             x.file = str(Path(f).resolve()) if f and Path(f).suffix.lower() in (".oswprt", ".oswasm") else None
         self._unshare(targets)
@@ -1061,7 +1071,7 @@ class AssemblyDocument:
         n = self._instance_number(base)
         comp = Component(f"{base}-{n}", seed.part, seed.link, seed.x.tolist(), False,
                          {"feature": feature, "seed": seed.name, **extra})
-        comp.file, comp.ref = seed.file, copy.deepcopy(seed.ref)
+        comp.file, comp.ref, comp.follows = seed.file, copy.deepcopy(seed.ref), seed.follows
         self.components.append(comp)
         return comp
 
