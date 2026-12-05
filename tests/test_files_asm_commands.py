@@ -448,6 +448,53 @@ def test_an_agent_s_assembly_move_stays_in_the_workspace(server, trash, docs, ev
     assert depth(server.contents[by_name(server)["Secret2"]["id"]]) == 10.0 and not secrets[1].exists()
 
 
+def test_an_agent_s_collab_enable_on_an_assembly_reads_nothing_outside_the_workspace(server, trash, docs, events,
+                                                                                    net, monkeypatch):
+    serve(server, net)
+    ws = docs / "ws"
+    secret = saved_part(docs / "out" / "Secret.oswprt", depth=7.0)
+    arm = saved_part(ws / "Arm.oswprt", depth=5.0)
+    S.open_part(str(secret))  # (the user opened a part saved outside the workspace, unchanged)
+    S.open_part(str(arm))
+    S.new_assembly("Rig")
+    S.insert_component(source="Secret")  # (the assembly follows the open part outside the workspace)
+    S.insert_component(source="Arm")
+    S.save_part(str(ws / "Rig.oswasm"))
+    part_file(secret, 99.0)  # (the file outside changed on disk: were it read, the cloud part would be 99 deep)
+    read: list[str] = []
+    for mod, fn in ((P, "_read"), (transfer, "_sha_file"), (transfer, "_file_content"), (transfer, "_open_part")):
+        real = getattr(mod, fn)
+
+        def spy(path, *a, _real=real, **k):
+            read.append(os.path.normcase(str(Path(path).resolve())))
+            return _real(path, *a, **k)
+        monkeypatch.setattr(mod, fn, spy)
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
+    out = call("collab_enable", project="p1")  # (origin: agent)
+    assert out["shared"] is True, out
+    d = by_name(server)
+    assert depth(server.contents[d["Secret"]["id"]]) == 7.0  # (made from the copy the assembly keeps)
+    assert os.path.normcase(str(secret.resolve())) not in read  # (never read)
+    assert depth(server.contents[d["Arm"]["id"]]) == 5.0  # (a file inside the workspace is read as usual)
+    assert trashed(events) == [] and secret.exists()
+
+
+@pytest.mark.parametrize("args", [{"name": "a\0b"}, {"name": "x" * 201}, {"name": ""}, {"name": "   "},
+                                  {"changed_files": ["Robot.oswasm"]}, {"changed_files": {"x": "both"}},
+                                  {"changed_files": {"a\0b": "cloud"}}],
+                         ids=["zero", "201", "empty", "blank", "files-list", "files-both", "files-zero"])
+def test_hostile_arguments_of_collab_enable_on_an_assembly_are_refused(server, trash, docs, events, net, args):
+    serve(server, net)
+    top = robot(docs)
+    S.open_part(str(top))
+    local = S.APP.active_doc
+    with pytest.raises(FAILS) as got:
+        call("collab_enable", project="p1", **args)  # (origin: agent)
+    want = "name: " if "name" in args else "changed_files: "
+    assert want in str(got.value)
+    assert server.created() == [] and events == [] and S.APP.active_doc is local and D.client_for(local) is None
+
+
 # ------------------------------------------------------------------------------------------------- hostile
 
 
