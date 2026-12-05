@@ -515,10 +515,16 @@ def _file_key(p: Path) -> tuple | None:
 
 def _open_part(path: Path):
     """The open part whose file is `path` (command lock held), or None."""
+    return _open_doc(path, kind="part")
+
+
+def _open_doc(path: Path, *, kind: str | None = None):
+    """The open document of any kind (a part or an assembly; with `kind`, only of that kind) whose file is `path`
+    (command lock held), or None."""
     from openswx.session import APP
-    for d in APP.documents.values():
+    for d in list(APP.documents.values()):
         p = getattr(d, "path", None)
-        if p and getattr(d, "kind", "part") == "part":
+        if p and (kind is None or getattr(d, "kind", "part") == kind):
             try:
                 if _same(Path(p).resolve(), path):
                     return d

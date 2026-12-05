@@ -1,14 +1,20 @@
 """Sending an assembly move to the Cloud (openswx/files/asmmove.py `send`): documents made bottom-up, each pinned
 to what it uses; a record written before every send and after every answer; a move that stops (refused, offline,
 cancelled, the answer lost, openswx stopping) listed as a failed move, and a retry that adopts what was made and
-never makes a document twice. Nothing goes to the trash here. Against the fake server of test_files_transfer.py."""
+never makes a document twice; then the end of a move (`finish`, `move`): the open assemblies reopened as the cloud
+ones, and every file that leaves checked again and trashed under one hold of the command lock, or kept when it
+changed, was opened or started being used meanwhile. Against the fake server of test_files_transfer.py."""
 
 # ruff: noqa: F811 (fixtures are imported, then asked for by name)
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
+import os
+import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -26,10 +32,11 @@ from openswx.files import asmplan as P  # noqa: E402
 from openswx.files import transfer  # noqa: E402
 from openswx.files.asmplan import Top  # noqa: E402
 from openswx.files.transfer import TransferResult  # noqa: E402
+from collab_fakes import welcome, wire  # noqa: E402
 from test_collab_doc import SERVER  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
 from test_files_asm_plan import ORG, _id, asm_dict, cloud_doc, comp, key, load, part_dict, part_file, put_part  # noqa: E402
-from test_files_transfer import Killed, saved_part  # noqa: E402
+from test_files_transfer import Killed, assembly_using, saved_part  # noqa: E402
 from test_files_transfer import docs, events, net, server  # noqa: E402, F401 (the fake collaboration server)
 
 MATES = [{"id": "m1", "name": "Coincident1", "type": "coincident", "a": {"component": "wrist", "entity": "Face1"},
@@ -166,7 +173,8 @@ def test_documents_are_made_bottom_up_with_refs_to_what_was_made(server, docs, e
     base = p.sources[key(docs / "Base.oswprt")]
     entry = rec["map"][base.key]
     assert entry == {"doc_id": d["Base"]["id"], "kind": "part", "seq": 0, "origin": "file",
-                     "sha": transfer._sha_file(docs / "Base.oswprt"), "kept": False, "via": "new"}
+                     "sha": transfer._sha_file(docs / "Base.oswprt"), "kept": False, "via": "new",
+                     "path": str(base.path), "link": str(base.link)}  # (a retry finishes from the record)
     bolt = next(s for s in p.sources.values() if s.name == "Bolt")
     assert rec["map"][bolt.key]["sha"] is None and rec["map"][bolt.key]["origin"] == "copy"
     docs_recs = transfer.move_docs(SERVER, rec["id"])
@@ -495,3 +503,410 @@ def test_a_folder_named_after_another_root_stands_for_that_root(server, docs, ev
     assert sources == {str(shop.resolve()), str((shop / "std").resolve())}  # (a retry finds them again)
     d = by_name(server)
     assert d["Nut"]["folder_id"] == shop_f["id"] and d["Bolt"]["folder_id"] == std_f["id"]
+
+
+# ------------------------------------------------------------------------------------------------- the end of a move
+
+CHANGED_PART = ("it changed while it was being moved (opened or saved meanwhile), so the local file was kept; the "
+                "cloud part 'Base' holds it as it was when the move began")
+EDITED = ("it was changed while it was being moved, so it stays open here and its file was kept; the cloud assembly "
+          "'Robot' holds it as it was when the move began")
+
+
+@dataclasses.dataclass
+class Bin:
+    path: Path
+    claims: list  # ((files claimed, moves claimed) at each trash)
+
+
+@pytest.fixture
+def bin_(monkeypatch, tmp_path, events):
+    """The system trash, recorded: each item is moved into tmp/trash (nothing is lost), always with the command lock
+    held, and what was claimed then is noted."""
+    folder = tmp_path / "trash"
+    folder.mkdir()
+    b = Bin(folder, [])
+
+    def to_trash(p):
+        assert S.lock_held(), "trashed without the command lock"
+        p = Path(p)
+        events.append(("trash", p.name))
+        b.claims.append((set(transfer._BUSY), set(transfer._ACTIVE)))
+        shutil.move(str(p), str(folder / p.name))
+    monkeypatch.setattr(transfer, "trash", to_trash)
+    return b
+
+
+def go(top: Path, **kw) -> tuple[P.Plan | None, TransferResult]:
+    """asmmove.move of one assembly into project p1 (a move that reopens what it moved, unless told otherwise)."""
+    result = TransferResult()
+    p = M.move([Top(top, top)], kw.pop("target", "project:p1"), keep_local=kw.pop("keep_local", False),
+               answers=kw.pop("answers", {}), within=kw.pop("within", None), anchor=kw.pop("anchor", top.parent),
+               accepted=kw.pop("accepted", []), since=kw.pop("since", None), reopen=kw.pop("reopen", "moved"),
+               on_progress=None, result=result)
+    assert not kw
+    return p, result
+
+
+def trashed(events) -> list[str]:
+    return [n for e, n in events if e == "trash"]
+
+
+def the_move() -> dict:
+    [rec] = [r for r in transfer.records(SERVER) if r["kind"] == "asm-move"]
+    return rec
+
+
+def at_robot(server, monkeypatch, action):
+    """action() runs while the server makes the top assembly Robot (every other document is made by then)."""
+    def before(request):
+        body = posted(request)
+        if body is not None and body["name"] == "Robot":
+            action()
+    hook(server, monkeypatch, before)
+
+
+def serve(server, net):
+    """The fake network answers a cloud document opened here with the server's content (its welcome)."""
+    def on_attach(client):
+        seq = server.docs[client.doc_id]["seq"]
+        net.connect(client.doc_id, welcome(seq, content=wire(server.contents[client.doc_id])))
+    net.on_attach = on_attach
+
+
+def open_local(path: Path):
+    S.open_part(str(path))
+    doc = S.APP.active_doc
+    assert getattr(doc, "kind", "part") == "assembly" and not doc.dirty
+    return doc
+
+
+def local_tabs(name: str) -> list:
+    return [d for d in S.APP.documents.values() if getattr(d, "path", None) and Path(d.path).name == name]
+
+
+def test_files_go_to_the_trash_only_after_the_top_is_acknowledged(server, docs, events, bin_, tmp_path, monkeypatch):
+    top = robot(docs)
+    nut = part_file(tmp_path / "elsewhere" / "Nut.oswprt")  # (outside the Local roots: uploaded, and it stays)
+    data = load(top)
+    data["components"].append(comp("nut", str(nut), load(nut)))
+    top.write_text(json.dumps(data), encoding="utf-8")
+    arm = docs / "Wrist" / "Arm.oswprt"
+    at_robot(server, monkeypatch, arm.unlink)  # (gone meanwhile: nothing to keep, not an error)
+    p, result = go(top)
+    assert p is not None
+    assert [e for e, _ in events] == ["create"] * 6 + ["trash"] * 3  # (every document first, then the trash)
+    assert sorted(trashed(events)) == ["Base.oswprt", "Robot.oswasm", "Wrist.oswasm"]
+    assert nut.exists() and not top.exists() and (bin_.path / "Robot.oswasm").exists()
+    assert len(result.items) == 6 and all(i.state == "ok" and i.doc_id for i in result.items)
+    assert {i.name: i.doc_id for i in result.items} == {n: d["id"] for n, d in by_name(server).items()}
+    assert the_move()["state"] == "done"
+    assert [i for i in issues.listing(SERVER) if i["kind"] == "move_failed"] == []
+
+
+def test_a_part_changed_during_the_move_is_kept_and_the_rest_go(server, docs, events, bin_, monkeypatch):
+    top = robot(docs)
+    base = docs / "Base.oswprt"
+    original = base.read_bytes()
+    at_robot(server, monkeypatch, lambda: part_file(base, 20.0))  # (saved again while the move runs)
+    p, result = go(top)
+    assert p is not None
+    assert items(result)["Base"] == ("failed", CHANGED_PART, by_name(server)["Base"]["id"])
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Robot.oswasm", "Wrist.oswasm"] and base.exists()
+    rec = the_move()
+    assert rec["state"] == "created" and rec["error"] == f"Base.oswprt: {CHANGED_PART}" and rec["failed_at"]
+    assert CHANGED_PART in the_issue()["why"]
+    base.write_bytes(original)  # (put back as it was: the retry may trash it now)
+    hook(server, monkeypatch, lambda request: None)
+    p, again = go(top)  # (the assembly is in the trash: the move is finished from its record)
+    assert p is not None and not base.exists() and trashed(events).count("Base.oswprt") == 1
+    assert sorted(made(events)) == ["Arm", "Base", "Bolt", "Robot", "Wrist"]  # (each once, in all)
+    assert items(again)["Base"] == ("ok", None, by_name(server)["Base"]["id"])
+    assert the_move()["state"] == "done" and "error" not in the_move()
+    assert [i for i in issues.listing(SERVER) if i["kind"] == "move_failed"] == []
+
+
+def test_a_file_opened_during_the_move_is_kept(server, docs, events, bin_, monkeypatch):
+    top = robot(docs, real_base=True)
+    base = docs / "Base.oswprt"
+    at_robot(server, monkeypatch, lambda: S.open_part(str(base)))
+    _, result = go(top)
+    assert items(result)["Base"][:2] == ("failed", CHANGED_PART)
+    assert base.exists() and "Base.oswprt" not in trashed(events) and local_tabs("Base.oswprt")
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Robot.oswasm", "Wrist.oswasm"]
+
+
+def test_an_assembly_that_started_using_a_part_keeps_it(server, docs, events, bin_, monkeypatch):
+    from openswx.core import assembly as asm
+    for folder, accept in ((docs / "kept", False), (docs / "accepted", True)):
+        top = robot(folder)
+        base = folder / "Base.oswprt"
+        other = folder / "Other.oswasm"
+        since = time.time()
+        at_robot(server, monkeypatch, lambda: asm._note_saved(assembly_using(other, base)))  # noqa: B023
+        _, result = go(top, since=since, accepted=[other.resolve()] if accept else [])
+        if accept:  # (shown to the person, who chose to move anyway)
+            assert items(result)["Base"][0] == "ok" and not base.exists()
+        else:
+            assert items(result)["Base"][:2] == ("failed", "the assembly Other.oswasm started using it while it was "
+                                                 "being moved, so the local file was kept; the cloud part 'Base' "
+                                                 "holds it as well")
+            assert base.exists() and not top.exists()
+
+
+def test_the_moving_assemblies_saved_first_do_not_keep_their_parts(server, docs, events, bin_):
+    from openswx.core import assembly as asm
+    top = robot(docs)
+    since = time.time()
+    asm._note_saved(top)  # (their unsaved changes saved when the move was confirmed)
+    asm._note_saved(docs / "Wrist" / "Wrist.oswasm")
+    _, result = go(top, since=since)
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Base.oswprt", "Robot.oswasm", "Wrist.oswasm"]
+    assert all(i.state == "ok" for i in result.items)
+
+
+def test_an_open_moved_assembly_reopens_as_the_cloud_assembly(server, docs, events, bin_, net):
+    from openswx.collab import asmdoc as A
+    serve(server, net)
+    top = robot(docs)
+    S.new_part(name="First")
+    local = open_local(top)
+    order = list(S.APP.documents)
+    _, result = go(top)
+    robot_id = by_name(server)["Robot"]["id"]
+    doc = S.APP.active_doc
+    c = D.client_for(doc)
+    assert isinstance(c, A.AsmClient) and c.document_id == robot_id
+    assert S.APP.active == "Robot" and list(S.APP.documents) == order  # (in the local tab's place, by its name)
+    assert not any(d is local for d in S.APP.documents.values()) and not local_tabs("Robot.oswasm")
+    assert (bin_.path / "Robot.oswasm").exists() and items(result)["Robot"] == ("ok", None, robot_id)
+    assert the_move()["state"] == "done"
+
+
+def test_nothing_is_sent_under_the_command_lock_at_the_end(server, docs, events, bin_, net, monkeypatch):
+    serve(server, net)
+    top = robot(docs)
+    open_local(top)
+    held = []
+    hook(server, monkeypatch, lambda request: held.append((request.url.path, S.lock_held())))
+    with a_command():  # (as files_move runs it: the plan, the sends and the reopen let go of the lock)
+        p, _ = go(top)
+    robot_id = by_name(server)["Robot"]["id"]
+    assert p is not None and any(path.endswith(f"/documents/{robot_id}") for path, _ in held)  # (the reopen)
+    assert held and not any(h for _, h in held)
+    assert the_move()["state"] == "done" and len(trashed(events)) == 4
+
+def test_an_open_assembly_edited_during_the_move_stays_and_keeps_its_file(server, docs, events, bin_, net,
+                                                                          monkeypatch):
+    serve(server, net)
+    top = robot(docs)
+    local = open_local(top)
+
+    def edit():
+        local.dirty = True  # (changed and not saved while the move runs)
+    at_robot(server, monkeypatch, edit)
+    _, result = go(top)
+    robot_id = by_name(server)["Robot"]["id"]
+    assert items(result)["Robot"] == ("failed", EDITED, robot_id)
+    assert top.exists() and "Robot.oswasm" not in trashed(events)
+    assert S.APP.active_doc is local and local_tabs("Robot.oswasm") == [local]
+    assert any(D.client_for(d) is not None and D.client_for(d).document_id == robot_id
+               for d in S.APP.documents.values())  # (the cloud assembly is open beside it)
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Base.oswprt", "Wrist.oswasm"]
+    assert the_move()["state"] == "created" and the_move()["error"] == f"Robot.oswasm: {EDITED}"
+
+
+def test_a_reopen_that_fails_keeps_the_tab_and_the_file(server, docs, events, bin_, monkeypatch):
+    from openswx.collab import commands_collab as cc
+    top = robot(docs)
+    local = open_local(top)
+
+    def offline(document_id):
+        raise DocumentError("cannot reach collab.test")
+    monkeypatch.setattr(cc, "open_cloud_document", offline)
+    _, result = go(top)
+    why = ("it is in the Cloud, but it could not be opened from there (cannot reach collab.test), so it stays open "
+           "here and its file was kept")
+    assert items(result)["Robot"][:2] == ("failed", why)
+    assert top.exists() and S.APP.active_doc is local
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Base.oswprt", "Wrist.oswasm"]
+    assert the_move()["state"] == "created"
+
+
+@pytest.mark.parametrize("how", ["case", "link", "absolute"])
+def test_one_file_named_two_ways_is_trashed_once(server, docs, events, bin_, how):
+    from test_files_asm_plan import folder_link
+    base = part_file(docs / "real" / "Base.oswprt")
+    if how == "link":
+        folder_link(docs / "lnk", docs / "real")
+        other = str(docs / "lnk" / "Base.oswprt")
+    elif how == "case":
+        if os.name != "nt":
+            pytest.skip("names differ by case only on a disk that ignores case")
+        other = "..\\real\\BASE.OSWPRT"
+    else:
+        other = str(base)
+    wrist = docs / "Wrist" / "Wrist.oswasm"
+    wrist.parent.mkdir()
+    wrist.write_text(json.dumps(asm_dict("Wrist", [comp("b", other, load(base))])), encoding="utf-8")
+    top = docs / "Robot.oswasm"
+    top.write_text(json.dumps(asm_dict("Robot", [comp("wrist", "Wrist/Wrist.oswasm", load(wrist)),
+                                                 comp("base", "real/Base.oswprt", load(base))])), encoding="utf-8")
+    _, result = go(top)
+    assert [n.lower() for n in made(events)].count("base") == 1  # (named as the first one met)
+    assert [n.lower() for n in trashed(events)].count("base.oswprt") == 1 and not base.exists()
+    assert all(i.state == "ok" for i in result.items) and the_move()["state"] == "done"
+
+
+def test_a_copy_trashes_nothing_and_reopens_nothing(server, docs, events):
+    top = robot(docs)
+    local = open_local(top)
+    _, result = go(top, keep_local=True)  # (the fixture fails the test if anything goes to the trash)
+    assert S.APP.active_doc is local and local.path and top.exists()
+    assert all(i.state == "ok" for i in result.items) and the_move()["state"] == "done"
+    assert all(f.exists() for f in (docs / "Base.oswprt", docs / "Wrist" / "Arm.oswprt", docs / "Wrist" / "Wrist.oswasm"))
+
+
+class Counting:
+    """The command lock, counting how often it is taken."""
+
+    def __init__(self, real):
+        self.real, self.taken = real, 0
+
+    def acquire(self, *a, **k):
+        self.taken += 1
+        return self.real.acquire(*a, **k)
+
+    def release(self):
+        self.real.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.real.release()
+
+    def _is_owned(self):
+        return self.real._is_owned()
+
+    def _release_save(self):
+        return self.real._release_save()
+
+    def _acquire_restore(self, state):
+        self.real._acquire_restore(state)
+
+
+def test_the_trash_check_runs_under_one_lock_hold(server, docs, events, bin_, monkeypatch):
+    top = robot(docs)
+    p = plan(top, docs)
+    rec = send(p)
+    lock = Counting(S.APP.lock)
+    monkeypatch.setattr(S.APP, "lock", lock)
+    M.finish(p, rec, keep_local=False, reopen="none", accepted=[], since=None, result=TransferResult())
+    assert lock.taken == 1 and len(trashed(events)) == 4  # (each trash asserts the lock was held)
+
+
+def test_records_are_folded_when_done(server, docs, events, bin_):
+    top = robot(docs)
+    p, _ = go(top)
+    rows = transfer.records(SERVER)
+    assert [r for r in rows if r["kind"] == "asm-doc"] == [] and the_move()["state"] == "done"
+    d = by_name(server)
+    for s in p.order():
+        got = transfer.earlier(SERVER, s.key)
+        assert got is not None and got["doc_id"] == d[s.name]["id"] and got["kind"] == s.kind
+    assert transfer.earlier(SERVER, key(docs / "Base.oswprt"))["via"] == "move"
+
+
+def test_a_move_holds_its_claim_until_the_trash_step_is_done(server, docs, events, bin_):
+    top = robot(docs)
+    go(top)
+    files = {str(p.resolve()) for p in (top, docs / "Base.oswprt", docs / "Wrist" / "Arm.oswprt",
+                                        docs / "Wrist" / "Wrist.oswasm")}
+    move_id = the_move()["id"]
+    assert len(bin_.claims) == 4 and all(f == files and a == {move_id} for f, a in bin_.claims)
+    assert transfer._BUSY == set() and transfer._ACTIVE == set()
+
+
+def test_an_unexpected_error_lets_go_of_the_claim(server, docs, events, bin_, monkeypatch):
+    top = robot(docs)
+    p = plan(top, docs)
+
+    def boom(*a, **k):
+        raise RuntimeError("unexpected")
+    with monkeypatch.context() as m:
+        m.setattr(M.uuid, "uuid4", boom)  # (right after the files are claimed: the move's new record)
+        with pytest.raises(RuntimeError):
+            send(p)
+    assert transfer._BUSY == set() and transfer._ACTIVE == set()
+    monkeypatch.setattr(transfer, "used_since", boom)  # (in the trash step)
+    with pytest.raises(RuntimeError):
+        go(top, since=time.time())
+    assert transfer._BUSY == set() and transfer._ACTIVE == set()
+    assert trashed(events) == [] and the_move()["state"] == "created"
+
+
+def test_a_move_that_stops_returns_none_and_trashes_nothing(server, docs, events, bin_):
+    top = robot(docs)
+    server.refuse["Wrist"] = (422, "no")
+    p, result = go(top)
+    assert p is None and trashed(events) == [] and items(result)["Robot"][0] == "failed"
+    assert transfer._BUSY == set() and transfer._ACTIVE == set()
+
+
+def test_changed_files_must_be_answered_first(server, docs, events, bin_):
+    top = robot(docs)
+    base = docs / "Base.oswprt"
+    put_part(1, key(base), "copy", "0" * 64)  # (copied to the Cloud once; it differs now)
+    cloud_doc(server, 1, "Base", seq=7)
+    with pytest.raises(DocumentError) as got:
+        go(top)
+    assert str(got.value) == ("say for each changed file whether to use the cloud part or upload it "
+                              f"(changed_files): {base.resolve()}")
+    assert made(events) == []
+    _, result = go(top, answers={str(base.resolve()): "cloud"})
+    assert items(result)["Base"] == ("ok", "it changed since it was copied to the Cloud, and you chose the cloud part, "
+                                     "so the local file was kept", _id(101))
+    assert base.exists() and "Base" not in made(events) and the_move()["state"] == "done"
+
+
+@pytest.mark.parametrize("damage", ["path", "link", "relative", "sha", "kept", "key", "outside", "kind"])
+def test_a_damaged_record_never_trashes_another_file(server, docs, events, bin_, monkeypatch, tmp_path, damage):
+    top = robot(docs)
+    base = docs / "Base.oswprt"
+    original = base.read_bytes()
+    at_robot(server, monkeypatch, lambda: part_file(base, 20.0))
+    go(top)
+    base.write_bytes(original)
+    hook(server, monkeypatch, lambda request: None)
+    victim = docs / "Victim.oswprt"
+    victim.write_bytes(original)  # (the same bytes: only the record says which file goes)
+    outside = tmp_path / "elsewhere" / "Base.oswprt"
+    outside.parent.mkdir()
+    outside.write_bytes(original)
+    rec = the_move()
+    e = rec["map"].pop(key(base))
+    k = key(base)
+    if damage == "path":
+        e["path"] = str(victim)
+    elif damage == "link":
+        e["link"] = str(victim)
+    elif damage == "relative":
+        e["path"] = e["link"] = "Base.oswprt"
+    elif damage == "sha":
+        e["sha"] = "x" * 64
+    elif damage == "kept":
+        e["kept"] = 0
+    elif damage == "key":
+        k = key(victim)
+    elif damage == "outside":  # (a file outside the Local roots, its own key and all)
+        e["path"] = e["link"] = str(outside)
+        k = key(outside)
+    else:
+        e["kind"] = "assembly"
+    rec["map"][k] = e
+    transfer._put(SERVER, rec)
+    go(top)
+    assert victim.exists() and outside.exists() and base.exists()
+    assert trashed(events).count("Base.oswprt") == 0 and "Victim.oswprt" not in trashed(events)

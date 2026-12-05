@@ -11,21 +11,31 @@ openswx stopped) can be sent again: a retry finds the same `asm-move` record (`t
 document an earlier attempt made (by the id written down, else by looking for it with the content hash,
 `transfer._find_made`), and makes only the rest. No document is made twice.
 
-Nothing goes to the trash here: the end of a move (re-checking and trashing the files that leave) comes after.
+`finish` is the end of a move, once the server has acknowledged every document: the open assemblies whose files
+leave reopen as the cloud assemblies, then, with the command lock held once for them all, each file that leaves is
+looked at again and goes to the system trash only when it still has the bytes the move read, no open document has it
+as its file, and no assembly the person was not shown started using it. A file that fails a check is kept (the rest
+still go) and the move stays a failed move naming it; moving the same assemblies again finishes it from the record
+(`move`), checking again what is still there. `move` is the whole move: plan, send, finish.
 
-The command lock is taken only to read an open part (or switch it over to the cloud part); every request to the
-server is made with it let go.
+From before the first document is sent until the trash step is done, the move claims its files and its id
+(`transfer._BUSY`, `transfer._ACTIVE`), so no other move takes them meanwhile.
+
+The command lock is taken only to read an open part (or switch it over to the cloud part), to switch tabs, and for
+the trash step; every request to the server is made with it let go.
 """
 
 from __future__ import annotations
 
+import math
+import os
 import time
 import uuid
 from pathlib import Path
 
 from openswx.core.document import DocumentError
-from openswx.files import transfer
-from openswx.files.asmplan import Plan, Source
+from openswx.files import asmplan, transfer
+from openswx.files.asmplan import Plan, Source, Top
 from openswx.files.transfer import Progress, TransferResult
 
 IN_THE_CLOUD = "in the Cloud; the move stopped before the end, so its local file stays: move it again to finish"
@@ -80,6 +90,58 @@ def send(plan: Plan, target_key: str, *, keep_local: bool, result: TransferResul
     reason in the move's record (`error`, `failed_at`: a failed move, retried by sending the same tops again) and
     adding an item per document to `result`: each document already in the Cloud, the one that failed, and the rest
     not sent. keep_local: a copy (an open part stays the local one)."""
+    claim = _Claim()
+    try:
+        return _send(plan, target_key, keep_local=keep_local, result=result, on_progress=on_progress, claim=claim)
+    finally:
+        claim.release()
+
+
+class _Claim:
+    """What a running move claims (`transfer._BUSY`: its files; `transfer._ACTIVE`: its record's id), so no other move
+    takes them meanwhile. `release` lets go of exactly what it took, never another move's claim."""
+
+    def __init__(self):
+        self.paths: set[str] = set()
+        self.ids: set[str] = set()
+
+    def take(self, order: list[Source], move: dict | None, first: Source | None, result: TransferResult) -> None:
+        """Claim the files of `order` and the id of `move` (when there is a record), all or nothing. When another
+        move holds one of them, Stopped is raised after adding an item per document, and nothing is claimed or
+        written (the record, if any, is the running move's)."""
+        paths = {str(s.path) for s in order if s.origin in ("file", "outside") and s.path is not None}
+        with transfer._MU:
+            busy = next((s for s in order if s.origin in ("file", "outside") and s.path is not None
+                         and str(s.path) in transfer._BUSY and str(s.path) not in self.paths), None)
+            if busy is None and move is not None and move["id"] in transfer._ACTIVE and move["id"] not in self.ids:
+                busy = first or (order[0] if order else None)  # (the same move, running now)
+            if busy is None:
+                new = paths - transfer._BUSY
+                transfer._BUSY.update(new)
+                self.paths |= new
+                if move is not None:
+                    self.take_id(move["id"])
+        if busy is not None:
+            why = f"{_label(busy)} is being moved already"
+            _stopped_items(result, order, {}, busy, why)
+            raise Stopped(why)
+
+    def take_id(self, move_id: str) -> None:
+        with transfer._MU:
+            if move_id not in transfer._ACTIVE:
+                transfer._ACTIVE.add(move_id)
+                self.ids.add(move_id)
+
+    def release(self) -> None:
+        with transfer._MU:
+            transfer._BUSY.difference_update(self.paths)
+            transfer._ACTIVE.difference_update(self.ids)
+        self.paths, self.ids = set(), set()
+
+
+def _send(plan: Plan, target_key: str, *, keep_local: bool, result: TransferResult, on_progress: Progress | None,
+          claim: _Claim) -> dict:
+    """What `send` does, with the files and the move's id claimed in `claim` (let go of by the caller)."""
     from openswx.files import cloud as cloud_mod
     cloud = cloud_mod.root()
     kind, ident = cloud_mod._parse(target_key)
@@ -98,25 +160,12 @@ def send(plan: Plan, target_key: str, *, keep_local: bool, result: TransferResul
         raise FileNotFoundError(f"no folder {ident} that you can see")
 
     order = plan.order()
-    paths = [str(s.path) for s in order if s.origin in ("file", "outside") and s.path is not None]
     move = transfer.open_move(server, plan.tops)
     first = plan.sources[plan.tops[0]] if plan.tops else None
-    with transfer._MU:
-        busy = next((s for s in order if s.origin in ("file", "outside") and str(s.path) in transfer._BUSY), None)
-        if busy is None and move is not None and move["id"] in transfer._ACTIVE:  # (the same move, running now)
-            busy = first
-        if busy is None:
-            transfer._BUSY.update(paths)
-            if move is not None:
-                transfer._ACTIVE.add(move["id"])
-    if busy is not None:  # (nothing is written: the record, if any, is the running move's)
-        why = f"{_label(busy)} is being moved already"
-        _stopped_items(result, order, {}, busy, why)
-        raise Stopped(why)
+    claim.take(order, move, first, result)
     if move is None:
         move = {"id": uuid.uuid4().hex, "kind": "asm-move", "tops": list(plan.tops), "map": {}, "user": transfer._me()}
-        with transfer._MU:
-            transfer._ACTIVE.add(move["id"])
+        claim.take_id(move["id"])
     move = {k: v for k, v in move.items() if k not in ("error", "failed_at")}
     move.update(source=str(first.path) if first is not None and first.path is not None else "",
                 name=(first.doc_name or first.name) if first is not None else "",
@@ -158,10 +207,6 @@ def send(plan: Plan, target_key: str, *, keep_local: bool, result: TransferResul
         if isinstance(exc, Stopped):
             raise
         raise Stopped(why) from exc
-    finally:
-        with transfer._MU:
-            transfer._BUSY.difference_update(paths)
-            transfer._ACTIVE.discard(move["id"])
 
 
 def _stopped_items(result: TransferResult, order: list[Source], amap: dict, failed: Source | None,
@@ -195,9 +240,13 @@ def _make_folders(plan: Plan, cloud, server: str, target_key: str, pid: str, res
 
 
 def _entry(s: Source, doc_id: str, seq: int, via: str, keep_local: bool) -> dict:
-    """The move's `map` entry for a source: the document it became, and whether its local file stays."""
+    """The move's `map` entry for a source: the document it became, and whether its local file stays; for a file
+    that leaves, its path (resolved) and the path as named, so a retry can finish the move from the record."""
     kept = keep_local or s.origin != "file" or (s.reuse is not None and s.reuse.changed)
-    return {"doc_id": doc_id, "kind": s.kind, "seq": seq, "origin": s.origin, "sha": s.sha, "kept": kept, "via": via}
+    e = {"doc_id": doc_id, "kind": s.kind, "seq": seq, "origin": s.origin, "sha": s.sha, "kept": kept, "via": via}
+    if not kept and s.path is not None:
+        e.update(path=str(s.path), link=str(s.link if s.link is not None else s.path))
+    return e
 
 
 def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, project: dict, pid: str, where: str,
@@ -293,3 +342,334 @@ def _assembly_content(s: Source, amap: dict) -> tuple[dict, dict[str, bytes]]:
         raise DocumentError(f"{_label(s)}: a component's document was not made, so it was not sent") from exc
     sink: dict[str, bytes] = {}
     return client.plain(blobs.externalize(form, sink)), sink
+
+
+# ------------------------------------------------------------------------------------------------- the end
+
+CHANGED = ("it changed while it was being moved (opened or saved meanwhile), so the local file was kept; the cloud "
+           "{kind} {name!r} holds it as it was when the move began")
+USED = ("the assembly {user} started using it while it was being moved, so the local file was kept; the cloud {kind} "
+        "{name!r} holds it as well")
+NOT_TRASHED = "it is in the Cloud, but the local file could not be put in the trash: {exc}"
+UNREAD = "it is in the Cloud, but the local file could not be read to check it, so it was kept: {exc}"
+NOT_MADE = "it is not known to be in the Cloud, so the local file was kept"
+CLOUD_CHOSEN = ("it changed since it was copied to the Cloud, and you chose the cloud part, so the local file was "
+                "kept")
+EDITED = ("it was changed while it was being moved, so it stays open here and its file was kept; the cloud assembly "
+          "{name!r} holds it as it was when the move began")
+NOT_OPENED = ("it is in the Cloud, but it could not be opened from there ({why}), so it stays open here and its file "
+              "was kept")
+REOPEN = ("moved", "top", "none")
+
+
+def _doc_id(rec: dict, s: Source) -> str | None:
+    """The document a source became, from the move's `map` (a server id, else None)."""
+    amap = rec.get("map")
+    e = amap.get(s.key) if isinstance(amap, dict) else None
+    doc_id = e.get("doc_id") if isinstance(e, dict) else None
+    return doc_id if isinstance(doc_id, str) and transfer._cc()._ID.fullmatch(doc_id) else None
+
+
+def _local_tab(s: Source):
+    """The open local assembly that shows source `s` (command lock held): the one whose file is its file; for an
+    assembly with no file (collab_enable on one never saved), the active one when it is a local assembly with no
+    file. None when there is none."""
+    from openswx.collab import doc as client
+    from openswx.session import APP
+    if s.path is not None:
+        d = transfer._open_doc(s.path, kind="assembly")
+        return d if d is not None and client.client_for(d) is None else None
+    d = APP.documents.get(APP.active) if APP.active else None
+    if d is not None and getattr(d, "kind", "part") == "assembly" and not getattr(d, "path", None) \
+            and client.client_for(d) is None:
+        return d
+    return None
+
+
+def _tab_name(doc) -> str | None:
+    from openswx.session import APP
+    return next((n for n, d in APP.documents.items() if d is doc), None)
+
+
+def _put_in_place(local_name: str, cloud_name: str, make_active: bool, before: str | None) -> None:
+    """The local tab `local_name` closed and the cloud tab `cloud_name` put where it was (command lock held), with
+    the local tab's name when it only took a " (2)" because the local tab had it; active when the local tab was. The
+    documents' dict stays the same object (an open assembly shows its parts from it)."""
+    from openswx.session import APP
+    docs = APP.documents
+    cloud = docs[cloud_name]
+    name = local_name if cloud_name.startswith(local_name + " (") else cloud_name
+    items = [((name, cloud) if n == local_name else (n, d)) for n, d in docs.items() if n != cloud_name]
+    docs.clear()
+    docs.update(items)
+    cloud.name = name
+    if make_active:
+        APP.active = name
+    elif before in docs:
+        APP.active = before
+    elif APP.active not in docs:
+        APP.active = name
+    APP.version += 1
+
+
+def _reopen(plan: Plan, rec: dict, which: str, keep_local: bool) -> dict[str, str]:
+    """Step 1 of `finish`: the open local assemblies reopened as their cloud assemblies. The reasons a file is kept,
+    by source key."""
+    from openswx.collab import doc as client
+    from openswx.session import APP
+    kept: dict[str, str] = {}
+    if which == "top":
+        first = plan.sources.get(plan.tops[0]) if plan.tops else None
+        wanted = [first] if first is not None else []
+    elif which == "moved" and not keep_local:
+        wanted = [s for s in plan.leaving() if s.kind == "assembly"]
+    else:
+        wanted = []
+    for s in wanted:
+        doc_id = _doc_id(rec, s)
+        if doc_id is None:
+            continue
+        with APP.lock:
+            local = _local_tab(s)
+            before = APP.active
+        if local is None:
+            continue
+        try:
+            transfer._cc().open_cloud_document(doc_id)  # (waits for the server with the command lock let go)
+        except (DocumentError, OSError, ValueError) as exc:
+            kept[s.key] = NOT_OPENED.format(why=exc)
+            continue
+        with APP.lock:
+            c = client.CLIENTS.get(doc_id)
+            cloud_name = _tab_name(c.doc) if c is not None else None
+            local_name = _tab_name(local)
+            if cloud_name is None or local_name is None:
+                continue  # (closed meanwhile: whichever is still open stays; the file is looked at in step 2)
+            if getattr(local, "dirty", False):
+                kept[s.key] = EDITED.format(name=s.doc_name or s.name)
+                if APP.active == cloud_name and before in APP.documents:
+                    APP.active = before
+                continue
+            _put_in_place(local_name, cloud_name, before == local_name, before)
+    return kept
+
+
+def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float | None,
+                     kept: dict[str, str]) -> list[Path]:
+    """Step 2 of `finish`, with the command lock held once for every file: each file that leaves is looked at again
+    and goes to the trash only if it may (see `finish`); the reason each other one is kept is added to `kept`.
+    Returns the files trashed."""
+    from openswx.session import APP
+    users = [*accepted, *plan.assembly_paths()]
+    when = math.inf if since is None else since  # (no check before the move: only the open assemblies count)
+    trashed: list[Path] = []
+    seen: set = set()
+    with APP.lock:  # (between commands: nothing opens or saves a file while it is checked and trashed)
+        for s in plan.leaving():
+            if s.key in kept or s.path is None:
+                continue
+            name = s.doc_name or s.name
+            if _doc_id(rec, s) is None:
+                kept[s.key] = NOT_MADE
+                continue
+            same = {os.path.normcase(str(s.path)), transfer._file_key(s.path)} - {None}
+            if same & seen:
+                continue  # (one file named two ways: trashed once)
+            seen |= same
+            try:
+                now = transfer._sha_file(s.path)
+            except FileNotFoundError:
+                continue  # (gone already: nothing to keep)
+            except OSError as exc:
+                kept[s.key] = UNREAD.format(exc=exc)
+                continue
+            if now != s.sha or transfer._open_doc(s.path) is not None:
+                kept[s.key] = CHANGED.format(kind=s.kind, name=name)
+                continue
+            user = transfer.used_since(s.path, when, users)
+            if user is not None:
+                kept[s.key] = USED.format(user=user.name, kind=s.kind, name=name)
+                continue
+            try:
+                transfer.trash(s.link if s.link is not None else s.path)
+            except FileNotFoundError:
+                continue  # (gone already: what the move wanted)
+            except OSError as exc:
+                kept[s.key] = NOT_TRASHED.format(exc=exc)
+                continue
+            trashed.append(s.path)
+    return trashed
+
+
+def finish(plan: Plan, rec: dict, *, keep_local: bool, reopen: str, accepted: list[Path], since: float | None,
+           result: TransferResult) -> None:
+    """The end of a move whose every document the server has acknowledged (`rec`: its `asm-move` record, state
+    "created"):
+
+    1. reopen ("moved": every open assembly of the plan whose file leaves; "top": the first assembly asked for, as
+       collab_enable does; "none"): each opens as its cloud assembly, with the command lock let go, and its local
+       tab closes, the cloud tab taking its place (active when it was). A local tab with unsaved changes stays
+       open, and so does one whose cloud assembly could not be opened; their files are kept.
+    2. unless keep_local, with the command lock held once for them all: each file that leaves goes to the system
+       trash only when it still has the SHA-256 the move read, no open document has it as its file, and no
+       assembly the person was not shown (not in `accepted`, not one of the move's own) started using it since
+       `since`; otherwise it is kept. Trashed files leave Recent.
+    3. nothing kept: the move is done, its document records folded into its `map`. Something kept: the move stays
+       a failed move (state "created", `error` naming the first file kept and why); moving the same assemblies
+       again finishes it.
+
+    An item per document is added to `result`: "ok" with its document's id (its file went, or it had none to go,
+    or it stays on a copy), "failed" with the reason its file was kept."""
+    from openswx.files import cloud as cloud_mod
+    from openswx.system import recent
+    if reopen not in REOPEN:
+        raise ValueError(f"reopen is one of {', '.join(REOPEN)}")
+    kept = _reopen(plan, rec, reopen, keep_local)
+    trashed = [] if keep_local else _check_and_trash(plan, rec, accepted, since, kept)
+    for p in trashed:
+        recent.remove(path=str(p))
+    for s in plan.order():
+        source = s.path if s.path is not None else s.key
+        doc_id = _doc_id(rec, s)
+        if s.key in kept:
+            result.add(s.name, source, "failed", kept[s.key], doc_id=doc_id)
+        elif s.reuse is not None and s.reuse.changed and s.reuse.answer == "cloud" and not keep_local:
+            result.add(s.name, source, "ok", CLOUD_CHOSEN, doc_id=doc_id)
+        else:
+            result.add(s.name, source, "ok", doc_id=doc_id)
+    server = cloud_mod.root().host
+    rec = {k: v for k, v in rec.items() if k not in ("error", "failed_at")}
+    first = next((s for s in plan.order() if s.key in kept), None)
+    if first is not None:
+        rec.update(state="created", error=f"{_label(first)}: {kept[first.key]}", failed_at=time.time())
+        transfer._put(server, rec)
+        return
+    docs = frozenset(r["id"] for r in transfer.records(server)
+                     if r.get("kind") == "asm-doc" and r.get("move") == rec["id"] and isinstance(r.get("id"), str))
+    rec.update(state="done")
+    transfer._put_many(server, [rec], docs)
+
+
+# ------------------------------------------------------------------------------------------------- the whole move
+
+
+def _top_keys(tops: list[Top]) -> list[str] | None:
+    """The plan keys of the assemblies asked for, found without opening them (None when one has no file)."""
+    keys = []
+    for t in tops:
+        if t.path is None:
+            return None
+        try:
+            keys.append("file:" + os.path.normcase(str(Path(t.path).resolve())))
+        except (OSError, RuntimeError, ValueError):
+            return None
+    return keys
+
+
+def _left_to_finish(server: str, tops: list[Top]) -> dict | None:
+    """This account's move of the same assemblies whose every document is in the Cloud but that did not finish (a
+    file was kept, or openswx stopped before the trash), else None."""
+    keys = _top_keys(tops)
+    rec = transfer.open_move(server, keys) if keys else None
+    return rec if rec is not None and rec.get("state") == "created" else None
+
+
+def _inside(p: Path, folders: list[Path]) -> bool:
+    return any(p == f or p.is_relative_to(f) for f in folders)
+
+
+def _resolved(p) -> Path | None:
+    try:
+        return Path(p).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _plan_of(rec: dict, within: Path | None) -> Plan:
+    """The plan of a move left to finish, from its record: a source per document of its `map`. Read from disk, so
+    trusted only when sound: a file leaves only when its entry has a server document id, a well-formed SHA-256, an
+    absolute path that is the file's own key, of an openswx file of the entry's kind, in a Local root and, for an
+    agent, in its workspace, and a path as named (what is trashed) that leads to that same file. Any other entry's
+    file stays where it is."""
+    names = {e["key"]: e["name"] for e in rec.get("plan", []) if isinstance(e, dict)
+             and isinstance(e.get("key"), str) and isinstance(e.get("name"), str)}
+    roots = [r for r in (_resolved(x.root) for x in transfer._local_roots().values()) if r is not None]
+    ws = _resolved(within) if within is not None else None
+    ident = transfer._cc()._ID
+    sources: dict[str, Source] = {}
+    for k, e in rec.get("map", {}).items():
+        if not isinstance(k, str) or not isinstance(e, dict) or e.get("kind") not in ("part", "assembly"):
+            continue
+        doc_id = e.get("doc_id")
+        if not isinstance(doc_id, str) or not ident.fullmatch(doc_id):
+            continue
+        kind = e["kind"]
+        path = link = None
+        sha, path_text, link_text = e.get("sha"), e.get("path"), e.get("link")
+        if (e.get("origin") == "file" and e.get("kept") is False and isinstance(sha, str)
+                and transfer._SHA.fullmatch(sha) and isinstance(path_text, str) and isinstance(link_text, str)
+                and "\0" not in path_text + link_text):
+            p, q = Path(path_text), Path(link_text)
+            if (p.is_absolute() and q.is_absolute() and k == "file:" + os.path.normcase(str(p))
+                    and _resolved(q) == _resolved(p)  # (the path as named leads to that file: nothing else is trashed)
+                    and asmplan._SUFFIX.get(p.suffix.lower()) == kind and _inside(p, roots)
+                    and (within is None or (ws is not None and _inside(p, [ws]) and _inside(q, [ws])))):
+                path, link = p, q
+        name = names.get(k) or (path.stem if path is not None else kind)
+        sources[k] = Source(k, kind, name, "file" if path is not None else "outside", path, link, None, {},
+                            sha if path is not None else None, None, 0, [], doc_name=name)
+    return Plan([t for t in rec.get("tops", []) if t in sources], sources, {})
+
+
+def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[str, str], within: Path | None,
+         anchor: Path | None, accepted: list[Path], since: float | None, reopen: str, on_progress: Progress | None,
+         result: TransferResult) -> Plan | None:
+    """Move (keep_local: copy) local assemblies, with everything they use, into the Cloud project or folder
+    `target_key`: the plan (`asmplan.plan_for`'s steps, the disk read with the command lock let go), then `send`,
+    then `finish` (reopen, the checked trash, the record). Returns the plan, or None when the move stopped before
+    every document was in the Cloud (`Stopped`: the items say what was made; nothing is trashed). A move of the same
+    assemblies whose documents are all in the Cloud already (a file was kept, or openswx stopped before the end)
+    is finished from its record: nothing is read or sent again, and what may still go goes.
+
+    Files that changed since they were copied to the Cloud must each be answered in `answers` ({path: "cloud" or
+    "upload"}); otherwise DocumentError, before anything is sent. accepted, since, reopen: as for `finish`."""
+    from openswx.files import cloud as cloud_mod
+    from openswx.session import unlocked
+    if reopen not in REOPEN:
+        raise ValueError(f"reopen is one of {', '.join(REOPEN)}")
+    cloud = cloud_mod.root()
+    rec = _left_to_finish(cloud.host, tops)
+    if rec is None:
+        kind, ident = cloud_mod._parse(target_key)
+        if kind not in ("project", "folder"):
+            raise ValueError("assemblies move into a Cloud project or folder")
+        pid = ident if kind == "project" else cloud._project_of_folder(ident)
+        org, _ = cloud._project(pid)  # (each request to the server lets go of the command lock itself)
+        roots = [Path(r.root) for r in transfer._local_roots().values()]
+        # plan_for's steps, with the long read of the disk made with the command lock let go (a request to the
+        # server cannot be made inside `unlocked`, which it lets go of itself)
+        with unlocked():
+            plan = asmplan.gather(tops, roots=roots, within=within)
+        asmplan.find_reuse(plan, cloud, org.get("id"))
+        asmplan.prune(plan)
+        changed = asmplan.answer(plan, answers)
+        asmplan.lay_out(plan, anchor=anchor, roots=roots)
+        if changed:
+            raise DocumentError("say for each changed file whether to use the cloud part or upload it "
+                                f"(changed_files): {', '.join(c['path'] for c in changed)}")
+    else:
+        plan = _plan_of(rec, within)
+    claim = _Claim()
+    try:  # (the files and the move are claimed from before the first send until the trash step is done)
+        if rec is None:
+            rec = _send(plan, target_key, keep_local=keep_local, result=result, on_progress=on_progress,
+                        claim=claim)
+        else:
+            first = plan.sources.get(plan.tops[0]) if plan.tops else None
+            claim.take(plan.order(), rec, first, result)
+        finish(plan, rec, keep_local=keep_local, reopen=reopen, accepted=accepted, since=since, result=result)
+        return plan
+    except Stopped:
+        return None
+    finally:
+        claim.release()
