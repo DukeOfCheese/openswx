@@ -611,12 +611,12 @@ def open_cloud_document(document_id: str) -> dict:
     server is waited for without the lock."""
     _, client = _need()
     c = client.CLIENTS.get(document_id)
-    if c is not None and not c.closed:
+    if c is not None and not c.closed and c._shown_here():
         for n, d in APP.documents.items():
             if d is c.doc:
                 APP.active = n
         return {"document_id": document_id, **_brief(c)}
-    return _open(document_id)
+    return _open(document_id)  # (a client whose tab just closed, before the applier closed it, is replaced)
 
 
 @command(category="collab")
