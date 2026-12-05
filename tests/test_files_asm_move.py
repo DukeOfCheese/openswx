@@ -696,6 +696,7 @@ def test_nothing_is_sent_under_the_command_lock_at_the_end(server, docs, events,
     assert held and not any(h for _, h in held)
     assert the_move()["state"] == "done" and len(trashed(events)) == 4
 
+
 def test_an_open_assembly_edited_during_the_move_stays_and_keeps_its_file(server, docs, events, bin_, net,
                                                                           monkeypatch):
     serve(server, net)
@@ -910,3 +911,138 @@ def test_a_damaged_record_never_trashes_another_file(server, docs, events, bin_,
     go(top)
     assert victim.exists() and outside.exists() and base.exists()
     assert trashed(events).count("Base.oswprt") == 0 and "Victim.oswprt" not in trashed(events)
+
+
+# ------------------------------------------------------------------------------------------------- a move finished
+# from its record (fix round 1)
+
+
+def every_file(docs: Path) -> list[Path]:
+    return [docs / "Robot.oswasm", docs / "Base.oswprt", docs / "Wrist" / "Arm.oswprt", docs / "Wrist" / "Wrist.oswasm"]
+
+
+def interrupted(top: Path, docs: Path, **kw) -> dict:
+    """A move whose documents are all in the Cloud, cut short before its end (openswx stopped before the trash)."""
+    return send(plan(top, docs), **kw)
+
+
+@pytest.mark.parametrize("gone", ["document", "top", "project", "offline"])
+def test_a_retry_from_the_record_asks_the_server_first(server, docs, events, bin_, gone):
+    top = robot(docs)
+    rec = interrupted(top, docs)
+    d = by_name(server)
+    if gone == "document":
+        del server.docs[d["Base"]["id"]]  # (deleted from the Cloud since)
+    elif gone == "top":
+        del server.docs[d["Robot"]["id"]]
+    elif gone == "project":
+        for did in [x for x, doc in server.docs.items() if doc["project_id"] == "p1"]:
+            del server.docs[did]
+        del server.projects["p1"]
+    else:
+        server.down = True
+    p, result = go(top)
+    assert trashed(events) == [] and all(f.exists() for f in every_file(docs))
+    assert p is None and result.items and all(i.state == "failed" for i in result.items)
+    after = the_move()
+    assert after["id"] == rec["id"] and after["state"] == "created" and after["error"]
+    assert "no local file went to the trash" in after["error"]
+    if gone == "offline":
+        assert "could not be asked" in after["error"]
+    else:
+        assert "no longer in the Cloud" in after["error"]
+
+
+def test_an_incomplete_record_trashes_nothing(server, docs, events, bin_):
+    top = robot(docs)
+    rec = interrupted(top, docs)
+    del rec["map"][key(top)]  # (the top's document not written down: not known to be in the Cloud)
+    transfer._put(SERVER, rec)
+    p, result = go(top)
+    assert p is None and trashed(events) == [] and all(f.exists() for f in every_file(docs))
+    assert "no local file went to the trash" in the_move()["error"] and the_move()["state"] == "created"
+
+
+def test_a_retry_by_an_agent_stays_in_its_workspace(server, docs, events, bin_):
+    top = robot(docs)
+    interrupted(top, docs)
+    p, _ = go(top, within=(docs / "Wrist").resolve())  # (Robot and Base are outside it)
+    assert p is None and trashed(events) == [] and all(f.exists() for f in every_file(docs))
+    assert "agent workspace" in the_move()["error"]
+
+
+def test_a_retry_into_another_target_starts_a_new_move(server, docs, events, bin_):
+    top = robot(docs)
+    old = interrupted(top, docs)
+    p, result = go(top, target="project:p2")
+    assert p is not None and made(events).count("Robot") == 2  # (made again where asked, not finished in p1)
+    new = [d for d in server.created() if d["name"] == "Robot" and d["project_id"] == "p2"]
+    assert len(new) == 1 and items(result)["Robot"] == ("ok", None, new[0]["id"])
+    moves = {r["id"]: r for r in transfer.records(SERVER) if r["kind"] == "asm-move"}
+    assert moves[old["id"]]["state"] == "dropped" and len(moves) == 2
+    assert [r["state"] for i, r in moves.items() if i != old["id"]] == ["done"]
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Base.oswprt", "Robot.oswasm", "Wrist.oswasm"]
+
+
+def test_a_leftover_copy_record_does_not_finish_a_real_move(server, docs, events, bin_):
+    top = robot(docs)
+    interrupted(top, docs, keep_local=True)  # (a copy whose end never ran)
+    p, result = go(top)
+    assert p is not None and made(events).count("Robot") == 2  # (the move sends its own documents)
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Base.oswprt", "Robot.oswasm", "Wrist.oswasm"]
+    assert all(i.state == "ok" for i in result.items)
+
+
+def test_the_plan_is_made_with_the_command_lock_let_go(server, docs, events, bin_, monkeypatch):
+    top = robot(docs)
+    base = docs / "Base.oswprt"
+    put_part(1, key(base), "copy", transfer._sha_file(base))  # (copied before, unchanged: reused, and it goes)
+    cloud_doc(server, 1, "Base", seq=7)
+    held = []
+
+    def spy(fn):
+        def wrapped(*a, **k):
+            held.append((fn.__name__, S.lock_held()))
+            return fn(*a, **k)
+        return wrapped
+    for name in ("find_reuse", "gather", "_read", "_file_state", "lay_out", "answer"):
+        monkeypatch.setattr(P, name, spy(getattr(P, name)))
+    with a_command():
+        p, _ = go(top)
+    assert p is not None and {n for n, _ in held} == {"find_reuse", "gather", "_read", "_file_state", "lay_out",
+                                                      "answer"}
+    assert not any(h for _, h in held), held
+    assert "Base" not in made(events) and "Base.oswprt" in trashed(events)  # (an unchanged reused file goes)
+
+
+def test_a_link_retargeted_during_the_move_keeps_the_file(server, docs, events, bin_, monkeypatch):
+    from test_files_asm_plan import folder_link
+    base = part_file(docs / "real" / "Base.oswprt")
+    other = docs / "other" / "Base.oswprt"
+    other.parent.mkdir()
+    other.write_bytes(base.read_bytes())  # (the same bytes: only where the link leads differs)
+    folder_link(docs / "lnk", docs / "real")
+    top = docs / "Robot.oswasm"
+    top.write_text(json.dumps(asm_dict("Robot", [comp("base", "lnk/Base.oswprt", load(base))])), encoding="utf-8")
+
+    def retarget():
+        lnk = docs / "lnk"
+        try:
+            os.rmdir(lnk)
+        except OSError:
+            os.unlink(lnk)
+        folder_link(lnk, docs / "other")
+    at_robot(server, monkeypatch, retarget)
+    _, result = go(top)
+    assert base.exists() and other.exists() and trashed(events) == ["Robot.oswasm"]
+    state, why, _ = items(result)["Base"]
+    assert state == "failed" and "no longer leads to this file" in why
+
+
+def test_letting_go_of_the_lock_twice_is_letting_go_once():
+    with a_command():
+        with S.unlocked():
+            with S.unlocked():  # (a request to the server inside a long read of the disk)
+                assert not S.lock_held()
+            assert not S.lock_held()
+        assert S.lock_held()

@@ -359,6 +359,7 @@ EDITED = ("it was changed while it was being moved, so it stays open here and it
           "{name!r} holds it as it was when the move began")
 NOT_OPENED = ("it is in the Cloud, but it could not be opened from there ({why}), so it stays open here and its file "
               "was kept")
+RELINKED = "it is in the Cloud, but {link} no longer leads to this file, so the local file was kept"
 REOPEN = ("moved", "top", "none")
 
 
@@ -490,8 +491,12 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
             if user is not None:
                 kept[s.key] = USED.format(user=user.name, kind=s.kind, name=name)
                 continue
+            link = s.link if s.link is not None else s.path
+            if not _same_path(_resolved(link), s.path):  # (a folder link retargeted meanwhile: another file there)
+                kept[s.key] = RELINKED.format(link=link)
+                continue
             try:
-                transfer.trash(s.link if s.link is not None else s.path)
+                transfer.trash(link)
             except FileNotFoundError:
                 continue  # (gone already: what the move wanted)
             except OSError as exc:
@@ -585,51 +590,113 @@ def _resolved(p) -> Path | None:
         return None
 
 
-def _plan_of(rec: dict, within: Path | None) -> Plan:
-    """The plan of a move left to finish, from its record: a source per document of its `map`. Read from disk, so
-    trusted only when sound: a file leaves only when its entry has a server document id, a well-formed SHA-256, an
-    absolute path that is the file's own key, of an openswx file of the entry's kind, in a Local root and, for an
-    agent, in its workspace, and a path as named (what is trashed) that leads to that same file. Any other entry's
-    file stays where it is."""
-    names = {e["key"]: e["name"] for e in rec.get("plan", []) if isinstance(e, dict)
-             and isinstance(e.get("key"), str) and isinstance(e.get("name"), str)}
+def _same_path(a: Path | None, b: Path | None) -> bool:
+    return a is not None and b is not None and os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+RECORD_INCOMPLETE = ("the record of this move is incomplete ({what}), so no local file went to the trash: dismiss "
+                     "this failed move in Sync issues, then move the files again")
+RECORD_WORKSPACE = ("{name} is outside the agent workspace, so no local file went to the trash: the person can move "
+                    "the same assemblies again to finish it")
+RECORD_GONE = ("the cloud {kind} {name!r} is no longer in the Cloud, so no local file went to the trash: dismiss this "
+               "failed move in Sync issues, then move the files again")
+RECORD_UNASKED = ("the server could not be asked whether this move's documents are still in the Cloud ({exc}), so no "
+                  "local file went to the trash: move the same assemblies again once connected")
+
+
+def _plan_of(rec: dict, within: Path | None) -> tuple[Plan, str | None]:
+    """The plan of a move left to finish, from its record, and what makes it unusable (None when nothing does). The
+    record is read from disk, so it is trusted only when whole and sound: every top and every document of its
+    `plan` has a `map` entry with a server document id and a kind; and an entry whose file leaves has a
+    well-formed SHA-256, an absolute path that is the file's own key, of an openswx file of the entry's kind, in a
+    Local root, and a path as named (what is trashed) that leads to that same file; for an agent, both are in its
+    workspace. Anything less: the record is not used, and nothing goes to the trash."""
+    plan_rows, tops, amap = rec.get("plan"), rec.get("tops"), rec.get("map")
+    empty = Plan([], {}, {})
+    if not isinstance(plan_rows, list) or not plan_rows or not isinstance(tops, list) or not tops \
+            or not isinstance(amap, dict):
+        return empty, RECORD_INCOMPLETE.format(what="it lists no documents")
+    names: dict[str, str] = {}
+    for row in plan_rows:
+        if not isinstance(row, dict) or not isinstance(row.get("key"), str) or not isinstance(row.get("name"), str):
+            return empty, RECORD_INCOMPLETE.format(what="a document of it is not written down soundly")
+        names[row["key"]] = row["name"]
     roots = [r for r in (_resolved(x.root) for x in transfer._local_roots().values()) if r is not None]
     ws = _resolved(within) if within is not None else None
     ident = transfer._cc()._ID
     sources: dict[str, Source] = {}
-    for k, e in rec.get("map", {}).items():
-        if not isinstance(k, str) or not isinstance(e, dict) or e.get("kind") not in ("part", "assembly"):
-            continue
-        doc_id = e.get("doc_id")
-        if not isinstance(doc_id, str) or not ident.fullmatch(doc_id):
-            continue
+    for k in [*names, *(t for t in tops if t not in names)]:
+        name = names.get(k) or (k.rsplit("\\", 1)[-1].rsplit("/", 1)[-1] if isinstance(k, str) else "?")
+        e = amap.get(k) if isinstance(k, str) else None
+        doc_id = e.get("doc_id") if isinstance(e, dict) else None
+        if not isinstance(doc_id, str) or not ident.fullmatch(doc_id) or e.get("kind") not in ("part", "assembly"):
+            return empty, RECORD_INCOMPLETE.format(what=f"no cloud document is written down for {name}")
         kind = e["kind"]
         path = link = None
-        sha, path_text, link_text = e.get("sha"), e.get("path"), e.get("link")
-        if (e.get("origin") == "file" and e.get("kept") is False and isinstance(sha, str)
-                and transfer._SHA.fullmatch(sha) and isinstance(path_text, str) and isinstance(link_text, str)
-                and "\0" not in path_text + link_text):
-            p, q = Path(path_text), Path(link_text)
-            if (p.is_absolute() and q.is_absolute() and k == "file:" + os.path.normcase(str(p))
-                    and _resolved(q) == _resolved(p)  # (the path as named leads to that file: nothing else is trashed)
-                    and asmplan._SUFFIX.get(p.suffix.lower()) == kind and _inside(p, roots)
-                    and (within is None or (ws is not None and _inside(p, [ws]) and _inside(q, [ws])))):
-                path, link = p, q
-        name = names.get(k) or (path.stem if path is not None else kind)
-        sources[k] = Source(k, kind, name, "file" if path is not None else "outside", path, link, None, {},
-                            sha if path is not None else None, None, 0, [], doc_name=name)
-    return Plan([t for t in rec.get("tops", []) if t in sources], sources, {})
+        if e.get("origin") == "file" and e.get("kept") is not True:
+            sha, path_text, link_text = e.get("sha"), e.get("path"), e.get("link")
+            sound = (e.get("kept") is False and isinstance(sha, str) and transfer._SHA.fullmatch(sha) is not None
+                     and isinstance(path_text, str) and isinstance(link_text, str)
+                     and "\0" not in path_text + link_text)
+            p = Path(path_text) if sound else None
+            q = Path(link_text) if sound else None
+            sound = sound and (p.is_absolute() and q.is_absolute() and k == "file:" + os.path.normcase(str(p))
+                               and _same_path(_resolved(q), _resolved(p))
+                               and asmplan._SUFFIX.get(p.suffix.lower()) == kind and _inside(p, roots))
+            if not sound:
+                return empty, RECORD_INCOMPLETE.format(what=f"the file of {name} is not written down soundly")
+            if within is not None and not (ws is not None and _inside(p, [ws]) and _inside(q, [ws])):
+                return empty, RECORD_WORKSPACE.format(name=p.name)
+            path, link = p, q
+        sources[k] = Source(k, kind, name, "file" if path is not None else "copy", path, link, None, {},
+                            e.get("sha") if path is not None else None, None, 0, [], doc_name=name)
+    return Plan(list(tops), sources, {}), None
+
+
+def _still_there(plan: Plan, rec: dict) -> str | None:
+    """Asks the server (each request lets go of the command lock) whether every document whose file would leave,
+    and every top, is still in the Cloud: why the record may not be used, or None."""
+    wanted = [*plan.leaving(), *(plan.sources[t] for t in plan.tops)]
+    asked: set[str] = set()
+    for s in wanted:
+        doc_id = _doc_id(rec, s)
+        if doc_id is None or doc_id in asked:
+            continue
+        asked.add(doc_id)
+        try:
+            there = transfer._exists(doc_id)
+        except (DocumentError, OSError) as exc:
+            return RECORD_UNASKED.format(exc=exc)
+        if not there:
+            return RECORD_GONE.format(kind=s.kind, name=s.doc_name or s.name)
+    return None
+
+
+def _not_used(plan: Plan, rec: dict, why: str, result: TransferResult) -> None:
+    """A record that may not be used to finish its move: nothing is trashed, every document is listed as failed
+    with `why`, and the move stays a failed move saying it."""
+    from openswx.files import cloud as cloud_mod
+    sources = list(plan.order()) or [Source(rec.get("source") or rec["id"], "assembly", rec.get("name") or "?",
+                                            "copy", None, None, None, {}, None, None, 0, [])]
+    for s in sources:
+        result.add(s.name, s.path if s.path is not None else s.key, "failed", why, doc_id=_doc_id(rec, s))
+    transfer._put(cloud_mod.root().host, {**rec, "state": "created", "error": why, "failed_at": time.time()})
 
 
 def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[str, str], within: Path | None,
          anchor: Path | None, accepted: list[Path], since: float | None, reopen: str, on_progress: Progress | None,
          result: TransferResult) -> Plan | None:
     """Move (keep_local: copy) local assemblies, with everything they use, into the Cloud project or folder
-    `target_key`: the plan (`asmplan.plan_for`'s steps, the disk read with the command lock let go), then `send`,
-    then `finish` (reopen, the checked trash, the record). Returns the plan, or None when the move stopped before
-    every document was in the Cloud (`Stopped`: the items say what was made; nothing is trashed). A move of the same
-    assemblies whose documents are all in the Cloud already (a file was kept, or openswx stopped before the end)
-    is finished from its record: nothing is read or sent again, and what may still go goes.
+    `target_key`: the plan (`asmplan.plan_for`, with the command lock let go), then `send`, then `finish` (reopen,
+    the checked trash, the record). Returns the plan, or None when the move stopped before every document was in
+    the Cloud (`Stopped`: the items say what was made; nothing is trashed).
+
+    A move of the same assemblies into the same target, of the same kind (move or copy), whose documents are all in
+    the Cloud already (a file was kept, or openswx stopped before the end) is finished from its record: nothing is
+    read or sent again, the server is asked that every document whose file would leave (and every top) is still
+    there, and what may still go goes. A record that is incomplete, unsound, outside an agent's workspace, or whose
+    documents are gone or cannot be asked about, is not used: nothing is trashed and the move stays failed, saying
+    why. Such a move into another target, or of the other kind, is dismissed and a new move starts.
 
     Files that changed since they were copied to the Cloud must each be answered in `answers` ({path: "cloud" or
     "upload"}); otherwise DocumentError, before anything is sent. accepted, since, reopen: as for `finish`."""
@@ -638,27 +705,31 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
     if reopen not in REOPEN:
         raise ValueError(f"reopen is one of {', '.join(REOPEN)}")
     cloud = cloud_mod.root()
-    rec = _left_to_finish(cloud.host, tops)
-    if rec is None:
-        kind, ident = cloud_mod._parse(target_key)
-        if kind not in ("project", "folder"):
-            raise ValueError("assemblies move into a Cloud project or folder")
-        pid = ident if kind == "project" else cloud._project_of_folder(ident)
-        org, _ = cloud._project(pid)  # (each request to the server lets go of the command lock itself)
-        roots = [Path(r.root) for r in transfer._local_roots().values()]
-        # plan_for's steps, with the long read of the disk made with the command lock let go (a request to the
-        # server cannot be made inside `unlocked`, which it lets go of itself)
-        with unlocked():
-            plan = asmplan.gather(tops, roots=roots, within=within)
-        asmplan.find_reuse(plan, cloud, org.get("id"))
-        asmplan.prune(plan)
-        changed = asmplan.answer(plan, answers)
-        asmplan.lay_out(plan, anchor=anchor, roots=roots)
-        if changed:
-            raise DocumentError("say for each changed file whether to use the cloud part or upload it "
-                                f"(changed_files): {', '.join(c['path'] for c in changed)}")
-    else:
-        plan = _plan_of(rec, within)
+    problem = None
+    with unlocked():  # (the disk is read, and the server asked, with the command lock let go)
+        rec = _left_to_finish(cloud.host, tops)
+        if rec is not None and (rec.get("target") != target_key or rec.get("keep_local") is not keep_local):
+            transfer.drop(cloud.host, rec["id"])  # (asked for something else now: a new move, its own documents)
+            rec = None
+        if rec is None:
+            kind, ident = cloud_mod._parse(target_key)
+            if kind not in ("project", "folder"):
+                raise ValueError("assemblies move into a Cloud project or folder")
+            pid = ident if kind == "project" else cloud._project_of_folder(ident)
+            org, _ = cloud._project(pid)
+            roots = [Path(r.root) for r in transfer._local_roots().values()]
+            plan = asmplan.plan_for(tops, cloud, org.get("id"), roots=roots, within=within, anchor=anchor,
+                                    answers=answers)
+            changed = asmplan._changed(plan)
+            if changed:
+                raise DocumentError("say for each changed file whether to use the cloud part or upload it "
+                                    f"(changed_files): {', '.join(c['path'] for c in changed)}")
+        else:
+            plan, problem = _plan_of(rec, within)
+            problem = problem or _still_there(plan, rec)
+    if rec is not None and problem is not None:
+        _not_used(plan, rec, problem, result)
+        return None
     claim = _Claim()
     try:  # (the files and the move are claimed from before the first send until the trash step is done)
         if rec is None:
