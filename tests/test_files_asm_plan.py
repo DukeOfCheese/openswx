@@ -865,3 +865,115 @@ def test_hostile_answers(root, server):
     assert one(plan, "Base").reuse.answer is None  # (nothing was applied)
     with pytest.raises(DocumentError):
         plan_for(top, root, {path: "maybe"})
+
+
+# ------------------------------------------------------------------------------------- damaged rows, refused ids
+
+
+def write_rows(rows: list[dict]) -> None:
+    """Records written straight into transfers.json, as a damaged file would hold them."""
+    p = transfer._records_file(SERVER)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"transfers": rows}), encoding="utf-8")
+
+
+def part_row(source, **kw) -> dict:
+    return {"id": _id(1), "kind": "move", "source": source, "user": "u1", "state": "done", "doc_id": _id(101),
+            "sha": "ab" * 32, "time": 1.0, **kw}
+
+
+def map_row(source: str, **entry) -> dict:
+    return {"id": _id(2), "kind": "asm-move", "tops": [], "user": "u1", "state": "done", "plan": [], "time": 2.0,
+            "map": {source: {"doc_id": _id(101), "kind": "part", "origin": "file", "sha": None, "kept": False,
+                             **entry}}}
+
+
+@pytest.mark.parametrize("status", [400, 403, 422, 500])
+def test_an_id_the_server_refuses_means_no_reuse(root, server, status):
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base")
+    server.fail[f"/api/documents/{_id(101)}"] = status
+    plan = plan_for(top, root)
+    assert one(plan, "Base").reuse is None and moving(plan, "Base")["how"] == "from_copy"
+
+
+def test_a_value_error_from_the_lookup_means_no_reuse(root, server, monkeypatch):
+    from openswx.files import cloud as cloud_mod
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+
+    def refuse(self, doc_id, what):
+        raise ValueError("refused")
+    monkeypatch.setattr(cloud_mod.Cloud, "_doc", refuse)
+    assert one(plan_for(top, root), "Base").reuse is None
+
+
+def test_a_document_that_is_not_a_document_means_no_reuse(root, server):
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base")
+    server.docs[_id(101)]["id"] = _id(999)  # (the answer is of another document)
+    assert one(plan_for(top, root), "Base").reuse is None
+
+
+@pytest.mark.parametrize("damage", [
+    {"doc_id": "not-an-id"}, {"doc_id": "A" * 32}, {"doc_id": "../../x"}, {"doc_id": 5}, {"doc_id": None},
+    {"doc_id": [_id(101)]}, {"sha": 5}, {"sha": "xyz"}, {"sha": ["ab" * 32]}, {"kind": "elsewhere"},
+    {"kind": 7}, {"source": 7}, {"state": ["done"]}, {"user": None}])
+def test_damaged_part_rows_mean_no_reuse(root, server, damage):
+    top, base, sha = asm_with_base(root, gone=True)
+    cloud_doc(server, 1, "Base")
+    write_rows([{**part_row(key(base)), **damage}])
+    plan = plan_for(top, root)
+    assert one(plan, "Base").reuse is None and moving(plan, "Base")["how"] == "from_copy"
+
+
+@pytest.mark.parametrize("damage", [
+    {"doc_id": "nope"}, {"doc_id": 5}, {"doc_id": None}, {"sha": 5}, {"sha": "zz"}, {"kind": 5}, {"kind": None},
+    {"kind": "assembly"}])
+def test_damaged_map_entries_never_abort_the_plan(root, server, damage):
+    top, base, sha = asm_with_base(root, gone=True)
+    cloud_doc(server, 1, "Base")
+    write_rows([map_row(key(base), **damage)])
+    plan = plan_for(top, root)
+    assert one(plan, "Base").reuse is None
+
+
+@pytest.mark.parametrize("damage", [{"origin": 5}, {"origin": ["file"]}, {"kept": "yes"}])
+def test_a_damaged_origin_or_kept_is_only_ever_trusted_as_a_copy(root, server, damage):
+    top, base, sha = asm_with_base(root, gone=True)
+    cloud_doc(server, 1, "Base")
+    write_rows([map_row(key(base), **damage)])
+    reuse = one(plan_for(top, root), "Base").reuse
+    assert reuse is None or (reuse.via, reuse.changed) == ("copy", False)
+
+
+def test_map_rows_of_the_wrong_shape_are_passed_over(root, server):
+    top, base, sha = asm_with_base(root, gone=True)
+    cloud_doc(server, 1, "Base")
+    for bad in ({"map": []}, {"map": "x"}, {"map": {key(base): "x"}}, {"map": {key(base): None}}):
+        write_rows([{**map_row(key(base)), **bad}])
+        assert one(plan_for(top, root), "Base").reuse is None
+
+
+def test_a_damaged_row_beside_a_good_one_does_not_hide_it(root, server):
+    top, base, sha = asm_with_base(root, gone=True)
+    cloud_doc(server, 1, "Base")
+    write_rows([part_row(key(base)), part_row(key(base), id=_id(3), doc_id="bad", time=3.0)])
+    assert one(plan_for(top, root), "Base").reuse is not None  # (the damaged newer row is passed over)
+
+
+def test_a_hostile_seq_or_project_means_no_reuse(root, server, monkeypatch):
+    from openswx.files import cloud as cloud_mod
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    good = {"id": _id(101), "kind": "part", "project_id": "p1", "seq": 3}
+    answer = {}
+    monkeypatch.setattr(cloud_mod.Cloud, "_doc", lambda self, doc_id, what: {**good, **answer})
+    assert one(plan_for(top, root), "Base").reuse is not None
+    for damage in ({"seq": True}, {"seq": -1}, {"seq": "7"}, {"seq": None}, {"seq": 1.5}, {"project_id": None},
+                   {"project_id": 5}, {"project_id": ["p1"]}):
+        answer.clear()
+        answer.update(damage)
+        assert one(plan_for(top, root), "Base").reuse is None, damage

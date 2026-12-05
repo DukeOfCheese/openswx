@@ -580,6 +580,7 @@ def find_reuse(plan: Plan, cloud, org_id: str) -> None:
     that document still answers, is of the source's kind and is in organisation `org_id`. A document that is gone,
     of another kind or in another organisation is made again. Network trouble raises DocumentError (nothing
     starts). Never run with the command lock held."""
+    from openswx.files import cloud as cloud_mod
     orgs: dict[str, str | None] = {}
 
     def org_of(pid) -> str | None:
@@ -599,12 +600,12 @@ def find_reuse(plan: Plan, cloud, org_id: str) -> None:
             continue
         try:
             doc = cloud._doc(row["doc_id"], "looking for what an earlier move put in the Cloud")
-        except FileNotFoundError:
-            continue
-        except DocumentError:
+        except cloud_mod.OfflineError:
             raise
-        except ValueError:  # (the server refused the id)
-            continue
+        except cloud_mod.SignedOut:
+            raise
+        except (FileNotFoundError, ValueError):  # (gone, or an id the server refuses or a role that cannot see it:
+            continue  # made again; only no connection or no sign-in stops the plan)
         if doc.get("kind") != s.kind or org_of(doc.get("project_id")) != org_id:
             continue
         s.reuse = _reuse_of(s, row, doc)
