@@ -433,11 +433,69 @@ def test_a_component_someone_else_holds_is_not_moved(page, show):
     assert "Sam" in page.inner_text("#toasts")
 
 
-def test_a_local_assembly_cannot_be_moved_to_the_cloud_yet(page, show):
+def test_share_on_a_local_assembly_asks_about_changed_files_then_shares(page, show):
+    page.evaluate("""() => {
+        window.STUB.collab_projects = {orgs: [{id: 'o1', name: 'Robotics', projects: [{id: 'pr1', name: 'Rover', role: 'owner'}]}]};
+        window.STUB.collab_enable = (a) => a.changed_files ? {shared: true, name: 'Cart', project: 'Rover'}
+            : {needs: 'changed_files', shared: false, changed: [
+                {path: 'C:/docs/Arm.oswasm', name: 'Arm', kind: 'assembly', doc_id: 'd9'},
+                {path: 'C:/docs/Bolt.oswprt', name: 'Bolt', kind: 'part', doc_id: 'd8'}]};
+    }""")
     page.evaluate("window.app.collabShareDialog()")
-    page.wait_for_function("document.querySelector('#toasts').innerText.includes('not available yet')")
-    assert "make a new assembly in the Cloud and insert cloud parts" in page.inner_text("#toasts")
-    assert "Move to Cloud" not in page.inner_text("#toasts")
+    page.wait_for_function("T.open() && T.title() === 'Share This Assembly'")
+    page.evaluate("T.ok()")
+    page.wait_for_function("T.open() && T.title() === 'Changed since copied'")
+    text = page.evaluate("T.text()")
+    assert "Arm.oswasm changed since it was copied to the Cloud as Arm." in text
+    assert "Bolt.oswprt changed since it was copied to the Cloud as Bolt." in text
+    assert "Use the cloud assembly" in text and "Upload this file as a new assembly" in text
+    assert "Use the cloud part" in text and "Upload this file as a new part" in text
+    page.click("#modal-box .mb-foot .btn:text-is('Continue')")  # (nothing picked yet: it stays)
+    assert page.evaluate("T.open() && T.title()") == "Changed since copied"
+    page.click("#modal-box input[name='fb-ch-0'][value='cloud']")
+    page.click("#modal-box input[name='fb-ch-1'][value='upload']")
+    page.click("#modal-box .mb-foot .btn:text-is('Continue')")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('is shared in')")
+    enables = calls(page, "collab_enable")
+    assert "changed_files" not in enables[0]
+    assert enables[1]["changed_files"] == {"C:/docs/Arm.oswasm": "cloud", "C:/docs/Bolt.oswprt": "upload"}
+    assert not page.evaluate("T.open()")
+
+
+def share_stub(page, enable: str) -> None:
+    page.evaluate("""(enable) => {
+        window.CALLS.length = 0;
+        window.STUB.collab_projects = {orgs: [{id: 'o1', name: 'Robotics', projects: [{id: 'pr1', name: 'Rover', role: 'owner'}]}]};
+        window.STUB.collab_enable = eval(enable);
+        document.querySelector('#toasts').replaceChildren();
+    }""", enable)
+
+
+def test_a_share_that_stopped_early_is_not_called_shared(page, show):
+    share_stub(page, """(a) => ({shared: false, name: 'Cart', project: 'Rover', document_id: null,
+        items: [{name: 'Cart', state: 'failed', reason: 'the server stopped answering'}, {name: 'Pin', state: 'ok'}]})""")
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_function("T.open() && T.title() === 'Share This Assembly'")
+    page.evaluate("T.ok()")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('not shared yet')")
+    text = page.inner_text("#toasts")
+    assert "Cart: failed (the server stopped answering)" in text and "Pin: ok" not in text
+    assert "is shared in" not in text
+    page.evaluate("T.close()")
+
+
+def test_cancel_in_the_changed_files_dialog_of_a_share_sends_no_second_enable(page, show):
+    share_stub(page, """(a) => ({needs: 'changed_files', shared: false, changed: [
+        {path: 'C:/docs/Arm.oswasm', name: 'Arm', kind: 'assembly', doc_id: 'd9'}]})""")
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_function("T.open() && T.title() === 'Share This Assembly'")
+    page.evaluate("T.ok()")
+    page.wait_for_function("T.open() && T.title() === 'Changed since copied'")
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open() || T.title() !== 'Changed since copied'")
+    assert len(calls(page, "collab_enable")) == 1
+    assert "is shared in" not in page.inner_text("#toasts")
+    page.evaluate("T.close()")
 
 
 def test_a_denied_drag_stops_at_once(page, show):

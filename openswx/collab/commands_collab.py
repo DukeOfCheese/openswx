@@ -133,8 +133,8 @@ def collab_server_info(server: str) -> dict:
 
 PROTOCOL = 2  # the collaboration protocol this openswx speaks (docs/protocol.md of openswx-collab)
 KINDS = ("part", "assembly")  # the kinds of cloud document openswx opens
-ASSEMBLY_REFUSAL = ("Moving a local assembly to the Cloud is not available yet: make a new assembly in the Cloud "
-                    "and insert cloud parts.")
+ASSEMBLY_ON_ITS_OWN = ("an assembly goes into the Cloud with the parts it uses: collab_enable on the open assembly, "
+                       "or files_move")
 
 
 def _auth_call(fn, *args, **kw):
@@ -382,17 +382,32 @@ def _cached_project(project: str) -> dict | None:
 
 
 @command(category="collab")
-def collab_enable(project: str, name: str | None = None) -> dict:
-    """Turn live collaboration on for the active part: it becomes a cloud document in the given project (id or
-    name; see collab_projects), which others open with collab_open and edit at the same time. From then on every
-    change is sent to the server as you make it (offline, changes wait on disk and go when the connection is
-    back); changes from others appear in the model as they come. Undo takes back only your own changes, and a
-    change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud
-    document's name (default: the part's). Parts only. Moving a local assembly to the Cloud is not available yet:
-    make a new assembly in the Cloud and insert cloud parts (collab_new_assembly makes one there). A part made with
-    a newer openswx is refused (this version would change it). Returns the document id and status."""
+def collab_enable(project: str, name: str | None = None,
+                  changed_files: dict[str, Literal["cloud", "upload"]] | None = None) -> dict:
+    """Turn live collaboration on for the active part or assembly: it becomes a cloud document in the given
+    project (id or name; see collab_projects), which others open with collab_open and edit at the same time. From
+    then on every change is sent to the server as you make it (offline, changes wait on disk and go when the
+    connection is back); changes from others appear in the model as they come. Undo takes back only your own
+    changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name:
+    the cloud document's name (default: the part's or assembly's). A part made with a newer openswx is refused
+    (this version would change it). A part returns the document id and status.
+
+    An assembly is copied into the project with every part and subassembly it uses, each once, in cloud folders
+    that keep the local layout, each component pinned to the document it became; it goes as it is on screen,
+    unsaved changes included, and so does each open document a component follows (one never saved, or changed
+    since it was saved, becomes a document made from what is on screen). No local file is moved or changed (to
+    move the files, use files_move). The open assembly then becomes the cloud assembly: its tab is replaced by it;
+    its open parts stay local. A file changed since an earlier copy put it in the Cloud must be answered first:
+    the answer is then {needs: "changed_files", shared: false, changed: [{path, name, kind, doc_id}]}; call again
+    with changed_files {path: "cloud" (use the cloud document) or "upload" (a new document from the file)}. An
+    agent's request never reads a file outside the agent workspace (a component whose file is outside it is made
+    from the copy the assembly keeps). An assembly returns {document_id, name, project, items: [{name, source,
+    state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud,
+    shared is false and the items say why (run it again to finish: nothing is made twice)."""
     auth, client = _need()
     doc = APP.active_doc
+    if getattr(doc, "kind", "part") == "assembly":
+        return _enable_assembly(doc, project, name, changed_files)
     _only_parts(doc)
     if client.client_for(doc) is not None:
         raise DocumentError(f"{doc.name} is already a cloud document")
@@ -405,11 +420,49 @@ def collab_enable(project: str, name: str | None = None) -> dict:
     return {**out, **_brief(c)}
 
 
+def _enable_assembly(doc, project: str, name: str | None, changed_files) -> dict:
+    """collab_enable on an open local assembly: a copy of it, as on screen, with everything it uses (asmmove.move,
+    keep_local), its tab then replaced by the cloud assembly."""
+    from pathlib import Path
+
+    from openswx.files import asmmove, asmplan
+    from openswx.files.transfer import TransferResult
+    from openswx.session import agent_workspace
+    _, client = _need()
+    if client.client_for(doc) is not None:
+        raise DocumentError(f"{doc.name} is already a cloud document")
+    answers = asmplan.checked_answers(changed_files)
+    if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 200 or "\0" in name):
+        raise DocumentError("name: the cloud document's name, 1 to 200 characters")
+    path = Path(doc.path) if getattr(doc, "path", None) else None
+    top = asmplan.Top(path, path, data=doc.to_dict(), live=asmplan.shown(doc), name=name, doc=doc)
+    with _server() as s:
+        p = _project(s, project)
+    result = TransferResult()
+    try:
+        plan = asmmove.move([top], f"project:{p['id']}", keep_local=True, answers=answers, within=agent_workspace(),
+                            anchor=asmplan.AT_FIRST_TOP, accepted=[], since=None, reopen="top", on_progress=None,
+                            result=result)
+    except asmmove.Unanswered as exc:
+        return {"needs": "changed_files", "shared": False, "changed": exc.changed}
+    items = result.to_dict()["items"]
+    out = {"project": p["name"], "items": items}
+    first = plan.sources.get(plan.tops[0]) if plan is not None and plan.tops else None
+    if first is None:
+        return {**out, "document_id": None, "name": name or doc.name, "shared": False}
+    source = str(first.path) if first.path is not None else first.key
+    doc_id = next((i["doc_id"] for i in items if i["source"] == source and i["doc_id"]), None)
+    out.update(document_id=doc_id, name=first.doc_name or first.name, shared=doc_id is not None)
+    c = client.CLIENTS.get(doc_id) if doc_id else None
+    return {**out, **_brief(c)} if c is not None and not c.closed else out
+
+
 def _only_parts(doc) -> None:
-    """Refuse to share anything but a part on its own (an assembly goes with its parts: the files_* moves)."""
+    """Refuse to share anything but a part on its own (an assembly goes with its parts: collab_enable on the open
+    assembly, or the files_* moves)."""
     kind = getattr(doc, "kind", "part")
     if kind == "assembly":
-        raise DocumentError(ASSEMBLY_REFUSAL)
+        raise DocumentError(ASSEMBLY_ON_ITS_OWN)
     if kind != "part":
         raise DocumentError(f"only parts can be put in the Cloud this way (this is a {kind})")
 
@@ -467,8 +520,8 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
     the open part becomes the cloud part with the lock taken again; edits made meanwhile are diffed into its first
     change. before_create(content): called with the content to be sent, before the upload; on_created(info):
     called as soon as the server has made the document, before anything else that can fail. Returns (the server's document row, the part's client; None when the part was closed meanwhile: the
-    cloud document then holds the part as it was when the share began). An assembly is refused: Moving a local
-    assembly to the Cloud is not available yet: make a new assembly in the Cloud and insert cloud parts."""
+    cloud document then holds the part as it was when the share began). An assembly is refused: it goes into the
+    Cloud with the parts it uses (collab_enable on the open assembly, or files_move)."""
     auth, client = _need()
     with APP.lock:
         _only_parts(doc)

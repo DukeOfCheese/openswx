@@ -317,16 +317,13 @@ def test_replace_with_a_cloud_part_all_instances(world):
     assert out["replaced"] == ["Base-1"] and ref_of(asm, "Base-1")["version"] == "Rev A"
 
 
-def test_enable_on_an_assembly_says_where_to_go(world):
+def test_an_assembly_is_not_shared_on_its_own(world):
+    """collab_enable takes an open local assembly with its parts (tests/test_files_asm_commands.py); share_part, a
+    part's way into the Cloud, still refuses one, saying where to go."""
     S.new_assembly("Local")
-    msg = ("Moving a local assembly to the Cloud is not available yet: make a new assembly in the Cloud and insert "
-           "cloud parts.")
-    with pytest.raises(FAILS) as got:
-        S.collab_enable(project="Rover")
-    assert str(got.value) == msg
     with pytest.raises(DocumentError) as got:
         cc.share_part(S.APP.asm, {"id": "p1", "name": "Rover"})
-    assert str(got.value) == msg
+    assert str(got.value) == cc.ASSEMBLY_ON_ITS_OWN and "collab_enable" in str(got.value)
     assert world.fake.posted == []
 
 

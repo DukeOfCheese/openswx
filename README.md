@@ -241,11 +241,12 @@ Several people can edit the same part at the same time. It is built into the des
 2. In openswx, click **Cloud** in Home's file browser and sign in with the server's address (email and password,
    Google or GitHub). Your organisations, projects, folders and parts are listed there beside your Local folders,
    with each part's sync state and who is in it right now.
-3. **New Part** in a project or folder, drag a local part or a whole folder onto a cloud folder (it moves into
-   the Cloud), or **Collaborate → Move to Cloud** on a part you have open. Everyone in the project can open it,
-   at any time. A part moved in goes to the Cloud first and its local file to the recycle bin only once the
-   server has it; if local assemblies use it, openswx lists them and offers to copy it instead. Dragging a
-   cloud part or folder onto a Local folder copies it to this computer and leaves the cloud part alone.
+3. **New Part** in a project or folder, drag a local part, assembly or a whole folder onto a cloud folder (it
+   moves into the Cloud), or **Collaborate → Move to Cloud** on a part or assembly you have open. Everyone in the
+   project can open it, at any time. A part moved in goes to the Cloud first and its local file to the recycle
+   bin only once the server has it; if local assemblies use it, openswx lists them and offers to copy it
+   instead. Dragging a cloud part, assembly or folder onto a Local folder copies it to this computer and leaves
+   the cloud one alone.
 
 Folders in the Cloud are shared with everyone in the project: making, renaming and moving them needs the editor
 role, and deleting a cloud folder deletes everything in it, for everyone, after a confirmation that says how many
@@ -295,6 +296,17 @@ placeholder. A local part goes into a cloud assembly once it is moved to the Clo
 works on a cloud part too: when you return to the assembly, the components you edited are re-pinned to your
 last edit. In the Cloud on Home, **New Assembly** makes an assembly in the folder you are in, assemblies show
 beside parts, and a part or assembly that others use cannot be deleted (the message names where it is used).
+
+A **local assembly moves in** with everything it uses: drag its `.oswasm` (or a folder holding some) onto a cloud
+folder. **Move to the Cloud** first lists each part and subassembly that will go, once however many components use
+it, and where: the cloud folders keep the local layout. A part an earlier move or copy already put in the Cloud
+is reused at its latest state rather than made again (if its file changed since it was copied, **Changed since
+copied** asks which to keep), and a part whose file is gone, or one imported from STEP, is made from the copy the
+assembly keeps. Unsaved changes are saved first, the local files go to the recycle bin only once the server has
+the whole assembly, and an open assembly reopens as the cloud one. **Collaborate → Move to Cloud** on an open
+assembly copies it into the Cloud as it is on screen and leaves every local file alone. A cloud assembly dragged
+onto a Local folder is copied into a new folder, one file for each part and subassembly, and opens as a local
+assembly (offline too, from what is kept on this computer).
 
 Roles decide who can do what: an organisation has owners, admins and members, and each project gives people
 the role of owner, editor or viewer (a viewer follows along but cannot change the part). Invitations go by

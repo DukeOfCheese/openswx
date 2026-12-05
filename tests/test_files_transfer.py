@@ -35,7 +35,9 @@ STRIPPED = ("rollback", "active_config", "display_state", "journal", "name")
 class Server(FakeServer):
     """FakeServer with documents created (folder_id, content kept as state 0), their content, and blobs.
     `lose_answer`: the next document creation is made, then the connection drops before the answer.
-    `events` records "create" (a document made) in order, beside the test's "trash"."""
+    `events` records "create" (a document made) in order, beside the test's "trash". `kinds` is the kind each
+    document was made with. `refuse` answers a creation by document name with that status and detail instead of
+    making it. `down_after`: after that many creations, every request fails to connect."""
 
     def __init__(self, events):
         super().__init__()
@@ -43,9 +45,12 @@ class Server(FakeServer):
         self.contents: dict[str, dict] = {}
         self.blobs: dict[str, bytes] = {}
         self.lose_answer = False
+        self.kinds: dict[str, str] = {}
+        self.refuse: dict[str, tuple[int, str]] = {}
+        self.down_after: int | None = None
 
     def handler(self, request):
-        if self.down:
+        if self.down or (self.down_after is not None and len(self.kinds) >= self.down_after):
             raise httpx.ConnectError("refused", request=request)
         m, path = request.method, request.url.path
         parts = path.strip("/").split("/")[1:]
@@ -58,7 +63,12 @@ class Server(FakeServer):
             fid = body.get("folder_id")
             if fid is not None and (fid not in self.folders or self.folders[fid]["project_id"] != pid):
                 return httpx.Response(422, json={"detail": "no such folder in this project"})
-            did = self.doc(pid, body["name"], fid)
+            if body["name"] in self.refuse:
+                status, detail = self.refuse[body["name"]]
+                return httpx.Response(status, json={"detail": detail})
+            kind = body.get("kind", "part")
+            did = self.doc(pid, body["name"], fid, kind)
+            self.kinds[did] = kind
             self.docs[did].update(seq=0, created_at=time.time(), online=[], online_count=0)
             self.contents[did] = {k: v for k, v in body["content"].items() if k not in STRIPPED}
             self.events.append(("create", body["name"]))
@@ -201,7 +211,7 @@ def test_an_open_part_moved_in_stays_open_and_becomes_the_cloud_part(server, tra
     assert (trash / "Gear.oswprt").exists()
 
 
-def test_moving_a_folder_tree_makes_folders_first_and_skips_what_is_not_a_part(server, trash, docs):
+def test_moving_a_folder_tree_makes_folders_first_and_skips_what_is_not_a_part_or_assembly(server, trash, docs):
     saved_part(docs / "Robot" / "Arm.oswprt")
     saved_part(docs / "Robot" / "Wrist" / "Hand.oswprt")
     assembly_using(docs / "Robot" / "Robot.oswasm", docs / "Robot" / "Arm.oswprt")
@@ -215,10 +225,10 @@ def test_moving_a_folder_tree_makes_folders_first_and_skips_what_is_not_a_part(s
     assert robot["parent_id"] is None and wrist["parent_id"] == robot["id"]
     by_name = {d["name"]: d for d in server.created()}
     assert by_name["Arm"]["folder_id"] == robot["id"] and by_name["Hand"]["folder_id"] == wrist["id"]
-    assert out["ok"] == 2 and out["skipped"] == 2
-    assert state_of(out, "Robot.oswasm")["state"] == "skipped" and "assembl" in state_of(out, "Robot.oswasm")["reason"]
-    assert state_of(out, "notes.txt")["state"] == "skipped"
-    assert (docs / "Robot" / "Robot.oswasm").exists() and (docs / "Robot" / "notes.txt").exists()
+    assert by_name["Robot"]["folder_id"] == robot["id"] and len(server.created()) == 3  # (the assembly goes too)
+    assert out["ok"] == 3 and out["skipped"] == 1
+    assert state_of(out, "Robot")["state"] == "ok" and state_of(out, "notes.txt")["state"] == "skipped"
+    assert not (docs / "Robot" / "Robot.oswasm").exists() and (docs / "Robot" / "notes.txt").exists()
     assert not (docs / "Robot" / "Arm.oswprt").exists() and not (docs / "Robot" / "Wrist" / "Hand.oswprt").exists()
     assert not (docs / "Robot" / "Wrist").exists()  # (emptied: to the trash; Robot keeps what was skipped)
 
@@ -377,10 +387,12 @@ def test_copying_a_cloud_folder_keeps_its_structure(server, docs):
     sub = server.folder("p1", "Wheels", top)
     _cloud_part(server, "Axle", top)
     _cloud_part(server, "Wheel", sub)
-    server.doc("p1", "Rover", top, kind="assembly")
+    rover = server.doc("p1", "Rover", top, kind="assembly")
+    server.contents[rover] = {"format": assembly.FORMAT, "version": 1, "components": [], "mates": [], "features": []}
     out = call("files_copy", root="cloud", key=f"folder:{top}", to_root="local")
     assert (docs / "Chassis" / "Axle.oswprt").exists() and (docs / "Chassis" / "Wheels" / "Wheel.oswprt").exists()
-    assert out["ok"] == 2 and state_of(out, "Rover")["state"] == "skipped"
+    assert out["ok"] == 3 and state_of(out, "Rover")["state"] == "ok"  # (an assembly: test_files_asm_copy.py)
+    assert (docs / "Chassis" / "Rover" / "Rover.oswasm").exists()
 
 
 def test_copying_out_offline_uses_what_is_kept_on_this_computer(server, docs):

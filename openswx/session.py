@@ -492,6 +492,9 @@ def unlocked():
     if getattr(_TL, "preview", False) or getattr(_TL, "depth", 0) != 1:
         yield  # (inside another command, or a preview on a throw-away copy: keep the lock)
         return
+    if not lock_held():
+        yield  # (let go of already, by an outer `unlocked`: nothing more to let go)
+        return
     state = APP.lock._release_save()
     try:
         yield

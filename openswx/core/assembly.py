@@ -275,17 +275,30 @@ def referenced_files(path: str | Path) -> list[Path]:
         raise ValueError(f"{p.name} is not an openswx assembly")
     out: list[Path] = []
     for c in data.get("components") or []:
-        f = c.get("file") if isinstance(c, dict) else None
-        if not isinstance(f, str) or not f or "\0" in f:
+        q = component_file(c, p.parent)
+        if q is None:
             continue
-        q = Path(f)
         try:
-            q = (q if q.is_absolute() else p.parent / q).resolve()
-        except (OSError, RuntimeError):
+            q = q.resolve()
+        except (OSError, RuntimeError, ValueError):
             continue
         if q not in out:
             out.append(q)
     return out
+
+
+MAX_FILE_NAME = 4096  # characters: a component's `file` longer than this is not a path
+
+
+def component_file(c, folder: Path) -> Path | None:
+    """The file component `c` names (its `file`; a relative one is taken from `folder`, the folder of the assembly
+    that holds it), not resolved. None when it names none: no `file`, or one that is not a usable path (not text,
+    empty, with the zero character, or longer than MAX_FILE_NAME)."""
+    f = c.get("file") if isinstance(c, dict) else None
+    if not isinstance(f, str) or not f or "\0" in f or len(f) > MAX_FILE_NAME:
+        return None
+    q = Path(f)
+    return q if q.is_absolute() else folder / q
 
 
 def plane_ref(name: str) -> dict | None:
