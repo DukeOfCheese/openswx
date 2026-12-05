@@ -580,7 +580,6 @@ def find_reuse(plan: Plan, cloud, org_id: str) -> None:
     that document still answers, is of the source's kind and is in organisation `org_id`. A document that is gone,
     of another kind or in another organisation is made again. Network trouble raises DocumentError (nothing
     starts). Never run with the command lock held."""
-    from openswx.files import cloud as cloud_mod
     orgs: dict[str, str | None] = {}
 
     def org_of(pid) -> str | None:
@@ -598,14 +597,18 @@ def find_reuse(plan: Plan, cloud, org_id: str) -> None:
         row = transfer.earlier(cloud.host, s.key)
         if row is None or row["kind"] != s.kind:
             continue
+        what = "looking for what an earlier move put in the Cloud"
+        r = cloud._request("GET", f"/api/documents/{row['doc_id']}", what)  # (offline or signed out: raises)
+        if r.status_code in (400, 403, 404, 422):
+            continue  # (gone, refused, or not ours to see: made again)
         try:
-            doc = cloud._doc(row["doc_id"], "looking for what an earlier move put in the Cloud")
-        except cloud_mod.OfflineError:
-            raise
-        except cloud_mod.SignedOut:
-            raise
-        except (FileNotFoundError, ValueError):  # (gone, or an id the server refuses or a role that cannot see it:
-            continue  # made again; only no connection or no sign-in stops the plan)
+            doc = cloud._answer(r, what, row["doc_id"])  # (any other server trouble raises: nothing starts)
+        except (FileNotFoundError, ValueError) as exc:
+            if isinstance(exc, DocumentError):
+                raise
+            continue
+        if not isinstance(doc, dict) or doc.get("id") != row["doc_id"]:
+            continue  # (a malformed answer)
         if doc.get("kind") != s.kind or org_of(doc.get("project_id")) != org_id:
             continue
         s.reuse = _reuse_of(s, row, doc)

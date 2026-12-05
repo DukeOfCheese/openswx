@@ -888,7 +888,7 @@ def map_row(source: str, **entry) -> dict:
                              **entry}}}
 
 
-@pytest.mark.parametrize("status", [400, 403, 422, 500])
+@pytest.mark.parametrize("status", [400, 403, 404, 422])
 def test_an_id_the_server_refuses_means_no_reuse(root, server, status):
     top, base, sha = asm_with_base(root, gone=True)
     put_part(1, key(base), "move", sha)
@@ -898,14 +898,25 @@ def test_an_id_the_server_refuses_means_no_reuse(root, server, status):
     assert one(plan, "Base").reuse is None and moving(plan, "Base")["how"] == "from_copy"
 
 
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_a_server_error_stops_the_plan(root, server, status):
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base")
+    server.fail[f"/api/documents/{_id(101)}"] = status
+    with pytest.raises(DocumentError):
+        plan_for(top, root)
+
+
 def test_a_value_error_from_the_lookup_means_no_reuse(root, server, monkeypatch):
     from openswx.files import cloud as cloud_mod
     top, base, sha = asm_with_base(root, gone=True)
     put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base")
 
-    def refuse(self, doc_id, what):
+    def refuse(self, r, what, doc_id=None):
         raise ValueError("refused")
-    monkeypatch.setattr(cloud_mod.Cloud, "_doc", refuse)
+    monkeypatch.setattr(cloud_mod.Cloud, "_answer", refuse)
     assert one(plan_for(top, root), "Base").reuse is None
 
 
@@ -968,9 +979,10 @@ def test_a_hostile_seq_or_project_means_no_reuse(root, server, monkeypatch):
     from openswx.files import cloud as cloud_mod
     top, base, sha = asm_with_base(root, gone=True)
     put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base")
     good = {"id": _id(101), "kind": "part", "project_id": "p1", "seq": 3}
     answer = {}
-    monkeypatch.setattr(cloud_mod.Cloud, "_doc", lambda self, doc_id, what: {**good, **answer})
+    monkeypatch.setattr(cloud_mod.Cloud, "_answer", lambda self, r, what, doc_id=None: {**good, **answer})
     assert one(plan_for(top, root), "Base").reuse is not None
     for damage in ({"seq": True}, {"seq": -1}, {"seq": "7"}, {"seq": None}, {"seq": 1.5}, {"project_id": None},
                    {"project_id": 5}, {"project_id": ["p1"]}):
