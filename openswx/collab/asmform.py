@@ -4,16 +4,22 @@ and mates inside our own changes, and applying the collaboration engine's operat
 A cloud assembly holds, for each component, a `ref` ({"document", "seq", "version"?}) instead of a part copy.
 `fill` puts the pinned state in each component's `part` (the `load_dict` form), asking the caller for each
 distinct state once and never for a ref `openswx.core.assembly.valid_ref` refuses.
+
+`cloud_form` goes the other way for a local assembly file: its cloud form, made from the dict alone.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Callable
 
+from openswx.collab import ids
 from openswx.collab.patch import PatchError, _walk, edit_list, edit_node
+from openswx.core.assembly import FORMAT, _pose_of, _usable_config, usable_mate
 from openswx.core.assembly import valid_ref as _valid
 from openswx.core.document import PartDocument
+from openswx.exchange import migrate
 
 MAX_NESTING = 16  # assembly levels (the top one is level 1); a subassembly past it is a placeholder
 MAX_STATES = 4096  # refs `refs_in` reports
@@ -292,3 +298,142 @@ def _apply(d: dict, op: dict) -> None:
     if not isinstance(lst, list):
         raise PatchError(f"{kind}: {path!r} is not a list")
     edit_list(lst, op)
+
+
+# ---- a local assembly's cloud form ----
+
+# the keys `AssemblyDocument.to_dict` writes itself: the other keys of a file stay as they came
+_KNOWN = {"format", "version", "name", "mate_counter", "components", "mates", "features", "explode", "drawing",
+          "study", "named_views", "alternate_positions", "large_assembly_mode", "render", "electrical", "composer",
+          "journal", "requirements", "configurations", "active_config", "display_states", "display_state",
+          "active_alternate_position"}
+# the keys of a component that `to_dict` writes itself; the others are written back as they came
+_COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
+
+
+def _json(v) -> str:
+    return json.dumps(v, sort_keys=True, default=str)
+
+
+def _configurations(cfgs, active, names: set) -> tuple[object, str]:
+    """(the configurations as the cloud form writes them, the active one's name). It gives what loading the file
+    and saving it again gives: a configuration that cannot be used stays as it came, and the active one forgets
+    suppressed components that are not there."""
+    default = {"Default": {"suppressed": [], "mate_values": {}}}
+    if cfgs is not None and not isinstance(cfgs, dict):
+        return cfgs, "Default"  # (a value that is not a map: kept as it came)
+    good = {k: v for k, v in (cfgs or {}).items() if _usable_config(v)}
+    bad = {k: v for k, v in (cfgs or {}).items() if not _usable_config(v)}
+    made: dict[str, str] = {}
+    if "Default" not in good and "Default" in bad:
+        good["Default"] = default["Default"]
+        made["Default"] = _json(default["Default"])
+    out = good or default
+    name = active if isinstance(active, str) and active in out else "Default"
+    cfg = out.setdefault(name, {"suppressed": [], "mate_values": {}})
+    cfg["suppressed"] = [n for n in cfg.get("suppressed", []) if n in names]
+    if not bad:
+        return out, name
+    out = dict(out)
+    for k, v in bad.items():
+        if k not in out or (k in made and _json(out[k]) == made[k]):
+            out[k] = v
+    return out, name
+
+
+def cloud_form(data: dict, ref_of: Callable[[int, dict], dict], new_id: Callable[[], str] | None = None) -> dict:
+    """A local assembly (file form) as `AssemblyDocument.to_dict(cloud=True)` gives it, made from the dict alone:
+    no part is built and no mate is solved.
+
+    `data` is migrated first (`ValueError` for another format, a newer version or a version with no way to read
+    it). Component `i` gets `ref = ref_of(i, component)`, where `component` is its migrated file-form dict (its
+    `part`, `link` and `file` still there; do not change it), and loses `part`, `link` and `file`. A pattern or
+    mirror instance whose seed is a component of its own gets the seed's `ref`, as in `to_dict`, and `ref_of` is
+    not asked for it. Ids come from `new_id` (default `openswx.collab.ids.new_id`) where a component, mate or
+    feature has none. A component with no name, a `derived` that is not a map, or a name that another component
+    has raises `ValueError`. `data` is not changed.
+    """
+    make = new_id or ids.new_id
+    memo: dict = {}
+    comps_in = data.get("components") if isinstance(data, dict) else None
+    for c in comps_in if isinstance(comps_in, list) else ():  # (a part copy can be large: not copied)
+        if isinstance(c, dict) and isinstance(c.get("part"), dict):
+            memo[id(c["part"])] = c["part"]
+    try:
+        d = migrate.migrate(copy.deepcopy(data, memo), FORMAT)
+    except migrate.FormatError as exc:
+        raise ValueError(str(exc)) from exc
+    comps = d.get("components", [])
+    if not isinstance(comps, list):
+        raise ValueError("the components of this assembly are not a list")
+    names: set[str] = set()
+    for c in comps:
+        if not isinstance(c, dict):
+            raise ValueError("a component of this assembly is not a map")
+        name = c.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("a component of this assembly has no name")
+        if c.get("derived") is not None and not isinstance(c["derived"], dict):
+            raise ValueError(f"component {name!r}: `derived` is not a map")
+        if name in names:
+            raise ValueError(f"two components are named {name}")
+        names.add(name)
+
+    ids_of = [c["id"] if isinstance(c.get("id"), str) and c["id"] else make() for c in comps]
+    seeds = {c["name"]: i for i, c in enumerate(comps) if not c.get("derived")}  # (what an instance can follow)
+    refs: dict[int, dict] = {}
+    for i, c in enumerate(comps):
+        seed = c["derived"].get("seed") if c.get("derived") else None
+        if not (isinstance(seed, str) and seed in seeds):
+            refs[i] = ref_of(i, c)
+    pieces = []
+    for i, c in enumerate(comps):
+        seed = c["derived"].get("seed") if c.get("derived") else None
+        ref = refs[i] if i in refs else refs[seeds[seed]]
+        pose = _pose_of(c.get("x"))
+        extra = {**({"derived": c["derived"]} if c.get("derived") else {}),
+                 **({"envelope": True} if c.get("envelope") else {})}
+        raw = {k: v for k, v in c.items() if k not in _COMPONENT_KEYS and not str(k).startswith("~")}
+        if pose is None and "x" in c:  # (placed at the origin; the value is written back as it came)
+            raw["x"] = c["x"]
+        pieces.append({"id": ids_of[i], "name": c["name"], "ref": ref, "x": pose or [0.0] * 6,
+                       "fixed": bool(c.get("fixed", False)), **extra,
+                       **({"speedpak": True} if c.get("speedpak") else {}), **raw})
+
+    mates = d.get("mates", [])
+    mates = mates if isinstance(mates, list) else []
+    features = d.get("features", [])
+    out_mates = []
+    for m in mates:
+        if usable_mate(m):
+            if "_base" in m:  # (saved with a configuration's value in force: back to its own)
+                m = {**{k: v for k, v in m.items() if k != "_base"}, "value": m["_base"]}
+            if not isinstance(m.get("id"), str) or not m["id"]:
+                m = {**m, "id": make()}
+        out_mates.append(m)
+    if isinstance(features, list):
+        for i, f in enumerate(features):
+            if isinstance(f, dict) and (not isinstance(f.get("id"), str) or not f["id"]):
+                features[i] = {**f, "id": make()}
+
+    configurations, active = _configurations(d.get("configurations"), d.get("active_config"), names)
+    states = d.get("display_states", {})
+    shown = d.get("display_state")
+    try:
+        shown = shown if shown in states else None
+    except TypeError:
+        shown = None
+    alt = d.get("active_alternate_position")
+    extras = {k: v for k, v in d.items() if k not in _KNOWN}
+    return {"format": FORMAT, "version": 1, "name": d.get("name", "Assem1"),
+            "mate_counter": d["mate_counter"] if "mate_counter" in d else len(mates),
+            "components": pieces, "mates": out_mates, "features": features, "configurations": configurations,
+            "active_config": active, "display_states": states, "display_state": shown,
+            "explode": d.get("explode", {"steps": [], "active": False}), "drawing": d.get("drawing", {}),
+            "study": d.get("study", {"fixtures": [], "loads": [], "element_size": None}),
+            "named_views": d.get("named_views", {}), "alternate_positions": d.get("alternate_positions", {}),
+            "large_assembly_mode": bool(d.get("large_assembly_mode", False)), "render": d.get("render", {}),
+            "electrical": d.get("electrical", {}), "composer": d.get("composer", {}),
+            "requirements": d.get("requirements", []),
+            **({"journal": d["journal"]} if d.get("journal") is not None else {}),
+            **({"active_alternate_position": alt} if isinstance(alt, str) else {}), **extras}
