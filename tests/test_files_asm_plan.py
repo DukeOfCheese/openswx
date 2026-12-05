@@ -1,6 +1,8 @@
 """Gathering a local assembly for a move into the Cloud, and its layout (openswx/files/asmplan.py): every distinct file
 and embedded copy once, however it is named; bottom-up order; cloud folders that keep the local layout; an agent's
 move never reading outside its workspace; and the refusals (cycles, nesting, size, duplicate names, newer files)."""
+# ruff: noqa: F811 (the `server` fixture is imported, then asked for by name)
+
 
 from __future__ import annotations
 
@@ -12,12 +14,19 @@ from pathlib import Path
 
 import pytest
 
-from openswx.core.assembly import FORMAT as ASSEMBLY
-from openswx.core.document import DocumentError, PartDocument
-from openswx.exchange import migrate
-from openswx.files import asmplan as P
-from openswx.files import transfer
-from openswx.files.asmplan import Top
+pytest.importorskip("openswx_collab_core")
+pytest.importorskip("httpx")
+pytest.importorskip("msgpack")
+
+from openswx.core.assembly import FORMAT as ASSEMBLY  # noqa: E402
+from openswx.core.document import DocumentError, PartDocument  # noqa: E402
+from openswx.exchange import migrate  # noqa: E402
+from openswx.files import asmplan as P  # noqa: E402
+from openswx.files import transfer  # noqa: E402
+from openswx.files.asmplan import Top  # noqa: E402
+from test_collab_doc import SERVER  # noqa: E402
+from test_collab_doc import _home  # noqa: E402, F401 (a fresh home for every test)
+from test_files_transfer import events, server  # noqa: E402, F401 (the fake collaboration server)
 
 
 # ------------------------------------------------------------------------------------------------- helpers
@@ -588,3 +597,271 @@ def test_a_path_outside_the_workspace_is_never_resolved(root, monkeypatch):
     if os.name == "nt":
         assert (s["x"].origin, s["x"].why) == ("copy", P.WHY_WORKSPACE)
     assert s["In"].origin == "file"
+
+
+# ------------------------------------------------------------------------------------------------- reuse
+
+ORG = "o1"
+LATEST = "comes in at its latest cloud state (seq {}), which may differ from this assembly's copy"
+
+
+def _id(n: int) -> str:
+    return f"{n:032x}"
+
+
+def cloud_root():
+    from openswx.files import cloud
+    return cloud.root()
+
+
+def put_part(n: int, source: str, kind="move", sha=None, user="u1") -> None:
+    """A finished 2b part move or copy of the file `source`; its document is number n."""
+    transfer._put(SERVER, {"id": _id(n), "kind": kind, "source": source, "user": user, "state": "done",
+                           "doc_id": _id(n + 100), "sha": sha})
+
+
+def put_map(n: int, entries: dict, kept=False) -> None:
+    """A finished assembly move whose `map` is `entries` ({source key: (document number, kind, origin, sha)})."""
+    amap = {k: {"doc_id": _id(d + 100), "kind": kind, "seq": 3, "origin": origin, "sha": sha, "kept": kept,
+                "via": "new"} for k, (d, kind, origin, sha) in entries.items()}
+    transfer._put(SERVER, {"id": _id(n), "kind": "asm-move", "tops": [], "source": "", "name": "A",
+                           "target": "project:p1", "project_id": "p1", "user": "u1", "state": "done",
+                           "keep_local": False, "started": 1.0, "plan": [], "map": amap})
+
+
+def cloud_doc(server, n: int, name: str, kind="part", project="p1", seq=3) -> str:
+    did = server.doc(project, name, None, kind, doc_id=_id(n + 100))
+    server.docs[did]["seq"] = seq
+    return did
+
+
+def plan_for(top: Path, root: Path, answers=None, org=ORG, within=None) -> P.Plan:
+    return P.plan_for([Top(top, top)], cloud_root(), org, roots=[root], within=within, anchor=root,
+                      answers=answers or {})
+
+
+def one(plan: P.Plan, name: str) -> P.Source:
+    return by_name(plan)[name]
+
+
+def moving(plan: P.Plan, name: str) -> dict:
+    return next(m for m in P.listing(plan)["moving"] if m["name"] == name)
+
+
+def asm_with_base(root: Path, gone: bool):
+    base = part_file(root / "Base.oswprt")
+    top = asm_file(root / "A.oswasm", [comp("base", "Base.oswprt", load(base))])
+    sha = transfer._sha_file(base)
+    if gone:
+        base.unlink()
+    return top, base, sha
+
+
+def test_a_part_moved_earlier_is_reused_at_its_latest_state(root, server):
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base", seq=7)
+    plan = plan_for(top, root)
+    s = one(plan, "Base")
+    assert s.reuse == P.Reuse(_id(101), 7, "move") and s.origin == "copy"
+    m = moving(plan, "Base")
+    assert (m["how"], m["detail"], m["leaves"]) == ("reused", LATEST.format(7), False)
+    assert moving(plan, "A")["how"] == "new"
+
+
+def test_a_moved_path_holding_other_bytes_is_uploaded_new(root, server):
+    top, base, sha = asm_with_base(root, gone=False)
+    put_part(1, key(base), "move", "cd" * 32)  # (the record is of other bytes than the file holds now)
+    cloud_doc(server, 1, "Base")
+    plan = plan_for(top, root)
+    assert one(plan, "Base").reuse is None
+    m = moving(plan, "Base")
+    assert (m["how"], m["detail"], m["leaves"]) == ("new", "", True)
+    put_part(2, key(base), "move", sha)  # (the newest record is of these bytes: reused)
+    cloud_doc(server, 2, "Base again")
+    assert one(plan_for(top, root), "Base").reuse is not None
+
+
+def test_an_unchanged_copy_is_reused_and_leaves(root, server):
+    top, base, sha = asm_with_base(root, gone=False)
+    put_part(1, key(base), "copy", sha)
+    cloud_doc(server, 1, "Base", seq=5)
+    plan = plan_for(top, root)
+    s = one(plan, "Base")
+    assert s.reuse == P.Reuse(_id(101), 5, "copy", changed=False)
+    assert s in plan.leaving()
+    assert moving(plan, "Base")["leaves"] is True
+    assert P.listing(plan)["changed"] == [] and str(base.resolve()) in P.listing(plan)["leaving"]
+
+
+def test_a_changed_copy_is_asked_and_the_answers_apply(root, server):
+    top, base, sha = asm_with_base(root, gone=False)
+    put_part(1, key(base), "copy", "cd" * 32)
+    cloud_doc(server, 1, "Base", seq=5)
+    path = str(base.resolve())
+    plan = plan_for(top, root)
+    assert one(plan, "Base").reuse.changed and one(plan, "Base") not in plan.leaving()
+    assert P.listing(plan)["changed"] == [{"path": path, "name": "Base", "kind": "part", "doc_id": _id(101)}]
+    assert path not in P.listing(plan)["leaving"]
+    cloud = plan_for(top, root, {path: "cloud"})
+    s = one(cloud, "Base")
+    assert s.reuse.answer == "cloud" and s not in cloud.leaving() and P.listing(cloud)["changed"] == []
+    assert moving(cloud, "Base")["how"] == "reused"
+    up = plan_for(top, root, {path: "upload"})
+    s = one(up, "Base")
+    assert s.reuse is None and s in up.leaving() and moving(up, "Base")["how"] == "new"
+    assert P.listing(up)["changed"] == []
+
+
+def test_a_copy_of_a_file_since_gone_is_reused(root, server):
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "copy", sha)
+    cloud_doc(server, 1, "Base")
+    s = one(plan_for(top, root), "Base")
+    assert s.reuse == P.Reuse(_id(101), 3, "copy") and s.origin == "copy"
+
+
+def test_a_reused_document_deleted_since_is_made_again(root, server):
+    top, base, sha = asm_with_base(root, gone=False)
+    put_part(1, key(base), "move", sha)  # (its document is not on the server)
+    plan = plan_for(top, root)
+    s = one(plan, "Base")
+    assert s.reuse is None and s.origin == "file"
+    assert moving(plan, "Base")["how"] == "new"
+    base.unlink()
+    plan = plan_for(top, root)
+    assert one(plan, "Base").reuse is None
+    m = moving(plan, "Base")
+    assert (m["how"], m["detail"]) == ("from_copy", "made from the copy in A.oswasm: its file is gone")
+
+
+def test_a_document_of_another_organisation_or_kind_is_not_reused(root, server):
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base", project="p3")  # (project p3 is in organisation o2)
+    assert one(plan_for(top, root), "Base").reuse is None
+    assert one(plan_for(top, root, org="o2"), "Base").reuse is not None
+    server.docs[_id(101)]["project_id"] = "p1"
+    assert one(plan_for(top, root), "Base").reuse is not None
+    server.docs[_id(101)]["kind"] = "assembly"  # (the document is an assembly now)
+    assert one(plan_for(top, root), "Base").reuse is None
+    server.docs[_id(101)]["kind"] = "part"
+    server.projects["p9"] = {"id": "p9", "name": "Hidden", "org_id": "o9", "role": "owner"}
+    server.docs[_id(101)]["project_id"] = "p9"  # (a project no organisation of this account lists)
+    assert one(plan_for(top, root), "Base").reuse is None
+    server.docs[_id(101)]["project_id"] = "p1"
+    assert one(plan_for(top, root), "Base").reuse is not None
+    put_map(2, {key(base): (1, "assembly", "file", None)})  # (the newest record says it was an assembly)
+    assert one(plan_for(top, root), "Base").reuse is None
+
+
+def test_an_embedded_copy_made_earlier_is_reused(root, server):
+    top = asm_file(root / "A.oswasm", [comp("bolt", copy=part_dict("Bolt", 3.0))])
+    ck = one(gather([top], root), "Bolt").key
+    put_map(1, {ck: (1, "part", "copy", None)})
+    cloud_doc(server, 1, "Bolt", seq=4)
+    plan = plan_for(top, root)
+    s = one(plan, "Bolt")
+    assert s.reuse == P.Reuse(_id(101), 4, "copy") and s not in plan.leaving()
+    assert moving(plan, "Bolt")["how"] == "reused"
+
+
+def test_a_reused_subassembly_leaves_its_own_parts_alone(root, server):
+    base = part_file(root / "Base.oswprt")
+    sub = asm_file(root / "Sub.oswasm", [comp("base", "Base.oswprt", load(base))])
+    other = part_file(root / "Other.oswprt", 4.0)
+    top = asm_file(root / "A.oswasm", [comp("sub", "Sub.oswasm", load(sub)),
+                                       comp("other", "Other.oswprt", load(other))])
+    both = asm_file(root / "B.oswasm", [comp("sub", "Sub.oswasm", load(sub)),
+                                        comp("base", "Base.oswprt", load(base))])
+    sub_key = key(sub)
+    sub.unlink()  # (moved earlier: its file went to the trash)
+    put_map(1, {sub_key: (1, "assembly", "file", None)})
+    cloud_doc(server, 1, "Sub", "assembly", seq=9)
+    plan = plan_for(top, root)
+    assert set(by_name(plan)) == {"A", "Sub", "Other"} and one(plan, "Sub").reuse.seq == 9
+    assert [m["name"] for m in P.listing(plan)["moving"]] == ["Other", "Sub", "A"]
+    assert str(base.resolve()) not in P.listing(plan)["leaving"]
+    # a part another assembly of the move also uses stays
+    plan = P.plan_for([Top(top, top), Top(both, both)], cloud_root(), ORG, roots=[root], within=None, anchor=root,
+                      answers={})
+    assert "Base" in by_name(plan) and one(plan, "Sub").reuse is not None
+
+
+def test_a_changed_subassembly_taken_from_the_cloud_drops_its_parts(root, server):
+    base = part_file(root / "Base.oswprt")
+    sub = asm_file(root / "Sub.oswasm", [comp("base", "Base.oswprt", load(base))])
+    top = asm_file(root / "A.oswasm", [comp("sub", "Sub.oswasm", load(sub))])
+    put_map(1, {key(sub): (1, "assembly", "file", "cd" * 32)}, kept=True)  # (a copy: the file stayed)
+    cloud_doc(server, 1, "Sub", "assembly")
+    path = str(sub.resolve())
+    asked = plan_for(top, root)
+    assert "Base" in by_name(asked) and [c["name"] for c in P.listing(asked)["changed"]] == ["Sub"]
+    cloud = plan_for(top, root, {path: "cloud"})
+    assert "Base" not in by_name(cloud) and str(base.resolve()) not in P.listing(cloud)["leaving"]
+    upload = plan_for(top, root, {path: "upload"})
+    assert "Base" in by_name(upload) and one(upload, "Sub").reuse is None
+
+
+def test_reuse_is_looked_up_without_the_command_lock(root, server, monkeypatch):
+    from openswx import session as S
+    from openswx.files import cloud as cloud_mod
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base")
+    seen = []
+    real = cloud_mod.Cloud._request
+
+    def watched(self, *a, **kw):
+        seen.append(S.lock_held())
+        return real(self, *a, **kw)
+    monkeypatch.setattr(cloud_mod.Cloud, "_request", watched)
+    assert one(plan_for(top, root), "Base").reuse is not None
+    assert seen and not any(seen)
+
+
+def test_offline_nothing_is_planned(root, server):
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, key(base), "move", sha)
+    cloud_doc(server, 1, "Base")
+    server.down = True
+    with pytest.raises(DocumentError):
+        plan_for(top, root)
+
+
+def test_a_file_outside_the_workspace_is_never_read_for_reuse(root, server, monkeypatch, tmp_path):
+    ws = root / "ws"
+    out = part_file(tmp_path / "elsewhere" / "Out.oswprt")
+    top = asm_file(ws / "A.oswasm", [comp("out", str(out), load(out))])
+    okey = "file:" + os.path.normcase(str(Path(os.path.abspath(out))))
+    cloud_doc(server, 1, "Out", seq=6)
+    cloud_doc(server, 2, "Out2", seq=6)
+    sha = transfer._sha_file(out)
+    reads = []
+    real = transfer._sha_file
+    monkeypatch.setattr(transfer, "_sha_file", lambda p: (reads.append(p), real(p))[1])
+    put_part(1, okey, "copy", sha)
+    plan = plan_for(top, root, within=ws.resolve())
+    assert one(plan, "Out").why == P.WHY_WORKSPACE and one(plan, "Out").reuse is None  # (never through a copy)
+    put_part(2, okey, "move", "cd" * 32)
+    plan = plan_for(top, root, within=ws.resolve())
+    assert one(plan, "Out").reuse == P.Reuse(_id(102), 6, "move")  # (through a move: the file is not looked at)
+    assert all(Path(r).name != "Out.oswprt" for r in reads)
+
+
+def test_hostile_answers(root, server):
+    top, base, sha = asm_with_base(root, gone=False)
+    put_part(1, key(base), "copy", "cd" * 32)
+    cloud_doc(server, 1, "Base")
+    path = str(base.resolve())
+    plan = plan_for(top, root, {"/nowhere/else.oswprt": "cloud", str(top.resolve()): "upload", "a\0b": "cloud"})
+    assert one(plan, "Base").reuse.answer is None and len(P.listing(plan)["changed"]) == 1  # (unknown: ignored)
+    message = "changed_files: each value is 'cloud' or 'upload'"
+    for bad in ({path: "maybe"}, {path: "cloud", "/x": "Cloud"}, {path: None}, {path: ["cloud"]}, {5: "cloud"},
+                [path], "cloud", None):
+        with pytest.raises(DocumentError) as e:
+            P.answer(plan, bad)
+        assert str(e.value) == message
+    assert one(plan, "Base").reuse.answer is None  # (nothing was applied)
+    with pytest.raises(DocumentError):
+        plan_for(top, root, {path: "maybe"})

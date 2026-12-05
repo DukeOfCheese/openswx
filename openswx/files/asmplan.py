@@ -11,7 +11,8 @@ then), is not an openswx file, or cannot be read; a component with no file (an i
 subassembly made from its copy takes its own components' files from the folder its file was in (or, with no file,
 from the folder of the assembly holding it).
 
-This module only reads the disk: it takes no lock, sends nothing and writes nothing.
+Reading the disk takes no lock, sends nothing and writes nothing. `find_reuse` (and so `plan_for`) asks the server what
+earlier moves and copies already put in the Cloud, and must never run with the command lock held.
 """
 
 from __future__ import annotations
@@ -526,3 +527,172 @@ def lay_out(plan: Plan, *, anchor: Path | None, roots: list[Path]) -> None:
             name = f"{s.name} ({n})"
         names.add(name.casefold())
         s.doc_name = name
+
+
+# ------------------------------------------------------------------------------------------- what is in the Cloud
+#
+# `find_reuse` talks to the server, so it must run with the command lock let go (the requests do that themselves,
+# `cloud._request`). Everything else here only works on the plan.
+
+
+def _int_seq(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _file_state(s: Source) -> tuple[str, str | None]:
+    """What the file of a source is now: ("gone", None), ("read", its SHA-256) or ("unreadable", None). A file
+    outside the agent workspace is never looked at: ("unseen", None)."""
+    if s.why == WHY_WORKSPACE:
+        return "unseen", None
+    if s.path is None:
+        return "gone", None
+    try:
+        if not s.path.is_file():
+            return "gone", None
+        return "read", transfer._sha_file(s.path)
+    except OSError:
+        return "unreadable", None
+
+
+def _reuse_of(s: Source, row: dict, doc: dict) -> Reuse | None:
+    """What source `s` becomes given the earlier record `row` and the document it points at (already checked), or
+    None when it is made again."""
+    seq = _int_seq(doc.get("seq"))
+    if seq is None:
+        return None
+    via = row["via"]
+    if s.key.startswith("copy:"):
+        return Reuse(row["doc_id"], seq, via)  # (the same bytes, by how the key is made)
+    state, sha = _file_state(s)
+    same = state == "read" and row["sha"] is not None and sha == row["sha"]
+    if via == "move":
+        # the file went to the trash: it is gone, or it is a new file at the same path, which is new
+        return Reuse(row["doc_id"], seq, "move") if state in ("gone", "unseen") or same else None
+    if state == "unseen":
+        return None  # (a copy record is only trusted by comparing the file, which is not opened)
+    if state == "gone" or same:
+        return Reuse(row["doc_id"], seq, "copy")
+    return Reuse(row["doc_id"], seq, "copy", changed=True)  # (it may have changed since: asked)
+
+
+def find_reuse(plan: Plan, cloud, org_id: str) -> None:
+    """Set `reuse` on each source an earlier move or copy already put in the Cloud (see `_reuse_of` for when), when
+    that document still answers, is of the source's kind and is in organisation `org_id`. A document that is gone,
+    of another kind or in another organisation is made again. Network trouble raises DocumentError (nothing
+    starts). Never run with the command lock held."""
+    orgs: dict[str, str | None] = {}
+
+    def org_of(pid) -> str | None:
+        if not isinstance(pid, str):
+            return None
+        if pid not in orgs:
+            try:
+                orgs[pid] = cloud._project(pid)[0].get("id")
+            except FileNotFoundError:
+                orgs[pid] = None
+        return orgs[pid]
+
+    for s in plan.sources.values():
+        s.reuse = None
+        row = transfer.earlier(cloud.host, s.key)
+        if row is None or row["kind"] != s.kind:
+            continue
+        try:
+            doc = cloud._doc(row["doc_id"], "looking for what an earlier move put in the Cloud")
+        except FileNotFoundError:
+            continue
+        except DocumentError:
+            raise
+        except ValueError:  # (the server refused the id)
+            continue
+        if doc.get("kind") != s.kind or org_of(doc.get("project_id")) != org_id:
+            continue
+        s.reuse = _reuse_of(s, row, doc)
+
+
+def prune(plan: Plan) -> None:
+    """Drop the sources only a reused assembly uses: it is not made again, so what it holds is not gathered (a
+    reused assembly that is still being asked about is not counted as reused)."""
+    keep: set[str] = set()
+    todo = list(plan.tops)
+    while todo:
+        k = todo.pop()
+        if k in keep or k not in plan.sources:
+            continue
+        keep.add(k)
+        s = plan.sources[k]
+        if s.reuse is None or (s.reuse.changed and s.reuse.answer is None):
+            todo.extend(s.uses)
+    plan.sources = {k: s for k, s in plan.sources.items() if k in keep}
+
+
+def _unanswered(plan: Plan) -> list[Source]:
+    return [s for s in plan.order() if s.reuse is not None and s.reuse.changed and s.reuse.answer is None
+            and s.path is not None]
+
+
+def answer(plan: Plan, answers: dict[str, str]) -> list[dict]:
+    """Apply the person's answers, `{"<path>": "cloud" | "upload"}`, to the files that changed since they were
+    copied to the Cloud: "cloud" keeps the Cloud's document (the local file stays), "upload" makes a new document
+    from the file. A path that is not one of those files is ignored. Returns the ones still unanswered, as
+    [{path, name, kind, doc_id}]."""
+    if not isinstance(answers, dict) or any(
+            not isinstance(k, str) or v not in ("cloud", "upload") for k, v in answers.items()):
+        raise DocumentError("changed_files: each value is 'cloud' or 'upload'")
+    wanted = {os.path.normcase(k): v for k, v in answers.items()}
+    for s in _unanswered(plan):
+        value = wanted.get(os.path.normcase(str(s.path)))
+        if value == "cloud":
+            s.reuse.answer = "cloud"
+        elif value == "upload":
+            s.reuse = None
+    prune(plan)  # (a subassembly taken from the Cloud no longer needs what it holds)
+    return _changed(plan)
+
+
+def _changed(plan: Plan) -> list[dict]:
+    return [{"path": str(s.path), "name": s.name, "kind": s.kind, "doc_id": s.reuse.doc_id}
+            for s in _unanswered(plan)]
+
+
+def plan_for(tops: list[Top], cloud, org_id: str, *, roots, within, anchor, answers) -> Plan:
+    """The whole plan: gather the disk, find what is in the Cloud already, drop what that makes needless, apply
+    the answers about changed files (dropping what an answer makes needless), and lay out the folders. Never run
+    with the command lock held."""
+    plan = gather(tops, roots=roots, within=within)
+    find_reuse(plan, cloud, org_id)
+    prune(plan)
+    answer(plan, answers)
+    lay_out(plan, anchor=anchor, roots=roots)
+    return plan
+
+
+def _holder_name(plan: Plan, s: Source) -> str:
+    h = plan.sources.get(s.holder) if s.holder is not None else None
+    if h is None:
+        return s.name
+    return h.path.name if h.path is not None else h.name
+
+
+def listing(plan: Plan) -> dict:
+    """What a move will do, to show before it starts: `moving` (each document: name, kind, source (its file's
+    path, or ""), how ("new", "reused", "from_copy" or "from_outside"), detail, folder (below the target, joined by
+    "/"), leaves (its file goes to the trash)), `changed` (the files still to be asked about) and `leaving` (the
+    paths of the files that go to the trash)."""
+    leaving = {s.key for s in plan.leaving()}
+    moving = []
+    for s in plan.order():
+        if s.reuse is not None:
+            how = "reused"
+            detail = (f"comes in at its latest cloud state (seq {s.reuse.seq}), which may differ from this "
+                      f"assembly's copy")
+        elif s.origin == "copy":
+            how = "from_copy"
+            detail = f"made from the copy in {_holder_name(plan, s)}: {s.why}"
+        elif s.origin == "outside":
+            how, detail = "from_outside", f"uploaded from {s.path}; that file stays"
+        else:
+            how, detail = "new", ""
+        moving.append({"name": s.name, "kind": s.kind, "source": str(s.path) if s.path is not None else "",
+                       "how": how, "detail": detail, "folder": "/".join(s.folder), "leaves": s.key in leaving})
+    return {"moving": moving, "changed": _changed(plan), "leaving": [str(s.path) for s in plan.leaving()]}
