@@ -20,12 +20,25 @@ opens; Bob makes a new assembly in a cloud folder through the drive (files_mkdir
 finds it with files_list and opens it with files_open; and deleting a part that assemblies use is refused with
 `... Used in: <their names>`.
 
+Then moving in and copying out: Ada moves Bolt.oswprt into the Cloud on its own, then a local Robot.oswasm that uses
+Bolt (by then only its copy and the record of that move), Arm.oswprt in parts/, a STEP-imported part and a
+subassembly Wrist.oswasm that uses Arm too, with Robot open. files_move lists what will go first (Bolt reused at its
+latest state, the import made from its copy); confirmed, four documents are made, Bolt is pinned at its head, the
+files go to the (test) trash, parts/ becomes a cloud folder and Ada's open Robot is the cloud one. Bob opens it: the
+volume the local Robot had. Arm.oswprt, back from the trash, copied to the Cloud and changed, stops a move of an
+assembly that uses it with `changed_files`. Bob copies Robot out online, and again with his server's address naming
+a closed port (from what is kept on his computer): both open whole, with the same volume.
+
 After each step the peers agree with each other and with the server's copy (`agree`: the same document, pins, poses,
 failing mates and volume). Skipped without the server program (tests/collab_server.py says where it is looked for).
 """
 
 import math
+import os
+import shutil
+import socket
 import time
+from pathlib import Path
 
 import pytest
 
@@ -469,3 +482,158 @@ def test_deleting_a_part_assemblies_use_says_which(world):
     assert sorted(words.split(USED, 1)[1].split(", ")) == ["Frame", "Rig", "Sub"]
     for doc in (st["base"], st["bracket"]):  # (both still there)
         assert world["http"].get(f"/api/documents/{doc}/content", headers=world["ada"]).status_code == 200
+
+
+# ---------------------------------------------------------------------- C: move in, copy out, in order
+def local_box(peer, name: str, x: float, z: float, depth: float, path: Path) -> None:
+    """A new local part: a box x by z on Top, `depth` high, saved to `path` and closed."""
+    peer.call("new_part", name=name)
+    sk = peer.call("create_sketch", plane="Top")["sketch"]
+    peer.call("sketch_rectangle", sketch=sk, corner1=[-x / 2, -z / 2], corner2=[x / 2, z / 2])
+    peer.call("extrude", sketch=sk, depth=depth)
+    peer.call("save_part", path=str(path))
+    peer.call("close_document", name=name)
+
+
+def cloud_ids(peer, key: str) -> dict:
+    """The documents of a cloud project or folder as files_list shows them: id -> name."""
+    return {e["doc_id"]: e["name"] for e in peer.call("files_list", root="cloud", key=key)["entries"] if e["doc_id"]}
+
+
+def whole(peer, path: str, volume: float) -> None:
+    """Open the local assembly at `path`: every component there, none a placeholder, and the volume `volume`."""
+    opened = peer.call("open_part", path=path)
+    assert "warning" not in opened, opened
+    m = peer.call("get_model")
+    assert m["components"] and not [c["name"] for c in m["components"] if c.get("placeholder")]
+    assert m["volume_mm3"] == pytest.approx(volume, rel=1e-6)
+    peer.call("close_document")
+
+
+def test_a_local_assembly_moves_into_the_cloud_with_each_part_once(world):
+    """Ada moves Bolt in on its own (2b), then a local Robot that uses Bolt (only its copy and the record of that
+    move are left), Arm in parts/, a STEP-imported Clamp and a subassembly Wrist that uses Arm too."""
+    a, st = world["a"], world["state"]
+    docs, trash, to = a.documents, a.home / "trash", f"project:{world['project']}"
+    (docs / "parts").mkdir(parents=True, exist_ok=True)
+    local_box(a, "Bolt", 8, 8, 30, docs / "Bolt.oswprt")
+    out = a.call("files_move", root="local", key="Bolt.oswprt", to_root="cloud", to_key=to)
+    assert out["ok"] == 1 and out["failed"] == 0 and (trash / "Bolt.oswprt").exists()
+    bolt = out["items"][0]["doc_id"]
+    shutil.copyfile(trash / "Bolt.oswprt", docs / "Bolt.oswprt")  # (back for a moment, to insert it)
+    local_box(a, "Arm", 60, 10, 10, docs / "parts" / "Arm.oswprt")
+    a.call("new_part", name="Clamp")
+    sk = a.call("create_sketch", plane="Top")["sketch"]
+    a.call("sketch_circle", sketch=sk, center=[0, 0], radius=6)
+    a.call("extrude", sketch=sk, depth=12)
+    step = a.home / "Clamp.step"  # (outside the Local folders; imported, so it lives only in the assembly)
+    a.call("export_file", path=str(step), format="step")
+    a.call("close_document", name="Clamp")
+    a.call("new_assembly", name="Wrist")
+    a.call("insert_component", source=str(docs / "parts" / "Arm.oswprt"))
+    a.call("save_part", path=str(docs / "Wrist.oswasm"))
+    a.call("close_document", name="Wrist")
+    a.call("new_assembly", name="Robot")
+    a.call("insert_component", source=str(docs / "Bolt.oswprt"))
+    a.call("insert_component", source=str(docs / "parts" / "Arm.oswprt"), position=[0, 0, 50])
+    a.call("insert_component", source=str(docs / "Wrist.oswasm"), position=[100, 0, 0])
+    a.call("insert_component", source=str(step), position=[0, 0, -50])
+    a.call("save_part", path=str(docs / "Robot.oswasm"))
+    (docs / "Bolt.oswprt").unlink()  # (Bolt is now only Robot's copy and the record of its move)
+    before = a.call("get_model")  # (Robot stays open)
+    assert len(before["components"]) == 4 and not before["errors"]
+    root_before = cloud_ids(a, to)
+
+    asked = a.call("files_move", root="local", key="Robot.oswasm", to_root="cloud", to_key=to)
+    assert asked["needs"] == "confirm_assemblies" and asked["moved"] is False
+    assert asked["unsaved"] == [] and asked["changed"] == [] and asked["assemblies"] == []
+    how = {m["name"]: m["how"] for m in asked["moving"]}
+    [clamp] = [n for n, h in how.items() if h == "from_copy"]
+    assert how == {"Bolt": "reused", "Arm": "new", clamp: "from_copy", "Wrist": "new", "Robot": "new"}
+    head = world["http"].get(f"/api/documents/{bolt}", headers=world["ada"]).json()["seq"]
+    rows = {m["name"]: m for m in asked["moving"]}
+    assert f"(seq {head})" in rows["Bolt"]["detail"] and rows["Arm"]["folder"] == "parts"
+    assert sorted(os.path.basename(p) for p in asked["leaving"]) == ["Arm.oswprt", "Robot.oswasm", "Wrist.oswasm"]
+    assert (docs / "Robot.oswasm").exists()  # (asking moves nothing)
+
+    out = a.call("files_move", root="local", key="Robot.oswasm", to_root="cloud", to_key=to,
+                 confirm_assemblies="move")
+    assert out["failed"] == 0, out
+    made = {i: n for i, n in cloud_ids(a, to).items() if i not in root_before}
+    [parts] = [e for e in a.call("files_list", root="cloud", key=to)["entries"] if e["name"] == "parts"]
+    assert parts["kind"] == "folder"
+    in_parts = cloud_ids(a, parts["key"])
+    assert sorted(made.values()) == sorted(["Robot", "Wrist", clamp]) and list(in_parts.values()) == ["Arm"]
+    robot = next(i for i, n in made.items() if n == "Robot")
+    refs = {c["name"]: c["ref"] for c in server_doc(world, robot)["content"]["components"]}
+    assert refs["Bolt-1"] == {"document": bolt, "seq": head}  # (pinned at its head)
+    assert refs["Arm-1"]["document"] == next(iter(in_parts))
+    for f in ("Robot.oswasm", "Wrist.oswasm", "parts/Arm.oswprt"):
+        assert not (docs / f).exists() and (trash / os.path.basename(f)).exists(), f
+    assert step.exists()  # (the STEP file was never part of the move)
+    open_now = a.call("list_documents")
+    assert open_now["active"] == "Robot"
+    assert [d["path"] for d in open_now["documents"] if d["name"] == "Robot"] == [None]  # (the cloud Robot)
+    assert status(a, robot)["online"]
+    st["docs"]["Robot"] = robot
+    st["robot_volume"] = before["volume_mm3"]
+
+
+def test_bob_opens_the_moved_assembly_with_the_volume_it_had(world):
+    b, st = world["b"], world["state"]
+    assert b.call("collab_open", document_id=st["docs"]["Robot"])["role"] == "editor"
+    m = b.call("get_model")
+    assert not [c["name"] for c in m["components"] if c.get("placeholder")]
+    assert m["volume_mm3"] == pytest.approx(st["robot_volume"], rel=1e-6)
+    agree(world, name="Robot")
+
+
+def test_a_restored_arm_changed_since_its_copy_is_asked_about_before_a_move(world):
+    """Arm.oswprt back from the trash and copied to the Cloud (a part copy, 2b), then changed: an assembly that
+    uses it cannot move until Ada says which Arm it takes (changed_files), and nothing is made or trashed."""
+    a = world["a"]
+    docs, trash, to = a.documents, a.home / "trash", f"project:{world['project']}"
+    arm = docs / "parts" / "Arm.oswprt"
+    shutil.copyfile(trash / "Arm.oswprt", arm)
+    copied = a.call("files_copy", root="local", key="parts/Arm.oswprt", to_root="cloud", to_key=to)
+    assert copied["ok"] == 1 and arm.exists()
+    copy_id = copied["items"][0]["doc_id"]
+    a.call("open_part", path=str(arm))
+    ext = next(f["name"] for f in a.call("get_model")["features"] if f["name"].startswith("Boss-Extrude"))
+    a.call("edit_feature", name=ext, params={"depth": 15})
+    a.call("save_part")
+    a.call("close_document", name="Arm")
+    a.call("new_assembly", name="Hand")
+    a.call("insert_component", source=str(arm))
+    a.call("save_part", path=str(docs / "Hand.oswasm"))
+    a.call("close_document", name="Hand")
+    root_before = cloud_ids(a, to)
+
+    changed = [{"path": str(arm.resolve()), "name": "Arm", "kind": "part", "doc_id": copy_id}]
+    asked = a.call("files_move", root="local", key="Hand.oswasm", to_root="cloud", to_key=to)
+    assert asked["needs"] == "confirm_assemblies" and asked["changed"] == changed
+    out = a.call("files_move", root="local", key="Hand.oswasm", to_root="cloud", to_key=to,
+                 confirm_assemblies="move")
+    assert out == {"needs": "changed_files", "moved": False, "changed": changed}
+    assert cloud_ids(a, to) == root_before and arm.exists() and (docs / "Hand.oswasm").exists()
+    assert not (trash / "Hand.oswasm").exists()
+
+
+def test_bob_copies_it_out_online_and_offline_from_this_computer(world):
+    """Bob copies Robot out with the server there, then with his server's address naming a closed port (from what
+    is kept on this computer): both copies open whole, with the volume the local Robot had."""
+    b, st = world["b"], world["state"]
+    robot, to = st["docs"]["Robot"], f"project:{world['project']}"
+    kept(b, "Robot")
+    b.call("close_document", name="Robot")
+    b.call("files_list", root="cloud", key=to)  # (as the drive shows it: the listing is kept on this computer)
+    for where in ("online", "offline"):
+        if where == "offline":
+            world["pb"].close()  # (Bob's server address now names a port nothing listens on)
+            with pytest.raises(OSError):
+                socket.create_connection(("127.0.0.1", world["pb"].port), timeout=2).close()
+        out = b.call("files_copy", root="cloud", key=f"doc:{robot}", to_root="local")
+        assert out["failed"] == 0 and out["skipped"] == 0 and out["ok"] == 5, (where, out)
+        top = next(i["path"] for i in out["items"] if i.get("doc_id") == robot)
+        assert top.endswith(os.path.join("Robot" if where == "online" else "Robot (2)", "Robot.oswasm")), top
+        whole(b, top, st["robot_volume"])

@@ -7,6 +7,7 @@ move, `open_move`, `move_docs` and `earlier`. Against the fake server of test_fi
 from __future__ import annotations
 
 import copy
+import os
 import time
 
 import pytest
@@ -237,6 +238,16 @@ def test_earlier_finds_moves_copies_and_assembly_moves(server):
     assert transfer.earlier(SERVER, "/s/b")["doc_id"] == _id(31)
     transfer._put(SERVER, move_rec(5, state="done", map={"/s/b": entry(32, origin="copy")}))
     assert transfer.earlier(SERVER, "/s/b") == {"doc_id": _id(32), "kind": "part", "via": "copy", "sha": SHA}
+
+
+def test_earlier_finds_a_part_move_by_the_key_an_assembly_move_gives_its_file(server, tmp_path):
+    """A part move or copy records its file's resolved path; an assembly move asks by "file:" + normcase(path)."""
+    real = (tmp_path / "Parts" / "Bolt.oswprt").resolve()
+    transfer._put(SERVER, old_rec(1, "move", source=str(real), doc_id=_id(11), sha=SHA))
+    want = {"doc_id": _id(11), "kind": "part", "via": "move", "sha": SHA}
+    assert transfer.earlier(SERVER, "file:" + os.path.normcase(str(real))) == want
+    assert transfer.earlier(SERVER, str(real)) == want
+    assert transfer.earlier(SERVER, "file:" + os.path.normcase(str(real.parent / "Nut.oswprt"))) is None
 
 
 def test_earlier_ignores_unfinished_and_other_accounts_records(server):

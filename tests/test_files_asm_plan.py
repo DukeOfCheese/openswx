@@ -706,6 +706,18 @@ def test_a_part_moved_earlier_is_reused_at_its_latest_state(root, server):
     assert moving(plan, "A")["how"] == "new"
 
 
+def test_a_part_move_or_copy_found_by_the_path_it_recorded(root, server):
+    """A part move or copy records the file's resolved path (as transfer._move_part writes it), not its key."""
+    top, base, sha = asm_with_base(root, gone=True)
+    put_part(1, str(base.resolve()), "move", sha)
+    cloud_doc(server, 1, "Base", seq=7)
+    assert one(plan_for(top, root), "Base").reuse == P.Reuse(_id(101), 7, "move")
+    part_file(base, 9.0)  # (back, with other bytes than its copy recorded: asked about)
+    put_part(2, str(base.resolve()), "copy", sha)
+    cloud_doc(server, 2, "Base copy", seq=4)
+    assert one(plan_for(top, root), "Base").reuse == P.Reuse(_id(102), 4, "copy", changed=True)
+
+
 def test_a_moved_path_holding_other_bytes_is_uploaded_new(root, server):
     top, base, sha = asm_with_base(root, gone=False)
     put_part(1, key(base), "move", "cd" * 32)  # (the record is of other bytes than the file holds now)

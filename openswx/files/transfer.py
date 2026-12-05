@@ -415,14 +415,17 @@ def _earlier_entry(doc_id, kind, via, sha) -> dict | None:
 def earlier(server: str | None, source: str) -> dict | None:
     """Where this account last sent `source` (a local file's key): the newest finished record for it, a part move
     or copy (state done) or an assembly move's `map` entry. {doc_id, kind ("part" or "assembly"), via ("move": the
-    local file went to the trash; "copy": it was kept), sha}. Records whose document id or hash is damaged are
-    passed over."""
+    local file went to the trash; "copy": it was kept), sha}. A part move or copy names its file by its resolved path,
+    not by its key, so it is found by either: `source`, or "file:" + that path as `os.path.normcase` gives it (how an
+    assembly move keys a file). Records whose document id or hash is damaged are passed over."""
     me = _me()
     for r in reversed(_load(server)):
         if r.get("user") != me or r.get("state") != "done":
             continue
         got = None
-        if r.get("kind") in ("move", "copy") and r.get("source") == source:
+        named = r.get("source")
+        if r.get("kind") in ("move", "copy") and isinstance(named, str) and (
+                named == source or "file:" + os.path.normcase(named) == source):
             got = _earlier_entry(r.get("doc_id"), "part", "move" if r["kind"] == "move" else "copy", r.get("sha"))
         elif r.get("kind") == "asm-move" and isinstance(r.get("map"), dict):
             e = r["map"].get(source)
