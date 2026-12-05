@@ -446,7 +446,7 @@ const MIXIN = {
       }
       if (can(x, "delete")) items.push(["trash", "Delete (Del)", () => this.fbDelete(x)]);
       const local = fb.roots.find((r) => r.root === "local"), cloud = fb.roots.find((r) => isCloud(r) && r.sync?.signed_in);
-      if (!isCloud(x) && cloud && can(x, "move") && (x.kind === "folder" || /\.oswprt$/i.test(x.name))) items.push("-", ["cloud", "Move to Cloud…", () => this.fbPickTarget(x)]);
+      if (!isCloud(x) && cloud && can(x, "move") && (x.kind === "folder" || /\.osw(prt|asm)$/i.test(x.name))) items.push("-", ["cloud", "Move to Cloud…", () => this.fbPickTarget(x)]);
       if (isCloud(x) && local && /^(doc|folder):/.test(x.key)) items.push("-", ["save", "Copy to This Computer", () => this.fbTransfer(x, local, "copy")]);
       if (x.kind === "folder" && can(x, "mkdir")) items.push(["folder", "New Folder Inside…", () => this.fbNewFolder(x)]);
       if (!isCloud(x)) items.push("-", ["open", `Show in ${fileManager()}`, () => this.fbShowInFolder(x)]);
@@ -620,7 +620,7 @@ const MIXIN = {
     }
     if (!isCloud(x) && isCloud(to)) {
       if (!/^(project|folder):/.test(to.key || "") || !can(to, "create") || !can(x, "move")) return null;
-      if (x.kind !== "folder" && !/\.oswprt$/i.test(x.name)) return null; // (only parts go into the Cloud, as in the menu)
+      if (x.kind !== "folder" && !/\.osw(prt|asm)$/i.test(x.name)) return null; // (only parts and assemblies go into the Cloud, as in the menu)
       return { label: "Move to Cloud", op: "in" };
     }
     if (isCloud(x) && !isCloud(to)) {
@@ -737,7 +737,7 @@ const MIXIN = {
     }
     if (!places.length) return this.toast("There is no project here that you can add parts to", "err");
     this.modal("Move to Cloud", `<div class="field"><label>Into</label><select id="fb-into">${places.map(([e, label], i) => `<option value="${i}">${esc(label)}</option>`).join("")}</select></div>
-      <p class="muted">Each part becomes a cloud part there; its file on this computer goes to the recycle bin once the server has it.</p>`, async () => {
+      <p class="muted">Each part or assembly becomes a cloud one there; its file on this computer goes to the recycle bin once the server has it.</p>`, async () => {
       this.fbTransfer(x, places[+$("#fb-into").value][0], "move");
     }, "cloud");
   },
@@ -746,15 +746,25 @@ const MIXIN = {
   // job with its progress in the browser; what went and what did not is said once it is done.
   async fbTransfer(x, to, op) {
     const name = op === "copy" && isCloud(x) ? "files_copy" : "files_move";
-    const args = { root: x.root, key: x.key, to_root: to.root, to_key: to.key || null };
+    let args = { root: x.root, key: x.key, to_root: to.root, to_key: to.key || null };
     const title = isCloud(x) ? `Copying ${x.name} to this computer` : `Moving ${x.name} to the Cloud`;
     let r = await this.fbJob(name, args, title);
-    let copied = isCloud(x);
-    if (r.ok && r.result?.needs === "confirm_assemblies") {
-      const pick = await this.fbAskAssemblies(r.result);
-      if (!pick) return;
-      copied = pick === "copy";
-      r = await this.fbJob(name, { ...args, confirm_assemblies: pick }, copied ? `Copying ${x.name} to the Cloud` : title);
+    let copied = isCloud(x), jobTitle = title;
+    // the command asks before it acts: which assemblies to keep working (confirm_assemblies), then which copy of a
+    // file changed since it was copied (changed_files). Each answer goes back with the earlier ones.
+    for (let asked = 0; r.ok && r.result?.needs && asked < 4; asked++) {
+      if (r.result.needs === "confirm_assemblies") {
+        const pick = r.result.moving ? await this.fbAskMove(r.result, to) : await this.fbAskAssemblies(r.result);
+        if (!pick) return;
+        copied = pick === "copy";
+        args = { ...args, confirm_assemblies: pick };
+        if (copied) jobTitle = `Copying ${x.name} to the Cloud`;
+      } else if (r.result.needs === "changed_files") {
+        const picked = await this.fbAskChanged(r.result.changed);
+        if (!picked) return;
+        args = { ...args, changed_files: picked };
+      } else break;
+      r = await this.fbJob(name, args, jobTitle);
     }
     if (!r.ok) { this.toast(r.error, "err"); return; }
     const items = r.result.items || [];
@@ -763,11 +773,71 @@ const MIXIN = {
     if (done.length) this.toast(`${where}: ${done.map(esc).join(", ")}`);
     const left = items.filter((i) => i.state !== "ok");
     if (left.length) this.toast(left.map((i) => `${i.name}: ${i.state}${i.reason ? ` (${i.reason})` : ""}`).join("; "), left.some((i) => i.state === "failed") ? "err" : "warn");
-    if (!done.length && !left.length) this.toast("Nothing to move: only parts go into the Cloud", "warn");
+    if (!done.length && !left.length) this.toast("Nothing to move: only parts and assemblies go into the Cloud", "warn");
     const fb = this.fbState();
     if (!isCloud(x) && !copied) { fb.kids.delete(idOf(x)); fb.expanded.delete(idOf(x)); }
     await this.fbChanged([this.fbParentOf(x), to]);
     this.fbIssueCount();
+  },
+
+  // a dialog with your own buttons: [label, value, primary?] (a value that is a function is called: undefined keeps the
+  // dialog open); Cancel is added (null). Resolves with the value.
+  fbChoice(title, body, buttons, ic = "assembly") {
+    return new Promise((resolve) => {
+      this.modal(title, body, null, ic);
+      const box = $("#modal-box"), foot = box.querySelector(".mb-foot"), close = foot.querySelector(".btn");
+      const done = (v) => { $("#modal").classList.add("hidden"); this.modalRefocus(null); resolve(v); };
+      close.textContent = "Cancel"; close.onclick = () => done(null);
+      const made = buttons.map(([label, value, primary]) => {
+        const b = el("button", primary ? "btn primary" : "btn", label);
+        b.onclick = () => { const v = typeof value === "function" ? value() : value; if (v !== undefined) done(v); };
+        return b;
+      });
+      foot.prepend(...made);
+      box.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Escape") done(null); };
+    });
+  },
+
+  // an assembly move, before anything is done: what goes where, what is saved first, what leaves. "move", "copy"
+  // (the local files stay) or null.
+  fbAskMove(res, to) {
+    const rows = (res.moving || []).map((m) => {
+      const detail = m.detail || (m.how === "reused" ? "already in the Cloud" : "new");
+      return `<tr><td class="fb-mname">${esc(m.name)}</td><td>${esc(m.kind || "")}</td><td>${esc(detail)}</td><td>${m.folder ? `in ${esc(m.folder)}` : ""}</td></tr>`;
+    }).join("");
+    const unsaved = (res.unsaved || []).length
+      ? `<p>Unsaved changes to ${(res.unsaved || []).map((n) => `<b>${esc(String(n).split(/[\/]/).pop())}</b>`).join(", ")} are saved first.</p>` : "";
+    const others = (res.assemblies || []).map((p) => `<li title="${esc(p)}">${esc(String(p).split(/[\/]/).pop())}</li>`).join("");
+    const used = others || res.complete === false ? `${others ? `<p>These assemblies on this computer use files that leave:</p><ul class="fb-asms">${others}</ul>` : ""}
+      ${res.complete === false ? `<p class="cl-warn">${esc(res.message || "Not every assembly could be checked: some may use these parts.")}</p>` : ""}
+      <p><b>Copy to Cloud instead</b> keeps the local files, so the assemblies keep working. <b>Move anyway</b> sends them to the recycle bin once the server has them; the assemblies then show them as missing.</p>` : "";
+    const buttons = others || res.complete === false
+      ? [["Copy to Cloud instead", "copy", true], ["Move anyway", "move"]] : [["Move", "move", true]];
+    return this.fbChoice("Move to the Cloud", `<p>These go to <b>${esc(to.name)}</b>:</p>
+      <table class="fb-moving">${rows}</table>${unsaved}
+      <p>The files go to the recycle bin once the server has the whole assembly.</p>${used}`, buttons);
+  },
+
+  // files changed since they were copied to the Cloud: for each, use the cloud document or upload the file as a new
+  // one. Resolves with {path: "cloud" | "upload"} or null.
+  fbAskChanged(changed) {
+    const list = Array.isArray(changed) ? changed : [];
+    const rows = list.map((c, i) => {
+      const asm = c.kind === "assembly", file = String(c.path).split(/[\/]/).pop();
+      return `<div class="fb-changed" data-i="${i}"><p><b>${esc(file)}</b> changed since it was copied to the Cloud as <b>${esc(c.name)}</b>.</p>
+        <label class="pm-check"><input type="radio" name="fb-ch-${i}" value="cloud"> ${asm ? "Use the cloud assembly" : "Use the cloud part"}</label>
+        <label class="pm-check"><input type="radio" name="fb-ch-${i}" value="upload"> ${asm ? "Upload this file as a new assembly" : "Upload this file as a new part"}</label></div>`;
+    }).join("");
+    const read = () => {
+      const out = {};
+      for (let i = 0; i < list.length; i++) {
+        const v = document.querySelector(`#modal-box input[name="fb-ch-${i}"]:checked`)?.value;
+        if (!v) { this.toast("Choose what to do with each file", "err"); return undefined; }
+        out[list[i].path] = v;
+      }
+      return out;
+    };
+    return this.fbChoice("Changed since copied", rows, [["Continue", read, true]]);
   },
 
   // the parts are used by local assemblies: Copy to Cloud instead, Move anyway, or neither (null)
@@ -841,7 +911,7 @@ const MIXIN = {
     body.innerHTML = `<p class="muted">Changes of yours that did not reach the server as they were, and copies kept of them. Apply again makes a refused edit again on the part as it is now.</p>
       <table class="hm-files fb-issues"><thead><tr><th>Part</th><th>What happened</th><th>When</th><th></th></tr></thead><tbody>${list.map((it) => `
       <tr class="fb-issue${it.id === pick ? " selected" : ""}" data-id="${esc(it.id)}"><td><span class="hm-name">${icon("warning")}${esc(it.part || "")}</span><div class="muted">${esc(ISSUE_KIND[it.kind] || it.kind)}</div></td>
-        <td class="fb-why">${esc(it.why || "")}${it.copy ? `<div class="muted" title="${esc(it.copy)}">Kept copy: ${esc(String(it.copy).split(/[\\/]/).pop())}${it.copy_exists === false ? " (gone)" : ""}</div>` : ""}</td>
+        <td class="fb-why">${esc(it.why || "")}${(it.created || []).length ? `<div class="muted">In the Cloud: ${esc(it.created.join(", "))}</div>` : ""}${(it.not_created || []).length ? `<div class="muted">Not sent: ${esc(it.not_created.join(", "))}</div>` : ""}${it.copy ? `<div class="muted" title="${esc(it.copy)}">Kept copy: ${esc(String(it.copy).split(/[\\/]/).pop())}${it.copy_exists === false ? " (gone)" : ""}</div>` : ""}</td>
         <td class="hm-when">${esc(it.when ? when(it.when) : "Now")}</td>
         <td><div class="fb-iacts">${(it.actions || []).includes("open") ? `<button class="btn fb-iopen">Open</button>` : ""}${(it.actions || []).includes("apply") ? `<button class="btn primary fb-iapply">Apply again</button>` : ""}${(it.actions || []).includes("dismiss") ? `<button class="btn fb-idismiss">Dismiss</button>` : ""}</div></td></tr>`).join("")}</tbody></table>`;
     const byId = new Map(list.map((it) => [it.id, it]));

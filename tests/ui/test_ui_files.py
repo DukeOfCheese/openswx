@@ -615,6 +615,142 @@ def test_the_assembly_prompt_offers_copy_to_cloud_instead_and_move_anyway(cloud)
     page.wait_for_selector(row("Wheel"))
 
 
+MOVING = """[{name: 'Arm', kind: 'assembly', source: 'Arm.oswasm', how: 'new', detail: '', folder: '', leaves: true},
+              {name: 'Pin', kind: 'part', source: 'Pin.oswprt', how: 'reused', detail: 'already in the Cloud', folder: 'parts', leaves: true}]"""
+
+
+def fake_move(page, answer: str) -> None:
+    """files_move and files_copy as jobs the page starts, answered by `answer` (args => result); the calls are in JOBS."""
+    page.evaluate("""(answer) => { window.JOBS = []; const f = eval(answer);
+        T.fake({start_job: (a) => { JOBS.push(a); return {id: 'j' + JOBS.length}; },
+                job_status: (a) => ({state: 'done', result: f(JOBS[+a.id.slice(1) - 1].args)})}); }""", answer)
+
+
+def drag_arm(page, docs: Path) -> None:
+    (docs / "Arm.oswasm").write_text("{}", encoding="utf-8")
+    page.click(node("local|"))
+    page.wait_for_selector(row("Arm.oswasm"))
+    page.drag_and_drop(row("Arm.oswasm"), expand_to(page, "Brackets"))
+
+
+def buttons(page) -> list[str]:
+    return page.evaluate("[...document.querySelectorAll('#modal-box .mb-foot .btn')].map((b) => b.textContent)")
+
+
+def test_moving_a_local_assembly_shows_what_goes_and_cancel_sends_nothing_more(cloud):
+    page, docs = cloud["page"], cloud["docs"]
+    fake_move(page, f"""(a) => a.confirm_assemblies ? {{items: [{{name: 'Arm', state: 'ok'}}]}}
+        : {{needs: 'confirm_assemblies', moved: false, moving: {MOVING}, changed: [], leaving: ['Arm.oswasm'],
+           unsaved: ['Arm'], assemblies: [], parts: [], complete: true}}""")
+    drag_arm(page, docs)
+    page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
+    text = page.evaluate("T.text()")
+    assert "These go to Brackets:" in text
+    assert "Arm" in text and "assembly" in text and "Pin" in text and "already in the Cloud" in text and "in parts" in text
+    assert "Unsaved changes to Arm are saved first." in text
+    assert "The files go to the recycle bin once the server has the whole assembly." in text
+    assert buttons(page) == ["Move", "Cancel"]
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open()")
+    assert [j["args"].get("confirm_assemblies") for j in page.evaluate("JOBS")] == [None]
+
+
+def test_move_asks_again_with_move_and_other_users_offer_copy_instead(cloud):
+    page, docs = cloud["page"], cloud["docs"]
+    fake_move(page, f"""(a) => a.confirm_assemblies ? {{items: [{{name: 'Arm', state: 'ok'}}]}}
+        : {{needs: 'confirm_assemblies', moved: false, moving: {MOVING}, changed: [], leaving: ['Arm.oswasm'],
+           unsaved: [], assemblies: ['C:/docs/Cart.oswasm'], parts: [], complete: true}}""")
+    drag_arm(page, docs)
+    page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
+    assert "Cart.oswasm" in page.evaluate("T.text()")
+    assert "Unsaved changes" not in page.evaluate("T.text()")
+    assert buttons(page) == ["Copy to Cloud instead", "Move anyway", "Cancel"]
+    page.click("#modal-box .mb-foot .btn:text-is('Move anyway')")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('Moved to the Cloud: Arm')", timeout=30000)
+    assert [j["args"].get("confirm_assemblies") for j in page.evaluate("JOBS")] == [None, "move"]
+    # the plain dialog's Move gives the same answer
+    fake_move(page, f"""(a) => a.confirm_assemblies ? {{items: [{{name: 'Arm', state: 'ok'}}]}}
+        : {{needs: 'confirm_assemblies', moved: false, moving: {MOVING}, changed: [], leaving: [], unsaved: [],
+           assemblies: [], parts: [], complete: true}}""")
+    drag_arm(page, docs)
+    page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
+    page.click("#modal-box .mb-foot .btn:text-is('Move')")
+    page.wait_for_function("window.JOBS.length === 2", timeout=30000)
+    assert page.evaluate("JOBS")[1]["args"]["confirm_assemblies"] == "move"
+    page.evaluate("T.real()")
+
+
+def test_a_changed_file_is_asked_about_and_the_answers_go_back(cloud):
+    page, docs = cloud["page"], cloud["docs"]
+    fake_move(page, f"""(a) => !a.confirm_assemblies ? {{needs: 'confirm_assemblies', moved: false, moving: {MOVING},
+          changed: [], leaving: [], unsaved: [], assemblies: [], parts: [], complete: true}}
+        : !a.changed_files ? {{needs: 'changed_files', moved: false, changed: [
+            {{path: 'C:/docs/Arm.oswasm', name: 'Arm', kind: 'assembly', doc_id: 'd1'}},
+            {{path: 'C:/docs/Pin.oswprt', name: 'Pin', kind: 'part', doc_id: 'd2'}}]}}
+        : {{items: [{{name: 'Arm', state: 'ok'}}]}}""")
+    drag_arm(page, docs)
+    page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
+    page.click("#modal-box .mb-foot .btn:text-is('Move')")
+    page.wait_for_function("T.open() && T.text().includes('Changed since copied')", timeout=30000)
+    text = page.evaluate("T.text()")
+    assert "Arm.oswasm changed since it was copied to the Cloud as Arm." in text
+    assert "Pin.oswprt changed since it was copied to the Cloud as Pin." in text
+    assert "Use the cloud assembly" in text and "Upload this file as a new assembly" in text
+    assert "Use the cloud part" in text and "Upload this file as a new part" in text
+    assert buttons(page) == ["Continue", "Cancel"]
+    page.click("#modal-box input[name='fb-ch-0'][value='upload']")
+    page.click("#modal-box input[name='fb-ch-1'][value='cloud']")
+    page.click("#modal-box .mb-foot .btn:text-is('Continue')")
+    page.wait_for_function("window.JOBS.length === 3", timeout=30000)
+    last = page.evaluate("JOBS")[2]["args"]
+    assert last["confirm_assemblies"] == "move"
+    assert last["changed_files"] == {"C:/docs/Arm.oswasm": "upload", "C:/docs/Pin.oswprt": "cloud"}
+    # Cancel there sends nothing more
+    drag_arm(page, docs)
+    page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
+    page.click("#modal-box .mb-foot .btn:text-is('Move')")
+    page.wait_for_function("T.open() && T.text().includes('Changed since copied')", timeout=30000)
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open()")
+    assert len(page.evaluate("JOBS")) == 5
+    page.evaluate("T.real()")
+
+
+def test_nothing_to_move_says_that_only_parts_and_assemblies_go(cloud):
+    page = cloud["page"]
+    fake_move(page, "(a) => ({items: [], moved: false})")
+    page.evaluate("""() => window.app.fbTransfer({root: 'local', key: 'Notes.txt', name: 'Notes.txt', kind: 'file'},
+        {root: 'cloud', key: null, name: 'Brackets'}, 'move')""")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes("
+                           "'Nothing to move: only parts and assemblies go into the Cloud')", timeout=30000)
+    page.evaluate("T.real()")
+
+
+def test_a_failed_assembly_move_in_sync_issues_says_what_is_in_the_cloud(cloud):
+    page = cloud["page"]
+    page.evaluate("""() => { T.fake({collab_issues: () => ({count: 1, issues: [{id: 'move-1', kind: 'move_failed', doc_id: null,
+        part: 'Arm', when: 1700000000, why: 'Pin.oswprt: kept, it changed meanwhile', who: [], copy: null,
+        created: ['Pin', 'Arm'], not_created: ['Cart'], actions: ['dismiss']}]})}); }""")
+    page.evaluate("window.app.homeShow('issues')")
+    page.wait_for_selector("#home .fb-issue[data-id='move-1']")
+    text = page.inner_text("#home .fb-issue[data-id='move-1']")
+    assert "In the Cloud: Pin, Arm" in text and "Not sent: Cart" in text
+    page.evaluate("T.real()")
+
+
+def test_copying_a_cloud_assembly_out_says_what_was_copied_and_what_was_skipped(cloud):
+    page = cloud["page"]
+    fake_move(page, """(a) => ({items: [{name: 'Robot', source: 'Robot', state: 'ok'},
+        {name: 'Gear', source: 'Gear', state: 'skipped', reason: 'not available: you cannot read it'}]})""")
+    page.evaluate("""() => window.app.fbTransfer({root: 'cloud', key: 'doc:d1', name: 'Robot', kind: 'assembly'},
+        {root: 'local', key: null, name: 'Documents'}, 'copy')""")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('Copied to this computer: Robot')", timeout=30000)
+    assert "Gear: skipped (not available: you cannot read it)" in page.inner_text("#toasts")
+    assert page.evaluate("JOBS")[0]["name"] == "files_copy"
+    page.evaluate("T.real()")
+    page.evaluate("document.querySelector('#toasts').replaceChildren()")  # (the next test waits for its own toast)
+
+
 def test_dragging_a_cloud_part_onto_a_local_folder_copies_it(cloud):
     page, docs = cloud["page"], cloud["docs"]
     page.click(expand_to(page, "Brackets"))

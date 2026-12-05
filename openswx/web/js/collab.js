@@ -1134,12 +1134,12 @@ const MIXIN = {
 
   async collabShareDialog() {
     if (this.collabDoc()) return this.toast(`${esc(this.model.name)} is already shared`);
-    if ((this.model?.kind || "part") !== "part") return this.toast("Moving a local assembly to the Cloud is not available yet: make a new assembly in the Cloud and insert cloud parts.", "err");
     const orgs = await this.collabProjects();
     if (!orgs) return;
-    if (!orgs.length) return this.modal("Share This Part", "<p>Your account is not in any organisation on this server yet: ask its owner for an invitation.</p>", null, "help");
+    const what = (this.model?.kind || "part") === "assembly" ? "Assembly" : "Part";
+    if (!orgs.length) return this.modal(`Share This ${what}`, "<p>Your account is not in any organisation on this server yet: ask its owner for an invitation.</p>", null, "help");
     const orgSel = orgs.length > 1 ? `<div class="field"><label>Organisation</label><select id="cl-org">${orgs.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></div>` : "";
-    this.modal("Share This Part", `
+    this.modal(`Share This ${what}`, `
       <div class="field"><label>Project</label><select id="cl-proj">${this.collabProjectOptions(orgs, '<option value="__new">New project...</option>')}</select></div>
       <div id="cl-newp" class="hidden"><div class="field"><label>New project name</label><input id="cl-pname"></div>${orgSel}</div>
       <div class="field"><label>Name in the cloud</label><input id="cl-dname" value="${esc(this.model.name)}"></div>
@@ -1153,7 +1153,13 @@ const MIXIN = {
         if (!made.ok) { this.toast(made.error, "err"); throw new Error(made.error); }
         project = made.result.id;
       }
-      const r = await this.run("collab_enable", { project, name: $("#cl-dname").value.trim() || null });
+      const args = { project, name: $("#cl-dname").value.trim() || null };
+      let r = await this.run("collab_enable", args);
+      if (r.result?.needs === "changed_files") { // files changed since they were copied: ask, then share with the answers
+        const picked = await this.fbAskChanged(r.result.changed);
+        if (!picked) throw new Error("cancelled");
+        r = await this.run("collab_enable", { ...args, changed_files: picked });
+      }
       this.toast(`<b>${esc(r.result.name)}</b> is shared in ${esc(r.result.project)}`);
       this.refreshCollab();
     }, "open");
