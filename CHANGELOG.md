@@ -64,6 +64,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- **Breaking: openswx now needs build123d 0.14 or later** (it was 0.13). Drawing views use build123d's new
+  `drawing_view`, which replaces the deprecated `project_to_viewport`. Collinear outline edges that touch now
+  come back as one line, so a view shows no break where, for example, an inclined face meets a flat one. A source
+  install needs build123d updated with it; the packaged app needs no action.
 - `collab_history` is refused inside a batch, for parts too (it asks the collaboration server, which a command
   inside a batch cannot wait for): call it on its own.
 
@@ -199,6 +203,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Opening a cloud part or assembly again right after closing its tab opens it again. Before, it could do
+  nothing, and the next command acted on another open document.
 - Escape closes a dialog even when the focus is not in it yet (pressed at once, as after F2 in Home's file
   browser) or went to the page after a click on the dialog's text.
 - With an agent workspace set, each command in an agent's `batch` is now kept inside the workspace as if it

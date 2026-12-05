@@ -214,8 +214,12 @@ def test_drawing_sheets_and_views(tmp_path):
     aux = S.drawing_auxiliary_view(front["id"], list(t(100, 20)), list(t(60, 40)))["view"]
     ga = DS.view_geometry(S.APP.doc, st, aux)
     assert tuple(DS.frame(st, aux)[0]) == pytest.approx((1 / math.sqrt(5), 2 / math.sqrt(5), 0))  # the face's normal
-    lengths = {round(math.dist(p[0], p[-1]), 3) for p in ga["vis"] if len(p) == 2}
-    assert round(math.hypot(40, 20), 3) in lengths  # the inclined edge at its true length
+    # the inclined face at its true length: its two 30 mm edges (across the extrusion) sit sqrt(40^2 + 20^2)
+    # apart. (Collinear outline edges come back merged into one line, so the length is not one edge's own.)
+    across = [p for p in ga["vis"] if len(p) == 2 and round(math.dist(p[0], p[-1]), 3) == 30.0]
+    mids = [((p[0][0] + p[-1][0]) / 2, (p[0][1] + p[-1][1]) / 2) for p in across]
+    gaps = {round(math.dist(m, n), 3) for i, m in enumerate(mids) for n in mids[i + 1:]}
+    assert round(math.hypot(40, 20), 3) in gaps
 
     # Smart Dimension: picks near (not on) the corners snap to them; values are model sizes
     dh = S.drawing_add_dimension(front["id"], "horizontal", list(t(1, 1)), list(t(99, -1)))["dimension"]

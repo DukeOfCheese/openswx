@@ -30,7 +30,7 @@ def project(shape, view: str):
     bb = shape.bounding_box()
     c = bb.center()
     origin = c + Vector(*d).normalized() * (bb.diagonal * 10 + 100)
-    vis, hid = shape.project_to_viewport(origin, up, c)
+    vis, hid = shape.drawing_view(origin, up, c)
     return _polys(vis), _polys(hid)
 
 

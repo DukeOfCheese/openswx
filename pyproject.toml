@@ -24,7 +24,7 @@ authors = [{ name = "The openswx authors" }]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
-  "build123d>=0.13",
+  "build123d>=0.14",
   "numpy",
   "scipy",
   "fastapi",
