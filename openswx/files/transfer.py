@@ -32,6 +32,13 @@ transfers.json is read and written back under a lock file beside it (`_file_lock
 sharing a home do not lose each other's records. A damaged transfers.json is set aside (`.corrupt-<time>`) before
 fresh records are written. A cancelled job (files_move, files_copy with start_job) stops between files and
 finishes with what it did, the rest listed as skipped.
+
+An assembly move (plan C) moves local assemblies into the Cloud together with the parts they use. It has two more
+kinds of record. An `asm-move` is the whole move: the assemblies asked for (`tops`), what will be made (`plan`),
+and, as each document is made, what became of each source file (`map`). An `asm-doc` is one document of it, written
+down before that document is sent, so a retry can find it again. They are kept apart from the part records:
+finished `asm-move` records are limited by KEEP_ASSEMBLY_MOVES, and neither kind counts toward KEEP_DONE.
+`failed()` lists an `asm-move` as one failed move. `earlier()` says where a source file was last sent.
 """
 
 from __future__ import annotations
@@ -42,6 +49,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -60,6 +68,9 @@ MAX_ASSEMBLY_BYTES = 256 * 2**20  # an .oswasm larger than this is not read by t
 MAX_SCAN = 200_000  # folder entries looked at by one assembly check, at most
 KEEP_DONE = 200  # finished part moves and copies remembered (the newest)
 KEEP_FOLDERS = 2000  # folder records remembered (the newest)
+KEEP_ASSEMBLY_MOVES = 200  # finished assembly moves remembered (the newest)
+_ASM = ("asm-move", "asm-doc")  # record kinds of an assembly move
+_SHA = re.compile(r"[0-9a-f]{64}")
 LOCK_STALE = 10.0  # seconds: a records lock file older than this was left by a process that died
 LOCK_WAIT = 15.0  # seconds a write waits for another process's records lock
 # what making the lock file raises while another process holds it (elsewhere than on Windows, PermissionError is a
@@ -277,19 +288,30 @@ def _put(server: str | None, rec: dict) -> None:
     """Write one record (replacing the one with its id), atomically, with the records file locked (_file_lock).
     Finished moves beyond KEEP_DONE are dropped, the oldest first, and so are folder records beyond KEEP_FOLDERS
     (a folder record lets a retry put parts into the Cloud folder an earlier move made; one dropped makes a retry
-    of that folder's move make a new Cloud folder)."""
+    of that folder's move make a new Cloud folder), and finished assembly moves beyond KEEP_ASSEMBLY_MOVES."""
+    _put_many(server, [rec])
+
+
+def _put_many(server: str | None, recs: list[dict], remove: frozenset[str] = frozenset()) -> None:
+    """Write several records in one locked, atomic rewrite: each replaces the one with its id, and the records
+    whose ids are in `remove` are taken out. The limits of `_put` apply."""
     from openswx.collab import store
     p = _records_file(server)
     if p is None:
         raise DocumentError("not signed in to a collaboration server")
+    gone = {r["id"] for r in recs} | set(remove)
     with _MU:
         p.parent.mkdir(parents=True, exist_ok=True)
         with _file_lock(p):
-            rows = [r for r in _load_to_write(p) if r.get("id") != rec["id"]]
-            rows.append({**rec, "time": time.time()})
-            done = [r for r in rows if r.get("state") == "done" and r.get("kind") != "folder"]
+            rows = [r for r in _load_to_write(p) if r.get("id") not in gone]
+            now = time.time()
+            rows.extend({**r, "time": now} for r in recs)
+            done = [r for r in rows if r.get("state") == "done" and r.get("kind") != "folder"
+                    and r.get("kind") not in _ASM]
             folders = [r for r in rows if r.get("kind") == "folder"]
-            drop = {id(r) for r in done[:-KEEP_DONE]} | {id(r) for r in folders[:-KEEP_FOLDERS]}
+            asm = [r for r in rows if r.get("kind") == "asm-move" and r.get("state") == "done"]
+            drop = ({id(r) for r in done[:-KEEP_DONE]} | {id(r) for r in folders[:-KEEP_FOLDERS]}
+                    | {id(r) for r in asm[:-KEEP_ASSEMBLY_MOVES]})
             rows = [r for r in rows if id(r) not in drop]
             store._write_atomic(p, json.dumps({"transfers": rows}, indent=1).encode("utf-8"))
     from openswx.collab import issues
@@ -305,20 +327,32 @@ def records(server: str | None = None) -> list[dict]:
     return _load(server)
 
 
+def _strs(v) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _asm_ok(r: dict) -> bool:
+    """Whether an `asm-move` record read from disk has the shape the code relies on (anything else is passed
+    over, never trusted): `tops` a list of text, `map` a dict and `plan` a list when they are there."""
+    return _strs(r.get("tops")) and isinstance(r.get("map", {}), dict) and isinstance(r.get("plan", []), list)
+
+
 def failed(server: str | None = None) -> list[dict]:
     """The moves of the signed-in account that did not finish and are not running now: failed (`error` says why)
-    or cut short by openswx stopping (`error` says so). Each: {id, kind ("move" or "copy"), source (the local
-    file), target (the Cloud folder's key), project_id, folder_id, name, doc_id (once the server made it), state
-    ("started": not known to be in the Cloud; "created": in the Cloud, the local file not yet trashed), error,
-    started, time}. For the Sync issues list (a "move that failed")."""
+    or cut short by openswx stopping (`error` says so). Each: {id, kind ("move", "copy" or "asm-move"), source (the
+    local file), target (the Cloud folder's key), project_id, folder_id, name, doc_id (once the server made it),
+    state ("started": not known to be in the Cloud; "created": in the Cloud, the local file not yet trashed),
+    error, started, time}. An assembly move is one entry, however many documents it has (its `asm-doc` records are
+    not listed). For the Sync issues list (a "move that failed")."""
     me = _me()
     with _MU:
         active = set(_ACTIVE)
     out = []
     for r in _load(server):
-        if r.get("kind") not in ("move", "copy") or r.get("state") in ("done", "dropped") or r["id"] in active:
+        if r.get("kind") not in ("move", "copy", "asm-move") or r.get("state") in ("done", "dropped") \
+                or r["id"] in active:
             continue
-        if r.get("user") != me:
+        if r.get("user") != me or (r["kind"] == "asm-move" and not _asm_ok(r)):
             continue
         out.append({**r, "error": r.get("error") or INTERRUPTED})
     return out
@@ -326,16 +360,72 @@ def failed(server: str | None = None) -> list[dict]:
 
 def drop(server: str | None, transfer_id: str) -> bool:
     """Dismiss a failed move (the Sync issues list): its record is marked dropped, so it is no longer a failed
-    move and a later move of the file starts afresh. The local file and anything made in the Cloud stay as they
-    are. False when no failed move of the signed-in account has this id."""
+    move and a later move of the file starts afresh. For an assembly move, its document records are marked
+    dropped too. The local file and anything made in the Cloud stay as they are. False when no failed move of the
+    signed-in account has this id."""
     rec = next((r for r in failed(server) if r["id"] == transfer_id), None)
     if rec is None:
         return False
-    rows = [r for r in _load(server) if r.get("id") == transfer_id]
-    if not rows:
+    rows = _load(server)
+    mine = [r for r in rows if r.get("id") == transfer_id]
+    if not mine:
         return False
-    _put(server, {**rows[0], "state": "dropped"})
+    out = [{**mine[0], "state": "dropped"}]
+    if mine[0].get("kind") == "asm-move":
+        out += [{**r, "state": "dropped"} for r in rows if r.get("kind") == "asm-doc" and r.get("move") == transfer_id]
+    _put_many(server, out)
     return True
+
+
+def open_move(server: str | None, tops: list[str]) -> dict | None:
+    """This account's newest assembly move for the same set of `tops` that has not finished (started or created),
+    or None."""
+    me = _me()
+    want = set(tops)
+    for r in reversed(_load(server)):
+        if (r.get("kind") == "asm-move" and r.get("user") == me and r.get("state") in ("started", "created")
+                and _asm_ok(r) and set(r["tops"]) == want):
+            return r
+    return None
+
+
+def move_docs(server: str | None, move_id: str) -> dict[str, dict]:
+    """The `asm-doc` records of one assembly move, by source key (the newest of a source wins)."""
+    out = {}
+    for r in _load(server):
+        if r.get("kind") == "asm-doc" and r.get("move") == move_id and isinstance(r.get("source"), str):
+            out[r["source"]] = r
+    return out
+
+
+def _earlier_entry(doc_id, kind, via, sha) -> dict | None:
+    if not isinstance(doc_id, str) or not _cc()._ID.fullmatch(doc_id):
+        return None
+    if sha is not None and not (isinstance(sha, str) and _SHA.fullmatch(sha)):
+        return None
+    return {"doc_id": doc_id, "kind": kind, "via": via, "sha": sha}
+
+
+def earlier(server: str | None, source: str) -> dict | None:
+    """Where this account last sent `source` (a local file's key): the newest finished record for it, a part move
+    or copy (state done) or an assembly move's `map` entry. {doc_id, kind ("part" or "assembly"), via ("move": the
+    local file went to the trash; "copy": it was kept), sha}. Records whose document id or hash is damaged are
+    passed over."""
+    me = _me()
+    for r in reversed(_load(server)):
+        if r.get("user") != me or r.get("state") != "done":
+            continue
+        got = None
+        if r.get("kind") in ("move", "copy") and r.get("source") == source:
+            got = _earlier_entry(r.get("doc_id"), "part", "move" if r["kind"] == "move" else "copy", r.get("sha"))
+        elif r.get("kind") == "asm-move" and isinstance(r.get("map"), dict):
+            e = r["map"].get(source)
+            if isinstance(e, dict) and isinstance(e.get("kind"), str):
+                via = "move" if e.get("origin") == "file" and not e.get("kept") else "copy"
+                got = _earlier_entry(e.get("doc_id"), e["kind"], via, e.get("sha"))
+        if got is not None:
+            return got
+    return None
 
 
 def _open_record(server: str | None, source: str) -> dict | None:
@@ -387,6 +477,22 @@ def _sha_file(p: Path) -> str:
 def _features_sha(content: dict) -> str:
     feats = content.get("features") if isinstance(content, dict) else None
     return hashlib.sha256(json.dumps(feats or [], sort_keys=True, separators=(",", ":"),
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+def content_sha(content: dict, kind: str) -> str:
+    """A hash of what a document holds. A part: its features (`_features_sha`). An assembly: its components, mates
+    and features, each item without its own top-level "id" (every gather makes the ids afresh; the refs inside
+    stay, so a changed ref is a changed assembly)."""
+    if kind != "assembly":
+        return _features_sha(content)
+    c = content if isinstance(content, dict) else {}
+    body = {}
+    for k in ("components", "mates", "features"):
+        items = c.get(k)
+        body[k] = [{a: b for a, b in i.items() if a != "id"} if isinstance(i, dict) else i
+                   for i in items] if isinstance(items, list) else []
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
                                      default=str).encode("utf-8")).hexdigest()
 
 
@@ -878,8 +984,10 @@ def _exists(doc_id: str) -> bool:
 def _find_made(server: str, rec: dict) -> str | None:
     """A document an earlier attempt made whose answer never came: in the record's folder, the record's name,
     made by this account since the transfer began, not claimed by another record, and with the features of the
-    content sent (its first state). None when there is none, or the content sent is not known."""
-    want = rec.get("features_sha")
+    content sent (its first state). None when there is none, or the content sent is not known. A record with a `content_sha` (an assembly move's document) compares that,
+    by the record's `doc_kind`; any other compares the features."""
+    sha = rec.get("content_sha")
+    want = sha or rec.get("features_sha")
     if not want:
         return None
     cc = _cc()
@@ -901,7 +1009,11 @@ def _find_made(server: str, rec: dict) -> str | None:
             if got.status_code >= 300:
                 continue
             body = got.json()
-            if isinstance(body, dict) and _features_sha(body.get("content") or {}) == want:
+            if not isinstance(body, dict):
+                continue
+            got_sha = (content_sha(body.get("content") or {}, rec.get("doc_kind", "part")) if sha
+                       else _features_sha(body.get("content") or {}))
+            if got_sha == want:
                 return d["id"]
     return None
 
