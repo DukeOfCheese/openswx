@@ -626,6 +626,24 @@ def fake_move(page, answer: str) -> None:
                 job_status: (a) => ({state: 'done', result: f(JOBS[+a.id.slice(1) - 1].args)})}); }""", answer)
 
 
+def transfers(page) -> int:
+    """How many transfers (fbTransfer: its dialogs, its jobs and the re-listing after them) have ended on the page.
+    The first call wraps fbTransfer to count them. A test waits for the count to go up before it drags again or puts
+    the real commands back (T.real), so nothing of one transfer is still running into the next."""
+    return page.evaluate("""() => { const a = window.app;
+        if (!a.__fbTransfer) {
+            a.__fbTransfer = a.fbTransfer; window.__transfers = 0;
+            a.fbTransfer = async function (...args) {
+                try { return await a.__fbTransfer.apply(this, args); } finally { window.__transfers++; } };
+        }
+        return window.__transfers; }""")
+
+
+def ended(page, before: int) -> None:
+    """Wait until a transfer started after transfers() gave `before` has ended."""
+    page.wait_for_function(f"window.__transfers > {before}", timeout=30000)
+
+
 def drag_arm(page, docs: Path) -> None:
     (docs / "Arm.oswasm").write_text("{}", encoding="utf-8")
     page.click(node("local|"))
@@ -642,6 +660,7 @@ def test_moving_a_local_assembly_shows_what_goes_and_cancel_sends_nothing_more(c
     fake_move(page, f"""(a) => a.confirm_assemblies ? {{items: [{{name: 'Arm', state: 'ok'}}]}}
         : {{needs: 'confirm_assemblies', moved: false, moving: {MOVING}, changed: [], leaving: ['Arm.oswasm'],
            unsaved: ['Arm'], assemblies: [], parts: [], complete: true}}""")
+    n = transfers(page)
     drag_arm(page, docs)
     page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
     text = page.evaluate("T.text()")
@@ -651,7 +670,8 @@ def test_moving_a_local_assembly_shows_what_goes_and_cancel_sends_nothing_more(c
     assert "The files go to the recycle bin once the server has the whole assembly." in text
     assert buttons(page) == ["Move", "Cancel"]
     page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
-    page.wait_for_function("!T.open()")
+    ended(page, n)
+    assert not page.evaluate("T.open()")
     assert [j["args"].get("confirm_assemblies") for j in page.evaluate("JOBS")] == [None]
 
 
@@ -660,23 +680,26 @@ def test_move_asks_again_with_move_and_other_users_offer_copy_instead(cloud):
     fake_move(page, f"""(a) => a.confirm_assemblies ? {{items: [{{name: 'Arm', state: 'ok'}}]}}
         : {{needs: 'confirm_assemblies', moved: false, moving: {MOVING}, changed: [], leaving: ['Arm.oswasm'],
            unsaved: [], assemblies: ['C:/docs/Cart.oswasm'], parts: [], complete: true}}""")
+    n = transfers(page)
     drag_arm(page, docs)
     page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
     assert "Cart.oswasm" in page.evaluate("T.text()")
     assert "Unsaved changes" not in page.evaluate("T.text()")
     assert buttons(page) == ["Copy to Cloud instead", "Move anyway", "Cancel"]
     page.click("#modal-box .mb-foot .btn:text-is('Move anyway')")
-    page.wait_for_function("document.querySelector('#toasts').innerText.includes('Moved to the Cloud: Arm')", timeout=30000)
+    ended(page, n)  # (its toast, then the folders listed again: only then the next drag)
+    assert "Moved to the Cloud: Arm" in page.inner_text("#toasts")
     assert [j["args"].get("confirm_assemblies") for j in page.evaluate("JOBS")] == [None, "move"]
     # the plain dialog's Move gives the same answer
     fake_move(page, f"""(a) => a.confirm_assemblies ? {{items: [{{name: 'Arm', state: 'ok'}}]}}
         : {{needs: 'confirm_assemblies', moved: false, moving: {MOVING}, changed: [], leaving: [], unsaved: [],
            assemblies: [], parts: [], complete: true}}""")
+    n = transfers(page)
     drag_arm(page, docs)
     page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
     page.click("#modal-box .mb-foot .btn:text-is('Move')")
-    page.wait_for_function("window.JOBS.length === 2", timeout=30000)
-    assert page.evaluate("JOBS")[1]["args"]["confirm_assemblies"] == "move"
+    ended(page, n)  # (not only the second job sent: the transfer over, before the real commands come back)
+    assert len(page.evaluate("JOBS")) == 2 and page.evaluate("JOBS")[1]["args"]["confirm_assemblies"] == "move"
     page.evaluate("T.real()")
 
 
@@ -688,6 +711,7 @@ def test_a_changed_file_is_asked_about_and_the_answers_go_back(cloud):
             {{path: 'C:/docs/Arm.oswasm', name: 'Arm', kind: 'assembly', doc_id: 'd1'}},
             {{path: 'C:/docs/Pin.oswprt', name: 'Pin', kind: 'part', doc_id: 'd2'}}]}}
         : {{items: [{{name: 'Arm', state: 'ok'}}]}}""")
+    n = transfers(page)
     drag_arm(page, docs)
     page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
     page.click("#modal-box .mb-foot .btn:text-is('Move')")
@@ -701,28 +725,32 @@ def test_a_changed_file_is_asked_about_and_the_answers_go_back(cloud):
     page.click("#modal-box input[name='fb-ch-0'][value='upload']")
     page.click("#modal-box input[name='fb-ch-1'][value='cloud']")
     page.click("#modal-box .mb-foot .btn:text-is('Continue')")
-    page.wait_for_function("window.JOBS.length === 3", timeout=30000)
+    ended(page, n)  # (the third job, its toast and the folders listed again: only then the next drag)
+    assert len(page.evaluate("JOBS")) == 3
     last = page.evaluate("JOBS")[2]["args"]
     assert last["confirm_assemblies"] == "move"
     assert last["changed_files"] == {"C:/docs/Arm.oswasm": "upload", "C:/docs/Pin.oswprt": "cloud"}
     # Cancel there sends nothing more
+    n = transfers(page)
     drag_arm(page, docs)
     page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
     page.click("#modal-box .mb-foot .btn:text-is('Move')")
     page.wait_for_function("T.open() && T.text().includes('Changed since copied')", timeout=30000)
     page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
-    page.wait_for_function("!T.open()")
-    assert len(page.evaluate("JOBS")) == 5
+    ended(page, n)
+    assert not page.evaluate("T.open()") and len(page.evaluate("JOBS")) == 5
     page.evaluate("T.real()")
 
 
 def test_nothing_to_move_says_that_only_parts_and_assemblies_go(cloud):
     page = cloud["page"]
     fake_move(page, "(a) => ({items: [], moved: false})")
+    n = transfers(page)
     page.evaluate("""() => window.app.fbTransfer({root: 'local', key: 'Notes.txt', name: 'Notes.txt', kind: 'file'},
         {root: 'cloud', key: null, name: 'Brackets'}, 'move')""")
     page.wait_for_function("document.querySelector('#toasts').innerText.includes("
                            "'Nothing to move: only parts and assemblies go into the Cloud')", timeout=30000)
+    ended(page, n)
     page.evaluate("T.real()")
 
 
@@ -730,11 +758,13 @@ def test_a_move_that_keeps_asking_says_it_did_not_go(cloud):
     page = cloud["page"]
     page.evaluate("document.querySelector('#toasts').replaceChildren()")
     fake_move(page, "(a) => ({needs: 'something_new', moved: false})")
+    n = transfers(page)
     page.evaluate("""() => window.app.fbTransfer({root: 'local', key: 'Arm.oswasm', name: 'Arm.oswasm', kind: 'assembly'},
         {root: 'cloud', key: null, name: 'Brackets'}, 'move')""")
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('did not go')", timeout=30000)
     text = page.inner_text("#toasts")
     assert "something_new" in text and "Nothing was moved" in text and "Nothing to move" not in text
+    ended(page, n)
     page.evaluate("T.real()")
     page.evaluate("document.querySelector('#toasts').replaceChildren()")
 
@@ -749,6 +779,7 @@ def test_names_with_html_in_the_move_dialogs_and_the_issue_lines_are_shown_as_te
     fake_move(page, f"""(a) => !a.confirm_assemblies ? {{needs: 'confirm_assemblies', moved: false, moving: {moving},
           changed: [], leaving: [], unsaved: [{HOSTILE!r}], assemblies: ['C:/d/{HOSTILE}.oswasm'], parts: [], complete: true}}
         : {{needs: 'changed_files', moved: false, changed: [{{path: 'C:/d/{HOSTILE}.oswprt', name: {HOSTILE!r}, kind: 'part', doc_id: 'd'}}]}}""")
+    n = transfers(page)
     page.evaluate("""() => { window.app.fbTransfer({root: 'local', key: 'Arm.oswasm', name: 'Arm.oswasm', kind: 'assembly'},
         {root: 'cloud', key: null, name: %r}, 'move'); }""" % HOSTILE)  # (not awaited: it waits for the dialogs)
     page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
@@ -760,7 +791,8 @@ def test_names_with_html_in_the_move_dialogs_and_the_issue_lines_are_shown_as_te
     assert page.evaluate("document.querySelectorAll('#modal-box img').length") == 0
     assert HOSTILE in page.evaluate("T.text()")
     page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
-    page.wait_for_function("!T.open()")
+    ended(page, n)
+    assert not page.evaluate("T.open()")
     assert page.evaluate("window.__alerts") == 0, "after the changed dialog"
     page.evaluate("""(h) => { T.fake({collab_issues: () => ({count: 1, issues: [{id: 'move-2', kind: 'move_failed', doc_id: null,
         part: h, when: 1700000000, why: h, who: [], copy: null, created: [h], not_created: [h], actions: ['dismiss']}]})}); }""", HOSTILE)
@@ -788,11 +820,13 @@ def test_copying_a_cloud_assembly_out_says_what_was_copied_and_what_was_skipped(
     page = cloud["page"]
     fake_move(page, """(a) => ({items: [{name: 'Robot', source: 'Robot', state: 'ok'},
         {name: 'Gear', source: 'Gear', state: 'skipped', reason: 'not available: you cannot read it'}]})""")
+    n = transfers(page)
     page.evaluate("""() => window.app.fbTransfer({root: 'cloud', key: 'doc:d1', name: 'Robot', kind: 'assembly'},
         {root: 'local', key: null, name: 'Documents'}, 'copy')""")
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('Copied to this computer: Robot')", timeout=30000)
     assert "Gear: skipped (not available: you cannot read it)" in page.inner_text("#toasts")
     assert page.evaluate("JOBS")[0]["name"] == "files_copy"
+    ended(page, n)
     page.evaluate("T.real()")
     page.evaluate("document.querySelector('#toasts').replaceChildren()")  # (the next test waits for its own toast)
 

@@ -250,6 +250,16 @@ def test_earlier_finds_a_part_move_by_the_key_an_assembly_move_gives_its_file(se
     assert transfer.earlier(SERVER, "file:" + os.path.normcase(str(real.parent / "Nut.oswprt"))) is None
 
 
+@pytest.mark.parametrize("source", [5, None, ["/s/x"], {"a": 1}, True])
+def test_a_part_record_whose_source_is_not_text_is_passed_over(server, tmp_path, source):
+    """A damaged `source` read from transfers.json never matches, by either form of the key, and never raises."""
+    real = (tmp_path / "Bolt.oswprt").resolve()
+    for n, kind in ((1, "move"), (2, "copy")):
+        transfer._put(SERVER, old_rec(n, kind, source=source, doc_id=_id(10 + n), sha=SHA))
+    for asked in (str(real), "file:" + os.path.normcase(str(real)), "/s/x", "file:/s/x", "5", "None"):
+        assert transfer.earlier(SERVER, asked) is None, asked
+
+
 def test_earlier_ignores_unfinished_and_other_accounts_records(server):
     transfer._put(SERVER, old_rec(1, doc_id=_id(11), sha=SHA, state="created"))
     transfer._put(SERVER, old_rec(2, source="/x/1.oswprt", doc_id=_id(12), sha=SHA, user="u2"))

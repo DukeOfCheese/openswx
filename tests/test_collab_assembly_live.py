@@ -595,6 +595,8 @@ def test_a_restored_arm_changed_since_its_copy_is_asked_about_before_a_move(worl
     docs, trash, to = a.documents, a.home / "trash", f"project:{world['project']}"
     arm = docs / "parts" / "Arm.oswprt"
     shutil.copyfile(trash / "Arm.oswprt", arm)
+    # (a part copy, so the newest record of Arm.oswprt is a copy: only a copied file that changed is asked about. It
+    # leaves a second cloud document named Arm at the project root, beside parts/Arm; no later step looks at it.)
     copied = a.call("files_copy", root="local", key="parts/Arm.oswprt", to_root="cloud", to_key=to)
     assert copied["ok"] == 1 and arm.exists()
     copy_id = copied["items"][0]["doc_id"]
@@ -621,7 +623,9 @@ def test_a_restored_arm_changed_since_its_copy_is_asked_about_before_a_move(worl
 
 def test_bob_copies_it_out_online_and_offline_from_this_computer(world):
     """Bob copies Robot out with the server there, then with his server's address naming a closed port (from what
-    is kept on this computer): both copies open whole, with the volume the local Robot had."""
+    is kept on this computer): both copies open whole, with the volume the local Robot had.
+
+    Keep this test last: it closes Bob's relay for good, so Bob stays offline for any test after it."""
     b, st = world["b"], world["state"]
     robot, to = st["docs"]["Robot"], f"project:{world['project']}"
     kept(b, "Robot")
@@ -632,6 +636,10 @@ def test_bob_copies_it_out_online_and_offline_from_this_computer(world):
             world["pb"].close()  # (Bob's server address now names a port nothing listens on)
             with pytest.raises(OSError):
                 socket.create_connection(("127.0.0.1", world["pb"].port), timeout=2).close()
+            # (Bob's openswx knows it: his open cloud documents are offline, and the Cloud lists what was saved here)
+            wait_for(lambda: not any(d["online"] for d in b.call("collab_status")["documents"]), timeout=30,
+                     what="Bob offline")
+            assert b.call("files_list", root="cloud", key=to)["parent"]["sync"]["offline"] is True
         out = b.call("files_copy", root="cloud", key=f"doc:{robot}", to_root="local")
         assert out["failed"] == 0 and out["skipped"] == 0 and out["ok"] == 5, (where, out)
         top = next(i["path"] for i in out["items"] if i.get("doc_id") == robot)
