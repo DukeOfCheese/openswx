@@ -168,6 +168,18 @@ def test_open_an_assembly_from_its_id(world):
     assert again["document_id"] == ASM and S.APP.asm is asm
 
 
+def test_open_again_right_after_its_tab_closed_opens_it_again(world):
+    _, asm, c = open_rig(world)
+    S.collab_open(document_id=BASE)  # (another tab, which becomes active when the assembly's tab closes)
+    with S.APP.lock:  # (closed, and opened again before the applier has closed its client)
+        S.close_document.__wrapped__(name=asm.name)
+    assert not c.closed and not c._shown_here()
+    S.collab_open(document_id=ASM)
+    assert getattr(S.APP.active_doc, "kind", "part") == "assembly" and S.APP.asm is not asm
+    assert [x.name for x in S.APP.asm.components] == ["Base-1", "Bracket-1", "Bracket-2"]
+    assert c.closed and D.CLIENTS[ASM] is not c
+
+
 def test_open_offline_from_the_store(world):
     _, _, c = open_rig(world)
     c.close()

@@ -617,3 +617,121 @@ def test_a_viewer_s_waiting_changes_are_a_sync_issue_open_or_closed(server, clou
     (row,) = cloud.list("project:p3")
     assert row.sync["state"] == "Sync issue" and row.sync["open"] is False
     assert [i["id"] for i in issues.listing(SERVER)] == ["held-doc1"]
+
+
+# ------------------------------------------------------------------------------------- cloud assemblies
+
+
+def _delete_says(server, cloud, body, doc=None):
+    w = doc or server.doc("p1", "Wheel")
+    server.delete_409 = body
+    with pytest.raises(Exception) as e:
+        cloud.delete(f"doc:{w}")
+    server.delete_409 = None
+    assert w in server.docs
+    return str(e.value)
+
+
+def test_deleting_a_used_part_shows_who_uses_it(server, cloud):
+    one = {"message": "assemblies use this part", "assemblies": [{"id": "a1", "name": "Rover"}],
+           "in_projects_you_cannot_open": False}
+    assert _delete_says(server, cloud, one).endswith("assemblies use this part. Used in: Rover")
+    two = {"message": "in use", "assemblies": [{"id": "a1", "name": "Rover"}, {"id": "a2", "name": "Arm"}],
+           "in_projects_you_cannot_open": True}
+    assert _delete_says(server, cloud, two).endswith("in use. Used in: Rover, Arm and others in projects you cannot open")
+    hidden = {"message": "in use", "assemblies": [], "in_projects_you_cannot_open": True}
+    assert _delete_says(server, cloud, hidden).endswith("in use. Used in assemblies in projects you cannot open")
+    # (the same inside FastAPI's `detail`)
+    assert _delete_says(server, cloud, {"detail": one}).endswith("assemblies use this part. Used in: Rover")
+
+
+def test_a_used_part_s_409_body_is_hostile_input(server, cloud):
+    for body in (b"not json", [1, 2], "text", {"message": 5, "assemblies": "x"}, {"detail": [1]}):
+        said = _delete_says(server, cloud, body)
+        assert "Used in" not in said and "409" in said
+    many = {"message": "in use", "assemblies": [{"id": f"a{i}", "name": "N" * 10000} for i in range(30)]
+            + [{"name": 5}, "x", None]}
+    said = _delete_says(server, cloud, many)
+    assert said.count("N" * 200) == 20 and "N" * 201 not in said and said.endswith("and 10 more")
+    assert len(said) < 5000
+    bad_list = _delete_says(server, cloud, {"message": "in use", "assemblies": "nope",
+                                            "in_projects_you_cannot_open": "yes"})
+    assert "Used in" not in bad_list and "in use" in bad_list
+    long_msg = _delete_says(server, cloud, {"message": "M" * 10000, "assemblies": [{"name": "Rover"}]})
+    assert len(long_msg) < 1000 and long_msg.endswith("Used in: Rover")
+
+
+def test_assemblies_are_listed_as_assemblies_with_a_sync_state(server, cloud):
+    asm = server.doc("p1", "Rover asm", kind="assembly")
+    listed = {e.doc_id: e for e in cloud.list("project:p1")}
+    e = listed[asm]
+    assert e.kind == "assembly" and e.sync["state"] == "Not on this computer" and e.sync["here"] is False
+    assert cloud.stat(f"doc:{asm}").kind == "assembly"
+
+
+def test_rename_move_delete_a_cloud_assembly(server, cloud):  # (opening one: tests/test_files_cloud_assembly_live.py)
+    f = server.folder("p1", "Chassis")
+    asm = server.doc("p1", "Rover asm", kind="assembly")
+    e = cloud.rename(f"doc:{asm}", "Rover 2")
+    assert e.kind == "assembly" and e.name == "Rover 2"
+    e = cloud.move(f"doc:{asm}", f"folder:{f}")
+    assert e.kind == "assembly" and e.path[-2:] == ("Chassis", "Rover 2")
+    cloud.delete(f"doc:{asm}")
+    assert asm not in server.docs
+    with pytest.raises(FileNotFoundError):
+        cloud.stat(f"doc:{asm}")
+
+
+def test_recent_keeps_a_cloud_assembly_by_id_across_a_rename(server, cloud):  # (reopening it: the live test file)
+    asm = server.doc("p1", "Rover asm", kind="assembly")
+    recent.add(doc_id=asm, kind="assembly", name="Rover asm", server=SERVER)
+    got = [e for e in recent.entries() if e.get("doc_id") == asm]
+    assert got and got[0]["kind"] == "assembly" and got[0]["cloud"] is True
+    cloud.rename(f"doc:{asm}", "Rover 2")
+    recent.follow(asm, name="Rover 2", server=SERVER)
+    assert [e["name"] for e in recent.entries() if e.get("doc_id") == asm] == ["Rover 2"]
+
+
+def _assembly_store(doc, pairs):
+    """A closed assembly's store: a snapshot, nothing waiting, and `tree` as given."""
+    kept_store(doc)
+    with store.DocStore(HOST, doc) as st:
+        st.write_meta(kind="assembly", tree=pairs)
+
+
+def _put_state(doc, seq):
+    from openswx.collab import states
+    states.cache_for(HOST).put(doc, seq, {"features": []}, {})
+
+
+def test_a_closed_assembly_with_missing_states_is_partly_here(server, cloud):
+    from openswx.collab import syncstate
+    asm = server.doc("p1", "Rover asm", kind="assembly")
+    part, other = "a" * 32, "b" * 32
+    _assembly_store(asm, [[part, 3], [other, 0]])
+    _put_state(part, 3)
+    got = syncstate.file_state(SERVER, asm, kind="assembly")
+    assert got["state"] == "Partly on this computer" and got["here"] is True
+    _put_state(other, 0)
+    assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Up to date"
+    # (a part's `tree` means nothing, and the listing carries the state)
+    assert syncstate.file_state(SERVER, asm)["state"] == "Up to date"
+    _assembly_store(asm, [[part, 3], [other, 9]])
+    assert {e.doc_id: e.sync["state"] for e in cloud.list("project:p1")}[asm] == "Partly on this computer"
+
+
+def test_an_assembly_s_tree_meta_is_hostile_input(server):
+    from openswx.collab import syncstate
+    asm = "c" * 32
+    for tree in ("x", 5, {"a": 1}, [None, 1, "x", [1], ["a" * 32], ["../x", 1], ["a" * 32, -1], ["a" * 32, True],
+                                    ["a" * 32, 1.5], [["a" * 32, 1, 2]]]):
+        _assembly_store(asm, tree)
+        assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Up to date"
+    pairs = [[f"{i:032x}", 1] for i in range(syncstate.MAX_TREE + 50)]
+    _assembly_store(asm, pairs)
+    assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Partly on this computer"
+    for d, q in pairs[:syncstate.MAX_TREE]:  # (all of the first MAX_TREE kept: the rest is not looked at)
+        _put_state(d, q)
+    assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Up to date"
+    assert syncstate.file_state(SERVER, "../x", kind="assembly")["state"] == "Not on this computer"
+    assert syncstate.file_state(SERVER, None, kind="assembly")["state"] == "Not on this computer"

@@ -72,7 +72,7 @@ _FAR = 1e5
 
 def _project(shape, fr):
     d, up, _x = fr
-    vis, hid = shape.project_to_viewport(tuple(d * _FAR), tuple(up), (0.0, 0.0, 0.0))
+    vis, hid = shape.drawing_view(tuple(d * _FAR), tuple(up), (0.0, 0.0, 0.0))
     return D._polys(vis), D._polys(hid)
 
 

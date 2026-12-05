@@ -13,6 +13,13 @@ insert a bracket offline, both name it Bracket-2, and Bob's comes in as Bracket-
 Rig view only, with the banner and no Review; Bob, started again offline, opens Rig from this computer, edits, and the
 change goes when he is back.
 
+Then edit in context and the drive: Ada edits Bracket in the context of Rig and returns, which re-pins all three
+brackets in one change, and Bob, opening Sub (which uses the bracket at its old state), gets the update banner; Ada
+edits in context offline, quits, starts again and goes online: the part's edit goes, and the re-pin is made as Rig
+opens; Bob makes a new assembly in a cloud folder through the drive (files_mkdir, then New Assembly there) and Ada
+finds it with files_list and opens it with files_open; and deleting a part that assemblies use is refused with
+`... Used in: <their names>`.
+
 After each step the peers agree with each other and with the server's copy (`agree`: the same document, pins, poses,
 failing mates and volume). Skipped without the server program (tests/collab_server.py says where it is looked for).
 """
@@ -344,3 +351,121 @@ def test_bob_started_again_offline_opens_it_from_this_computer_and_edits(world):
     da, db = agree(world)
     assert comps(da)["Sub-1"][1][3:] == pytest.approx([150, 0, -40], abs=1e-6)
     assert db["pending"] == 0 and da["seq"] == before["seq"] + 1
+
+
+# ---------------------------------------------------------------------- B2: edit in context and the drive, in order
+USED = "assemblies use this part or subassembly; remove it from them first. Used in: "
+BOSS = 3 * 6 * 2  # (the boss an edit in context puts on the bracket)
+
+
+def kept(peer, name: str) -> None:
+    """Wait until the open cloud document `name` is on disk whole (its snapshot holds every change)."""
+    show(peer, name)
+    wait_for(lambda: peer.ask(kept=True)["kept"], timeout=60, what=f"{name} kept on this computer")
+
+
+def boss(peer) -> None:
+    """A small boss on the active part's top face, clear of its hole: a real edit, every mate's faces kept."""
+    sk = peer.call("create_sketch", plane=top_face(peer))["sketch"]
+    peer.call("sketch_rectangle", sketch=sk, corner1=[6, -3], corner2=[9, 3])
+    peer.call("extrude", sketch=sk, depth=2)
+
+
+def brackets(d: dict, bracket: str) -> dict:
+    """The components of a digest pinned to the bracket: name -> pinned seq."""
+    return {n: ref["seq"] for n, (ref, _) in comps(d).items() if ref["document"] == bracket}
+
+
+def test_an_edit_in_context_is_one_re_pin_and_another_assembly_using_the_part_offers_it(world):
+    a, b, st = world["a"], world["b"], world["state"]
+    bracket, sub = st["bracket"], st["docs"]["Sub"]
+    before = agree(world)[0]
+    pins = brackets(before, bracket)
+    assert sorted(pins) == ["Bracket-1", "Bracket-2", "Bracket-3"] and len(set(pins.values())) == 1
+    show(a, "Rig")
+    out = a.call("edit_in_context", component="Bracket-1")
+    assert out["document_id"] == bracket and out["view_only"] is None
+    boss(a)
+    wait_for(lambda: status(a, bracket)["pending"] == 0, timeout=30, what="the edit accepted")
+    accepted = status(a, bracket)["seq"]
+    assert accepted > next(iter(pins.values()))
+    ret = a.call("return_to_assembly")
+    assert sorted(ret["repin"]["made"]) == sorted(pins) and not ret["repin"]["pending"]
+    da, db = agree(world)
+    assert da["seq"] == before["seq"] + 1  # (one change re-pins every component at that state)
+    assert brackets(db, bracket) == dict.fromkeys(pins, accepted)
+    assert db["failing"] == before["failing"] and not db["placeholders"]
+    assert db["volume"] == pytest.approx(before["volume"] + 3 * BOSS, rel=1e-6)  # (Sub's bracket keeps its pin)
+
+    # Bob, in Sub (another assembly using the part, at its old state): the update banner, and Review lists it
+    b.call("collab_open", document_id=sub)
+    banner = wait_for(lambda: show(b, "Sub").get("cloud_updates"), timeout=30, what="Bob's banner in Sub")
+    assert banner == {"text": "1 part has newer changes", "as_of": None, "review": True}
+    assert {c["name"]: c["cloud"]["update"] for c in show(b, "Sub")["components"]} == {"Bracket-1": "edits"}
+    [e] = b.call("collab_updates")["documents"]
+    assert e["document"] == bracket and e["components"] == ["Bracket-1"] and e["update"] == "edits"
+    assert e["head_seq"] == accepted and e["authors"] == ["Ada"]
+
+
+def test_an_offline_edit_in_context_is_re_pinned_when_the_assembly_opens_after_a_restart(world):
+    a, st = world["a"], world["state"]
+    rig, bracket = st["docs"]["Rig"], st["bracket"]
+    before = agree(world)[0]
+    pins = brackets(before, bracket)
+    kept(a, "Bracket")
+    kept(a, "Rig")
+    offline(world, "a")
+    show(a, "Rig")
+    a.call("edit_in_context", component="Bracket-1")
+    sk = a.call("create_sketch", plane=top_face(a))["sketch"]  # (a second boss, on the other side)
+    a.call("sketch_rectangle", sketch=sk, corner1=[-9, -3], corner2=[-6, 3])
+    a.call("extrude", sketch=sk, depth=2)
+    assert status(a, bracket)["pending"] >= 1
+    ret = a.call("return_to_assembly")
+    assert ret["repin"]["made"] == [] and ret["repin"]["pending"] is True
+    assert status(a, rig)["pending"] == 0  # (nothing for the assembly yet: the re-pin waits for the part)
+    kept(a, "Bracket")  # (the edit waiting, on disk)
+    a.kill()
+    world["a"] = a = Peer("ada", "1", home=a.home)
+    back(world, "a")
+    # (the part first, so its edit goes and is answered; then it is closed and the assembly opens without it)
+    a.call("collab_open", document_id=bracket)
+    wait_for(lambda: status(a, bracket)["online"] and status(a, bracket)["pending"] == 0, timeout=30,
+             what="the offline edit accepted")
+    accepted = status(a, bracket)["seq"]
+    a.call("close_document", name="Bracket")
+    a.call("collab_open", document_id=rig)
+    wait_for(lambda: {c["name"]: c["cloud"]["seq"] for c in show(a, "Rig")["components"]
+                      if c["cloud"]["document"] == bracket} == dict.fromkeys(pins, accepted),
+             timeout=30, what="the re-pin made as the assembly opened")
+    da, db = agree(world)
+    assert da["seq"] == before["seq"] + 1 and brackets(db, bracket) == dict.fromkeys(pins, accepted)
+    assert db["volume"] == pytest.approx(before["volume"] + 3 * BOSS, rel=1e-6)
+    assert status(a, rig)["pending"] == 0
+
+
+def test_a_new_assembly_in_a_cloud_folder_made_and_opened_through_the_drive(world):
+    a, b, st = world["a"], world["b"], world["state"]
+    folder = b.call("files_mkdir", root="cloud", name="Frames", parent=f"project:{world['project']}")
+    assert folder["kind"] == "folder" and folder["key"].startswith("folder:")
+    made = b.call("collab_new_assembly", project="Rover", name="Frame", folder=folder["key"][len("folder:"):])
+    assert b.call("insert_component", document_id=st["bracket"])["component"] == "Bracket-1"
+    wait_for(lambda: status(b, made["document_id"])["pending"] == 0, timeout=30, what="Frame sent")
+    st["docs"]["Frame"] = made["document_id"]
+    listed = a.call("files_list", root="cloud", key=folder["key"])["entries"]
+    assert [(e["name"], e["kind"], e["doc_id"]) for e in listed] == [("Frame", "assembly", made["document_id"])]
+    assert a.call("files_open", root="cloud", key=listed[0]["key"])["opened"] == made["document_id"]
+    da, db = agree(world, name="Frame")
+    assert [n for n, _, _ in da["components"]] == ["Bracket-1"] and not da["placeholders"]
+
+
+def test_deleting_a_part_assemblies_use_says_which(world):
+    a, st = world["a"], world["state"]
+    project = f"project:{world['project']}"
+    assert any(e.get("doc_id") == st["base"] for e in a.call("files_list", root="cloud", key=project)["entries"])
+    assert USED + "Rig" in a.fails("files_delete", root="cloud", key=f"doc:{st['base']}")
+    words = a.fails("files_delete", root="cloud", key=f"doc:{st['bracket']}")
+    assert USED in words
+    assert sorted(words.split(USED, 1)[1].split(", ")) == ["Frame", "Rig", "Sub"]
+    for doc in (st["base"], st["bracket"]):  # (both still there)
+        assert world["http"].get(f"/api/documents/{doc}/content", headers=world["ada"]).status_code == 200

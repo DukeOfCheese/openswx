@@ -1528,3 +1528,281 @@ def test_a_malformed_mate_between_two_mates_of_one_id_is_written_once():
     again = AssemblyDocument("Dup")
     again.load_dict(got, solve=False, cloud=True)
     assert again.to_dict(cloud=True)["mates"] == got["mates"]
+
+
+# ------------------------------------------------------------------- a state that cannot be fetched (bounded tries)
+
+
+class Flaky:
+    """Wraps the fake fetch: `fails[(doc, seq)]` failures to give first (-1: every time), or `junk` answers."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.fails: dict = {}
+        self.junk: set = set()
+
+    def __call__(self, doc, seq):
+        left = self.fails.get((doc, seq), 0)
+        if left:
+            self.inner.calls.append((doc, seq))
+            self.inner.locked.append(S.lock_held())
+            if left > 0:
+                self.fails[(doc, seq)] = left - 1
+            raise ST.Offline("HTTP 503")
+        if (doc, seq) in self.junk:
+            self.inner.calls.append((doc, seq))
+            return "not a document", {}
+        return self.inner(doc, seq)
+
+
+@pytest.fixture
+def flaky(fetch, monkeypatch):
+    f = Flaky(fetch)
+    monkeypatch.setattr(A, "fetch_for", lambda server, cache: f)
+    return f
+
+
+def test_a_state_answering_5xx_every_time_holds_the_frames_only_a_bounded_number_of_tries(net, fetch, flaky):
+    """The state a re-pin needs answers 503 every time: the frame is tried A.STATE_TRIES times (5), then shown with a
+    "not_here" placeholder, and the frames after it are not held by it (no more tries this socket). The next welcome
+    fetches it again."""
+    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
+    flaky.fails[(NEW, 1)] = -1
+    doc, c = open_asm(net)
+    b1, b2 = cid(doc, "Bracket-1"), cid(doc, "Bracket-2")
+    asked = len(fetch.calls)
+    _through_network(c, repin_frame(5, b1, NEW))
+    _through_network(c, repin_frame(6, b2, NEW))
+    _through_network(c, remote(7, [{"op": "set", "path": ["components", b1, "name"], "value": "Arm"}]))
+    settle(c)
+    assert A.STATE_TRIES == 5 and fetch.calls[asked:] == [(NEW, 1)] * 5 and not any(fetch.locked)
+    with c.mu:
+        assert c.engine.seq == 7
+    arm = doc.component("Arm")  # (the frame after the held ones is shown: the rename)
+    assert arm.placeholder == "not_here" and A.asmform.WHY["not_here"] == "Not on this computer"
+    assert doc.component("Bracket-2").placeholder == "not_here" and (NEW, 1) in c.not_here
+    assert net.changes(ASM) == []
+    flaky.fails.clear()  # (the server is well again; the connection comes back)
+    net.drop(ASM)
+    net.connect(ASM, welcome(7))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and doc.component("Arm").placeholder is not None:
+        time.sleep(0.02)
+        settle(c)
+    assert doc.component("Arm").placeholder is None and doc.component("Arm").part["name"] == "Taller"
+    assert doc.component("Bracket-2").placeholder is None and net.changes(ASM) == []
+
+
+def test_the_tries_of_a_state_start_again_on_a_new_socket(net, fetch, flaky):
+    from openswx.collab.blobs import TransferError
+    from openswx_collab_core import decode_server
+    flaky.fails[(NEW, 1)] = -1
+    doc, c = open_asm(net)
+    msg = decode_server(repin_frame(5, cid(doc, "Bracket-1"), NEW))
+    for _ in range(A.STATE_TRIES - 1):
+        with pytest.raises(TransferError) as exc:
+            c.prefetch_states(msg)
+        assert not exc.value.final
+    c.prefetch_states(msg)  # (the last try: the frame goes on)
+    asked = len(fetch.calls)
+    c.prefetch_states(msg)  # (no more tries on this socket)
+    assert fetch.calls[asked:] == []
+    c.hello("tok3n", "openswx-test")  # (a new socket)
+    with pytest.raises(TransferError):
+        c.prefetch_states(msg)
+    assert fetch.calls[asked:] == [(NEW, 1)]
+
+
+def test_an_answer_that_can_never_be_used_lets_the_frame_through_at_once(net, fetch, flaky):
+    flaky.junk.add((NEW, 1))
+    doc, c = open_asm(net)
+    b1 = cid(doc, "Bracket-1")
+    asked = len(fetch.calls)
+    _through_network(c, repin_frame(5, b1, NEW))
+    settle(c)
+    assert fetch.calls[asked:] == [(NEW, 1)]
+    assert doc.component("Bracket-1").placeholder == "not_here" and (NEW, 1) in c.not_here
+    asked = len(fetch.calls)
+    _through_network(c, repin_frame(6, cid(doc, "Bracket-2"), NEW))  # (not asked again on this socket)
+    settle(c)
+    assert fetch.calls[asked:] == [] and doc.component("Bracket-2").placeholder == "not_here"
+
+
+@pytest.mark.parametrize("bad", ["nested", "unreadable"])
+def test_other_answers_that_can_never_be_used_are_final_too(net, fetch, monkeypatch, bad):
+    """Nested too deeply (RecursionError) or refused by the cache (ValueError): final at once, never retried."""
+    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
+    doc, c = open_asm(net)
+    err = RecursionError if bad == "nested" else ValueError
+    calls: list = []
+
+    def put(self, d, s, cont, blobs):
+        calls.append((d, s))
+        raise err("hostile")
+
+    monkeypatch.setattr(ST.StateCache, "put", put)
+    from openswx_collab_core import decode_server
+    first = repin_frame(5, cid(doc, "Bracket-1"), NEW)
+    c.prefetch_states(decode_server(first))  # (no TransferError)
+    c.on_frame(first)
+    settle(c)
+    assert calls == [(NEW, 1)]
+    assert doc.component("Bracket-1").placeholder == "not_here" and (NEW, 1) in c.not_here
+    second = repin_frame(6, cid(doc, "Bracket-2"), NEW)
+    c.prefetch_states(decode_server(second))  # (not asked again on this socket)
+    c.on_frame(second)
+    settle(c)
+    assert calls == [(NEW, 1)] and doc.component("Bracket-2").placeholder == "not_here"
+
+
+def test_a_state_tried_and_kept_is_forgotten_and_a_full_table_gives_up(net, fetch, flaky, monkeypatch):
+    """A state fetched after a failure leaves the count of tries; with no room left to count a failing state, it
+    counts as given up (the frame goes on with a placeholder): never tried again without bound."""
+    from openswx.collab.blobs import TransferError
+    from openswx_collab_core import decode_server
+    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
+    flaky.fails[(NEW, 1)] = 1
+    doc, c = open_asm(net)
+    msg = decode_server(repin_frame(5, cid(doc, "Bracket-1"), NEW))
+    with pytest.raises(TransferError):
+        c.prefetch_states(msg)
+    assert c._state_tries == {(NEW, 1): 1}
+    c.prefetch_states(msg)
+    assert c._state_tries == {}  # (in the cache now: forgotten)
+    monkeypatch.setattr(A.asmform, "MAX_STATES", 1)
+    other = "8" * 32
+    c._state_tries = {("9" * 32, 1): 1}  # (the table is full)
+    flaky.fails[(other, 1)] = -1
+    c.prefetch_states(decode_server(repin_frame(6, cid(doc, "Bracket-2"), other)))  # (no TransferError)
+    assert c._state_tries == {("9" * 32, 1): 1}
+
+
+def test_a_single_5xx_then_success_is_retried_and_shows_no_placeholder(net, fetch, flaky):
+    fetch.states[(NEW, 1)] = _box_state("Taller", 8)
+    flaky.fails[(NEW, 1)] = 1
+    doc, c = open_asm(net)
+    asked = len(fetch.calls)
+    _through_network(c, repin_frame(5, cid(doc, "Bracket-1"), NEW))
+    settle(c)
+    assert fetch.calls[asked:] == [(NEW, 1), (NEW, 1)]
+    assert doc.component("Bracket-1").placeholder is None and doc.component("Bracket-1").part["name"] == "Taller"
+    assert c.not_here == set()
+
+
+# ------------------------------------------------------------------------------- duplicate component names (hostile)
+
+
+def _dup_content(case):
+    """Two components under one name: "text" (Bracket-2 named Bracket-1 by a peer), or "shown" (Base-1's name is not
+    text, so it is shown under its id, and Bracket-2's text name is that id)."""
+    cont = content()
+    comps = cont["components"]
+    if case == "text":
+        comps[2]["name"] = "Bracket-1"
+        return cont, "Bracket-1"
+    comps[0]["name"] = 7
+    comps[2]["name"] = comps[0]["id"]
+    return cont, comps[0]["id"]
+
+
+@pytest.mark.parametrize("case", ["text", "shown"])
+def test_duplicate_component_names_open_unsolved_and_are_written_back_unchanged(net, fetch, case):
+    cont, dup = _dup_content(case)
+    given = {c["id"]: c["x"] for c in cont["components"]}
+    doc, c = open_asm(net, cont=cont)
+    assert not c.diverged and c.sync_status()["sync_state"] != "Out of date"
+    assert [list(x.x) for x in doc.components] == [given[x.id] for x in doc.components]  # (each its own pose)
+    s = doc.summary()  # (never raises)
+    assert [x["name"] for x in s["components"]].count(dup) == 2 and all(type(x["fixed"]) is bool for x in s["components"])
+    failing = set(doc.status["failing"])
+    for m in doc.mates:
+        if dup in (m["a"]["component"], m["b"]["component"]):
+            assert m["name"] in failing  # (an ambiguous name is never guessed)
+    with pytest.raises(DocumentError, match="more than one component"):
+        doc.component(dup)
+    with pytest.raises(Exception, match="more than one component"):
+        S.move_component(dup, position=[1, 2, 3])
+    assert net.changes(ASM) == []
+    auto_accept(net)
+    other = next(x for x in doc.components if x.name != dup)
+    S.move_component(other.name, position=[5, 6, 7])  # (a local edit on another component)
+    sent = net.changes(ASM)
+    assert len(sent) == 1 and all(p[-1] != "name" for p in paths(sent[0]))
+    assert [list(x.x) for x in doc.components if x.name == dup] == [given[x.id] for x in doc.components
+                                                                     if x.name == dup]
+    with c.mu:
+        live = c.engine.live()
+    assert [x.get("name") for x in live["components"]] == [x["name"] for x in cont["components"]]
+    again = AssemblyDocument("Again")  # (reopened from what is written: the names as they came)
+    again.load_dict(doc.to_dict(cloud=True), solve=False, cloud=True)
+    assert [x["name"] for x in again.to_dict(cloud=True)["components"]] == [x["name"] for x in cont["components"]]
+    again.summary()
+
+
+def test_an_instance_whose_seed_name_is_duplicated_keeps_its_own_pin_and_pose():
+    """A pattern instance names its seed by name; when two components have that name, the instance is not placed
+    from either, and its pin is written as it came (never taken from one of them)."""
+    a = {"id": "s1", "name": "Seed", "ref": {"document": BASE, "seq": 3}, "x": [0, 0, 0, 0, 0, 0], "fixed": True}
+    b = {"id": "s2", "name": "Seed", "ref": {"document": BRACKET, "seq": 5}, "x": [0, 0, 0, 9, 0, 0], "fixed": True}
+    inst = {"id": "i1", "name": "Seed-2", "ref": {"document": BASE, "seq": 3}, "x": [0, 0, 0, 1, 2, 3], "fixed": False,
+            "derived": {"feature": "Pattern1", "seed": "Seed", "index": 1}}
+    d = {"format": "openswx-assembly", "version": 1, "name": "P", "components": [a, b, inst], "mates": [],
+         "features": [{"id": "f1", "name": "Pattern1", "type": "linear", "seeds": ["Seed"], "count": 2,
+                       "spacing": 10, "direction": [1, 0, 0]}]}
+    asm = AssemblyDocument("P")
+    asm.load_dict(copy.deepcopy(d), solve=False, cloud=True)
+    asm.solve()
+    got = asm.to_dict(cloud=True)["components"]
+    assert got[2]["ref"] == inst["ref"] and got[2]["x"] == inst["x"]
+
+
+# --------------------------------------------------------------------------------------- a peer's fixed (hostile)
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, [], None, {"a": 1}])
+def test_a_non_bool_fixed_from_a_peer_is_not_fixed_and_goes_back_unchanged(net, fetch, bad):
+    cont = content()
+    cont["components"][1]["fixed"] = bad
+    doc, c = open_asm(net, cont=cont)
+    comp = doc.components[1]
+    assert comp.fixed is False
+    s = doc.summary()
+    assert all(type(x["fixed"]) is bool for x in s["components"]) and s["components"][1]["fixed"] is False
+    assert doc.to_dict(cloud=True)["components"][1]["fixed"] == bad
+    auto_accept(net)
+    S.move_component(doc.components[2].name, position=[5, 6, 7])  # (another component: fixed goes back as it came)
+    assert doc.to_dict(cloud=True)["components"][1]["fixed"] == bad
+    assert all(p != ("components", comp.id, "fixed") for ch in net.changes(ASM) for p in paths(ch))
+    S.fix_component(comp.name)  # (a local change writes a bool)
+    assert doc.to_dict(cloud=True)["components"][1]["fixed"] is True
+    S.fix_component(comp.name, False)  # (and undoing it locally writes False, never the peer's value again)
+    assert doc.to_dict(cloud=True)["components"][1]["fixed"] is False
+    last = net.changes(ASM)[-1]
+    assert [op["value"] for op in last["ops"] if tuple(op.get("path", ())) == ("components", comp.id, "fixed")] == [
+        False]
+    assert net.changes(ASM)[-1]["ops"] and any(p == ("components", comp.id, "fixed") for p in paths(net.changes(ASM)[-1]))
+
+
+def test_component_lookup_by_name_stays_fast_on_a_large_assembly(monkeypatch):
+    """`component(name)` is called per mate entity and per seed: on 20,000 components, 20,000 lookups take well under
+    a second (one name index, built once while nothing changes), and a rename or a new component is seen at once."""
+    from openswx.core.assembly import Component
+    asm = AssemblyDocument("Big")
+    asm.components = [Component(f"P-{i}", {}, None, [0.0] * 6, False) for i in range(20_000)]
+    builds: list = []
+    real = AssemblyDocument._build_names
+    monkeypatch.setattr(AssemblyDocument, "_build_names", lambda self: builds.append(1) or real(self))
+    t0 = time.perf_counter()
+    for i in range(20_000):
+        assert asm.component(f"P-{i}").name == f"P-{i}"
+    assert time.perf_counter() - t0 < 1.0 and len(builds) == 1
+    asm.components[5].name = "P-6"  # (a rename makes a duplicate: refused at once)
+    with pytest.raises(DocumentError, match="more than one component"):
+        asm.component("P-6")
+    asm.components[5].name = "Renamed"
+    assert asm.component("Renamed") is asm.components[5]
+    asm.components.append(Component("New-1", {}, None, [0.0] * 6, False))
+    assert asm.component("New-1") is asm.components[-1]
+    asm.components = [c for c in asm.components if c.name != "New-1"]
+    with pytest.raises(DocumentError, match="no component"):
+        asm.component("New-1")

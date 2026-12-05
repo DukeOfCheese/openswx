@@ -4,6 +4,9 @@ stdin/stdout (tests/collab_server.py starts it).
 Requests are JSON lines:
     {"call": name, "args": {...}}       run a command as the UI would; -> {"result": ...} or {"error": "..."},
                                         with "seconds": how long the command took in this process
+    {"mcp": tool, "args": {...}}        the same through the MCP server (M.build_mcp("core,collab,assembly"), server.call_tool:
+                                        schema, argument coercion, refusal as a tool error); -> {"result": the tool's
+                                        JSON} or {"error": the tool error's text}
     {"settle": seq, "timeout": s}       wait until the active cloud document is up to date with the server (at
                                         least at `seq`, nothing pending, nothing received waiting to be shown);
                                         -> {"digest": ...}
@@ -133,6 +136,26 @@ def settle(seq: int | None, timeout: float) -> dict:
     raise TimeoutError(f"not settled after {timeout} s: {c.status() if c else 'no cloud document'}")
 
 
+MCP = None
+
+
+def mcp_call(tool: str, args: dict) -> dict:
+    """One tool call through the MCP server of this process (core, collab and assembly toolsets)."""
+    import asyncio
+
+    global MCP
+    if MCP is None:
+        from openswx.server import mcp_server
+        MCP = mcp_server.build_mcp("core,collab,assembly")
+    try:
+        r = asyncio.run(MCP.call_tool(tool, args))
+    except Exception as exc:  # noqa: BLE001  (a refusal is a ToolError: the agent sees its text)
+        return {"error": str(exc)}
+    if getattr(r, "isError", False):
+        return {"error": "".join(getattr(c, "text", "") for c in r.content)}
+    return {"result": json.loads(r.content[0].text) if r.content else None}
+
+
 def main() -> None:
     _count_builds()
     OUT.write(json.dumps({"ready": True}) + "\n")
@@ -148,6 +171,8 @@ def main() -> None:
                 except S.CommandError as exc:
                     out = {"error": str(exc)}
                 out["seconds"] = time.perf_counter() - t0
+            elif "mcp" in req:
+                out = mcp_call(req["mcp"], req.get("args") or {})
             elif "settle" in req:
                 out = {"digest": settle(req["settle"], req.get("timeout", 60))}
             elif "offline" in req:

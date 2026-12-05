@@ -154,6 +154,7 @@ class FakeServer:
         self.projects = {"p1": {"id": "p1", "name": "Rover", "org_id": "o1", "role": "owner"},
                          "p2": {"id": "p2", "name": "Arm", "org_id": "o1", "role": "editor"},
                          "p3": {"id": "p3", "name": "Notes", "org_id": "o2", "role": "viewer"}}
+        self.delete_409 = None
         self.folders: dict[str, dict] = {}
         self.docs: dict[str, dict] = {}
         self.states: dict[tuple[str, int], dict] = {}
@@ -270,6 +271,10 @@ class FakeServer:
                     d["folder_id"] = body["folder_id"]
                 return httpx.Response(200, json={**d, "role": self.projects[d["project_id"]]["role"]})
             if m == "DELETE":
+                if self.delete_409 is not None:  # (the answer a part that assemblies use gets: a body, or a callable)
+                    return httpx.Response(409, content=self.delete_409 if isinstance(self.delete_409, bytes)
+                                          else json.dumps(self.delete_409).encode(),
+                                          headers={"content-type": "application/json"})
                 del self.docs[d["id"]]
                 return httpx.Response(204)
         if len(parts) >= 3 and parts[0] == "documents":

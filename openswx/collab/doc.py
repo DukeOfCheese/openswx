@@ -101,6 +101,18 @@ SNAPSHOT_IDLE = 2.0
 MAX_READS = 1000
 HELD_REASON_MAX = 200  # characters of the server's reason shown for a held part
 UPGRADE_TRIES = 5  # reconnects after upgrades refused stale in a row (someone keeps editing), then view only
+# This user's changes and their answers, for re-pinning an assembly's components after Edit Part in context
+# (asmdoc.py): the change ids made in this process (`own_changes`, the last OWN_KEPT, per document: a part closed
+# and opened again goes on counting), and in the store's meta the last ANSWERS_KEPT accepted ({change id: seq}),
+# refused ([change id]) and replaced ({rolled-back id: the id it was made again as, or "" when it was not made
+# again}, after name_taken or missing_blob) - read back after a restart, so hostile input (`read_answers`). The meta
+# is written once per batch of frames (`_flush_answers`), never once per answer. The answers to the changes a pending
+# re-pin waits for (`watch`, told by the assembly as the re-pin is made, and the ids those were made again as) are
+# kept past that window until the assembly no longer waits for them, so no burst of later answers can push them out.
+OWN_KEPT = 10_000
+ANSWERS_KEPT = 500
+WATCH_KEPT = 10_000  # (change ids watched for re-pins: asmdoc.WAITS_KEPT for each of asmdoc.MAX_REPINS)
+CHANGE_ID_MAX = 200  # (characters of a change id kept in the answers)
 _HEX64 = re.compile(rb"[0-9a-f]{64}")  # (a blob hash, as the engine's saved state holds it: `_collect_blobs`)
 _LABEL = re.compile(r"([A-Za-z]+)(\d+)")
 
@@ -219,6 +231,83 @@ def _feature_strings(features) -> dict[str, str]:
     return {f.get("id"): json.dumps(f, sort_keys=True, default=str) for f in features if isinstance(f, dict)}
 
 
+def _change_id(v) -> bool:
+    return isinstance(v, str) and 0 < len(v) <= CHANGE_ID_MAX
+
+
+def _seq_ok(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _rolled_ids(ev: dict) -> list[str]:
+    """The ids of the changes an event took back: its own change id, then those rolled back with it."""
+    out = [ev.get("change_id")] + [r.get("change_id") for r in ev.get("rolled_back") or [] if isinstance(r, dict)]
+    return list(dict.fromkeys(x for x in out if _change_id(x)))
+
+
+class _Own:
+    """The ids of this user's local changes to one document in this process (oldest first), and how many were dropped
+    from the front (so a count taken before stays valid)."""
+
+    def __init__(self):
+        self.ids: list[str] = []
+        self.base = 0
+
+
+OWN: dict[tuple[str, str], _Own] = {}  # (host, document id) -> its _Own, kept across clients of this process
+_OWN_MU = threading.Lock()
+
+
+def own_since(host: str, doc_id: str, n) -> list[str]:
+    """The ids of this user's local changes to document `doc_id` on `host` made in this process after the first `n` (a
+    client's own_count then), whether a client of it is open or not."""
+    if isinstance(n, bool) or not isinstance(n, int):
+        return []
+    with _OWN_MU:
+        rec = OWN.get((host, doc_id))
+        return list(rec.ids[max(0, n - rec.base):]) if rec is not None else []
+
+
+def read_watch(meta) -> list[str]:
+    """The change ids a store's meta says pending re-pins wait for (`watch`): change ids only, the last WATCH_KEPT."""
+    v = meta.get("watch") if isinstance(meta, dict) else None
+    return list(dict.fromkeys(x for x in v[-WATCH_KEPT:] if _change_id(x))) if isinstance(v, list) else []
+
+
+def _keep_answers(keys: list, watch) -> set:
+    """Of `keys` (oldest first), those kept: the newest ANSWERS_KEPT not in `watch`, and every one in it."""
+    out, n = set(), 0
+    for k in reversed(keys):
+        if k in watch:
+            out.add(k)
+        elif n < ANSWERS_KEPT:
+            out.add(k)
+            n += 1
+    return out
+
+
+def read_answers(meta) -> tuple[dict[str, int], list[str], dict[str, str]]:
+    """(accepted {change id: seq}, refused [change id], replaced {old id: new id}) from a store's meta: whatever is
+    not of that shape is left out; of each, the last ANSWERS_KEPT are read, and those of the changes in `watch`."""
+    m = meta if isinstance(meta, dict) else {}
+    watch = set(read_watch(m))
+    acc, ref, rep = m.get("accepted"), m.get("refused"), m.get("replaced")
+    most = ANSWERS_KEPT + WATCH_KEPT
+    accepted = {k: v for k, v in list(acc.items())[-most:] if _change_id(k) and _seq_ok(v)} \
+        if isinstance(acc, dict) else {}
+    refused = list(dict.fromkeys(x for x in ref[-most:] if _change_id(x))) if isinstance(ref, list) else []
+    replaced = {k: v for k, v in list(rep.items())[-most:] if _change_id(k) and (v == "" or _change_id(v))} \
+        if isinstance(rep, dict) else {}
+    keep = _keep_answers(list(accepted), watch)
+    accepted = {k: v for k, v in accepted.items() if k in keep}
+    keep = _keep_answers(refused, watch)
+    refused = [x for x in refused if x in keep]
+    keep = _keep_answers(list(replaced), watch)
+    replaced = {k: v for k, v in replaced.items() if k in keep}
+    return accepted, refused, replaced
+
+
+
 def client_class(kind: str) -> type["DocClient"]:
     """The client for a cloud document of `kind` ("part" or "assembly")."""
     if kind == "assembly":
@@ -303,6 +392,12 @@ class DocClient:
         self._reload_due = False
         self.diverged = False  # (the open part could not be shown as the engine has it: reloaded before any diff)
         self.backed_up_seq: int | None = None  # (backup.py)
+        with _OWN_MU:  # (this user's changes to this document in this process: kept when it is opened again)
+            self._own_rec = OWN.setdefault((self.host, doc_id), _Own())
+        self.answers: tuple[dict, list, dict] = ({}, [], {})  # (read_answers: from the store's meta, then received)
+        self._answers_dirty = False  # (answers not written to the store's meta yet: `_flush_answers`)
+        self._answers_new: tuple[dict, list, dict] = ({}, [], {})  # (answers the open assemblies were not given yet)
+        self.watch: dict[str, None] = {}  # (change ids pending re-pins wait for: their answers kept past the window)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -335,8 +430,11 @@ class DocClient:
         self._open_store()
         self.blobs = B.Blobs(self.store.blob_folder if self.store is not None else None)
         if self.store is not None:  # (a hold outlives a restart: nothing is sent until the changes are given up)
-            held = (self.store.read_meta() or {}).get("held_reason")
+            kept = self.store.read_meta() or {}
+            held = kept.get("held_reason")
             self.held_reason = held if isinstance(held, str) and held else None
+            self.answers = read_answers(kept)
+            self.watch = dict.fromkeys(read_watch(kept))
         if content is not None:
             if doc is None:
                 raise ValueError("content without the document that shows it")
@@ -499,6 +597,7 @@ class DocClient:
                     out = self._receive_locked(frame) if gen == self.gen else None
                 if out is not None:
                     self._after_receive(out)
+            self._flush_answers()
 
     def _fill(self, doc=None) -> None:
         """Show the engine's live document in the open document (whole: `_show`), keeping this user's own keys:
@@ -731,6 +830,7 @@ class DocClient:
         if self.records_since >= SNAPSHOT_EVERY:  # (keep the queue short, the snapshot not far behind)
             with self.mu:
                 self._snapshot()
+        self._flush_answers()
         self._report()
 
     def _receive_locked(self, frame: bytes) -> dict | None:
@@ -773,6 +873,8 @@ class DocClient:
             elif kind == "accepted":
                 self.report_due = True
                 self._unsaved(1)
+                if _change_id(ev.get("change_id")) and _seq_ok(ev.get("seq")):
+                    self._answered(accepted={ev["change_id"]: ev["seq"]})
                 if self.upgrade_id is not None and ev.get("change_id") == self.upgrade_id:
                     self._upgraded()
             elif kind == "refused" and self.upgrade_id is not None and ev.get("change_id") == self.upgrade_id:
@@ -900,6 +1002,7 @@ class DocClient:
             work = self.blobs.internalize(work, strict=False)  # (before the snapshot may remove its blobs)
             if res is not None:
                 self._snapshot()
+                self._answered(refused=_rolled_ids({"rolled_back": res[1]}))
         path = None
         try:
             path = copies.keep(work, self.part_name())
@@ -1033,6 +1136,7 @@ class DocClient:
         who = sorted({self._name_of(c.get("by")) for c in ev.get("conflicts") or []})
         issue = self._refused_issue(ev, text, who, path)
         with self.mu:
+            self._answered(refused=_rolled_ids(ev))
             self.conflicts.append({"time": time.time(), "change_id": ev.get("change_id"), "code": ev.get("code") or
                                    ev["kind"], "message": ev.get("message", ""), "text": text,
                                    "commands": [r.get("command") for r in rolled],
@@ -1133,6 +1237,8 @@ class DocClient:
                     f"would have brought back the {self._item_word(where)} {item.get('name') or item['id']}, so "
                     f"nothing was brought back")
             # (no Apply again: it would bring back another client's item as a plain change, which only an undo may)
+            with self.mu:
+                self._answered(refused=_rolled_ids(ev))
             self._notice("refused", text, None, self._refused_issue(ev, text, [], None, apply=False))
             return self._patch(rollback_ops)
         if renamed is not None:
@@ -1141,17 +1247,22 @@ class DocClient:
             at = min((int(r.get("at_ms") or 0) for r in rolled), default=_now_ms()) or _now_ms()
             command = (rolled[-1].get("command") if rolled else None) or "rename"
             reads = self._reads(renamed, self._written_vs(renamed, live))
+            change_id = uuid.uuid4().hex
             try:
                 with self.mu:
-                    made = self.engine.local_change(renamed, reads, uuid.uuid4().hex, command, offline, at)
+                    made = self.engine.local_change(renamed, reads, change_id, command, offline, at)
                     if made is not None:
                         self._record(made)
+                        self._own(change_id)
+                        self._answered(replaced=dict.fromkeys(_rolled_ids(ev), change_id))
                 if made is not None:
                     ops = self._ops_between(before, renamed)
                     return self._patch(ops)
             except (ValueError, OSError, RuntimeError, RecursionError):  # (EngineStopped is a RuntimeError)
                 log.exception("could not make %s's change again under a free name", self.doc_id)
         text = f"{ev['name']} is taken; your change was undone"
+        with self.mu:
+            self._answered(refused=_rolled_ids(ev))
         self._notice("refused", text, None, self._refused_issue(ev, text, [], None))
         return self._patch(rollback_ops)
 
@@ -1210,6 +1321,10 @@ class DocClient:
                 if made is not None:
                     self._reblobbed.add(change_id)  # (a second missing_blob for it is an ordinary refusal)
                     self._record(made)
+                    self._own(change_id)
+                    self._answered(replaced=dict.fromkeys(_rolled_ids(ev), change_id))
+                else:  # (nothing to make again: those changes are gone, never answered)
+                    self._answered(replaced=dict.fromkeys(_rolled_ids(ev), ""))
         except (ValueError, OSError, EngineStopped, RecursionError):
             log.exception("could not make %s's change again after missing_blob", self.doc_id)
             return False
@@ -1404,9 +1519,10 @@ class DocClient:
             return
         reads = self._reads(after, written)
         offline = not self.online
+        change_id = uuid.uuid4().hex
         with self.mu:
             try:
-                made = self.engine.local_change(after, reads, uuid.uuid4().hex, command[:200], offline, _now_ms())
+                made = self.engine.local_change(after, reads, change_id, command[:200], offline, _now_ms())
             except (ValueError, RecursionError) as exc:
                 err = exc
             except EngineStopped as exc:
@@ -1417,6 +1533,7 @@ class DocClient:
                 self._feature_json = strings
                 if made is not None:
                     self._record(made)
+                    self._own(change_id)
                     self._my_sketches |= {f.get("id") for f in after.get("features") or []
                                           if f.get("id") in written and f.get("type") == "sketch"}
         if err is not None:
@@ -1425,6 +1542,154 @@ class DocClient:
                                 f"server ({err}); it was undone") from err
         doc.dirty = False  # (kept by the server and the store: nothing to save, nothing to recover)
         changed()
+
+    # ------------------------------------------------------------------------- this user's changes and answers
+
+    @property
+    def own_changes(self) -> list[str]:
+        """The ids of this user's local changes to this document made in this process, oldest first (the last
+        OWN_KEPT; the same list for a client of the document opened again)."""
+        return self._own_rec.ids
+
+    def _own(self, change_id: str) -> None:
+        """A local change of this user's was made (call with mu held): its id goes to own_changes."""
+        rec = self._own_rec
+        with _OWN_MU:
+            rec.ids.append(change_id)
+            extra = len(rec.ids) - OWN_KEPT
+            if extra > 0:
+                del rec.ids[:extra]
+                rec.base += extra
+
+    def own_count(self) -> int:
+        """How many local changes of this user's to this document were made in this process (what `own_since` counts
+        from)."""
+        rec = self._own_rec
+        with _OWN_MU:
+            return rec.base + len(rec.ids)
+
+    def own_since(self, n: int) -> list[str]:
+        """The ids of this user's local changes to this document made after the first `n` (own_count then)."""
+        return own_since(self.host, self.doc_id, n)
+
+    def _answered(self, accepted: dict | None = None, refused=(), replaced: dict | None = None) -> None:
+        """Answers to changes of ours (call with mu held): kept (the last ANSWERS_KEPT of each), to be written to the
+        store's meta and handed to the open assemblies at the end of the batch of frames (`_flush_answers`). No I/O."""
+        acc, ref, rep = self.answers
+        nacc, nref, nrep = self._answers_new
+        got = False
+        for k, v in (accepted or {}).items():
+            acc.pop(k, None)
+            acc[k] = nacc[k] = v
+            got = True
+        for k in refused:
+            if _change_id(k) and k not in ref:
+                ref.append(k)
+                nref.append(k)
+                got = True
+        for k, v in (replaced or {}).items():
+            if _change_id(k):
+                rep.pop(k, None)
+                rep[k] = nrep[k] = v
+                got = True
+                if k in self.watch and v:  # (made again: its new id is waited for in its place)
+                    self.watch[v] = None
+        if not got:
+            return
+        self._trim_answers()
+        self._answers_dirty = True
+
+    def _trim_answers(self) -> None:
+        """Keep the newest ANSWERS_KEPT answers of each kind, and every answer to a watched change (mu held)."""
+        acc, ref, rep = self.answers
+        excess = len(self.watch) - WATCH_KEPT
+        if excess > 0:
+            for k in list(self.watch)[:excess]:
+                del self.watch[k]
+        for d in (acc, rep):
+            if len(d) > ANSWERS_KEPT:
+                keep = _keep_answers(list(d), self.watch)
+                for k in [k for k in d if k not in keep]:
+                    del d[k]
+        if len(ref) > ANSWERS_KEPT:
+            keep = _keep_answers(ref, self.watch)
+            ref[:] = [x for x in ref if x in keep]
+
+    def watch_changes(self, change_ids) -> list[str]:
+        """A pending re-pin waits for `change_ids` (APP.lock held, from the assembly): their answers, and those of the
+        ids they were made again as (now or later: `_answered`), are kept past the window (in the store's meta at once,
+        for a restart) until `unwatch_changes`. Returns the ids now watched for them."""
+        out: list[str] = []
+        with self.mu:
+            rep = self.answers[2]
+            for k in change_ids:
+                for _ in range(16):  # (made again, perhaps more than once: a bounded walk)
+                    if not _change_id(k):
+                        break
+                    self.watch.pop(k, None)
+                    self.watch[k] = None
+                    out.append(k)
+                    if k not in rep:
+                        break
+                    k = rep[k]
+            self._trim_answers()
+            self._answers_dirty = True
+        self._flush_answers(notify=False)
+        return out
+
+    def unwatch_changes(self, change_ids, keep=frozenset()) -> None:
+        """No pending re-pin waits for `change_ids` any more, nor for the ids they were made again as unless in `keep`
+        (still waited for): their answers go back to the window (written with the next batch of answers; no I/O)."""
+        with self.mu:
+            rep, n = self.answers[2], len(self.watch)
+            for k in change_ids:
+                for _ in range(16):  # (made again, perhaps more than once: a bounded walk)
+                    if k in keep:
+                        break
+                    self.watch.pop(k, None)
+                    if k not in rep:
+                        break
+                    k = rep[k]
+            if len(self.watch) != n:
+                self._trim_answers()
+                self._answers_dirty = True
+
+    def _flush_answers(self, notify: bool = True) -> None:
+        """Write the answers received since the last flush to the store's meta (one write for the whole batch, with mu
+        let go), then (notify) hand them to the open assemblies whose pending re-pins wait on this document
+        (`part_answered`: queued for the applier, so any thread and lock may call this). Called at the end of each
+        pump, of the wait for the welcome, of a command that gave changes up, and at close."""
+        with self.mu:
+            snap = None
+            if self._answers_dirty:
+                acc, ref, rep = self.answers
+                snap = {"accepted": dict(acc), "refused": list(ref), "replaced": dict(rep) or None,
+                        "watch": list(self.watch) or None}
+                self._answers_dirty = False
+            new = None
+            if notify and any(self._answers_new):
+                new, self._answers_new = self._answers_new, ({}, [], {})
+        store = self.store
+        if snap is not None and store is not None:
+            try:
+                store.write_meta(**snap)
+            except OSError:
+                log.exception("could not write the answers of %s", self.doc_id)
+        if new is None:
+            return
+        for c in list(CLIENTS.values()):
+            hook = getattr(c, "part_answered", None)
+            if c is not self and hook is not None:
+                try:
+                    hook(self.doc_id, new)
+                except Exception:  # noqa: BLE001 - an answer is never lost to another client's failure
+                    log.exception("could not hand the answers of %s to %s", self.doc_id, c.doc_id)
+
+    def answers_now(self) -> tuple[dict, list, dict]:
+        """A copy of the answers (accepted, refused, replaced), for `judge`."""
+        with self.mu:
+            acc, ref, rep = self.answers
+            return dict(acc), list(ref), dict(rep)
 
     def _record(self, made) -> None:
         """A record on disk (fsync), then its frame on the network (call with mu held)."""
@@ -1552,8 +1817,9 @@ class DocClient:
         offline = not self.online
         with self.mu:
             fn = self.engine.undo if which == "undo" else self.engine.redo
+            change_id = uuid.uuid4().hex
             try:
-                res = fn(uuid.uuid4().hex, offline, _now_ms())
+                res = fn(change_id, offline, _now_ms())
             except (ValueError, RecursionError) as exc:
                 raise DocumentError(f"cannot {which} in this cloud {self.NOUN}: {exc}") from exc
             except EngineStopped as exc:
@@ -1566,6 +1832,7 @@ class DocClient:
                                     f"nothing to redo in this cloud {self.NOUN}")
             ops = res[0]
             self._record(res)
+            self._own(change_id)  # (an undo in context is part of the state a re-pin takes too)
         if self._patch(ops):
             try:
                 self.doc.rebuild()
@@ -1598,6 +1865,7 @@ class DocClient:
             before, rolled = res
             before = self.blobs.internalize(before, strict=False)  # (before the snapshot may remove its blobs)
             self._snapshot()
+            self._answered(refused=_rolled_ids({"rolled_back": rolled}))
             if self.held_reason is not None:
                 self.held_reason = None
                 self._write_hold()
@@ -1614,6 +1882,7 @@ class DocClient:
         self._reload()
         if foreign and self.network is not None:
             self.network.attach(self)
+        self._flush_answers()
         n = len(rolled)
         text = ((why or f"{n} held change{'s' if n != 1 else ''} given up")
                 + (f"; a copy of your edits was kept: {path}" if path else ""))
@@ -2057,6 +2326,7 @@ class DocClient:
                 self.network.detach(self.doc_id)
             except Exception:  # noqa: BLE001
                 log.exception("detach of %s failed", self.doc_id)
+        self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)
         with self.cond:
             if self.store is not None:
                 self._snapshot()

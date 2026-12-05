@@ -16,6 +16,10 @@ offline and edits it; Ada deletes a sibling folder with the part in it and chang
 edit, refused when he is back, is a Sync issue that Apply again puts in; and Ada, updated to a newer part format,
 upgrades the part while Bob (the old format) is offline with an edit waiting, which he keeps as an old-format copy.
 
+Then nested assemblies, in a third world: a subassembly updated in its own document (Bob takes one of its parts'
+newer changes and names a version) shows as an update in the assembly above it that Ada has open, and its Review
+says how many of the subassembly's own parts still have newer changes.
+
 The tests of each world run in order and share its server, relays and peers. Skipped without the server program
 (tests/collab_server.py says where it is looked for).
 """
@@ -450,3 +454,87 @@ def test_drive_a_format_upgrade_keeps_bob_s_old_format_work_as_a_copy(drive):
     assert data["version"] == 2 and "test_migrated" not in data  # (his work in the format he made it in)
     assert next(f for f in data["features"] if f["name"] == "Boss-Extrude1")["params"]["depth"] == 35
     assert depth_of(a) == 31  # (Ada's part: the server's, without Bob's edit)
+
+
+# ---------------------------------------------------------------------- nested assemblies (a world of its own)
+@pytest.fixture(scope="module")
+def nested():
+    with _two_peers() as w:
+        yield w
+
+
+def agree_asm(w, doc_id: str, name: str) -> tuple[dict, dict]:
+    """Ada and Bob up to date on the cloud assembly `name`: nothing waiting, the same seq, document and pins as
+    each other and as the server."""
+    from collab_server import fingerprint
+    for p in (w["a"], w["b"]):
+        p.call("activate_document", name=name)
+    seq = max(p.ask(settle=None)["digest"]["seq"] for p in (w["a"], w["b"]))
+    da, db = (p.ask(settle=seq)["digest"] for p in (w["a"], w["b"]))
+    for k in ("doc", "components", "failing", "volume", "seq", "placeholders"):
+        assert da[k] == db[k], f"{k}: Ada {da[k]!r} / Bob {db[k]!r}"
+    assert da["doc"] == da["confirmed"] and db["doc"] == db["confirmed"]
+    on_server = w["http"].get(f"/api/documents/{doc_id}/content", headers=w["ada"]).json()
+    assert on_server["seq"] == da["seq"] and da["doc"] == fingerprint(on_server["content"])
+    return da, db
+
+
+def cloud_box(peer, name: str, x: float) -> str:
+    doc = peer.call("collab_new_part", project="Rover", name=name)["document_id"]
+    sk = peer.call("create_sketch", plane="Top")["sketch"]
+    peer.call("sketch_rectangle", sketch=sk, corner1=[-x / 2, -10], corner2=[x / 2, 10])
+    peer.call("extrude", sketch=sk, depth=10)
+    return doc
+
+
+def test_nested_a_subassembly_updated_in_its_own_document_is_an_update_above_with_the_hint(nested):
+    """Wheel and Axle in the subassembly Bogie, Bogie in Chassis. Ada changes both parts; Bob, in Bogie, takes only
+    the Wheel's change and names a version; Ada's open Chassis shows Bogie with a newer version, and its Review says
+    one of Bogie's own parts still has newer changes. Ada updates: Chassis now uses the Bogie Bob made."""
+    a, b, st = nested["a"], nested["b"], nested["state"]
+    wheel, axle = cloud_box(a, "Wheel", 40), cloud_box(a, "Axle", 20)
+    bogie = a.call("collab_new_assembly", project="Rover", name="Bogie")["document_id"]
+    a.call("insert_component", document_id=wheel)
+    a.call("insert_component", document_id=axle, position=[60, 0, 0])
+    chassis = a.call("collab_new_assembly", project="Rover", name="Chassis")["document_id"]
+    assert a.call("insert_component", document_id=bogie)["component"] == "Bogie-1"
+    for d in (wheel, axle, bogie, chassis):
+        wait_for(lambda d=d: doc_status(a, d)["pending"] == 0 and doc_status(a, d)["online"], timeout=30,
+                 what="Ada's documents sent")
+    st.update(chassis=chassis)
+    b.call("collab_open", document_id=chassis)
+    da, _ = agree_asm(nested, chassis, "Chassis")
+    v0 = da["volume"]
+    assert a.call("activate_document", name="Chassis")["cloud_updates"] is None
+
+    for name in ("Wheel", "Axle"):  # (both parts made 5 mm deeper)
+        a.call("activate_document", name=name)
+        a.call("edit_feature", name="Boss-Extrude1", params={"depth": 15})
+    for d in (wheel, axle):
+        wait_for(lambda d=d: doc_status(a, d)["pending"] == 0, timeout=30, what="Ada's part edits accepted")
+
+    b.call("collab_open", document_id=bogie)
+    banner = wait_for(lambda: b.call("activate_document", name="Bogie").get("cloud_updates"), timeout=30,
+                      what="Bob's banner in Bogie")
+    assert banner["text"] == "2 parts have newer changes"
+    assert b.call("collab_update", components=["Wheel-1"])["updated"] == ["Wheel-1"]
+    wait_for(lambda: doc_status(b, bogie)["pending"] == 0, timeout=30, what="Bob's update accepted")
+    b.call("collab_name_version", name="Rev B")
+
+    # Ada's Chassis, open all along: the server's reference.update brings the banner at once
+    banner = wait_for(lambda: a.call("activate_document", name="Chassis").get("cloud_updates"), timeout=30,
+                      what="Ada's banner in Chassis")
+    assert banner == {"text": "1 part has newer changes", "as_of": None, "review": True}
+    marks = {c["name"]: c["cloud"]["update"] for c in a.call("activate_document", name="Chassis")["components"]}
+    assert marks == {"Bogie-1": "version"}
+    [e] = a.call("collab_updates")["documents"]
+    assert e["document"] == bogie and e["kind"] == "assembly" and e["latest_version"]["name"] == "Rev B"
+    assert e["authors"] == ["Bob"] and e["nested_updates"] == 1  # (the Axle's change: Bob did not take it)
+    out = a.call("collab_update")
+    assert out["updated"] == ["Bogie-1"] and out["failing_mates"] == []
+    da, db = agree_asm(nested, chassis, "Chassis")
+    [(_, ref, _)] = da["components"]
+    assert ref["document"] == bogie and ref["version"] == "Rev B"
+    assert db["volume"] == pytest.approx(v0 + 40 * 20 * 5, rel=1e-6)  # (the Wheel's change only)
+    assert a.call("activate_document", name="Chassis")["cloud_updates"] is None or wait_for(
+        lambda: a.call("activate_document", name="Chassis")["cloud_updates"] is None, what="the banner gone")

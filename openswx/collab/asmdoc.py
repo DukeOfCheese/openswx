@@ -13,6 +13,13 @@ Remote changes are shown as given: the open assembly is loaded again from `live(
 cache, never the network), positions as they came, nothing solved, no pattern instance made again, so the next diff
 sends nothing back. Only a local command solves, and its change carries what that solve moved.
 
+Edit Part in context on a component (commands/assembly.py, commands_collab.edit_cloud_in_context) opens its part's cloud
+document; every component pinned to the same state follows the open part (its local `link`, never written: the
+cloud form has none) until it is re-pinned. Returning re-pins them, as one change, to the state the server gave this
+user's last part change made in context; while those changes wait for their answer, a pending re-pin (`repins`, kept
+in the store's meta) is made once the part's client reports them accepted (`part_answered`, then the applier), or
+when the assembly opens again: never under the network, never moving a pin back.
+
 A state that cannot be had is a placeholder ("no_access": 404 or past a limit; "not_here": not on this computer).
 The tree's expansion is bounded too (`MAX_EXPANDED`): states are shared, so a few hundred of them can describe an
 assembly of astronomically many instances; past the bound the rest are placeholders.
@@ -24,6 +31,7 @@ import copy
 import json
 import logging
 import threading
+from typing import Any
 
 from openswx import session as S
 from openswx.collab import asmform
@@ -45,6 +53,18 @@ LISTS = ("components", "mates", "features")  # the keyed lists of an assembly
 # shared states would otherwise let 16 levels of 10 components describe 10**16 of them.
 MAX_EXPANDED = 100_000
 SEED_TYPES = ("linear", "circular", "mirror")  # assembly features whose `seeds` name components
+MAX_REPINS = 100  # pending re-pins kept per assembly (the oldest goes first)
+# components the pending re-pins of an assembly name in all (no more than it can show: the oldest re-pins go first)
+MAX_REPIN_COMPONENTS = MAX_EXPANDED
+ID_MAX = 200  # characters of a component id in a pending re-pin
+# changes a pending re-pin still waits for: the newest. Answers come in the order the changes were made, so those
+# before them are answered first; a refused one rolls back the ones that depend on it with it, and those are waited for.
+# The part is told to keep their answers (`watch_changes`: past its window of doc.ANSWERS_KEPT, in its meta too), so no
+# burst of later answers, with the assembly open or closed, leaves a re-pin waiting for an answer no longer kept.
+WAITS_KEPT = 100
+# fetches of one state a frame waits for per connection (a network failure or a 5xx, with the network's back-off
+# between them); then the frame goes on with a "not_here" placeholder, and the next welcome (`_refetch`) tries again
+STATE_TRIES = 5
 
 _TRIMMED: set[str] = set()  # servers whose state cache was trimmed since this process started
 _TRIM_MU = threading.Lock()
@@ -100,6 +120,99 @@ def _cut(cont: dict, budget: int, memo: dict, placeholder: dict) -> tuple[dict, 
     return {**cont, "components": out}, used
 
 
+def read_repins(v) -> list[dict]:
+    """The pending re-pins in a store's meta (hostile input: written by this program, but read back after a restart):
+    each {"components": [component ids], "document", "from_seq", "waits": [change ids not answered yet], "seq"?: the
+    highest seq the server gave those already accepted, "refused"?: true}, rebuilt from those fields; an entry of
+    another shape is left out, and at most the last MAX_REPINS, naming at most MAX_REPIN_COMPONENTS, are kept (the
+    limits `add_repin` keeps to)."""
+    if not isinstance(v, list):
+        return []
+    out = []
+    for rp in v[-MAX_REPINS:]:
+        if not isinstance(rp, dict):
+            continue
+        comps, doc, seq, waits = rp.get("components"), rp.get("document"), rp.get("from_seq"), rp.get("waits")
+        got, refused = rp.get("seq"), rp.get("refused", False)
+        if not (isinstance(comps, list) and 0 < len(comps) <= MAX_REPIN_COMPONENTS
+                and all(isinstance(x, str) and 0 < len(x) <= ID_MAX for x in comps)):
+            continue
+        if not (isinstance(doc, str) and asmform.valid_ref({"document": doc, "seq": 0}) and D._seq_ok(seq)):
+            continue
+        if not (isinstance(waits, list) and len(waits) <= WAITS_KEPT and all(D._change_id(x) for x in waits)):
+            continue
+        if not (got is None or D._seq_ok(got)) or not isinstance(refused, bool) or not waits and got is None:
+            continue
+        out.append({"components": list(dict.fromkeys(comps)), "document": doc, "from_seq": seq,
+                    "waits": list(dict.fromkeys(waits)), **({"seq": got} if got is not None else {}),
+                    **({"refused": True} if refused else {})})
+    return _within(out)
+
+
+def _within(repins: list[dict]) -> list[dict]:
+    """The newest of `repins` that fit MAX_REPINS and MAX_REPIN_COMPONENTS (the oldest go first)."""
+    out, n = [], 0
+    for rp in reversed(repins[-MAX_REPINS:]):
+        n += len(rp["components"])
+        if n > MAX_REPIN_COMPONENTS:
+            break
+        out.append(rp)
+    return out[::-1]
+
+
+def fold(rp: dict, answers: tuple[dict, list, dict]) -> bool:
+    """Take `answers` (doc.read_answers: accepted, refused, replaced) into the pending re-pin `rp`, in place: an
+    accepted change leaves its waits (its seq kept when higher), a change made again is waited for under its new id,
+    a refused one marks the re-pin refused, and one rolled back with nothing left to make again (a missing_blob
+    re-send: replaced by "") leaves its waits without a seq. Answers come in the order the
+    changes were made, so a wait older than one answered was answered too: when its answer is no longer kept (the part
+    keeps doc.ANSWERS_KEPT), it leaves the waits as well (never waited for forever). A change made again is sent after
+    the others, so its new id goes to the end of the waits (where a later fold keeps it until its own answer) and is
+    never taken as answered that way. True when `rp` changed."""
+    accepted, refused, replaced = answers
+    gone = set(refused)
+    keep: list[tuple[int, str, bool]] = []  # (position, id waited for, made again)
+    last = -1  # (the position of the newest wait answered)
+    changed = False
+    for i, w in enumerate(rp["waits"]):
+        now = w
+        for _ in range(16):  # (made again, perhaps more than once: a bounded walk, never a loop)
+            if now not in replaced:
+                break
+            now = replaced[now]
+        if now in gone:
+            rp["refused"] = changed = True
+            last = i
+        elif now == "":  # (made again after missing_blob with nothing left to make: answered, refused by no one)
+            changed = True
+            last = i
+        elif now in accepted:
+            if rp.get("seq") is None or accepted[now] > rp["seq"]:
+                rp["seq"] = accepted[now]
+            changed = True
+            last = i
+        else:
+            keep.append((i, now, now != w))
+            changed = changed or now != w
+    left = [now for i, now, again in keep if not again and i > last] + [now for _, now, again in keep if again]
+    changed = changed or len(left) != len(keep)
+    rp["waits"] = list(dict.fromkeys(left))[-WAITS_KEPT:]
+    return changed
+
+
+def judge(rp: dict, answers: tuple[dict, list, dict]) -> tuple[str, int | None, int]:
+    """What `answers` say of the pending re-pin `rp` (left as it is): ("refused", None, 0); ("waiting", None, how many
+    changes still wait for their answer); or ("accepted", the seq to pin to, 0), the seq None when every change was
+    answered and none made a state (nothing left to re-pin)."""
+    probe = {"waits": list(rp["waits"]), **{k: rp[k] for k in ("seq", "refused") if k in rp}}
+    fold(probe, answers)
+    if probe.get("refused"):
+        return "refused", None, 0
+    if probe["waits"]:
+        return "waiting", None, len(probe["waits"])
+    return "accepted", probe.get("seq"), 0
+
+
 def _last_seq(msg: dict):
     """The highest `seq` of the changes in `msg` (a welcome's catch-up), or None."""
     seqs = [c.get("seq") for c in msg.get("changes") or [] if isinstance(c, dict)]
@@ -146,6 +259,17 @@ class AsmClient(D.DocClient):
         # (network thread) component id -> (seq of the frame, (document, seq)): the pin a frame fetched for sets,
         # used for the field-by-field pins of the frames after it until the engine has applied it
         self._net_pins: dict[str, tuple[int, tuple]] = {}
+        # (network thread) (document, seq) -> fetches of it a frame waited for on this connection (STATE_TRIES)
+        self._state_tries: dict[tuple, int] = {}
+        self.repins: list[dict] = []  # pending re-pins (read_repins), oldest first; kept in the store's meta
+        self._repins_due = False  # (a part answered, a state came, or the assembly opened: the applier makes them)
+        self._repin_thread: threading.Thread | None = None  # (fetches a re-pin's state off the lock, for the applier)
+        self._repin_tried: set = set()  # (states that thread fetched once: not again until the next welcome)
+        self._repin_gone: set = set()  # (states of re-pins the server answered 404 for: the re-pin is dropped)
+        self._answers_mu = threading.Lock()
+        # (answers part clients handed over, joined per part, only those the re-pins wait for: `_take_answers`)
+        self._answers_in: dict[str, tuple[dict, list, dict]] = {}
+        self._watched: dict[str, set] = {}  # (part -> the change ids its part client was told the re-pins wait for)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -160,6 +284,10 @@ class AsmClient(D.DocClient):
         then only what is on this computer is shown)."""
         updates.load_kept(self)  # (the last update check, for offline: a check after the welcome replaces it)
         updates.CHECKER.add(self)
+        if self.store is not None:
+            self.repins = read_repins((self.store.read_meta() or {}).get("repins"))
+            self._repins_due = bool(self.repins)  # (made by the first pump once the assembly is shown)
+            self._watched = self._waited()
         with self.mu:
             live = self.engine.live()
         with S.unlocked():
@@ -168,6 +296,8 @@ class AsmClient(D.DocClient):
                 return
             self._first_trim()
             self._resolve(asmform.refs_of(live))
+            if self.repins:
+                self._fetch_repin_states([k for _, k in self._ready_repins()])
 
     def _first_trim(self) -> None:
         """The first assembly of a server opened in this process trims its state cache to the setting, keeping what
@@ -288,6 +418,7 @@ class AsmClient(D.DocClient):
         self.newer_parts = doc.has_newer_parts()  # (once per load, not at every status)
         self._set_tree(asked)
         self._pins_moved()
+        self.follow()
 
     # ------------------------------------------------------------------------------- states a frame pins
 
@@ -298,7 +429,8 @@ class AsmClient(D.DocClient):
         welcome's whole `content` goes to the applier at once, and the open or reconnect resolves its tree off the
         lock, with progress (`_ready`, `_refetch`). A 404 is remembered (a "no_access" placeholder, not an error); an
         unreachable server raises `TransferError(final=False)` (the network tries again and tells the user it is
-        downloading)."""
+        downloading), at most STATE_TRIES fetches of a state per connection: then, as at once for an answer that can
+        never be used, the frame goes on and the state is a "not_here" placeholder until the next welcome."""
         from openswx.collab.blobs import TransferError
         kind = msg.get("t") if isinstance(msg, dict) else None
         if kind == "welcome":
@@ -338,13 +470,17 @@ class AsmClient(D.DocClient):
             for cid, pin in after.items():
                 if cid in self._net_pins or len(self._net_pins) < asmform.MAX_STATES:
                     self._net_pins[cid] = (frame_seq, pin)
-        refs = [r for r in list(found)[:asmform.MAX_STATES] if not self.cache.has(*r)]
+        tries = self._state_tries
+        refs = [r for r in list(found)[:asmform.MAX_STATES]
+                if not self.cache.has(*r) and tries.get(r, 0) < STATE_TRIES]
         if not refs:
             return
         fetch = fetch_for(self.server, self.cache)
         sure: set = set()  # (what the server answered 404 for: the nesting and count cut-offs are not 404s)
 
         def watched(doc: str, seq: int):
+            if tries.get((doc, seq), 0) >= STATE_TRIES:  # (a state below one fetched: tried enough on this connection)
+                raise ST.Offline("tried enough on this connection")
             try:
                 return fetch(doc, seq)
             except ST.Gone:
@@ -355,11 +491,33 @@ class AsmClient(D.DocClient):
         for key, why in res.missing.items():
             if why == "no_access" and key in sure and len(self.gone) < asmform.MAX_STATES:
                 self.gone[key] = why
-        if any(why == "not_here" for why in res.missing.values()):
+        for key in res.states:
+            tries.pop(key, None)  # (kept now: its count goes, leaving room for others)
+        again = False
+        for key, why in res.missing.items():
+            if why != "not_here" or tries.get(key, 0) >= STATE_TRIES:
+                continue
+            if key not in tries and len(tries) >= asmform.MAX_STATES:
+                continue  # (no room to count it: given up, as after its last try; never tried again without bound)
+            tries[key] = STATE_TRIES if key in res.unusable else tries.get(key, 0) + 1
+            again = again or tries[key] < STATE_TRIES
+        if again:
             raise TransferError("could not download a part this assembly uses")
+        if any(why == "not_here" for why in res.missing.values()):
+            log.warning("could not download a part %s uses: shown as not on this computer", self.doc_id)
+
+    def hello(self, token: str, app: str = "openswx") -> bytes:
+        """A new connection (network thread): the states a frame waited for are tried again on it."""
+        self._state_tries = {}
+        return super().hello(token, app)
 
     def _after_receive(self, out: dict) -> tuple[bool, bool | None]:
         result = super()._after_receive(out)
+        if self.repins and any(ev.get("kind") == "welcome" for ev in out["events"]):
+            self._repin_tried.clear()  # (back online: a state that could not be fetched is tried again)
+            with self._answers_mu:
+                self._repin_gone.clear()
+            self._repins_due = True
         if self.not_here and not self.closed and any(ev.get("kind") == "welcome" for ev in out["events"]):
             with self._refetch_mu:
                 if self._refetching:
@@ -400,9 +558,9 @@ class AsmClient(D.DocClient):
         (a check of it that is running is waited for, as briefly)."""
         super().close()
         updates.CHECKER.remove(self)
-        t = self._refetch_thread
-        if t is not None and t is not threading.current_thread():
-            t.join(2.0)
+        for t in (self._refetch_thread, self._repin_thread):
+            if t is not None and t is not threading.current_thread():
+                t.join(2.0)
 
     def _abort(self) -> None:
         super()._abort()
@@ -610,3 +768,387 @@ class AsmClient(D.DocClient):
 
     def status(self) -> dict:
         return {**super().status(), "loading": self.loading}
+
+    # ------------------------------------------------------------------------- Edit Part in context: re-pins
+
+    def _open_part(self, document: str) -> tuple[str, Any] | None:
+        """(its tab name, its document) of cloud part `document` when it is open here (the components follow it)."""
+        pc = D.CLIENTS.get(document)
+        if pc is None or pc.closed or pc.KIND != "part" or pc.doc is None or pc.host != self.host:
+            return None
+        doc = pc.doc
+        name = next((n for n, d in list(S.APP.documents.items()) if d is doc), None)
+        return (name, doc) if name is not None else None
+
+    def _followed(self) -> dict[str, tuple[str, int]]:
+        """Component id -> (document, seq) of the components that follow an open part: those of Edit Part in context
+        on this assembly (APP.context, held by this assembly's document id), then those of the pending re-pins."""
+        want: dict[str, tuple[str, int]] = {}
+        ctx = S.APP.context
+        cl = ctx.get("cloud") if isinstance(ctx, dict) else None
+        if isinstance(cl, dict) and cl.get("assembly") == self.doc_id and cl.get("host") == self.host:
+            for i in cl.get("components") or []:
+                want[i] = (cl.get("document"), cl.get("from_seq"))
+        for rp in self.repins:
+            for i in rp["components"]:
+                want.setdefault(i, (rp["document"], rp["from_seq"]))
+        return want
+
+    def follow(self) -> None:
+        """Point the components that follow an open part at it (their local `link`: shown live, never written), the
+        others at nothing (each shows its pinned state). A component re-pinned away from the state it was edited at
+        stops following. A component follows the part's document itself (`Component.follows`): never another
+        document that has its tab name. APP.lock held."""
+        doc = self.doc
+        if doc is None:
+            return
+        want = self._followed()
+        parts: dict[str, tuple[str, Any] | None] = {}
+        moved = False
+        for c in doc._all_components():
+            key = want.get(c.id)
+            link = follows = None
+            if key is not None and c.state_key == key:
+                if key[0] not in parts:
+                    parts[key[0]] = self._open_part(key[0])
+                if parts[key[0]] is not None:
+                    link, follows = parts[key[0]]
+            if c.link != link or c.follows is not follows:
+                c.link, c.follows, moved = link, follows, True
+        if moved:
+            doc.live_docs = S.APP.documents
+            doc.revision += 1
+            doc.__dict__.pop("_ent_cache", None)
+            doc.__dict__.pop("_cut_cache", None)
+
+    def pending_repin_ids(self) -> frozenset:
+        """The ids of the components a pending re-pin will move (still at the state they were edited at)."""
+        doc = self.doc
+        if doc is None or not self.repins:
+            return frozenset()
+        want = {i: (rp["document"], rp["from_seq"]) for rp in reversed(self.repins) for i in rp["components"]}
+        return frozenset(c.id for c in doc._all_components() if c.id in want and c.state_key == want[c.id])
+
+    def part_answered(self, document: str, answers: tuple[dict, list, dict]) -> None:
+        """A part client of this process received answers to changes of ours (at the end of a batch of frames, or as
+        it closes; any thread, any lock): they are queued for the applier, which takes them into the pending re-pins
+        of that part under the command lock (`_take_answers`: kept in the store's meta, so they never depend on the
+        part keeping them) and makes them."""
+        repins = list(self.repins)
+        if self.closed or not any(rp["document"] == document for rp in repins):
+            return
+        acc, ref, rep = answers
+        with self._answers_mu:
+            q = self._answers_in.setdefault(document, ({}, [], {}))
+            # only the answers the re-pins wait for (and the ids those were made again as): never more than they wait
+            # for, so none of them is pushed out however many answers come before the applier takes them
+            want = {w for rp in repins if rp["document"] == document for w in rp["waits"]} | set(q[2].values())
+            for _ in range(16):  # (made again, perhaps more than once: a bounded walk)
+                more = {v for k, v in rep.items() if k in want and v and v not in want}
+                if not more:
+                    break
+                want |= more
+            q[0].update((k, v) for k, v in acc.items() if k in want)
+            had = set(q[1])
+            q[1].extend(x for x in dict.fromkeys(ref) if x in want and x not in had)
+            q[2].update((k, v) for k, v in rep.items() if k in want)
+        self._repins_due = True
+        D.APPLIER.poke()
+
+    def _take_answers(self) -> None:
+        """The answers part clients handed over (part_answered) taken into the pending re-pins (APP.lock held)."""
+        with self._answers_mu:
+            got, self._answers_in = self._answers_in, {}
+        changed = False
+        for document, answers in got.items():
+            for rp in self.repins:
+                if rp["document"] == document:
+                    changed = fold(rp, answers) or changed
+        if changed:
+            self._write_repins()
+
+    def _pump_locked(self) -> None:
+        super()._pump_locked()
+        ctx = S.APP.context
+        cl = ctx.get("cloud") if isinstance(ctx, dict) else None
+        if isinstance(cl, dict) and cl.get("assembly") == self.doc_id and not self.closed:
+            from openswx.collab import commands_collab as cc
+            try:  # (its part no longer open here, closed in any way: the session ends as a return)
+                cc.settle_cloud_context()
+            except Exception:  # noqa: BLE001 - the next pump or command tries again
+                log.exception("could not end Edit Part in context on %s", self.doc_id)
+        if self._repins_due and not self.closed and self.repins and self.doc is not None:
+            self._repins_due = False
+            try:
+                got = self.make_repins(fetch=False)
+            except Exception:  # noqa: BLE001 - the re-pins stay pending: the next answer or opening tries again
+                log.exception("could not make the pending re-pins of %s", self.doc_id)
+                return
+            if got["made"] or got["dropped"]:
+                S.APP.bump("collab_sync", {"document": self.doc.name, "seq": self.engine.seq}, True, "", "collab")
+                D.changed()
+
+    def _waited(self) -> dict[str, set]:
+        """part -> the change ids the pending re-pins wait for."""
+        out: dict[str, set] = {}
+        for rp in self.repins:
+            out.setdefault(rp["document"], set()).update(rp["waits"])
+        return out
+
+    def _part_client(self, document: str):
+        pc = D.CLIENTS.get(document)
+        return pc if pc is not None and not pc.closed and pc.host == self.host else None
+
+    def _write_repins(self) -> None:
+        if self.store is not None:
+            try:
+                self.store.write_meta(repins=list(self.repins) or None)
+            except OSError:
+                log.exception("could not write the pending re-pins of %s", self.doc_id)
+                return
+        # (kept here now: the part need not keep the answers of the changes no longer waited for. A part not open here
+        # is not told; what it keeps is bounded by doc.WATCH_KEPT)
+        now = self._waited()
+        for document, ids in self._watched.items():
+            left = ids - now.get(document, set())
+            pc = self._part_client(document) if left else None
+            if pc is not None:
+                pc.unwatch_changes(left, keep=now.get(document, set()))
+        self._watched = now
+
+    def _answers(self, document: str) -> tuple[dict, list, dict]:
+        """The answers to this user's changes of part `document`: its open client's, else its store's meta."""
+        from openswx.collab.store import DocStore
+        pc = D.CLIENTS.get(document)
+        if pc is not None and not pc.closed and pc.host == self.host:
+            return pc.answers_now()
+        return D.read_answers(DocStore.read_meta_of(self.host, document))
+
+    def _ready_repins(self) -> list[tuple[dict, tuple[str, int]]]:
+        """(re-pin, (document, seq)) of the pending re-pins whose changes are all accepted and newer than the pin."""
+        out = []
+        for rp in self.repins:
+            verdict, seq, _ = judge(rp, self._answers(rp["document"]))
+            if verdict == "accepted" and seq is not None and seq > rp["from_seq"]:
+                out.append((rp, (rp["document"], seq)))
+        return out
+
+    def _state_here(self, key: tuple[str, int]) -> bool:
+        """Whether state `key` is in the cache, put there from the part's engine (open here, or its store) when that
+        is at that seq (no network)."""
+        from openswx.collab import blobs as B
+        if self.cache.has(*key):
+            return True
+        stored = ST.from_store(self.host, key[0])
+        if stored is None or stored[0] != key[1]:
+            return False
+        sink: dict[str, bytes] = {}
+        try:
+            self.cache.put(key[0], key[1], B.externalize(stored[1], sink), sink)
+        except (OSError, ValueError):
+            log.warning("could not keep the state %s of %s", key[1], key[0], exc_info=True)
+            return False
+        return True
+
+    def _fetch_repin_states(self, keys: list) -> None:
+        """Fetch the states `keys` lacks into the cache (never under the command lock: resolve refuses). One the
+        server answers 404 for (the part deleted, or access to it lost) is noted in `_repin_gone`: make_repins drops
+        its re-pin."""
+        keys = [k for k in dict.fromkeys(keys) if not self._state_here(k)]
+        if not keys or S.lock_held():
+            return
+        fetch = fetch_for(self.server, self.cache)
+        sure: set = set()  # (what the server answered 404 for: never a failure to reach it)
+
+        def watched(doc: str, seq: int):
+            try:
+                return fetch(doc, seq)
+            except ST.Gone:
+                sure.add((doc, seq))
+                raise
+        try:
+            res = R.resolve(keys, self.cache, watched, keep_deleted=frozenset(self.deleted))
+        except Exception:  # noqa: BLE001 - the re-pin waits: the next welcome or command tries again
+            log.warning("could not fetch the states of the re-pins of %s", self.doc_id, exc_info=True)
+            return
+        gone = {k for k in keys if res.missing.get(k) == "no_access" and k in sure}
+        if gone:
+            with self._answers_mu:
+                self._repin_gone |= gone
+
+    def _fetch_later(self, keys: list) -> None:
+        """The applier cannot wait for the network: a thread fetches `keys` (each once until the next welcome), then
+        hands the re-pins back to the applier."""
+        keys = [k for k in keys if k not in self._repin_tried]
+        t = self._repin_thread
+        if not keys or self.closed or (t is not None and t.is_alive()):
+            return
+        self._repin_tried.update(keys)
+
+        def run() -> None:
+            if self.closed:
+                return
+            self._fetch_repin_states(keys)
+            if not self.closed:
+                self._repins_due = True
+                D.APPLIER.poke()
+        self._repin_thread = threading.Thread(target=run, name="openswx-collab-repins", daemon=True)
+        self._repin_thread.start()
+
+    def add_repin(self, rp: dict, fetch: bool = True, make: bool = True) -> dict:
+        """A re-pin after Edit Part in context (APP.lock held): merged into a pending one of the same part and pin
+        (its components and waits joined: the later state wins), kept in the store's meta, then made when it can be
+        (make_repins; make=False: by the applier, as soon as it can, or when the assembly opens again). Returns
+        make_repins's answer (make=False: nothing made yet)."""
+        new = {"components": list(dict.fromkeys(rp["components"]))[:MAX_REPIN_COMPONENTS], "document": rp["document"],
+               "from_seq": rp["from_seq"], "waits": list(dict.fromkeys(rp["waits"]))[-WAITS_KEPT:]}  # (the newest)
+        pc = self._part_client(new["document"])
+        if pc is not None:  # (their answers kept by the part until they are taken in here: never pushed out)
+            self._watched.setdefault(new["document"], set()).update(pc.watch_changes(new["waits"]))
+        fold(new, self._answers(new["document"]))  # (what is answered already: its seq, or refused; at most WAITS_KEPT)
+        same = next((x for x in self.repins if x["document"] == new["document"] and x["from_seq"] == new["from_seq"]),
+                    None)
+        if same is not None:
+            same["components"] = list(dict.fromkeys(same["components"] + new["components"]))[:MAX_REPIN_COMPONENTS]
+            same["waits"] = list(dict.fromkeys(same["waits"] + new["waits"]))[-WAITS_KEPT:]
+            if new.get("seq") is not None and (same.get("seq") is None or new["seq"] > same["seq"]):
+                same["seq"] = new["seq"]
+            if new.get("refused"):
+                same["refused"] = True
+            self.repins = [x for x in self.repins if x is not same] + [same]  # (the newest: kept the longest)
+        else:
+            self.repins = [*self.repins, new]
+        self.repins = _within(self.repins)
+        self._write_repins()
+        try:
+            if not make:
+                self._repins_due = True
+                D.APPLIER.poke()
+                return {"made": [], "dropped": [], "waiting": []}
+            return self.make_repins(fetch=fetch, document=rp["document"], command="return_to_assembly")
+        finally:
+            self.follow()
+
+    def make_repins(self, fetch: bool, document: str | None = None, command: str = "edit in context") -> dict:
+        """Make every pending re-pin (of part `document`, else all) whose changes are all accepted, as one change:
+        its components still pinned to the state they were edited at go to the seq of the last of those changes
+        (removed ones, and ones someone re-pinned meanwhile, are left out; a pin never moves back). One with a refused
+        change is dropped (the refusal is the part's Sync issue). The state comes from the cache or the part's engine;
+        else, with `fetch` (a command that can let go of the lock), it is fetched with the lock let go and remote
+        frames held (`busy`); else a thread fetches it for the applier. One whose state the server answered 404 for
+        is dropped (why "no_access") and said in a notice. APP.lock held. Returns {made: [{document, components, seq}],
+        dropped: [{document, components, why}], waiting: [{document, components, waits}]}."""
+        out: dict[str, list] = {"made": [], "dropped": [], "waiting": []}
+        doc = self.doc
+        if self.closed or doc is None or not self.repins:
+            return out
+        self._take_answers()
+        names = {c.id: c.name for c in doc._all_components()}
+
+        def shown(rp: dict) -> list[str]:
+            return [names[i] for i in rp["components"] if i in names]
+        gone: list[dict] = []
+        ready: list[tuple[dict, tuple[str, int]]] = []
+        folded = False
+        for rp in self.repins:
+            if document is not None and rp["document"] != document:
+                continue
+            answers = self._answers(rp["document"])
+            folded = fold(rp, answers) or folded  # (kept: the part keeps its answers for a while only)
+            verdict, seq, left = judge(rp, answers)
+            if verdict == "refused" or verdict == "accepted" and (seq is None or seq <= rp["from_seq"]):
+                gone.append(rp)
+                out["dropped"].append({"document": rp["document"], "components": shown(rp),
+                                       "why": "refused" if verdict == "refused" else "older"})
+            elif verdict == "waiting":
+                out["waiting"].append({"document": rp["document"], "components": shown(rp), "waits": left})
+            elif not self._repin_targets(rp):  # (removed, or re-pinned by someone: no state is needed to drop it)
+                gone.append(rp)
+                out["dropped"].append({"document": rp["document"], "components": shown(rp), "why": "removed"})
+            else:
+                ready.append((rp, (rp["document"], seq)))
+        if gone or folded:
+            self.repins = [rp for rp in self.repins if all(rp is not g for g in gone)]
+            self._write_repins()
+            gone = []
+        missing = [k for _, k in ready if not self._state_here(k)]
+        if missing and fetch and S.can_unlock():
+            with updates._held(self), S.unlocked():
+                self._fetch_repin_states(missing)
+            if self.closed or not self._shown_here():
+                return out
+        elif missing:
+            self._fetch_later(missing)
+        todo = []
+        with self._answers_mu:
+            no_access = set(self._repin_gone)
+        for rp, key in ready:
+            if self.cache.has(*key):
+                todo.append((rp, key))
+            elif key in no_access:  # (the server answered 404 for it: it can never be had)
+                gone.append(rp)
+                lost = shown(rp)
+                out["dropped"].append({"document": rp["document"], "components": lost, "why": "no_access"})
+                self._notice("repin", f"{', '.join(lost) or 'Components'} could not be re-pinned to your edits of "
+                             f"their part: the server no longer has that state for you (the part was deleted, or "
+                             f"your access to it ended).", None)
+            else:
+                out["waiting"].append({"document": rp["document"], "components": shown(rp), "waits": 0})
+        if todo and self.view_only() is not None:  # (view only now: they wait until this user may edit again)
+            out["waiting"] += [{"document": rp["document"], "components": shown(rp), "waits": 0} for rp, _ in todo]
+            todo = []
+        if todo:
+            self._make(todo, out, gone, command)
+        if gone:
+            self.repins = [rp for rp in self.repins if all(rp is not g for g in gone)]
+            self._write_repins()
+        self.follow()
+        return out
+
+    def repin_pending(self, document: str, from_seq: int, components) -> bool:
+        """Whether a pending re-pin still waits to move one of `components` from (document, from_seq)."""
+        ids = set(components or ())
+        return any(rp["document"] == document and rp["from_seq"] == from_seq and ids & set(rp["components"])
+                   for rp in self.repins)
+
+    def _repin_targets(self, rp: dict) -> list:
+        """The components a re-pin moves: those it names still pinned to the state they were edited at (a pattern or
+        mirror instance follows its seed)."""
+        ids, at = set(rp["components"]), (rp["document"], rp["from_seq"])
+        return [c for c in self.doc._all_components() if c.id in ids and c.state_key == at and not c.derived]
+
+    def _make(self, todo: list, out: dict, gone: list, command: str) -> None:
+        """The re-pins `todo` ([(re-pin, (document, seq))]) made as one change (APP.lock held)."""
+        from openswx.collab import commands_collab as cc
+        doc = self.doc
+        if not self._catch_up():
+            for rp, _ in todo:
+                out["waiting"].append({"document": rp["document"], "components": [], "waits": 0})
+            return
+        self._feature_json = None
+        self._prime()
+        made: list[dict] = []
+        done: list[dict] = []
+        try:
+            for rp, (d, seq) in todo:
+                if all(rp is not x for x in self.repins) or judge(rp, self._answers(d)) != ("accepted", seq, 0):
+                    continue  # (changed while the lock was let go: the next look makes it)
+                targets = self._repin_targets(rp)
+                done.append(rp)
+                if not targets:
+                    out["dropped"].append({"document": d, "components": [], "why": "removed"})
+                    continue
+                got = {"document_id": d, "seq": seq, "content": self.cache.get(d, seq)}
+                if got["content"] is None:
+                    raise DocumentError(f"the state {seq} of a part was removed from this computer meanwhile")
+                names = doc.pin_components(targets, cc._state_part(got, self.cache), {"document": d, "seq": seq})
+                made.append({"document": d, "components": names, "seq": seq})
+            if made:
+                self._local(command)
+        except BaseException:
+            self._reload()  # (nothing half-made stays on screen; the re-pins stay pending)
+            raise
+        out["made"] += made
+        gone += done
+        if made:
+            self._set_tree([*(self.tree or []), *[[m["document"], m["seq"]] for m in made]])

@@ -19,7 +19,7 @@ from urllib.parse import quote
 from openswx import session as S
 from openswx.collab import asmform
 from openswx.collab import blobs as B
-from openswx.collab.states import MB, Gone, Offline, StateCache, cap_bytes, kept_states
+from openswx.collab.states import MB, Gone, Offline, StateCache, Unusable, cap_bytes, kept_states
 
 log = logging.getLogger("openswx.collab")
 
@@ -35,6 +35,7 @@ class Resolved:
     missing: dict[Ref, str] = field(default_factory=dict)  # "no_access" or "not_here"
     kinds: dict[str, str] = field(default_factory=dict)  # document id -> "assembly" or "part"
     contains: set[str] = field(default_factory=set)  # every document id met in the tree
+    unusable: set[Ref] = field(default_factory=set)  # the "not_here" states whose answer can never be used
 
 
 # (host, doc, seq) being fetched now: asked of the server once at a time. A finished fetch is forgotten on purpose: the
@@ -106,15 +107,17 @@ def resolve(roots: list[Ref], cache: StateCache, fetch: Fetch, *, keep_deleted: 
                 with _slots(cache.host):
                     content, blobs = fetch(doc, seq)
                 if not isinstance(content, dict):
-                    raise Offline("the server's answer is not a document")
+                    raise Unusable("the server's answer is not a document")
                 cache.put(doc, seq, content, blobs)
                 return cache.internalize(content)
             except (Gone, Offline):
                 raise
             except RecursionError as exc:  # (a hostile answer nested too deeply: this state is "not here", the rest go on)
-                raise Offline("the answer is nested too deeply") from exc
-            except (OSError, ValueError, TypeError, KeyError, B.MissingBlob) as exc:
-                raise Offline(f"could not use the answer: {type(exc).__name__}") from exc
+                raise Unusable("the answer is nested too deeply") from exc
+            except OSError as exc:  # (the disk here: worth another try)
+                raise Offline(f"could not keep the answer: {type(exc).__name__}") from exc
+            except (ValueError, TypeError, KeyError, B.MissingBlob) as exc:
+                raise Unusable(f"could not use the answer: {type(exc).__name__}") from exc
 
         try:
             return _once(cache.host, key, work), None
@@ -122,6 +125,8 @@ def resolve(roots: list[Ref], cache: StateCache, fetch: Fetch, *, keep_deleted: 
             if doc not in keep_deleted:
                 cache.drop(doc)
             return None, "no_access"
+        except Unusable:
+            return None, "unusable"
         except Offline:
             return None, "not_here"
 
@@ -139,6 +144,9 @@ def resolve(roots: list[Ref], cache: StateCache, fetch: Fetch, *, keep_deleted: 
             nxt: list[Ref] = []
             for key, (state, why) in zip(batch, results):
                 if state is None:
+                    if why == "unusable":
+                        out.unusable.add(key)
+                        why = "not_here"
                     out.missing[key] = why or "not_here"
                     continue
                 is_asm = isinstance(state.get("components"), list)
@@ -221,7 +229,7 @@ def http_fetch(server: str, cache: StateCache | None = None, *, client=None, tra
                 raise Offline("the server's answer is not JSON") from exc
             content = answer.get("content") if isinstance(answer, dict) else None
             if not isinstance(content, dict) or answer.get("seq") != seq:
-                raise Offline("the server's answer is not the state asked for")
+                raise Unusable("the server's answer is not the state asked for")
             lengths = B.ref_lengths(content)
             lacking = [s for s in lengths if cache is None or not cache.blobs.has(s)]
             blobs: dict[str, bytes] = {}

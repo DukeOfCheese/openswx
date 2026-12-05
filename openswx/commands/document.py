@@ -13,6 +13,7 @@ from openswx import session as _S
 from openswx.core.features import END_CONDITIONS, mass_properties
 from openswx.commands.support import (
     _context_meshes,
+    _context_now,
     _edge,
     _face,
     _import_file,
@@ -439,6 +440,9 @@ def close_document(name: str | None = None) -> dict:
     autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)
     APP.documents.pop(name, None)
     APP.active = next(iter(APP.documents), None)
+    if isinstance(APP.context, dict) and isinstance(APP.context.get("cloud"), dict):
+        from openswx.collab.commands_collab import settle_cloud_context
+        settle_cloud_context()  # (the part edited in a cloud assembly's context closed: as a return)
     return _S.list_documents.__wrapped__()
 
 
@@ -534,8 +538,8 @@ def get_model() -> dict:
     if getattr(APP.active_doc, "show_drawing", False):  # once, after a SOLIDWORKS drawing was opened
         out["show_drawing"] = True
         APP.active_doc.show_drawing = False
-    ctx = APP.context
-    if ctx and ctx["part"] == APP.active and ctx["assembly"] in APP.documents:
+    ctx = _context_now()
+    if ctx and ctx["part"] == APP.active:
         out["in_context"] = {"assembly": ctx["assembly"], "component": ctx["component"]}
     return out
 
@@ -577,8 +581,8 @@ def get_mesh() -> dict:
     """The active document's display mesh for the viewport: triangles per face (with face ids), edge polylines,
     sketch, plane and reference-geometry overlays."""
     m = APP.active_doc.mesh()
-    ctx = APP.context
-    if ctx and ctx["part"] == APP.active and ctx["assembly"] in APP.documents:
+    ctx = _context_now()
+    if ctx and ctx["part"] == APP.active:
         m["context"] = _context_meshes(APP.documents[ctx["assembly"]], ctx["component"])
     return m
 

@@ -121,7 +121,8 @@ jobs:
           python -m pip install -e ".[dev,collab]" playwright
           python -m playwright install --with-deps chromium
       - name: Collaboration tests
-        # each file's tests run in order and share one server: no -n
+        # each file's tests run in order and share one server: no -n. (tests/ui/test_ui_cloud_assembly.py fakes
+        # the cloud assembly on the page and needs no server: the ui job runs it.)
         env:
           OPENSWX_COLLAB_SERVER_BIN: ${{ github.workspace }}/.openswx-collab-src/target/debug/openswx-collab-server
         run: |
@@ -129,4 +130,5 @@ jobs:
           python -c "import playwright, openswx_collab_core, websockets"
           python -m pytest -q -rs tests/test_collab_live.py tests/test_collab_cloud_home.py \
             tests/test_collab_e2e.py tests/test_collab_upgrade.py tests/test_collab_assembly_live.py \
+            tests/test_files_cloud_assembly_live.py tests/test_collab_agent_live.py \
             tests/ui/test_ui_collab.py tests/ui/test_ui_files.py

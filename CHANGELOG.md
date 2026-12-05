@@ -39,6 +39,23 @@ formats or commands; files are migrated automatically and the change is listed h
     `collab_history(document_id=..., after=..., before=...)`. A local part cannot go into a cloud assembly (move
     it to the Cloud first), nor a cloud part into a local one. Moving a local assembly to the Cloud is not
     available yet: make a new assembly in the Cloud and insert cloud parts.
+  - **Edit in context.** Edit Part in context on a cloud part opens the part in the assembly, and returning to
+    the assembly re-pins the components you edited to the state your last edit made (once the server has
+    answered every edit; one it refused is dropped and is the part's Sync issue). Closing the part's tab, or
+    starting another Edit Part in context, returns the same way, and renaming either document keeps the session.
+    A pin never moves back, so a component someone re-pinned meanwhile is left as it is, and one whose part was
+    deleted or taken from you is not re-pinned (a notice says so). Agents: `edit_in_context`,
+    `return_to_assembly`, `collab_apply_repins`.
+  - **In the drive.** New Assembly in a cloud folder makes a cloud assembly there; assemblies are a kind in the
+    Cloud listing, open from it and from Recent, and a viewer's assembly says "You can view this assembly. Ask a
+    project owner for edit access." Deleting a part or assembly that assemblies use is refused, and the message
+    lists the assemblies that use it (and says so when some are in projects you cannot open).
+  - **When a part cannot be had.** A part the server keeps failing to send (tried 5 times, or an answer that can
+    never be used) no longer holds the assembly's later changes: it shows "Not on this computer" and is fetched
+    again when the connection comes back. Two components with the same name (a peer can write them, and so can a
+    hand-edited local file) open with their own positions; mates naming that name show failing and are never
+    solved, and commands that name it are refused rather than guessing. A `fixed` that is not true or false counts
+    as not fixed and is kept as it came.
 - View > Document Tabs shows or hides the tab strip over the 3D view; hidden, the view takes the space back. The
   choice is kept in User Settings (`show_document_tabs`), and the Window menu and Ctrl+Tab still switch documents.
 - Windows desktop app: hovering the app's taskbar button shows one preview per open document, as SOLIDWORKS and
@@ -47,6 +64,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- **Breaking: openswx now needs build123d 0.14 or later** (it was 0.13). Drawing views use build123d's new
+  `drawing_view`, which replaces the deprecated `project_to_viewport`. Collinear outline edges that touch now
+  come back as one line, so a view shows no break where, for example, an inclined face meets a flat one. A source
+  install needs build123d updated with it; the packaged app needs no action.
 - `collab_history` is refused inside a batch, for parts too (it asks the collaboration server, which a command
   inside a batch cannot wait for): call it on its own.
 
@@ -182,6 +203,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Opening a cloud part or assembly again right after closing its tab opens it again. Before, it could do
+  nothing, and the next command acted on another open document.
 - Escape closes a dialog even when the focus is not in it yet (pressed at once, as after F2 in Home's file
   browser) or went to the page after a click on the dialog's text.
 - With an agent workspace set, each command in an agent's `batch` is now kept inside the workspace as if it

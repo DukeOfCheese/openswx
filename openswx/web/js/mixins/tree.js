@@ -111,7 +111,8 @@ const MIXIN = {
       const it = { kind: "component", id: c.name };
       row(c.subassembly ? "assembly" : "component", `${prefix}${c.name}${c.derived ? `  [${c.derived.feature}]` : ""}`, 0.6, {
         cls: (this.hiddenComps.has(c.name) ? "suppressed" : "") + (c.cloud?.placeholder ? " asm-placeholder" : ""),
-        component: c.name, marks: this.asmMarks(c),
+        component: c.name, marks: [...this.asmMarks(c), ...(c.cloud?.pending_repin // (edited in context: re-pinned once the edits reach the server)
+          ? [Object.assign(el("span", "asm-pend", "◷"), { title: "Your edits will be used once sent" })] : [])],
         selected: this.selection.some((s) => s.kind === "component" && s.id === c.name),
         click: (e) => this.setSelection(e.ctrlKey ? (this.selection.some((s) => s.kind === "component" && s.id === c.name)
           ? this.selection.filter((s) => !(s.kind === "component" && s.id === c.name)) : [...this.selection, it]) : [it]),

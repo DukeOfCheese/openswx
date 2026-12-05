@@ -83,9 +83,12 @@ _ABSENT = object()  # (a kept field that was not there: written back absent)
 
 
 def _same_value(key: str, given, now) -> bool:
-    """Whether `given` (as it came) and `now` (openswx's value) mean the same for a component's `key`."""
+    """Whether `given` (as it came) and `now` (openswx's value) mean the same for a component's `key`. A `fixed` that
+    is not a bool (a peer's) means not fixed."""
     if key == "derived":
         return given == now if isinstance(given, dict) or given is None else False
+    if key == "fixed" and not isinstance(given, bool):
+        return now is False
     return bool(given) == bool(now)
 
 
@@ -111,8 +114,12 @@ def _json(v) -> str:
 
 
 class Component:
+    # bumped by every rename of any component: an assembly's name index (`AssemblyDocument._names`) is made again then
+    names_changed = 0
+
     def __init__(self, name: str, part: dict, link: str | None, x: list[float], fixed: bool, derived: dict | None = None,
                  id: str | None = None):
+        self.given: dict | None = None  # the cloud form: fixed / envelope / speedpak / derived as they came
         self.name, self.part, self.link, self.fixed = name, part, link, fixed
         self.id: str = id if id is not None else new_id()  # (the 2a id form: `<user id>.<client id>.<n>`)
         self.ref: dict | None = None  # {"document", "seq", "version"?}: the state a cloud component is pinned to
@@ -122,7 +129,6 @@ class Component:
         # the cloud form only: a peer's fields openswx does not use there (link, file, part) and a name or `derived`
         # openswx cannot show, written back as they came (a name or `derived` only while no local command set one)
         self.kept: dict = {}
-        self.given: dict | None = None  # the cloud form: fixed / envelope / speedpak / derived as they came
         self.shown_name: str | None = None  # the name shown for a component whose own name cannot be shown
         self.envelope = False  # an envelope: shown, but not in mass properties, the BOM or interference
         self.speedpak = False  # SpeedPak: shown simplified (small holes and fillets removed)
@@ -132,6 +138,30 @@ class Component:
         self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self._doc = None
         self._share: Component | None = None  # (share_state_docs: the component whose document this one uses)
+        # a cloud component edited in context: the open cloud part document itself it shows (asmdoc follow); a cloud
+        # component follows only that document, never whatever document has the tab name in `link`
+        self.follows = None
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._name = value
+        Component.names_changed += 1
+
+    @property
+    def fixed(self) -> bool:
+        return self._fixed
+
+    @fixed.setter
+    def fixed(self, value) -> None:
+        """A local change: once made, a peer's `fixed` that is not a bool no longer goes back (this bool does)."""
+        self._fixed = value
+        g = self.given
+        if g is not None and "fixed" in g and not isinstance(g["fixed"], bool):
+            g["fixed"] = bool(value)
 
     @property
     def unplaced(self) -> bool:
@@ -155,9 +185,16 @@ class Component:
     def is_subassembly(self) -> bool:
         return isinstance(self.part, dict) and self.part.get("format") == FORMAT
 
+    def _shows(self, d) -> bool:
+        return getattr(d, "body", None) is not None \
+            and getattr(d, "kind", "part") == ("assembly" if self.is_subassembly else "part")
+
     def doc(self, live_docs: dict | None = None):
-        if live_docs and self.link in live_docs and getattr(live_docs[self.link], "body", None) is not None \
-                and getattr(live_docs[self.link], "kind", "part") == ("assembly" if self.is_subassembly else "part"):
+        f = self.follows
+        if self.ref is not None or f is not None:  # (a cloud component: only the open cloud part it follows)
+            if f is not None and live_docs and any(d is f for d in live_docs.values()) and self._shows(f):
+                return f
+        elif live_docs and self.link in live_docs and self._shows(live_docs[self.link]):
             return live_docs[self.link]  # follow the open document, like SOLIDWORKS updates assemblies
         if self._doc is None and self._share is not None and self._share is not self:
             self._doc = self._share.doc(live_docs)  # (one document for every component on one state)
@@ -328,7 +365,8 @@ class AssemblyDocument:
         cloud form (`cloud=True`) gives each component only {"id", "name", "ref", "x", "fixed"} (and `derived`,
         `envelope`, `speedpak` when set, and fields kept as they came)."""
         comps = self._all_components()
-        refs = {c.name: c.ref for c in comps if not c.derived}
+        dup = self.duplicate_names()  # (an instance of a seed whose name two components have keeps its own pin)
+        refs = {c.name: c.ref for c in comps if not c.derived and c.name not in dup}
         return {"format": FORMAT, "version": 1, "name": self.name, "mate_counter": self.mate_counter,
                 "components": [self._component_dict(c, cloud, refs) for c in comps],
                 "mates": self._written_mates(), "features": self.features,
@@ -429,9 +467,11 @@ class AssemblyDocument:
             raise DocumentError(f"component {name!r}: `derived` is not a map")
         shown = name if named else (cid if isinstance(cid, str) and cid else "Component")
         pose = _pose_of(cd.get("x"))
+        fixed = cd.get("fixed", False)  # (the cloud form: a peer's value that is not a bool is not fixed, kept in given)
         c = Component(shown, cd.get("part") if isinstance(cd.get("part"), dict) else {},
                       None if cloud else cd.get("link"), pose if pose is not None else [0.0] * 6,
-                      cd.get("fixed", False), der if der_ok else None, id=cid if isinstance(cid, str) and cid else None)
+                      fixed is True if cloud else bool(fixed), der if der_ok else None,
+                      id=cid if isinstance(cid, str) and cid else None)
         c.envelope, c.speedpak = bool(cd.get("envelope")), bool(cd.get("speedpak"))
         c.file = None if cloud else cd.get("file")
         if cloud:
@@ -843,13 +883,50 @@ class AssemblyDocument:
         self._undo.append(snapshots.pack(self.to_dict()))
         self.load_dict(snapshots.unpack(self._redo.pop()))
 
+    def duplicate_names(self) -> frozenset[str]:
+        """Names (as shown) that more than one component has: a peer of a cloud assembly can write them (two equal
+        names, or a name equal to the id another component is shown under), and so can a hand-edited file. Such a
+        component is never addressed by its name (`component` refuses), never solved, and the mates naming it fail;
+        the names are written back as they came."""
+        return self._names()[1]
+
+    def _names(self) -> tuple[dict, frozenset]:
+        """(name -> component of the active list, duplicated names over every component), made again only when the
+        component lists are replaced or change length, or a component is renamed."""
+        parked = getattr(self, "_parked", [])
+        stamp = (Component.names_changed, len(self.components), len(parked))
+        got = self.__dict__.get("_name_index")
+        if got is None or got[0] is not self.components or got[1] is not parked or got[2] != stamp:
+            index, dup = self._build_names()
+            got = self._name_index = (self.components, parked, stamp, index, dup)  # (the lists held: ids not reused)
+        return got[3], got[4]
+
+    def _build_names(self) -> tuple[dict, frozenset]:
+        index: dict[str, Component] = {}
+        dup: set[str] = set()
+        for c in self.components:
+            if c.name in index:
+                dup.add(c.name)
+            else:
+                index[c.name] = c
+        seen_parked: set[str] = set()
+        for _, c in getattr(self, "_parked", []):
+            if c.name in index or c.name in seen_parked:
+                dup.add(c.name)
+            seen_parked.add(c.name)
+        return index, frozenset(dup)
+
     def component(self, name: str) -> Component:
         if name == ASSEMBLY:
             return self.__dict__.setdefault("_frame", _AssemblyFrame())
-        for c in self.components:
-            if c.name == name:
-                return c
-        raise DocumentError(f"no component {name!r}")
+        index, dup = self._names()
+        if name in dup:
+            raise DocumentError(f"more than one component is named {name!r}: openswx does not guess which one is "
+                                f"meant")
+        found = index.get(name)
+        if found is None:
+            raise DocumentError(f"no component {name!r}")
+        return found
 
     def insert(self, part, link: str | None, position=(0, 0, 0), rotation=(0, 0, 0), fixed=None) -> Component:
         if part is self:
@@ -907,12 +984,21 @@ class AssemblyDocument:
         key = c.state_key
         targets = [x for x in self.components if x is c or all_instances and not x.derived and (
             x.state_key == key if key is not None else x.part is c.part)]
-        probe = Component(c.name, part, None, [0.0] * 6, False)
+        return self.pin_components(targets, part, ref, need_body)
+
+    def pin_components(self, targets: list, part: dict, ref: dict, need_body: bool = False) -> list[str]:
+        """Pin exactly the components `targets` (a cloud assembly's) to `ref`, showing `part`, keeping where they are,
+        then solve (replace_with_state; a re-pin after Edit Part in context). Returns their names."""
+        if not valid_ref(ref):
+            raise DocumentError("not a state a component can be pinned to")
+        if not targets:
+            return []
+        probe = Component(targets[0].name, part, None, [0.0] * 6, False)
         probe.ref = dict(ref)
         doc = self._pinned_doc(probe, need_body)
         self._checkpoint()
         for x in targets:
-            x.part, x.link, x.file, x.ref, x._doc = part, None, None, dict(ref), None
+            x.part, x.link, x.file, x.ref, x._doc, x.follows = part, None, None, dict(ref), None, None
             x.placeholder, x.deleted = None, False
             x.raw.pop("ref", None)
         self._unshare(targets)
@@ -948,7 +1034,7 @@ class AssemblyDocument:
         targets = [x for x in self.components if x.part is c.part] if all_instances else [c]
         data = part.to_dict() if hasattr(part, "to_dict") else part
         for x in targets:
-            x.part, x.link, x._doc = data, link, None
+            x.part, x.link, x._doc, x.follows = data, link, None, None
             f = getattr(part, "path", None) if link is None else None  # (a native file it came from: referred to)
             x.file = str(Path(f).resolve()) if f and Path(f).suffix.lower() in (".oswprt", ".oswasm") else None
         self._unshare(targets)
@@ -985,7 +1071,7 @@ class AssemblyDocument:
         n = self._instance_number(base)
         comp = Component(f"{base}-{n}", seed.part, seed.link, seed.x.tolist(), False,
                          {"feature": feature, "seed": seed.name, **extra})
-        comp.file, comp.ref = seed.file, copy.deepcopy(seed.ref)
+        comp.file, comp.ref, comp.follows = seed.file, copy.deepcopy(seed.ref), seed.follows
         self.components.append(comp)
         return comp
 
@@ -1068,7 +1154,10 @@ class AssemblyDocument:
         shown: of the seed where it is shown, see shown_pose - for display only, never for mates)."""
         if c.derived and c.derived.get("mirror"):
             f = next((f for f in self.features if f["name"] == c.derived.get("feature")), None)
-            seed = self.component(c.derived.get("seed"))
+            try:
+                seed = self.component(c.derived.get("seed"))
+            except DocumentError:  # (its seed is gone, or its name is ambiguous: nothing to mirror)
+                return None
             body = seed.doc(self.live_docs).body
             if f is None or body is None:
                 return None
@@ -1297,13 +1386,17 @@ class AssemblyDocument:
     def _mate_system(self, hold: dict, hold_pose: dict):
         """The mates as equations in the free components' poses: (free, idx, x0, ents, comp_x, residuals). A
         component that cannot be shown (an unshowable position, a placeholder) is not free, and its mates fail."""
-        held = {c.name for c in self.components if c.unplaced or c.placeholder}
+        dup = self.duplicate_names()  # (never solved, and a mate naming one is never guessed: it fails)
+        held = {c.name for c in self.components if c.unplaced or c.placeholder} | dup
         free = [c for c in self.components if not c.fixed and not c.derived and c.name not in held]
         idx = {c.name: i for i, c in enumerate(free)}
         x0 = np.concatenate([c.x for c in free]) if free else np.zeros(0)
         ents = []
         for m in self.mates:
             on = {m[k].get("component") for k in ("a", "b", "a2", "b2") if isinstance(m.get(k), dict)}
+            if on & dup:
+                ents.append((m, None, "more than one component has a name it uses", None))
+                continue
             if on & held:
                 ents.append((m, None, "a component it names cannot be shown", None))
                 continue
@@ -1472,15 +1565,17 @@ class AssemblyDocument:
         coll = getattr(self, "_collab", None) if self.cloud else None
         marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
+        pending = coll.pending_repin_ids() if marks is not None and hasattr(coll, "pending_repin_ids") else frozenset()
+        dup = self.duplicate_names() if marks is not None else frozenset()
         return {**cloud, "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
                 "dirty": self.dirty, "can_undo": bool(self._undo), "can_redo": bool(self._redo),
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
-                "components": [{"name": c.name, "fixed": c.fixed, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
+                "components": [{"name": c.name, "fixed": c.fixed is True, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
                                 "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,
-                                **({} if marks is None else {"cloud": self._cloud_of(self._seed_of(c), marks)})}
+                                **({} if marks is None else {"cloud": self._cloud_of(self._seed_of(c, dup), marks, pending)})}
                                for c in self.components for x in [self.shown_pose(c)]],
                 "alternate_positions": {k: None for k in getattr(self, "alternate_positions", {})},
                 "active_alternate_position": getattr(self, "active_alternate_position", None),
@@ -1498,24 +1593,25 @@ class AssemblyDocument:
                 "hidden_components": list(self.display_states.get(self.display_state, {}).get("hidden", [])) if self.display_state else [], "named_views": getattr(self, "named_views", {}),
                 "render": getattr(self, "render", {})}
 
-    def _seed_of(self, c: Component) -> Component:
-        """A pattern or mirror instance's seed (its state is the seed's: the cloud form says so), else `c`."""
+    def _seed_of(self, c: Component, dup: set[str] | frozenset = frozenset()) -> Component:
+        """A pattern or mirror instance's seed (its state is the seed's: the cloud form says so), else `c` (and when
+        two components have the seed's name, `dup`: never guessed)."""
         seed = c.derived.get("seed") if isinstance(c.derived, dict) else None
-        if isinstance(seed, str):
+        if isinstance(seed, str) and seed not in dup:
             for x in self.components:
                 if x.name == seed and x is not c:
                     return x
         return c
 
     @staticmethod
-    def _cloud_of(c: Component, marks: dict) -> dict:
+    def _cloud_of(c: Component, marks: dict, pending: frozenset = frozenset()) -> dict:
         """A cloud assembly's component in the summary: its pin, whether it can be shown (placeholder: "no_access" /
         "not_here"), whether its document is deleted, and whether that document has moved on ("version": a named
         version newer than the pin; "edits": newer edits; None)."""
         r = c.ref if isinstance(c.ref, dict) else {}
         return {"document": r.get("document"), "seq": r.get("seq"), "version": r.get("version"),
                 "placeholder": c.placeholder, "deleted": c.deleted, "update": marks.get(c.name),
-                "pending_repin": False}
+                "pending_repin": c.id in pending}
 
     def topology(self) -> dict:
         faces, edges = [], []

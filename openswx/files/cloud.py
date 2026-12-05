@@ -94,6 +94,39 @@ def _gone_words(got) -> str:
     return f"; your edits that were never sent were kept: {got.copy}" if got.copy else ""
 
 
+_MAX_USERS = 20  # (assemblies named in a "used in" message)
+_MAX_USER_NAME = 200
+_MAX_USED_MESSAGE = 300
+
+
+def _used_in(r) -> str | None:
+    """The readable message for a 409 that says assemblies use what was to be deleted (`{message, assemblies:
+    [{id, name}], in_projects_you_cannot_open}`, bare or inside `detail`): "{message}. Used in: a, b" (at most
+    _MAX_USERS names of _MAX_USER_NAME characters, then "and N more"), " and others in projects you cannot open"
+    when the server says there are some, or "{message}. Used in assemblies in projects you cannot open" with no
+    names. None when the body is not that (the caller says the server's own words). The body is hostile input."""
+    try:
+        body = r.json()
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(body, dict) and isinstance(body.get("detail"), dict):
+        body = body["detail"]
+    if not isinstance(body, dict) or not isinstance(body.get("message"), str) or not body["message"].strip():
+        return None
+    users = body.get("assemblies")
+    if not isinstance(users, list):
+        return None
+    names = [x["name"][:_MAX_USER_NAME] for x in users
+             if isinstance(x, dict) and isinstance(x.get("name"), str) and x["name"].strip()]
+    hidden = body.get("in_projects_you_cannot_open") is True
+    message = body["message"].strip()[:_MAX_USED_MESSAGE]
+    if not names:
+        return f"{message}. Used in assemblies in projects you cannot open" if hidden else None
+    more = len(names) - _MAX_USERS
+    text = f"{message}. Used in: {', '.join(names[:_MAX_USERS])}" + (f" and {more} more" if more > 0 else "")
+    return text + (" and others in projects you cannot open" if hidden else "")
+
+
 def key_of(kind: str, ident: str) -> str:
     return f"{kind}:{ident}"
 
@@ -288,6 +321,8 @@ class Cloud:
             raise ValueError(f"{what}: {auth.error_text(r)}")
         if r.status_code == 403:
             raise DocumentError(f"{what}: your role in this project does not allow it")
+        if r.status_code == 409 and (used := _used_in(r)) is not None:
+            raise DocumentError(f"{what}: {used}")
         return _cc()._ok(r, what)
 
     def _saved(self, kind: str, key: str, fetch):
@@ -440,17 +475,19 @@ class Cloud:
         name = str(d.get("name") or "")
         online = tuple(str(x.get("name") or "") for x in d.get("online") or [] if isinstance(x, dict))
         can = frozenset({"open"}) if extra else _can_doc(p.get("role"))
-        return Entry(ROOT, key_of("doc", d["id"]), name, "assembly" if d.get("kind") == "assembly" else "part",
+        kind = "assembly" if d.get("kind") == "assembly" else "part"
+        return Entry(ROOT, key_of("doc", d["id"]), name, kind,
                      base + folder_path(d.get("folder_id"), folders) + (name,), None, _time(d.get("updated_at")),
-                     doc_id=d["id"], role=p.get("role"), online=online, sync=self._doc_sync(d["id"], p.get("role"), extra),
-                     can=can)
+                     doc_id=d["id"], role=p.get("role"), online=online,
+                     sync=self._doc_sync(d["id"], p.get("role"), extra, kind), can=can)
 
-    def _doc_sync(self, doc_id: str, role, extra: dict) -> dict:
+    def _doc_sync(self, doc_id: str, role, extra: dict, kind=None) -> dict:
         """A document's sync state (collab/syncstate.py: the open part's, else its store's, by id), with the
         offline marks when the listing is the one saved here."""
         from openswx.collab import syncstate
         return {**(self._offline(extra) or {}),
-                **syncstate.file_state(self.host, doc_id, role=role, online=not extra.get("offline"))}
+                **syncstate.file_state(self.host, doc_id, role=role, online=not extra.get("offline"),
+                                       kind="assembly" if kind == "assembly" else "part")}
 
     def _contents(self, kind: str, ident: str) -> tuple[Listing, Entry]:
         pid = ident if kind == "project" else self._project_of_folder(ident)

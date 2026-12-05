@@ -398,7 +398,7 @@ def test_the_sync_state_column_shows_each_state_and_here_now(local):
     assert [g[0] for g in got] == STATES + ["Gone from the server"]
     assert [g[1] for g in got] == ["up", "waiting", "offline", "nothere", "view", "issue", "stale", "gone"]
     assert page.get_attribute(f"{row('Part 0')} .cl-dot", "title") == "Ada Lovelace"
-    assert not page.locator("#home .fb-bar [data-act='assembly']").is_visible()  # (no cloud assemblies until 2c)
+    assert page.locator("#home .fb-bar [data-act='assembly']").is_visible()  # (an editor makes one here)
     assert not page.locator("#home .fb-banner").is_visible()
     assert page.is_enabled("#home .fb-bar [data-act='folder']")
 
@@ -456,6 +456,56 @@ def test_sync_issues_open_at_the_issue_with_open_apply_again_and_dismiss(local):
     page.evaluate("T.ok()")
     page.wait_for_function("!document.querySelector('#home .fb-issue')")
     assert {"name": "collab_issue_dismiss", "args": {"id": "i1", "delete_copy": False}} in page.evaluate("T.calls")
+    page.evaluate("T.real()")
+
+
+def test_new_assembly_in_a_cloud_folder_for_an_editor_and_assemblies_listed_with_their_state(local):
+    page = local["page"]
+    page.evaluate("""() => {
+  const signedIn = {signed_in: true, server: 'https://collab.example', user: 'Ada'};
+  const f = (key, name, path, role, can) => ({root: 'cloud', key, name, kind: 'folder', path, role, can});
+  const proj = f('project:p1', 'Proj', ['Org', 'Proj'], 'editor', ['create', 'mkdir', 'open']);
+  const view = f('project:p2', 'Look', ['Org', 'Look'], 'viewer', ['open']);
+  const sub = f('folder:f1', 'Sub', ['Org', 'Proj', 'Sub'], 'editor', ['create', 'mkdir', 'open']);
+  const asm = {root: 'cloud', key: 'doc:a1', name: 'Rover asm', kind: 'assembly', path: ['Org', 'Proj', 'Rover asm'], size: null,
+    modified: 1700000000, doc_id: 'a1', role: 'editor', online: [], sync: {state: 'Partly on this computer'}, can: ['move', 'open', 'rename']};
+  const at = {'': [{root: 'cloud', key: 'org:o1', name: 'Org', kind: 'folder', path: ['Org'], role: 'owner', can: ['open']}],
+    'org:o1': [proj, view], 'project:p1': [sub, asm], 'project:p2': [], 'folder:f1': []};
+  const here = {'': {root: 'cloud', key: '', name: 'Cloud', path: [], sync: signedIn, can: ['open']}, 'project:p1': proj, 'project:p2': view, 'folder:f1': sub};
+  T.fake({
+    files_roots: () => ({roots: [{root: 'local', key: '', name: 'docs', kind: 'folder', path: [], can: ['create', 'mkdir', 'open']},
+      {root: 'cloud', key: '', name: 'Cloud', kind: 'folder', path: [], sync: signedIn, can: ['open']}]}),
+    files_list: (a) => (a.root !== 'cloud' ? null : {parent: here[a.key || ''] || {root: 'cloud', key: a.key, name: 'Org', path: ['Org'], role: 'owner', can: ['open']},
+      entries: at[a.key || ''] || [], unreadable: false}),
+    collab_new_assembly: (a) => ({document_id: 'new1', name: a.name, project: 'Proj'}),
+    collab_status: () => ({available: true, signed_in: true, server: 'https://collab.example', user: {id: 'u1', name: 'Ada'}, documents: []}),
+    collab_members: () => ({members: [], invites: []}),
+    collab_project_members: () => ({members: []}),
+  });
+}""")
+    page.evaluate("window.app.homeShow('cloud')")
+    page.wait_for_function(SHOWN)
+    page.click(node("cloud|"))
+    page.dblclick(row("Org"))
+    page.dblclick(row("Look"))
+    page.wait_for_function("T.crumbs().join('/') === 'Cloud/Org/Look'")
+    assert not page.locator("#home .fb-bar [data-act='assembly']").count()  # (a viewer does not see it)
+    page.click(".fb-crumb:text-is('Org')")
+    page.dblclick(row("Proj"))
+    page.wait_for_selector(row("Rover asm"))
+    assert page.locator(f"{row('Rover asm')} .fb-sync").inner_text().strip() == "Partly on this computer"
+    assert page.get_attribute(f"{row('Rover asm')} .fb-sync", "data-s") == "nothere"
+    page.dblclick(row("Sub"))
+    page.wait_for_function("T.crumbs().join('/') === 'Cloud/Org/Proj/Sub'")
+    page.click("#home .fb-bar [data-act='assembly']")
+    page.wait_for_function("T.open() && document.querySelector('#cl-aname')")
+    assert "New Cloud Assembly" in page.evaluate("T.text()")
+    page.fill("#cl-aname", "Frame")
+    page.evaluate("T.ok()")
+    page.wait_for_function("T.calls.some((c) => c.name === 'collab_new_assembly')")
+    got = page.evaluate("T.calls.find((c) => c.name === 'collab_new_assembly').args")
+    assert got == {"project": "p1", "name": "Frame", "folder": "f1"}
+    page.wait_for_function(HIDDEN)
     page.evaluate("T.real()")
 
 
@@ -521,7 +571,7 @@ def expand_to(page, label: str) -> str:
 def test_a_project_s_folders_and_new_folder_in_the_cloud(cloud):
     page = cloud["page"]
     go_rover(page)
-    assert not page.locator("#home .fb-bar [data-act='assembly']").is_visible()
+    page.wait_for_selector("#home .fb-bar [data-act='assembly']")  # (the owner makes one here, as a part)
     page.click("#home .fb-bar [data-act='folder']")
     page.wait_for_function("T.open() && document.querySelector('#fb-name')")
     page.fill("#fb-name", "Brackets")
@@ -610,7 +660,35 @@ def test_deleting_a_cloud_folder_names_it_and_how_many_parts_it_removes(cloud):
 
 def test_double_click_opens_a_cloud_part(cloud):
     page = cloud["page"]
-    page.dblclick(row("Brackets"))
-    page.dblclick(row("Plate"))
-    page.wait_for_function(HIDDEN, timeout=30000)
+    # (the open is waited for to its end: Home is hidden once the part's model arrives, and again as the open
+    # finishes, which would otherwise hide the Home the next test opens)
+    page.evaluate("""() => { window.OPENED = []; const open = window.app.fbOpenEntry.bind(window.app);
+      window.app.fbOpenEntry = async (x) => { try { return await open(x); } finally { window.OPENED.push(x.name); } }; }""")
+    try:
+        page.dblclick(row("Brackets"))
+        page.dblclick(row("Plate"))
+        page.wait_for_function("window.OPENED.includes('Plate')", timeout=30000)
+    finally:
+        page.evaluate("() => { delete window.app.fbOpenEntry; }")
+    assert page.evaluate(HIDDEN)
     page.wait_for_function("window.app.collabDoc()?.document === 'Plate'", timeout=30000)
+
+
+def test_new_assembly_in_a_live_cloud_folder_creates_it_there_and_opens_it(cloud):
+    page = cloud["page"]
+    go_rover(page)
+    page.dblclick(row("Brackets"))
+    page.wait_for_function("T.crumbs().join('/') === 'Cloud/Robotics/Rover/Brackets'")
+    page.click("#home .fb-bar [data-act='assembly']")
+    page.wait_for_function("T.open() && document.querySelector('#cl-aname')")
+    page.fill("#cl-aname", "Frame")
+    page.evaluate("T.ok()")
+    page.wait_for_function(HIDDEN, timeout=30000)
+    page.wait_for_function("window.app.collabDoc()?.document === 'Frame'", timeout=30000)
+    assert page.evaluate("(async () => (await T.run('get_model')).result.components)()") == []  # (an assembly: empty, not a part)
+    page.evaluate("window.app.homeShow('cloud')")
+    page.wait_for_function(SHOWN)
+    page.wait_for_function("T.crumbs().join('/') === 'Cloud/Robotics/Rover/Brackets' && T.rows().includes('Frame')", timeout=30000)
+    assert page.get_attribute(f"{row('Frame')} .fb-sync", "data-s") in ("up", "waiting")
+    svg = "e => e.closest('.fb-row').querySelector('svg').innerHTML"
+    assert page.eval_on_selector(f"{row('Frame')} .fb-name", svg) != page.eval_on_selector(f"{row('Plate')} .fb-name", svg)  # (the assembly's icon, not a part's)

@@ -583,6 +583,12 @@ button.pp-person:focus-visible {
 .t-row .asm-upd[data-kind="version"] {
   color: var(--err-fg);
 }
+.t-row .asm-pend {
+  margin-left: 4px;
+  flex: none;
+  font-size: 10px;
+  color: var(--muted);
+}
 .t-row .asm-ph,
 .t-row .asm-del {
   margin-left: 4px;
