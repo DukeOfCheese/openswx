@@ -623,13 +623,15 @@ def _file_state(s: Source) -> tuple[str, str | None]:
 
 def _reuse_of(s: Source, row: dict, doc: dict) -> Reuse | None:
     """What source `s` becomes given the earlier record `row` and the document it points at (already checked), or
-    None when it is made again."""
+    None when it is made again (always for a top sent as it is on screen, not as its file is: `sha` None)."""
     seq = _int_seq(doc.get("seq"))
     if seq is None:
         return None
     via = row["via"]
     if s.key.startswith("copy:"):
         return Reuse(row["doc_id"], seq, via)  # (the same bytes, by how the key is made)
+    if s.origin in ("file", "outside") and s.sha is None:
+        return None  # (what goes is what is on screen, not its file: the record of the file says nothing about it)
     state, sha = _file_state(s)
     same = state == "read" and row["sha"] is not None and sha == row["sha"]
     if via == "move":
@@ -661,6 +663,8 @@ def find_reuse(plan: Plan, cloud, org_id: str) -> None:
 
     for s in plan.sources.values():
         s.reuse = None
+        if s.origin in ("file", "outside") and s.sha is None:
+            continue  # (sent as it is on screen, not as its file: never reused, `_reuse_of`)
         row = transfer.earlier(cloud.host, s.key)
         if row is None or row["kind"] != s.kind:
             continue

@@ -284,6 +284,82 @@ def test_collab_enable_keeps_an_assembly_edited_while_it_was_sent(server, trash,
     assert trashed(events) == [] and top.exists()
 
 
+def test_collab_enable_on_an_assembly_with_unsaved_changes_is_never_taken_for_an_earlier_copy(server, trash, docs,
+                                                                                                events, net):
+    serve(server, net)
+    top = robot(docs)
+    assert copy("Robot.oswasm")["ok"] == 5  # (an earlier copy of the file as it is on disk)
+    first = by_name(server)["Robot"]["id"]
+    gear()
+    S.open_part(str(top))
+    local = S.APP.active_doc
+    S.insert_component(source="Gear")  # (not saved: the file still has the copied bytes)
+    assert local.dirty
+    out = S.collab_enable(project="p1")
+    new = [d["id"] for d in server.created() if d["name"] == "Robot" and d["id"] != first]
+    assert len(new) == 1 and out["document_id"] == new[0] and out["shared"] is True
+    gear_id = by_name(server)["Gear"]["id"]
+    assert {"document": gear_id, "seq": 0} in [c["ref"] for c in server.contents[new[0]]["components"]]
+    c = D.client_for(S.APP.active_doc)
+    assert c is not None and c.document_id == new[0]  # (replaced by the assembly holding the edit, not the first)
+    assert not any(x is local for x in S.APP.documents.values())
+
+
+def test_running_collab_enable_again_after_an_edit_kept_the_tab_sends_the_edit(server, trash, docs, events, net,
+                                                                              monkeypatch):
+    serve(server, net)
+    top = robot(docs)
+    S.open_part(str(top))
+    local = S.APP.active_doc
+    once = []
+
+    def edit():
+        if not once:
+            once.append(1)
+            local.mate_counter += 1  # (changed while the first move runs: not in what was sent)
+    at_robot(server, monkeypatch, edit)
+    out = S.collab_enable(project="p1")
+    first = by_name(server)["Robot"]["id"]
+    assert S.APP.active_doc is local and D.client_for(local) is None  # (kept: EDITED)
+    count = len(server.created())
+    out = S.collab_enable(project="p1")
+    new = [d["id"] for d in server.created() if d["name"] == "Robot" and d["id"] != first]
+    assert len(new) == 1 and out["document_id"] == new[0] and out["shared"] is True
+    assert len(server.created()) == count + 1  # (only the edited assembly made again; its parts adopted)
+    assert server.contents[new[0]]["mate_counter"] == 1  # (the edit is in the Cloud)
+    assert all(i["state"] == "ok" for i in out["items"])
+    c = D.client_for(S.APP.active_doc)
+    assert c is not None and c.document_id == new[0]  # (the tab is the cloud assembly holding the edit)
+    assert not any(x is local for x in S.APP.documents.values())
+    assert trashed(events) == [] and top.exists()
+
+
+def test_running_collab_enable_again_after_the_cloud_assembly_did_not_open_makes_nothing_twice(server, trash, docs,
+                                                                                               events, net,
+                                                                                               monkeypatch):
+    from openswx.collab import commands_collab as cc
+    serve(server, net)
+    robot(docs)
+    S.open_part(str(docs / "Robot.oswasm"))
+    local = S.APP.active_doc
+    real = cc.open_cloud_document
+    calls = []
+
+    def flaky(document_id):
+        calls.append(document_id)
+        if len(calls) == 1:
+            raise DocumentError("cannot reach collab.test")
+        return real(document_id)
+    monkeypatch.setattr(cc, "open_cloud_document", flaky)
+    S.collab_enable(project="p1")
+    assert S.APP.active_doc is local and len(server.created()) == 5  # (kept: not opened)
+    out = S.collab_enable(project="p1")
+    robot_id = by_name(server)["Robot"]["id"]
+    assert len(server.created()) == 5 and out["document_id"] == robot_id and out["shared"] is True  # (adopted)
+    assert D.client_for(S.APP.active_doc).document_id == robot_id
+    assert not any(x is local for x in S.APP.documents.values())
+
+
 def test_collab_enable_on_a_never_saved_assembly_replaces_only_that_one(server, trash, docs, events, net, monkeypatch):
     from openswx.core.assembly import AssemblyDocument
     serve(server, net)
@@ -323,7 +399,7 @@ def test_collab_enable_asks_about_changed_files(server, trash, docs, events, net
     out = S.collab_enable(project="p1")
     assert out["needs"] == "changed_files" and out["shared"] is False
     paths = names(c["path"] for c in out["changed"])
-    assert paths == ["Base.oswprt", "Robot.oswasm"]
+    assert paths == ["Base.oswprt"]  # (not Robot: it goes as it is on screen, never taken for its file's copy)
     assert len(server.created()) == 5
     answers = {c["path"]: "upload" for c in out["changed"]}
     out = S.collab_enable(project="p1", changed_files=answers)

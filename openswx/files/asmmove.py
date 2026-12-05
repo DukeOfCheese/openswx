@@ -27,6 +27,8 @@ the trash step; every request to the server is made with it let go.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import time
@@ -272,7 +274,7 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
     if rec is not None:
         found = rec.get("content_sha") is not None and isinstance(rec.get("name"), str)
         doc_id = rec.get("doc_id") or (transfer._find_made(server, rec) if found else None)
-        if doc_id and transfer._exists(doc_id):
+        if doc_id and transfer._exists(doc_id) and _sent_as_now(s, rec, amap):
             if rec.get("sha") != s.sha:
                 raise DocumentError(
                     f"{_label(s)} changed after it was put in the Cloud as {rec.get('name')!r}, so the move stopped "
@@ -282,8 +284,9 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
             amap[s.key] = _entry(s, doc_id, 0, "new", keep_local)
             transfer._put_many(server, [rec, move])
             return
-        # (nothing of it in the Cloud: it is made again, its record started afresh)
-        rec = {k: v for k, v in rec.items() if k not in ("content_sha", "doc_id")}
+        # (nothing of it in the Cloud, or not as it is now: it is made again, its record started afresh)
+        rec = {k: v for k, v in rec.items() if k not in ("content_sha", "data_sha", "doc_id")}
+        amap.pop(s.key, None)
     if rec is None:
         rec = {"id": uuid.uuid4().hex, "kind": "asm-doc", "move": move["id"], "source": s.key, "user": transfer._me()}
     rec.update(doc_kind=s.kind, name=s.doc_name or s.name, target=where, project_id=pid, folder_id=_fid(where),
@@ -292,6 +295,8 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
 
     def before(content: dict) -> None:
         rec["content_sha"] = transfer.content_sha(content, s.kind)
+        if _on_screen(s):
+            rec["data_sha"] = _data_sha(s)
         transfer._put_many(server, [rec], remove)  # (written down before it is sent)
 
     def created(info: dict) -> None:
@@ -327,6 +332,33 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
             content, sink = _copy_content(s)
     before(content)
     created(cc.create_document(project["id"], rec["name"], content, sink, fid, server))
+
+
+def _on_screen(s: Source) -> bool:
+    """Whether `s` is sent as it is on screen, not as its file is (a top with unsaved changes): its file's hash then
+    says nothing about it."""
+    return s.origin in ("file", "outside") and s.sha is None
+
+
+def _data_sha(s: Source) -> str:
+    """A hash of everything source `s` holds (`content_sha` leaves out what a document's sameness does not need)."""
+    return hashlib.sha256(json.dumps(s.data, sort_keys=True, separators=(",", ":"),
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+def _sent_as_now(s: Source, rec: dict, amap: dict) -> bool:
+    """Whether what an earlier attempt sent for `s` is what `s` holds now. Only a source sent as it is on screen is
+    compared, by its record's `data_sha` and `content_sha` (its components' documents); any other is judged by its
+    file's hash."""
+    if not _on_screen(s):
+        return True
+    if s.kind != "assembly" or rec.get("data_sha") != _data_sha(s) or not isinstance(rec.get("content_sha"), str):
+        return False
+    try:
+        content, _ = _assembly_content(s, amap)
+    except DocumentError:
+        return False
+    return transfer.content_sha(content, s.kind) == rec["content_sha"]
 
 
 def _copy_content(s: Source) -> tuple[dict, dict[str, bytes]]:
@@ -738,11 +770,12 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
     the checked trash, the record). Returns the plan, or None when the move stopped before every document was in
     the Cloud (`Stopped`: the items say what was made; nothing is trashed).
 
-    A move of the same assemblies into the same target, of the same kind (move or copy), whose documents are all in
-    the Cloud already (a file was kept, or openswx stopped before the end) is finished from its record: nothing is
-    read or sent again, the server is asked that every document whose file would leave (and every top) is still
-    there, and what may still go goes. A record that is incomplete, unsound, outside an agent's workspace, or whose
-    documents are gone or cannot be asked about, is not used: nothing is trashed and the move stays failed, saying
+    A move (not a copy) of the same assemblies into the same target whose documents are all in the Cloud already (a
+    file was kept, or openswx stopped before the end) is finished from its record: nothing is read or sent again,
+    the server is asked that every document whose file would leave (and every top) is still there, and what may
+    still go goes. Such a copy is planned and sent again instead, each document of it still as it is now adopted
+    (what is on screen may have changed since). A record that is incomplete, unsound, outside an agent's workspace,
+    or whose documents are gone or cannot be asked about, is not used: nothing is trashed and the move stays failed, saying
     why. Such a move into another target, or of the other kind, is dismissed and a new move starts.
 
     Files that changed since they were copied to the Cloud must each be answered in `answers` ({path: "cloud" or
@@ -758,6 +791,10 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
         rec = _left_to_finish(cloud.host, tops)
         if rec is not None and (rec.get("target") != target_key or rec.get("keep_local") is not keep_local):
             transfer.drop(cloud.host, rec["id"])  # (asked for something else now: a new move, its own documents)
+            rec = None
+        if rec is not None and keep_local:
+            # a copy is never finished from its record: what is on screen may have changed since (the reason its tab
+            # was kept), so it is planned and sent again; `send` adopts each document of it still as it is now
             rec = None
         if rec is None:
             plan = plan_move(tops, target_key, within=within, anchor=anchor, answers=answers)
