@@ -462,6 +462,42 @@ def test_share_on_a_local_assembly_asks_about_changed_files_then_shares(page, sh
     assert not page.evaluate("T.open()")
 
 
+def share_stub(page, enable: str) -> None:
+    page.evaluate("""(enable) => {
+        window.CALLS.length = 0;
+        window.STUB.collab_projects = {orgs: [{id: 'o1', name: 'Robotics', projects: [{id: 'pr1', name: 'Rover', role: 'owner'}]}]};
+        window.STUB.collab_enable = eval(enable);
+        document.querySelector('#toasts').replaceChildren();
+    }""", enable)
+
+
+def test_a_share_that_stopped_early_is_not_called_shared(page, show):
+    share_stub(page, """(a) => ({shared: false, name: 'Cart', project: 'Rover', document_id: null,
+        items: [{name: 'Cart', state: 'failed', reason: 'the server stopped answering'}, {name: 'Pin', state: 'ok'}]})""")
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_function("T.open() && T.title() === 'Share This Assembly'")
+    page.evaluate("T.ok()")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('not shared yet')")
+    text = page.inner_text("#toasts")
+    assert "Cart: failed (the server stopped answering)" in text and "Pin: ok" not in text
+    assert "is shared in" not in text
+    page.evaluate("T.close()")
+
+
+def test_cancel_in_the_changed_files_dialog_of_a_share_sends_no_second_enable(page, show):
+    share_stub(page, """(a) => ({needs: 'changed_files', shared: false, changed: [
+        {path: 'C:/docs/Arm.oswasm', name: 'Arm', kind: 'assembly', doc_id: 'd9'}]})""")
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_function("T.open() && T.title() === 'Share This Assembly'")
+    page.evaluate("T.ok()")
+    page.wait_for_function("T.open() && T.title() === 'Changed since copied'")
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open() || T.title() !== 'Changed since copied'")
+    assert len(calls(page, "collab_enable")) == 1
+    assert "is shared in" not in page.inner_text("#toasts")
+    page.evaluate("T.close()")
+
+
 def test_a_denied_drag_stops_at_once(page, show):
     show([comp("Plate-1", cloud("d2", 12))], None)
     page.evaluate("""() => { window.STUB.collab_lock = {granted: [], denied: {'Plate-1': 'Sam'}};

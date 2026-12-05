@@ -726,6 +726,52 @@ def test_nothing_to_move_says_that_only_parts_and_assemblies_go(cloud):
     page.evaluate("T.real()")
 
 
+def test_a_move_that_keeps_asking_says_it_did_not_go(cloud):
+    page = cloud["page"]
+    page.evaluate("document.querySelector('#toasts').replaceChildren()")
+    fake_move(page, "(a) => ({needs: 'something_new', moved: false})")
+    page.evaluate("""() => window.app.fbTransfer({root: 'local', key: 'Arm.oswasm', name: 'Arm.oswasm', kind: 'assembly'},
+        {root: 'cloud', key: null, name: 'Brackets'}, 'move')""")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('did not go')", timeout=30000)
+    text = page.inner_text("#toasts")
+    assert "something_new" in text and "Nothing was moved" in text and "Nothing to move" not in text
+    page.evaluate("T.real()")
+    page.evaluate("document.querySelector('#toasts').replaceChildren()")
+
+
+HOSTILE = "<img src=x onerror=alert(1)>"
+
+
+def test_names_with_html_in_the_move_dialogs_and_the_issue_lines_are_shown_as_text(cloud):
+    page = cloud["page"]
+    page.evaluate("""() => { window.__alerts = 0; window.alert = () => { window.__alerts++; }; }""")
+    moving = "[{name: %r, kind: 'assembly', source: 'x', how: 'new', detail: %r, folder: %r, leaves: true}]" % (HOSTILE, HOSTILE, HOSTILE)
+    fake_move(page, f"""(a) => !a.confirm_assemblies ? {{needs: 'confirm_assemblies', moved: false, moving: {moving},
+          changed: [], leaving: [], unsaved: [{HOSTILE!r}], assemblies: ['C:/d/{HOSTILE}.oswasm'], parts: [], complete: true}}
+        : {{needs: 'changed_files', moved: false, changed: [{{path: 'C:/d/{HOSTILE}.oswprt', name: {HOSTILE!r}, kind: 'part', doc_id: 'd'}}]}}""")
+    page.evaluate("""() => { window.app.fbTransfer({root: 'local', key: 'Arm.oswasm', name: 'Arm.oswasm', kind: 'assembly'},
+        {root: 'cloud', key: null, name: %r}, 'move'); }""" % HOSTILE)  # (not awaited: it waits for the dialogs)
+    page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
+    assert page.evaluate("document.querySelectorAll('#modal-box img').length") == 0
+    assert page.evaluate("T.text()").count(HOSTILE) >= 4
+    assert page.evaluate("window.__alerts") == 0
+    page.click("#modal-box .mb-foot .btn:text-is('Move anyway')")
+    page.wait_for_function("T.open() && T.text().includes('Changed since copied')", timeout=30000)
+    assert page.evaluate("document.querySelectorAll('#modal-box img').length") == 0
+    assert HOSTILE in page.evaluate("T.text()")
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open()")
+    assert page.evaluate("window.__alerts") == 0, "after the changed dialog"
+    page.evaluate("""(h) => { T.fake({collab_issues: () => ({count: 1, issues: [{id: 'move-2', kind: 'move_failed', doc_id: null,
+        part: h, when: 1700000000, why: h, who: [], copy: null, created: [h], not_created: [h], actions: ['dismiss']}]})}); }""", HOSTILE)
+    page.evaluate("window.app.homeShow('issues')")
+    page.wait_for_selector("#home .fb-issue[data-id='move-2']")
+    assert page.evaluate("document.querySelectorAll('#home .fb-issue img').length") == 0
+    assert page.inner_text("#home .fb-issue[data-id='move-2']").count(HOSTILE) >= 3
+    assert page.evaluate("window.__alerts") == 0
+    page.evaluate("T.real()")
+
+
 def test_a_failed_assembly_move_in_sync_issues_says_what_is_in_the_cloud(cloud):
     page = cloud["page"]
     page.evaluate("""() => { T.fake({collab_issues: () => ({count: 1, issues: [{id: 'move-1', kind: 'move_failed', doc_id: null,

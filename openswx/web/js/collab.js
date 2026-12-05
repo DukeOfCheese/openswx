@@ -1160,6 +1160,11 @@ const MIXIN = {
         if (!picked) throw new Error("cancelled");
         r = await this.run("collab_enable", { ...args, changed_files: picked });
       }
+      if (r.result.shared === false) { // an assembly that stopped early: say why, not that it is shared
+        const why = (r.result.items || []).filter((i) => i.state !== "ok").map((i) => `${i.name}: ${i.state}${i.reason ? ` (${i.reason})` : ""}`).join("; ");
+        this.toast(`${r.result.name} is not shared yet${why ? `: ${why}` : ""}. Share it again to finish; nothing is made twice.`, "err");
+        throw new Error("not shared");
+      }
       this.toast(`<b>${esc(r.result.name)}</b> is shared in ${esc(r.result.project)}`);
       this.refreshCollab();
     }, "open");

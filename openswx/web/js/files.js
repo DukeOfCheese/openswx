@@ -767,6 +767,7 @@ const MIXIN = {
       r = await this.fbJob(name, args, jobTitle);
     }
     if (!r.ok) { this.toast(r.error, "err"); return; }
+    if (r.result?.needs) { this.toast(`${x.name} did not go: the answer to "${r.result.needs}" was still missing after ${4} tries. Nothing was moved.`, "err"); return; }
     const items = r.result.items || [];
     const done = items.filter((i) => i.state === "ok").map((i) => i.name);
     const where = isCloud(x) ? "Copied to this computer" : copied ? "Copied to the Cloud (the local files stay)" : "Moved to the Cloud";
