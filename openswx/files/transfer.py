@@ -12,8 +12,9 @@ and subassembly they use, as one assembly move (asmmove.py), each part once. `ke
 instead) uploads the same way and keeps the local file, and an open part stays the local one.
 
 Cloud -> Local is a copy: the part's current content (the open part when it is open here, else the server's, else,
-offline, what its store on this computer holds) is written as an .oswprt with its imported bodies put back. A
-cloud folder copies with its structure. A name already taken gets " (2)", " (3)"...
+offline, what its store on this computer holds) is written as an .oswprt with its imported bodies put back. A cloud
+assembly is copied by asmcopy.py: a folder of its own with one file per document state. A cloud folder copies with
+its structure. A name already taken gets " (2)", " (3)"...
 
 Every move is written down before anything is sent (`transfers.json`, beside the signed-in server's stores:
 transfer id, source file, target folder, the document's id once the server gave it, state, failure and when). The
@@ -1193,8 +1194,9 @@ def copy_out(entries: list[Entry], local_folder_key: str | None, *, on_progress:
              to_root: str = "local") -> TransferResult:
     """Copy Cloud parts and folders (entries of the Cloud root) into a Local folder (its key in to_root): each part
     is written as an .oswprt with its imported bodies, from the open part when it is open here, else from the
-    server, else (offline) from what is kept on this computer. Folders copy with their structure; assemblies are
-    skipped. Name clashes get " (2)". on_progress(fraction, message) is called between files."""
+    server, else (offline) from what is kept on this computer. An assembly goes to asmcopy.copy_assembly: a folder of
+    its own with one file per document state. Folders copy with their structure. Name clashes get " (2)".
+    on_progress(fraction, message) is called between files."""
     from openswx.files import cloud as cloud_mod
     local = _local(to_root)
     dest = local._resolve(local_folder_key)
@@ -1228,8 +1230,15 @@ def copy_out(entries: list[Entry], local_folder_key: str | None, *, on_progress:
         if result.cancelled or not _report(result, on_progress, i / len(jobs), f"Copying {e.name}"):
             result.add(e.name, e.key, "skipped", CANCELLED)
             continue
-        if e.kind != "part" or not e.doc_id:
-            result.add(e.name, e.key, "skipped", "assemblies are not copied out yet")
+        if e.kind not in ("part", "assembly") or not e.doc_id:
+            result.add(e.name, e.key, "skipped", "only parts and assemblies are copied out")
+            continue
+        if e.kind == "assembly":
+            from openswx.files.asmcopy import copy_assembly
+            try:
+                copy_assembly(cloud, e, into, result)
+            except (DocumentError, OSError, ValueError, LookupError) as exc:
+                result.add(e.name, e.key, "failed", str(exc), doc_id=e.doc_id)
             continue
         try:
             data = _cloud_content(cloud, e.doc_id)
@@ -1250,19 +1259,23 @@ def _new_folder(parent: Path, name: str) -> Path:
     return p
 
 
-def _write_part(folder: Path, name: str, data: dict) -> Path:
-    """The part written whole into a hidden temporary file of its own, then put in place under its name or the next
-    free one, never over a file that took the name meanwhile (local._place). The temporary file never outlives
-    this call, and none left by another one is touched."""
+def _write_part(folder: Path, name: str, data: dict, suffix: str = PART) -> Path:
+    """The part (or, with suffix ASSEMBLY, the assembly) written whole into a hidden temporary file of its own, then
+    put in place under its name or the next free one, never over a file that took the name meanwhile
+    (local._place). The temporary file never outlives this call, and none left by another one is touched."""
     from openswx.collab.copies import _safe
     from openswx.files.local import _place, _unique
-    path = _unique(folder, _safe(name) + PART)
-    from openswx.core.document import FORMAT, part_version
+    path = _unique(folder, _safe(name) + suffix)
     body = {k: v for k, v in data.items() if not (isinstance(k, str) and k.startswith("~"))}
-    if "format" not in body:  # (a content without its header: the part as this openswx writes it)
-        body["format"], body["version"] = FORMAT, part_version()
+    if "format" not in body:  # (a content without its header: as this openswx writes it)
+        if suffix == ASSEMBLY:
+            from openswx.core.assembly import FORMAT as ASSEMBLY_FORMAT
+            body["format"], body["version"] = ASSEMBLY_FORMAT, 1
+        else:
+            from openswx.core.document import FORMAT, part_version
+            body["format"], body["version"] = FORMAT, part_version()
     body["name"] = path.stem
-    tmp = folder / f".{uuid.uuid4().hex}.oswprt.tmp"
+    tmp = folder / f".{uuid.uuid4().hex}{suffix}.tmp"
     made = False
     try:
         with open(tmp, "x", encoding="utf-8") as fh:
@@ -1339,33 +1352,33 @@ def _download(cloud, project_id: str, sha: str) -> bytes:
     return data
 
 
-def _stored_content(cloud, doc_id: str) -> dict:
-    """Offline: the part as its store on this computer has it (with changes not yet sent)."""
+def _stored_content(cloud, doc_id: str, noun: str = "part") -> dict:
+    """Offline: the part (or the `noun`) as its store on this computer has it (with changes not yet sent)."""
     from openswx_collab_core import Engine
 
     from openswx.collab import blobs as B, store
     host = cloud._host_dir()
     if doc_id not in store.kept_documents(host):
-        raise DocumentError("the collaboration server cannot be reached, and this part is not on this computer "
+        raise DocumentError(f"the collaboration server cannot be reached, and this {noun} is not on this computer "
                             "(it was never opened here): it can be copied once the server is back")
     try:
         st = store.DocStore(host, doc_id)
     except store.StoreInUse as exc:
-        raise DocumentError("this part is open in another openswx window: copy it from there") from exc
+        raise DocumentError(f"this {noun} is open in another openswx window: copy it from there") from exc
     try:
         loaded = st.load()
         if loaded is None:
-            raise DocumentError("this part is not on this computer yet; it can be copied once the server is back")
+            raise DocumentError(f"this {noun} is not on this computer yet; it can be copied once the server is back")
         live = Engine.load(*loaded).live()
         b = B.Blobs(st.blob_folder)
         try:
             return b.internalize(live)
         except B.MissingBlob as exc:
-            raise DocumentError("an imported body of this part is not on this computer; it can be copied once the "
+            raise DocumentError(f"an imported body of this {noun} is not on this computer; it can be copied once the "
                                 "server is back") from exc
         finally:
             b.close()
     except store.StoreCorrupt as exc:
-        raise DocumentError(f"what is kept of this part on this computer is damaged ({exc})") from exc
+        raise DocumentError(f"what is kept of this {noun} on this computer is damaged ({exc})") from exc
     finally:
         st.close()

@@ -232,11 +232,11 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     the cloud assemblies. An agent's move never reads a file outside the agent workspace: a component whose
     file is outside it is made from the copy the assembly keeps.
 
-    Cloud to Local copies (the cloud part stays). A move that failed partway can be run again: what is in the
-    Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok, skipped, failed),
-    reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files take a while, so
-    run it with start_job to follow its progress (a cancel stops it between files: the result then has
-    cancelled: true, the files not reached listed as skipped)."""
+    Cloud to Local copies, as files_copy does (the cloud part or assembly stays). A move that failed partway can be
+    run again: what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state
+    (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many
+    files take a while, so run it with start_job to follow its progress (a cancel stops it between files: the
+    result then has cancelled: true, the files not reached listed as skipped)."""
     if to_root != root:
         return _across(root, key, to_root, to_key, move=True, confirm=confirm_assemblies, changed_files=changed_files)
     prov = _root(root)
@@ -254,6 +254,11 @@ def files_copy(root: str, key: str, to_root: str, to_key: str | None = None,
     """Copy a folder or part between the Local roots and the Cloud, keeping the original. Cloud to Local (to_key:
     a Local folder key, none for the root): each cloud part is saved as an .oswprt file with its imported bodies
     (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)".
+    A cloud assembly is saved into a new folder named after it: the assembly as an .oswasm and one file for each
+    state of a part (.oswprt) or subassembly (.oswasm) it pins, instances sharing it and a second state of one
+    document getting " (2)"; every component has its `file` and its embedded copy, so the copy opens as a local
+    assembly. Offline or inside a batch the states come from what is kept on this computer; a state not there is
+    listed as skipped ("not available: ...") and its components are placeholders.
     Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
     local file stays; an openswx assembly (.oswasm), or a folder holding some, goes with every part and
     subassembly it uses, each once, as files_move does it, without asking first and keeping every local file

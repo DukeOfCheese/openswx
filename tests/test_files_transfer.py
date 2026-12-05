@@ -387,10 +387,12 @@ def test_copying_a_cloud_folder_keeps_its_structure(server, docs):
     sub = server.folder("p1", "Wheels", top)
     _cloud_part(server, "Axle", top)
     _cloud_part(server, "Wheel", sub)
-    server.doc("p1", "Rover", top, kind="assembly")
+    rover = server.doc("p1", "Rover", top, kind="assembly")
+    server.contents[rover] = {"format": assembly.FORMAT, "version": 1, "components": [], "mates": [], "features": []}
     out = call("files_copy", root="cloud", key=f"folder:{top}", to_root="local")
     assert (docs / "Chassis" / "Axle.oswprt").exists() and (docs / "Chassis" / "Wheels" / "Wheel.oswprt").exists()
-    assert out["ok"] == 2 and state_of(out, "Rover")["state"] == "skipped"
+    assert out["ok"] == 3 and state_of(out, "Rover")["state"] == "ok"  # (an assembly: test_files_asm_copy.py)
+    assert (docs / "Chassis" / "Rover" / "Rover.oswasm").exists()
 
 
 def test_copying_out_offline_uses_what_is_kept_on_this_computer(server, docs):
