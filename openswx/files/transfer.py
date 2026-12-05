@@ -530,18 +530,28 @@ def _open_part(path: Path):
 def _file_content(path: Path) -> tuple[dict, dict[str, bytes]]:
     """A closed .oswprt as a cloud document's first state (read and checked, not rebuilt)."""
     from openswx.collab import blobs, doc as client
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise DocumentError(f"{path.name} cannot be read as an openswx part: {exc}") from exc
+    data = _checked_part(data, path.name)
+    sink: dict[str, bytes] = {}
+    return client.plain(blobs.externalize(data, sink)), sink
+
+
+def _checked_part(data, name: str) -> dict:
+    """`data`, as read from the part file `name`, migrated and checked (not rebuilt). DocumentError when it is not an
+    openswx part openswx can read (another format, a newer version, a damaged feature tree)."""
     from openswx.core.document import FORMAT, PartDocument
     from openswx.exchange import migrate
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("not an openswx part")
         data = migrate.migrate(data, FORMAT)
     except (ValueError, migrate.FormatError) as exc:
-        raise DocumentError(f"{path.name} cannot be read as an openswx part: {exc}") from exc
+        raise DocumentError(f"{name} cannot be read as an openswx part: {exc}") from exc
     PartDocument._validate(data)
-    sink: dict[str, bytes] = {}
-    return client.plain(blobs.externalize(data, sink)), sink
+    return data
 
 
 def _walk(top: Path) -> tuple[list[Path], list[Path]]:
