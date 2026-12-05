@@ -211,7 +211,7 @@ def test_an_open_part_moved_in_stays_open_and_becomes_the_cloud_part(server, tra
     assert (trash / "Gear.oswprt").exists()
 
 
-def test_moving_a_folder_tree_makes_folders_first_and_skips_what_is_not_a_part(server, trash, docs):
+def test_moving_a_folder_tree_makes_folders_first_and_skips_what_is_not_a_part_or_assembly(server, trash, docs):
     saved_part(docs / "Robot" / "Arm.oswprt")
     saved_part(docs / "Robot" / "Wrist" / "Hand.oswprt")
     assembly_using(docs / "Robot" / "Robot.oswasm", docs / "Robot" / "Arm.oswprt")
@@ -225,10 +225,10 @@ def test_moving_a_folder_tree_makes_folders_first_and_skips_what_is_not_a_part(s
     assert robot["parent_id"] is None and wrist["parent_id"] == robot["id"]
     by_name = {d["name"]: d for d in server.created()}
     assert by_name["Arm"]["folder_id"] == robot["id"] and by_name["Hand"]["folder_id"] == wrist["id"]
-    assert out["ok"] == 2 and out["skipped"] == 2
-    assert state_of(out, "Robot.oswasm")["state"] == "skipped" and "assembl" in state_of(out, "Robot.oswasm")["reason"]
-    assert state_of(out, "notes.txt")["state"] == "skipped"
-    assert (docs / "Robot" / "Robot.oswasm").exists() and (docs / "Robot" / "notes.txt").exists()
+    assert by_name["Robot"]["folder_id"] == robot["id"] and len(server.created()) == 3  # (the assembly goes too)
+    assert out["ok"] == 3 and out["skipped"] == 1
+    assert state_of(out, "Robot")["state"] == "ok" and state_of(out, "notes.txt")["state"] == "skipped"
+    assert not (docs / "Robot" / "Robot.oswasm").exists() and (docs / "Robot" / "notes.txt").exists()
     assert not (docs / "Robot" / "Arm.oswprt").exists() and not (docs / "Robot" / "Wrist" / "Hand.oswprt").exists()
     assert not (docs / "Robot" / "Wrist").exists()  # (emptied: to the trash; Robot keeps what was skipped)
 

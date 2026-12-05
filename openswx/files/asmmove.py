@@ -45,6 +45,16 @@ class Stopped(DocumentError):
     """The move stopped before every document was acknowledged by the server (its record says why)."""
 
 
+class Unanswered(DocumentError):
+    """Files changed since they were copied to the Cloud, and nobody said yet whether to use the cloud document or
+    upload the file: `changed` lists them ([{path, name, kind, doc_id}], as `asmplan.listing` does)."""
+
+    def __init__(self, changed: list[dict]):
+        super().__init__("say for each changed file whether to use the cloud part or upload it (changed_files): "
+                         + ", ".join(c["path"] for c in changed))
+        self.changed = changed
+
+
 def _label(s: Source) -> str:
     """How a source is named in messages: its file's name, else its own name."""
     return s.path.name if s.path is not None else s.name
@@ -446,7 +456,7 @@ def _reopen(plan: Plan, rec: dict, which: str, keep_local: bool) -> dict[str, st
             local_name = _tab_name(local)
             if cloud_name is None or local_name is None:
                 continue  # (closed meanwhile: whichever is still open stays; the file is looked at in step 2)
-            if getattr(local, "dirty", False):
+            if getattr(local, "dirty", False) and which != "top":  # ("top": its edits went, as on screen)
                 kept[s.key] = EDITED.format(name=s.doc_name or s.name)
                 if APP.active == cloud_name and before in APP.documents:
                     APP.active = before
@@ -514,7 +524,8 @@ def finish(plan: Plan, rec: dict, *, keep_local: bool, reopen: str, accepted: li
     1. reopen ("moved": every open assembly of the plan whose file leaves; "top": the first assembly asked for, as
        collab_enable does; "none"): each opens as its cloud assembly, with the command lock let go, and its local
        tab closes, the cloud tab taking its place (active when it was). A local tab with unsaved changes stays
-       open, and so does one whose cloud assembly could not be opened; their files are kept.
+       open, and so does one whose cloud assembly could not be opened; their files are kept. With "top", a tab
+       with unsaved changes is replaced too (collab_enable sent it as it was on screen); its file is untouched.
     2. unless keep_local, with the command lock held once for them all: each file that leaves goes to the system
        trash only when it still has the SHA-256 the move read, no open document has it as its file, and no
        assembly the person was not shown (not in `accepted`, not one of the move's own) started using it since
@@ -683,6 +694,25 @@ def _not_used(plan: Plan, rec: dict, why: str, result: TransferResult) -> None:
     transfer._put(cloud_mod.root().host, {**rec, "state": "created", "error": why, "failed_at": time.time()})
 
 
+def plan_move(tops: list[Top], target_key: str, *, within: Path | None, anchor, answers: dict[str, str]) -> Plan:
+    """The plan of moving `tops` into the Cloud project or folder `target_key` (`asmplan.plan_for`, in that
+    project's organisation, the Local roots as roots), made with the command lock let go: what the move will make,
+    to show first. Changed files not answered stay in it (`asmplan.listing` lists them). Offline, or a target that
+    is not a project or folder: raises."""
+    from openswx.files import cloud as cloud_mod
+    from openswx.session import unlocked
+    cloud = cloud_mod.root()
+    with unlocked():
+        kind, ident = cloud_mod._parse(target_key)
+        if kind not in ("project", "folder"):
+            raise ValueError("assemblies move into a Cloud project or folder")
+        pid = ident if kind == "project" else cloud._project_of_folder(ident)
+        org, _ = cloud._project(pid)
+        roots = [Path(r.root) for r in transfer._local_roots().values()]
+        return asmplan.plan_for(tops, cloud, org.get("id"), roots=roots, within=within, anchor=anchor,
+                                answers=answers)
+
+
 def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[str, str], within: Path | None,
          anchor: Path | None, accepted: list[Path], since: float | None, reopen: str, on_progress: Progress | None,
          result: TransferResult) -> Plan | None:
@@ -699,7 +729,8 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
     why. Such a move into another target, or of the other kind, is dismissed and a new move starts.
 
     Files that changed since they were copied to the Cloud must each be answered in `answers` ({path: "cloud" or
-    "upload"}); otherwise DocumentError, before anything is sent. accepted, since, reopen: as for `finish`."""
+    "upload"}); otherwise `Unanswered` (a DocumentError), before anything is sent. anchor: as for
+    `asmplan.plan_for` (AT_FIRST_TOP: below the first top's folder). accepted, since, reopen: as for `finish`."""
     from openswx.files import cloud as cloud_mod
     from openswx.session import unlocked
     if reopen not in REOPEN:
@@ -712,18 +743,10 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
             transfer.drop(cloud.host, rec["id"])  # (asked for something else now: a new move, its own documents)
             rec = None
         if rec is None:
-            kind, ident = cloud_mod._parse(target_key)
-            if kind not in ("project", "folder"):
-                raise ValueError("assemblies move into a Cloud project or folder")
-            pid = ident if kind == "project" else cloud._project_of_folder(ident)
-            org, _ = cloud._project(pid)
-            roots = [Path(r.root) for r in transfer._local_roots().values()]
-            plan = asmplan.plan_for(tops, cloud, org.get("id"), roots=roots, within=within, anchor=anchor,
-                                    answers=answers)
+            plan = plan_move(tops, target_key, within=within, anchor=anchor, answers=answers)
             changed = asmplan._changed(plan)
             if changed:
-                raise DocumentError("say for each changed file whether to use the cloud part or upload it "
-                                    f"(changed_files): {', '.join(c['path'] for c in changed)}")
+                raise Unanswered(changed)
         else:
             plan, problem = _plan_of(rec, within)
             problem = problem or _still_there(plan, rec)

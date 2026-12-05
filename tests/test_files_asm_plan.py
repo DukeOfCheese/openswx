@@ -227,7 +227,44 @@ def test_an_open_top_is_read_from_its_data_and_named_as_asked(root):
     plan = P.gather([Top(path, path, data=data, name="Robot v2")], roots=[root], within=None)
     top = plan.sources[plan.tops[0]]
     assert top.key == key(path) and top.name == "Robot v2" and len(top.uses) == 2
-    assert top.sha == transfer._sha_file(path)
+    assert top.sha is None  # (what goes is not the file: a later move never takes the cloud assembly for it)
+    plan = P.gather([Top(path, path, data=load(path))], roots=[root], within=None)
+    assert plan.sources[plan.tops[0]].sha == transfer._sha_file(path)  # (on screen as in the file)
+
+
+def test_a_top_given_as_on_screen_wins_over_its_file_used_by_another_top(root):
+    base = part_file(root / "Base.oswprt")
+    sub = asm_file(root / "Sub.oswasm", [comp("base", "Base.oswprt", load(base))])
+    big = asm_file(root / "Big.oswasm", [comp("sub", "Sub.oswasm", load(sub))])
+    shown = load(sub)
+    shown["components"].append(comp("bolt", copy=part_dict("Bolt", 3.0)))  # (added on screen, not saved)
+    plan = gather([big, Top(sub, sub, data=shown)], root)
+    s = by_name(plan)
+    assert plan.tops == [key(big), key(sub)]  # (in the order asked)
+    assert [c["name"] for c in s["Sub"].data["components"]] == ["base", "bolt"] and "Bolt" in s
+    assert s["Sub"].holder is None and s["Big"].uses == [key(sub)] and s["Sub"].sha is None
+    assert [x.name for x in plan.order()] == ["Base", "Bolt", "Sub", "Big"]
+
+
+def test_components_following_open_documents_go_as_they_are_shown(root):
+    base = part_file(root / "Base.oswprt")
+    arm = part_file(root / "Arm.oswprt")
+    saved = part_file(root / "elsewhere" / "Base.oswprt", 4.0)  # (the file of the open document Base)
+    data = asm_dict("Assem1", [comp("base", "Base.oswprt", load(base), link="Base"),
+                               comp("arm", str(arm), load(arm), link="Arm"),
+                               comp("gear", copy=part_dict("Gear"), link="Gear"),
+                               comp("nut", copy=part_dict("Nut"), link="Nut")])
+    live = {"Base": {"kind": "part", "path": str(saved)},  # (saved and unchanged: its file)
+            "Arm": {"kind": "part", "data": part_dict("Arm", 33.0), "folder": str(root)},  # (changed)
+            "Gear": {"kind": "part", "data": part_dict("Gear", 9.0), "folder": None}}  # (never saved)
+    plan = P.gather([Top(None, None, data=data, live=live)], roots=[root], within=None)
+    s = by_name(plan)
+    assert s["Base"].key == key(saved) and s["Base"].origin == "file"
+    for n, d in (("Arm", 33.0), ("Gear", 9.0)):
+        assert (s[n].origin, s[n].why, s[n].path) == ("copy", P.WHY_UNSAVED, None)
+        assert s[n].data["features"][0]["params"]["depth"] == d
+    assert (s["Nut"].origin, s["Nut"].why) == ("copy", P.WHY_IMPORTED)  # (no open document of that name)
+    assert s["Arm"].key.startswith("copy:") and s["Gear"].key.startswith("copy:")
 
 
 # ------------------------------------------------------------------------------------------------- layout

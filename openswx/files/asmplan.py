@@ -48,7 +48,8 @@ MAX_NAME = 200  # characters of a copy's own name used as its document's name; a
 @dataclasses.dataclass
 class Top:
     """An assembly to move: its file (`path`, and `link`, the path as the person named it), or what is on screen
-    (`data`, `live`: an open assembly, sent as it is shown). `name`: the cloud document's name, when not the file's."""
+    (`data`, `live`: an open assembly, sent as it is shown; `live` is what `shown` read of the open documents its
+    components follow). `name`: the cloud document's name, when not the file's."""
 
     path: Path | None
     link: Path | None
@@ -126,6 +127,35 @@ class Plan:
     def assembly_paths(self) -> list[Path]:
         """The assembly files the move reads."""
         return [s.path for s in self.order() if s.kind == "assembly" and s.origin in ("file", "outside")]
+
+
+def shown(doc) -> dict[str, dict]:
+    """What the open local assembly `doc` shows of each open document a component follows (by the name in the
+    component's `link`, as `Component.doc` follows it), read with the command lock held so it can be used without:
+    {"kind", "path"} for a document saved and unchanged (its file is what is shown), else {"kind", "data": its
+    content as on screen, "folder": its file's folder, or None}. Open subassemblies it follows are looked into
+    too. For `Top.live`."""
+    live = getattr(doc, "live_docs", None) or {}
+    out: dict[str, dict] = {}
+    todo, seen = [doc], {id(doc)}
+    while todo:
+        a = todo.pop()
+        for c in a._all_components():
+            link = c.link
+            if not isinstance(link, str) or link in out or c.ref is not None or c.follows is not None:
+                continue
+            d = live.get(link)
+            if d is None or d is doc or not c._shows(d):
+                continue
+            kind, path = getattr(d, "kind", "part"), getattr(d, "path", None)
+            if path and not getattr(d, "dirty", False):
+                out[link] = {"kind": kind, "path": str(path)}
+            else:
+                out[link] = {"kind": kind, "data": d.to_dict(), "folder": str(Path(path).parent) if path else None}
+            if kind == "assembly" and id(d) not in seen:
+                seen.add(id(d))
+                todo.append(d)
+    return out
 
 
 class _Unreadable(Exception):
@@ -249,6 +279,7 @@ class _Gather:
         self.sources: dict[str, Source] = {}
         self.busy: list[Source] = []  # the assemblies being read, from the top down
         self.label = ""  # the top being read, for refusals
+        self.live: dict[str, dict] = {}  # what is on screen of the open documents components follow (`shown`)
 
     def inside(self, p: Path) -> bool:
         return self.within is None or _under(p, self.within)
@@ -311,7 +342,10 @@ class _Gather:
                 if given is None:
                     raise DocumentError(f"{label} cannot be read as an openswx assembly: {exc}") from exc
             else:
-                given = read if given is None else given
+                if given is None:
+                    given = read
+                elif given != read:
+                    sha = None  # (what goes is what is on screen, not the file: never taken for the file later)
         key = "file:" + os.path.normcase(str(path)) if path is not None else _copy_key(given)
         if self.known(key, 1):
             return key
@@ -362,7 +396,15 @@ class _Gather:
         return [u for u in uses if u is not None]
 
     def component(self, c: dict, folder: Path | None, holder: str, level: int, label: str) -> str:
-        """The source of component `c` of the assembly `holder` (named `label`), found at `level`."""
+        """The source of component `c` of the assembly `holder` (named `label`), found at `level`. A component that
+        follows an open document (`self.live`) is that document as it is shown: its file when saved and unchanged,
+        else its content on screen (a copy, WHY_UNSAVED)."""
+        seen = self.live.get(c.get("link")) if isinstance(c.get("link"), str) else None
+        if seen is not None and "path" in seen:
+            c = {**c, "file": seen["path"]}
+        elif seen is not None:
+            where = Path(seen["folder"]) if seen.get("folder") else folder
+            return self.copy(None, {**c, "part": seen["data"]}, None, None, WHY_UNSAVED, holder, where, level, label)
         link = component_file(c, folder if folder is not None else Path())
         path = None
         if link is not None and link.is_absolute():  # (an assembly never saved: only an absolute file can be used)
@@ -438,11 +480,15 @@ def gather(tops: list[Top], *, roots: list[Path], within: Path | None) -> Plan:
     subassembly made with a newer openswx, and a top that cannot be read as an assembly. A subassembly file that
     cannot be read is made from its copy (WHY_UNREADABLE) and its file stays."""
     g = _Gather(roots, within)
+    got: dict[int, str] = {}
+    # (what is on screen first: a top given with its data is that data, even when another top uses its file)
+    for i in sorted(range(len(tops)), key=lambda i: tops[i].data is None):
+        g.live = tops[i].live or {}
+        got[i] = g.top(tops[i])
     keys: list[str] = []
-    for t in tops:
-        k = g.top(t)
-        if k not in keys:
-            keys.append(k)
+    for i in range(len(tops)):
+        if got[i] not in keys:
+            keys.append(got[i])
     return Plan(keys, g.sources, {})
 
 
@@ -659,16 +705,47 @@ def _changed(plan: Plan) -> list[dict]:
             for s in _unanswered(plan)]
 
 
+class _AtFirstTop:
+    def __repr__(self) -> str:
+        return "AT_FIRST_TOP"
+
+
+AT_FIRST_TOP = _AtFirstTop()  # plan_for's anchor: `anchor_of` the plan (a single assembly moved on its own)
+
+
 def plan_for(tops: list[Top], cloud, org_id: str, *, roots, within, anchor, answers) -> Plan:
     """The whole plan: gather the disk, find what is in the Cloud already, drop what that makes needless, apply
-    the answers about changed files (dropping what an answer makes needless), and lay out the folders. Never run
-    with the command lock held."""
+    the answers about changed files (dropping what an answer makes needless), and lay out the folders below
+    `anchor` (AT_FIRST_TOP: `anchor_of` the plan). Never run with the command lock held."""
     plan = gather(tops, roots=roots, within=within)
     find_reuse(plan, cloud, org_id)
     prune(plan)
     answer(plan, answers)
-    lay_out(plan, anchor=anchor, roots=roots)
+    lay_out(plan, anchor=anchor_of(plan, roots) if anchor is AT_FIRST_TOP else anchor, roots=roots)
     return plan
+
+
+MAX_ANSWERS = MAX_SOURCES  # files answered in one changed_files, at most
+MAX_ANSWER_PATH = 4096  # characters of a path in changed_files, at most
+
+
+def checked_answers(value) -> dict[str, str]:
+    """`changed_files` as an agent or the page gave it, checked: None is no answers; else a map of at most
+    MAX_ANSWERS entries, each a file's path (text of at most MAX_ANSWER_PATH characters, without the zero
+    character) to "cloud" or "upload". DocumentError otherwise."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise DocumentError("changed_files: a map of each changed file's path to 'cloud' or 'upload'")
+    if len(value) > MAX_ANSWERS:
+        raise DocumentError(f"changed_files: at most {MAX_ANSWERS} files")
+    for k, v in value.items():
+        if not isinstance(k, str) or not k or len(k) > MAX_ANSWER_PATH or "\0" in k:
+            raise DocumentError(f"changed_files: each key is a file's path, of at most {MAX_ANSWER_PATH} characters, "
+                                f"without the zero character")
+        if v not in ("cloud", "upload"):
+            raise DocumentError("changed_files: each value is 'cloud' or 'upload'")
+    return dict(value)
 
 
 def _holder_name(plan: Plan, s: Source) -> str:

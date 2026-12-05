@@ -201,24 +201,44 @@ def files_rename(root: str, key: str, name: str) -> dict:
 
 @command(category="document")
 def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
-               confirm_assemblies: Literal["copy", "move"] | None = None) -> dict:
+               confirm_assemblies: Literal["copy", "move"] | None = None,
+               changed_files: dict[str, Literal["cloud", "upload"]] | None = None) -> dict:
     """Move a folder or file into the folder to_key (none is the root itself) of to_root. Within a root it is a
     plain move (a Cloud part moves only inside its project; a Local file open in openswx stays open and is saved
     to its new place) and returns the entry in its new place.
 
     Local to Cloud (to_key: a project or folder key): each openswx part (.oswprt) becomes a cloud document there,
     and its local file goes to the recycle bin once the server has it; a part open in openswx stays open as the
-    cloud part. A folder goes with its structure; assemblies and other files are skipped and stay. If assemblies
-    in the Local folders use any of the parts (or there are too many to check them all: complete false), nothing
-    is moved and the answer is {needs: "confirm_assemblies", assemblies: [their files], parts: [...], complete}: call again with confirm_assemblies "copy" (the parts are copied to the
-    Cloud and the local files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show
-    them as missing). Cloud to Local copies (the cloud part stays). A move that failed partway can be run again:
-    what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok,
-    skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files
-    take a while, so run it with start_job to follow its progress (a cancel stops it between files: the result
-    then has cancelled: true, the files not reached listed as skipped)."""
+    cloud part. A folder goes with its structure; SOLIDWORKS assemblies and other files are skipped and stay. If
+    assemblies in the Local folders use any of the parts (or there are too many to check them all: complete
+    false), nothing is moved and the answer is {needs: "confirm_assemblies", assemblies: [their files], parts:
+    [...], complete}: call again with confirm_assemblies "copy" (the parts are copied to the Cloud and the local
+    files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show them as missing).
+
+    An openswx assembly (.oswasm), or a folder holding some, goes with every part and subassembly it uses, each
+    once (a folder's assemblies together: those no other one uses are the assemblies, the rest their
+    subassemblies), into cloud folders that keep the local layout; each component is pinned to the document its
+    file became. Such a move always asks first: {needs: "confirm_assemblies", moved: false, moving: [{name,
+    kind, source, how (new, reused: already in the Cloud from an earlier move or copy, from_copy: made from the
+    copy the assembly keeps (detail says why), from_outside: a file outside the Local folders, uploaded, that
+    stays), detail, folder, leaves (its file goes to the recycle bin)}], changed, leaving: [files], unsaved:
+    [open documents of the move with unsaved changes], assemblies: [other assemblies that use what leaves],
+    parts: [the files that leave], complete}. Call again with confirm_assemblies "move" (the unsaved documents
+    are saved first, then every file that leaves goes to the recycle bin once the whole assembly is in the
+    Cloud) or "copy" (saved too; every local file stays). A file changed since an earlier copy put it in the
+    Cloud is listed in `changed` ({path, name, kind, doc_id}); until each is answered the move answers {needs:
+    "changed_files", moved: false, changed}: give changed_files {path: "cloud" (keep the cloud document; the
+    local file stays) or "upload" (a new document from the file)}. Open assemblies whose files leave reopen as
+    the cloud assemblies. An agent's move never reads a file outside the agent workspace: a component whose
+    file is outside it is made from the copy the assembly keeps.
+
+    Cloud to Local copies (the cloud part stays). A move that failed partway can be run again: what is in the
+    Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok, skipped, failed),
+    reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files take a while, so
+    run it with start_job to follow its progress (a cancel stops it between files: the result then has
+    cancelled: true, the files not reached listed as skipped)."""
     if to_root != root:
-        return _across(root, key, to_root, to_key, move=True, confirm=confirm_assemblies)
+        return _across(root, key, to_root, to_key, move=True, confirm=confirm_assemblies, changed_files=changed_files)
     prov = _root(root)
     old = _target(prov, key)
     found = _open_under(old)
@@ -229,18 +249,24 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
 
 
 @command(category="document")
-def files_copy(root: str, key: str, to_root: str, to_key: str | None = None) -> dict:
+def files_copy(root: str, key: str, to_root: str, to_key: str | None = None,
+               changed_files: dict[str, Literal["cloud", "upload"]] | None = None) -> dict:
     """Copy a folder or part between the Local roots and the Cloud, keeping the original. Cloud to Local (to_key:
     a Local folder key, none for the root): each cloud part is saved as an .oswprt file with its imported bodies
     (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)".
     Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
-    local file stays. Returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok,
-    skipped, failed}; run it with start_job to follow the progress of many files (a cancel stops it between
-    files: cancelled: true, the rest listed as skipped)."""
+    local file stays; an openswx assembly (.oswasm), or a folder holding some, goes with every part and
+    subassembly it uses, each once, as files_move does it, without asking first and keeping every local file
+    (open documents go as they are on screen; nothing is saved). A file changed since an earlier copy put it in
+    the Cloud must be answered first: the answer is then {needs: "changed_files", moved: false, changed: [{path,
+    name, kind, doc_id}]}; call again with changed_files {path: "cloud" or "upload"}. Returns {items: [{name,
+    source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed}; run it with start_job to
+    follow the progress of many files (a cancel stops it between files: cancelled: true, the rest listed as
+    skipped)."""
     if to_root == root:
         raise DocumentError("files_copy copies between the Local roots and the Cloud; inside one root, use "
                             "files_move")
-    return _across(root, key, to_root, to_key, move=False, confirm=None)
+    return _across(root, key, to_root, to_key, move=False, confirm=None, changed_files=changed_files)
 
 
 def _progress(fraction: float, message: str) -> None:
@@ -248,17 +274,27 @@ def _progress(fraction: float, message: str) -> None:
     jobs.progress(fraction, message)  # (in a job: shown, and a cancel stops it between files)
 
 
-def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool, confirm: str | None) -> dict:
-    from openswx.files import transfer
+INCOMPLETE = "the Local folders hold too many assemblies to check them all: some not looked at may use these parts"
+
+
+def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool, confirm: str | None,
+            changed_files=None) -> dict:
+    from openswx.files import asmplan, transfer
     from openswx.files.cloud import ROOT, Cloud
     from openswx.files.local import Local
     if confirm not in (None, "copy", "move"):
         raise DocumentError(f"confirm_assemblies is 'copy' or 'move', not {confirm!r}"[:200])
+    answers = asmplan.checked_answers(changed_files)
     src, dst = _root(root), _root(to_root)
     if isinstance(src, Local) and isinstance(dst, Cloud):
         from openswx.session import agent_workspace, unlocked
         within = agent_workspace()  # (an agent's move: no file inside the folder may come from outside it)
         entry = _run(src.stat, key)
+        with unlocked():
+            asms = _run(lambda: transfer.assemblies_in([entry], within))
+        if asms:
+            return _across_assemblies(src, entry, asms, to_key, move=move, confirm=confirm, answers=answers,
+                                      within=within)
         keep = not move
         users: list = []
         since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
@@ -270,8 +306,7 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
                 out = {"needs": "confirm_assemblies", "assemblies": [str(p) for p in users],
                        "parts": [str(p) for p in parts], "moved": False, "complete": complete}
                 if not complete:
-                    out["message"] = ("the Local folders hold too many assemblies to check them all: some not "
-                                      "looked at may use these parts")
+                    out["message"] = INCOMPLETE
                 return out
             keep = confirm == "copy"
         return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep,
@@ -282,6 +317,82 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
         return {**out, "copied": True} if move else out
     raise DocumentError(f"{'moving' if move else 'copying'} goes between a Local root and the Cloud ({ROOT}); "
                         f"between two Local roots it is not available yet")
+
+
+def _norm(p) -> str:
+    return os.path.normcase(str(p))
+
+
+def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move: bool, confirm: str | None,
+                       answers: dict, within: Path | None) -> dict:
+    """files_move / files_copy of Local entries holding openswx assemblies (`asms`) into the Cloud: the plan made
+    and checked first with the command lock let go (what will go, what changed, which other assemblies use what
+    leaves), the confirmation asked (a move), the changed files asked about, the unsaved documents saved (a
+    confirmed move), then transfer.move_in does the move."""
+    from openswx.files import asmmove, asmplan, transfer
+    from openswx.files.asmplan import Top
+    from openswx.session import unlocked
+    real = src._resolve(entry.key)
+    folder = real.is_dir()
+    link = None if folder else src._item(entry.key)
+    since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
+    with unlocked():  # (the disk is read, and the server asked, with the command lock let go)
+        tops = transfer.assembly_tops(asms, within)
+        plan = _run(lambda: asmmove.plan_move([Top(t, link if link is not None else t) for t in tops], to_key,
+                                              within=within, anchor=real.parent if folder else asmplan.AT_FIRST_TOP,
+                                              answers=answers))
+        own = {_norm(p) for p in [*asms, *plan.assembly_paths()]}
+        mine = {_norm(s.path) for s in plan.sources.values() if s.path is not None} | own
+        loose = [p for p in transfer.parts_in([entry]) if _norm(p) not in mine] if folder else []
+        leaving = [s.path for s in plan.leaving()] + loose
+        users, complete = transfer.assembly_check(leaving) if move else ([], True)
+        users = [u for u in users if _norm(u) not in own]
+    unsaved = _unsaved(plan) if move else []
+    if move and confirm is None:  # (an assembly move always asks first)
+        out = {"needs": "confirm_assemblies", "moved": False, **asmplan.listing(plan),
+               "unsaved": [d.name for d in unsaved], "assemblies": [str(p) for p in users],
+               "parts": [str(p) for p in leaving], "complete": complete}
+        if not complete:
+            out["message"] = INCOMPLETE
+        return out
+    changed = asmplan.listing(plan)["changed"]
+    if changed:
+        return {"needs": "changed_files", "moved": False, "changed": changed}
+    for d in unsaved:  # (confirmed: what is on screen is saved first, so the files that go hold it)
+        d.save()  # (an assembly saves the changed documents it follows first)
+        APP.version += 1
+    keep = confirm == "copy" if move else True
+    return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep, within=within,
+                                         accepted=users, since=since, changed_files=answers)).to_dict()
+
+
+def _unsaved(plan) -> list:
+    """The open local documents of a move's plan with unsaved changes (command lock held): the parts and
+    assemblies whose file the plan reads and that are changed, and the open assemblies of the plan that follow an
+    open document that is changed or was never saved (saving the assembly saves it)."""
+    from openswx.collab import doc as client
+    from openswx.files import transfer
+    out: list = []
+    for s in plan.sources.values():
+        if s.path is None or s.origin not in ("file", "outside"):
+            continue
+        d = transfer._open_doc(s.path)
+        if d is None or client.client_for(d) is not None or any(x is d for x in out):
+            continue
+        if getattr(d, "dirty", False) or (getattr(d, "kind", "part") == "assembly" and _follows_unsaved(d)):
+            out.append(d)
+    return out
+
+
+def _follows_unsaved(asm) -> bool:
+    live = getattr(asm, "live_docs", None) or {}
+    for c in asm._all_components():
+        d = live.get(c.link) if isinstance(c.link, str) and c.ref is None and c.follows is None else None
+        if d is None or d is asm or not c._shows(d):
+            continue
+        if getattr(d, "dirty", False) or not getattr(d, "path", None):
+            return True
+    return False
 
 
 @command(category="document")

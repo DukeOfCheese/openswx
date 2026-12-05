@@ -4,10 +4,12 @@ Local -> Cloud is a move. For each part: its content is uploaded (with its impor
 does), the document is created in the target folder, and only once the server has answered with the document
 does the local file go to the system trash (never deleted outright). A part open in openswx stays open and
 becomes the cloud part; it goes as it is on screen, edits not saved to its file included, and closing it with
-"Don't save" while it is being sent does not take those edits back out of the cloud part. A folder goes in with its structure (its folders made first, then its parts, one by
-one); what is not an openswx part (assemblies, other files) is skipped, listed, and left where it is, and so is
-the folder that still holds it. `keep_local` (Copy to Cloud instead) uploads the same way and keeps the local
-file, and an open part stays the local one.
+"Don't save" while it is being sent does not take those edits back out of the cloud part. A folder goes in with
+its structure (its folders made first, then its assemblies, then its parts, one by one); what is not an openswx
+part or assembly (SOLIDWORKS assemblies, other files) is skipped, listed, and left where it is, and so is the
+folder that still holds it. The openswx assemblies (.oswasm) among what is moved go together, with every part
+and subassembly they use, as one assembly move (asmmove.py), each part once. `keep_local` (Copy to Cloud
+instead) uploads the same way and keeps the local file, and an open part stays the local one.
 
 Cloud -> Local is a copy: the part's current content (the open part when it is open here, else the server's, else,
 offline, what its store on this computer holds) is written as an .oswprt with its imported bodies put back. A
@@ -63,6 +65,9 @@ from openswx.files.local import trash
 log = logging.getLogger(__name__)
 
 PART = ".oswprt"
+ASSEMBLY = ".oswasm"
+SLDASM_SKIPPED = ("SOLIDWORKS assemblies go into the Cloud once imported: open it, save it as an openswx assembly, "
+                  "then move that")
 MAX_ASSEMBLIES = 5000  # .oswasm files read by one assembly check, at most
 MAX_ASSEMBLY_BYTES = 256 * 2**20  # an .oswasm larger than this is not read by the check
 MAX_SCAN = 200_000  # folder entries looked at by one assembly check, at most
@@ -693,6 +698,85 @@ def used_since(part: Path, since: float, accepted=()) -> Path | None:
     return None
 
 
+def assemblies_in(entries: list[Entry], within: Path | None = None) -> list[Path]:
+    """The openswx assemblies (.oswasm) the Local entries are or hold (resolved), as move_in finds them: in a
+    folder, not a link to a file outside the Local root, or (`within`, an agent's move) outside that folder."""
+    out = []
+    for e in entries:
+        root = _local(e.root)
+        p = root._resolve(e.key)
+        if p.is_dir():
+            for f in _walk(p)[1]:
+                if f.suffix.lower() != ASSEMBLY:
+                    continue
+                fr = f.resolve()
+                if (fr == root._real or fr.is_relative_to(root._real)) and (within is None or fr.is_relative_to(within)):
+                    out.append(fr)
+        elif p.suffix.lower() == ASSEMBLY:
+            out.append(p)
+    return out
+
+
+def _norm(p) -> str:
+    return os.path.normcase(str(p))
+
+
+def _refs(asm: Path, within: Path | None) -> list[Path]:
+    """The files the assembly `asm` names (each component's `file`), read without loading it; one outside `within`
+    (an agent's move) is taken as written and never resolved. None read from a file that cannot be read as an
+    assembly, or larger than MAX_ASSEMBLY_BYTES."""
+    from openswx.core.assembly import component_file
+    try:
+        if asm.stat().st_size > MAX_ASSEMBLY_BYTES:
+            return []
+        data = json.loads(asm.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return []
+    comps = data.get("components") if isinstance(data, dict) else None
+    out = []
+    for c in comps if isinstance(comps, list) else ():
+        q = component_file(c, asm.parent)
+        if q is None:
+            continue
+        q = Path(os.path.abspath(q))
+        if within is None or q.is_relative_to(within):
+            try:
+                q = q.resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+        out.append(q)
+    return out
+
+
+def assembly_tops(paths: list[Path], within: Path | None = None) -> list[Path]:
+    """Of the assemblies `paths` (resolved), the ones no other of them uses (as a component's file): the
+    assemblies an assembly move asks for, the others going as their subassemblies. Assemblies in a loop that none
+    of the tops reaches are tops too (the move then refuses the loop). Reads each assembly's components, without
+    the command lock held."""
+    keys = [_norm(p) for p in paths]
+    known = set(keys)
+    uses = {k: {_norm(r) for r in _refs(p, within)} & known - {k} for k, p in zip(keys, paths)}
+    used = set().union(*uses.values()) if uses else set()
+    tops = [k for k in keys if k not in used]
+
+    def reached(starts: list[str]) -> set[str]:
+        seen, todo = set(), list(starts)
+        while todo:
+            k = todo.pop()
+            if k not in seen:
+                seen.add(k)
+                todo.extend(uses[k])
+        return seen
+
+    got = reached(tops)
+    for k in keys:
+        if k not in got:
+            tops.append(k)
+            got |= reached([k])
+    by_key = dict(zip(keys, paths))
+    return [by_key[k] for k in keys if k in set(tops)]
+
+
 def parts_in(entries: list[Entry]) -> list[Path]:
     """The .oswprt files the Local entries are or hold (resolved), for the assembly check."""
     out = []
@@ -711,15 +795,23 @@ def parts_in(entries: list[Entry]) -> list[Path]:
 
 def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
             keep_local: bool = False, within: Path | None = None, accepted=(),
-            since: float | None = None) -> TransferResult:
-    """Move Local parts and folders (entries of a Local root) into a Cloud project or folder (its key): each part
-    becomes a cloud document there and its local file goes to the trash once the server has it (keep_local:
-    the file stays, and an open part stays the local one). Folders go with their structure, made first; what is
-    not an openswx part is skipped. on_progress(fraction, message) is called between files. Returns the result
-    per file and folder; a target that cannot be used (offline, a viewer's project, not a folder) raises.
-    within: an agent's move, confined to that folder: a file in a moved folder that leads outside it (a link) is
-    skipped. since / accepted: when the assembly check began and the assemblies it found that the person chose to
-    move anyway; a part that an assembly not counted then uses (see used_since) keeps its local file."""
+            since: float | None = None, changed_files: dict[str, str] | None = None) -> TransferResult:
+    """Move Local parts, assemblies and folders (entries of a Local root) into a Cloud project or folder (its key):
+    each part becomes a cloud document there and its local file goes to the trash once the server has it
+    (keep_local: the file stays, and an open part stays the local one). Folders go with their structure, made
+    first. The openswx assemblies (.oswasm) of the entries and folders go next, as one assembly move
+    (asmmove.move): the ones no other of them uses are the assemblies asked for, the rest their subassemblies;
+    every part and subassembly they use goes with them, each once, laid out below the moved folder's parent (a
+    single assembly: below its own folder, see asmplan.anchor_of); open assemblies whose files leave reopen as the
+    cloud assemblies (not on keep_local). Then the parts no assembly of the move uses, one by one. A SOLIDWORKS
+    assembly or any other file is skipped. Emptied folders go to the trash last. on_progress(fraction, message)
+    is called between files. Returns the result per file and folder; a target that cannot be used (offline, a
+    viewer's project, not a folder) raises. within: an agent's move, confined to that folder: a file in a moved
+    folder that leads outside it (a link) is skipped, and a component file outside it is never read (made from
+    the copy its assembly keeps). since / accepted: when the assembly check began and the assemblies it found
+    that the person chose to move anyway; a part that an assembly not counted then uses (see used_since) keeps
+    its local file. changed_files: for each file changed since it was copied to the Cloud, "cloud" or "upload"
+    (asmplan.answer); one not answered fails the assembly move, before anything of it is sent."""
     from openswx.files import cloud as cloud_mod
     guard = None if since is None else (lambda part: used_since(part, since, accepted))
     cloud = cloud_mod.root()
@@ -744,11 +836,13 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     emptied: list[Path] = []
     empty_before: set[str] = set()  # local folders (resolved, as text) that held nothing when the move began
     folder_jobs: list[tuple[Path, str]] = []  # (local folder, its local parent folder or "" for the target)
+    first_folder: Path | None = None  # (an assembly move lays out below the first moved folder's parent)
     for e in entries:
         root = _local(e.root)
         real = root._resolve(e.key)
         link = root._item(e.key)
         if real.is_dir():
+            first_folder = first_folder or real
             subs, inside = _walk(real)
             folder_jobs.append((real, ""))
             folder_jobs += [(s, str(s.parent)) for s in subs]
@@ -787,12 +881,25 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
         except (DocumentError, OSError, ValueError) as exc:
             made[str(folder)] = None
             result.add(folder.name, folder, "failed", f"the folder could not be made in the Cloud: {exc}")
+    asms = [(real, link) for real, link, _ in files if real.suffix.lower() == ASSEMBLY]
+    taken: set[str] = set()  # (the files the assembly move dealt with: not moved again one by one)
+    if asms and result.cancelled:
+        for real, _ in asms:
+            result.add(real.name, real, "skipped", CANCELLED)
+    elif asms:
+        from openswx.files import asmplan
+        anchor = first_folder.parent if first_folder is not None else asmplan.AT_FIRST_TOP
+        taken = _move_assemblies(result, asms, cloud_folder_key, anchor=anchor, keep_local=keep_local, within=within,
+                                 accepted=accepted, since=since, answers=changed_files or {},
+                                 on_progress=on_progress)
     for real, link, parent in files:
+        if real.suffix.lower() == ASSEMBLY or _norm(real) in taken:
+            continue  # (the assembly move listed it)
         if result.cancelled or not progress(f"Moving {real.name}"):
             result.add(real.name, real, "skipped", CANCELLED)
             continue
         if real.suffix.lower() != PART:
-            why = ("assemblies stay on this computer for now" if real.suffix.lower() in (".oswasm", ".sldasm")
+            why = (SLDASM_SKIPPED if real.suffix.lower() == ".sldasm"
                    else "only openswx parts (.oswprt) go into the Cloud: open it and share it to put it there")
             result.add(real.name, real, "skipped", why)
             continue
@@ -815,6 +922,36 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
                 log.info("could not trash the emptied folder %s: %s", folder, exc)
     _done(result, on_progress)
     return result
+
+
+def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], target: str, *, anchor, keep_local: bool,
+                     within: Path | None, accepted, since: float | None, answers: dict[str, str],
+                     on_progress: Progress | None) -> set[str]:
+    """move_in's assembly move: the assemblies `asms` ((resolved file, the path to trash)) and all they use, as one
+    asmmove.move into `target`; its items are added to `result` (a move that cannot start: one failed item per
+    assembly, with the reason). Returns the files it dealt with (normcase), which are not moved again one by
+    one: the assemblies, the files they name, and the files of the plan."""
+    from openswx.files import asmmove
+    from openswx.files.asmplan import Top
+    from openswx.session import unlocked
+    links = {_norm(real): link for real, link in asms}
+    paths = [real for real, _ in asms]
+    taken = set(links)
+    with unlocked():  # (the assemblies are read with the command lock let go)
+        for p in paths:
+            taken |= {_norm(r) for r in _refs(p, within)}
+        tops = assembly_tops(paths, within)
+    try:
+        plan = asmmove.move([Top(t, links[_norm(t)]) for t in tops], target, keep_local=keep_local, answers=answers,
+                            within=within, anchor=anchor, accepted=list(accepted), since=since,
+                            reopen="none" if keep_local else "moved", on_progress=on_progress, result=result)
+    except (DocumentError, OSError, ValueError) as exc:
+        for real, _ in asms:
+            result.add(real.name, real, "failed", str(exc))
+        return taken
+    if plan is not None:
+        taken |= {_norm(s.path) for s in plan.sources.values() if s.path is not None}
+    return taken
 
 
 def _empty(folder: Path) -> bool:
