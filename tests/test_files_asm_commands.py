@@ -147,6 +147,28 @@ def test_changed_copies_must_be_answered(server, trash, docs, events):
     assert len(new) == 1 and server.contents[new[0]["id"]]["mates"][0]["name"] == "Lock1"
 
 
+def test_a_file_that_saving_on_confirm_changes_is_asked_about(server, trash, docs, events):
+    rig(docs)
+    assert copy("Robot.oswasm")["ok"] == 5
+    base = docs / "Base.oswprt"
+    top = asm_file(docs / "Cart.oswasm", [comp("base", "Base.oswprt", load(base))])  # (new; its Base copied before)
+    S.open_part(str(base))
+    doc = S.APP.active_doc
+    S.edit_feature("Boss-Extrude1", {"depth": 33})  # (not saved: the file is still the copied one)
+    out = move("Cart.oswasm")
+    assert out["unsaved"] == ["Base"] and out["changed"] == [] and rows(out)["Base"]["how"] == "reused"
+    out = move("Cart.oswasm", confirm_assemblies="move")  # (saving Base makes it changed since it was copied)
+    assert out["needs"] == "changed_files" and out["moved"] is False, out
+    [changed] = out["changed"]
+    assert changed["path"] == str(base.resolve()) and changed["name"] == "Base"
+    assert not doc.dirty and depth(load(base)) == 33  # (saved)
+    assert len(server.created()) == 5 and trashed(events) == []  # (nothing made, nothing trashed)
+    out = move("Cart.oswasm", confirm_assemblies="move", changed_files={changed["path"]: "upload"})
+    assert out["failed"] == 0, out
+    assert depth(server.contents[[d for d in server.created() if d["name"] == "Base"][-1]["id"]]) == 33
+    assert not top.exists()
+
+
 def test_moving_a_folder_moves_its_assemblies_with_each_part_once(server, trash, docs, events):
     base = part_file(docs / "Rigs" / "Parts" / "Base.oswprt")
     asm_file(docs / "Rigs" / "A.oswasm", [comp("base", "Parts/Base.oswprt", load(base))])

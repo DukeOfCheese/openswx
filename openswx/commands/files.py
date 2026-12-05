@@ -334,7 +334,8 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     """files_move / files_copy of Local entries holding openswx assemblies (`asms`) into the Cloud: the plan made
     and checked first with the command lock let go (what will go, what changed, which other assemblies use what
     leaves), the confirmation asked (a move), the changed files asked about, the unsaved documents saved (a
-    confirmed move), then transfer.move_in does the move."""
+    confirmed move; planned again then, so a file the saving changed since an earlier copy is asked about too),
+    then transfer.move_in does the move."""
     from openswx.files import asmmove, asmplan, transfer
     from openswx.session import unlocked
     real = src._resolve(entry.key)
@@ -343,11 +344,15 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
     with unlocked():  # (the assemblies are read with the command lock let go)
         tops = transfer.assembly_tops(asms, within)
-    shown = transfer.tops_as_shown(tops, [link if link is not None else t for t in tops])  # (as on screen)
-    with unlocked():  # (the disk is read, and the server asked, with the command lock let go)
-        plan = _run(lambda: asmmove.plan_move(shown, to_key, within=within,
-                                              anchor=real.parent if folder else asmplan.AT_FIRST_TOP,
-                                              answers=answers))
+
+    def plan_of():
+        shown = transfer.tops_as_shown(tops, [link if link is not None else t for t in tops])  # (as on screen)
+        with unlocked():  # (the disk is read, and the server asked, with the command lock let go)
+            return _run(lambda: asmmove.plan_move(shown, to_key, within=within,
+                                                  anchor=real.parent if folder else asmplan.AT_FIRST_TOP,
+                                                  answers=answers))
+    plan = plan_of()
+    with unlocked():
         own = {_norm(p) for p in [*asms, *plan.assembly_paths()]}
         mine = {_norm(s.path) for s in plan.sources.values() if s.path is not None} | own
         loose = [p for p in transfer.parts_in([entry]) if _norm(p) not in mine] if folder else []
@@ -368,6 +373,10 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     for d in unsaved:  # (confirmed: what is on screen is saved first, so the files that go hold it)
         d.save()  # (an assembly saves the changed documents it follows first)
         APP.version += 1
+    if unsaved:  # (saving can make a file changed since an earlier copy: asked about now, not failed later)
+        changed = asmplan.listing(plan_of())["changed"]
+        if changed:
+            return {"needs": "changed_files", "moved": False, "changed": changed}
     keep = confirm == "copy" if move else True
     return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep, within=within,
                                          accepted=users, since=since, changed_files=answers)).to_dict()
