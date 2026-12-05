@@ -724,7 +724,9 @@ def test_collab_enable_s_reopen_replaces_a_tab_with_unsaved_changes(server, docs
     local = open_local(top)
     local.dirty = True  # (changed and not saved: collab_enable sends it as it is on screen)
     before = top.read_bytes()
-    _, result = go(top, keep_local=True, reopen="top")
+    result = TransferResult()
+    M.move([Top(top, top, data=local.to_dict(), doc=local)], "project:p1", keep_local=True, answers={}, within=None,
+           anchor=top.parent, accepted=[], since=None, reopen="top", on_progress=None, result=result)
     robot_id = by_name(server)["Robot"]["id"]
     assert items(result)["Robot"] == ("ok", None, robot_id) and all(i.state == "ok" for i in result.items)
     c = D.client_for(S.APP.active_doc)
@@ -735,12 +737,21 @@ def test_collab_enable_s_reopen_replaces_a_tab_with_unsaved_changes(server, docs
     pathless = S.APP.active_doc
     pathless.dirty = True
     result = TransferResult()
-    p = M.move([Top(None, None, data=pathless.to_dict())], "project:p1", keep_local=True, answers={}, within=None,
+    p = M.move([Top(None, None, data=pathless.to_dict(), doc=pathless)], "project:p1", keep_local=True, answers={}, within=None,
                anchor=None, accepted=[], since=None, reopen="top", on_progress=None, result=result)
     made_id = by_name(server)["Never saved"]["id"]
     assert p is not None and [(i.state, i.reason) for i in result.items] == [("ok", None)]
     assert D.client_for(S.APP.active_doc).document_id == made_id
     assert not any(d is pathless for d in S.APP.documents.values())
+
+
+def test_a_top_reopened_without_its_document_keeps_a_changed_tab(server, docs, events, net):
+    serve(server, net)
+    top = robot(docs)
+    local = open_local(top)
+    local.dirty = True
+    _, result = go(top, keep_local=True, reopen="top")  # (not told which document was sent: the dirty check holds)
+    assert items(result)["Robot"][:2] == ("failed", EDITED) and S.APP.active_doc is local
 
 
 def test_a_reopen_that_fails_keeps_the_tab_and_the_file(server, docs, events, bin_, monkeypatch):

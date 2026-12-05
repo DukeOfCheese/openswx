@@ -435,7 +435,7 @@ def _enable_assembly(doc, project: str, name: str | None, changed_files) -> dict
     if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 200 or "\0" in name):
         raise DocumentError("name: the cloud document's name, 1 to 200 characters")
     path = Path(doc.path) if getattr(doc, "path", None) else None
-    top = asmplan.Top(path, path, data=doc.to_dict(), live=asmplan.shown(doc), name=name)
+    top = asmplan.Top(path, path, data=doc.to_dict(), live=asmplan.shown(doc), name=name, doc=doc)
     with _server() as s:
         p = _project(s, project)
     result = TransferResult()

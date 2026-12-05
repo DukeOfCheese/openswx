@@ -382,19 +382,13 @@ def _doc_id(rec: dict, s: Source) -> str | None:
 
 
 def _local_tab(s: Source):
-    """The open local assembly that shows source `s` (command lock held): the one whose file is its file; for an
-    assembly with no file (collab_enable on one never saved), the active one when it is a local assembly with no
-    file. None when there is none."""
+    """The open local assembly whose file is the file of source `s` (command lock held), or None (always for an
+    assembly with no file: that one is found only by its document, `_top_tab`)."""
     from openswx.collab import doc as client
-    from openswx.session import APP
-    if s.path is not None:
-        d = transfer._open_doc(s.path, kind="assembly")
-        return d if d is not None and client.client_for(d) is None else None
-    d = APP.documents.get(APP.active) if APP.active else None
-    if d is not None and getattr(d, "kind", "part") == "assembly" and not getattr(d, "path", None) \
-            and client.client_for(d) is None:
-        return d
-    return None
+    if s.path is None:
+        return None
+    d = transfer._open_doc(s.path, kind="assembly")
+    return d if d is not None and client.client_for(d) is None else None
 
 
 def _tab_name(doc) -> str | None:
@@ -423,9 +417,10 @@ def _put_in_place(local_name: str, cloud_name: str, make_active: bool, before: s
     APP.version += 1
 
 
-def _reopen(plan: Plan, rec: dict, which: str, keep_local: bool) -> dict[str, str]:
+def _reopen(plan: Plan, rec: dict, which: str, keep_local: bool, top: Top | None = None) -> dict[str, str]:
     """Step 1 of `finish`: the open local assemblies reopened as their cloud assemblies. The reasons a file is kept,
-    by source key."""
+    by source key. With "top" and `top.doc`, only that very document is replaced, and only while it still holds
+    `top.data` (what was sent); without `top.doc`, only an open assembly whose file is the top's, unchanged."""
     from openswx.collab import doc as client
     from openswx.session import APP
     kept: dict[str, str] = {}
@@ -441,7 +436,7 @@ def _reopen(plan: Plan, rec: dict, which: str, keep_local: bool) -> dict[str, st
         if doc_id is None:
             continue
         with APP.lock:
-            local = _local_tab(s)
+            local = _top_tab(top) if which == "top" and top is not None and top.doc is not None else _local_tab(s)
             before = APP.active
         if local is None:
             continue
@@ -456,13 +451,33 @@ def _reopen(plan: Plan, rec: dict, which: str, keep_local: bool) -> dict[str, st
             local_name = _tab_name(local)
             if cloud_name is None or local_name is None:
                 continue  # (closed meanwhile: whichever is still open stays; the file is looked at in step 2)
-            if getattr(local, "dirty", False) and which != "top":  # ("top": its edits went, as on screen)
+            edited = (not _holds(local, top.data) if which == "top" and top is not None and top.doc is not None
+                      else getattr(local, "dirty", False))  # ("top": unsaved edits went, as on screen; later ones did not)
+            if edited:
                 kept[s.key] = EDITED.format(name=s.doc_name or s.name)
                 if APP.active == cloud_name and before in APP.documents:
                     APP.active = before
                 continue
             _put_in_place(local_name, cloud_name, before == local_name, before)
     return kept
+
+
+def _top_tab(top: Top):
+    """The open local assembly `top` was read from, while it is still open and still local (command lock held)."""
+    from openswx.collab import doc as client
+    from openswx.session import APP
+    d = top.doc
+    if any(x is d for x in APP.documents.values()) and client.client_for(d) is None:
+        return d
+    return None
+
+
+def _holds(doc, data) -> bool:
+    """Whether the open assembly `doc` still holds `data` (what was sent from it), command lock held."""
+    try:
+        return doc.to_dict() == data
+    except Exception:  # noqa: BLE001 (a document that cannot be read now: not known to hold it)
+        return False
 
 
 def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float | None,
@@ -517,15 +532,17 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
 
 
 def finish(plan: Plan, rec: dict, *, keep_local: bool, reopen: str, accepted: list[Path], since: float | None,
-           result: TransferResult) -> None:
+           result: TransferResult, top: Top | None = None) -> None:
     """The end of a move whose every document the server has acknowledged (`rec`: its `asm-move` record, state
     "created"):
 
     1. reopen ("moved": every open assembly of the plan whose file leaves; "top": the first assembly asked for, as
        collab_enable does; "none"): each opens as its cloud assembly, with the command lock let go, and its local
        tab closes, the cloud tab taking its place (active when it was). A local tab with unsaved changes stays
-       open, and so does one whose cloud assembly could not be opened; their files are kept. With "top", a tab
-       with unsaved changes is replaced too (collab_enable sent it as it was on screen); its file is untouched.
+       open, and so does one whose cloud assembly could not be opened; their files are kept. With "top" and
+       `top.doc` (collab_enable), that document's tab is replaced even with unsaved changes (they were sent, as on
+       screen), but only while it still holds `top.data`: one changed while the move ran keeps its tab (as above);
+       its file is untouched.
     2. unless keep_local, with the command lock held once for them all: each file that leaves goes to the system
        trash only when it still has the SHA-256 the move read, no open document has it as its file, and no
        assembly the person was not shown (not in `accepted`, not one of the move's own) started using it since
@@ -540,7 +557,7 @@ def finish(plan: Plan, rec: dict, *, keep_local: bool, reopen: str, accepted: li
     from openswx.system import recent
     if reopen not in REOPEN:
         raise ValueError(f"reopen is one of {', '.join(REOPEN)}")
-    kept = _reopen(plan, rec, reopen, keep_local)
+    kept = _reopen(plan, rec, reopen, keep_local, top)
     trashed = [] if keep_local else _check_and_trash(plan, rec, accepted, since, kept)
     for p in trashed:
         recent.remove(path=str(p))
@@ -761,7 +778,8 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
         else:
             first = plan.sources.get(plan.tops[0]) if plan.tops else None
             claim.take(plan.order(), rec, first, result)
-        finish(plan, rec, keep_local=keep_local, reopen=reopen, accepted=accepted, since=since, result=result)
+        finish(plan, rec, keep_local=keep_local, reopen=reopen, accepted=accepted, since=since, result=result,
+               top=tops[0] if tops else None)
         return plan
     except Stopped:
         return None

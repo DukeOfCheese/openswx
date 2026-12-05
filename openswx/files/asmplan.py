@@ -49,13 +49,16 @@ MAX_NAME = 200  # characters of a copy's own name used as its document's name; a
 class Top:
     """An assembly to move: its file (`path`, and `link`, the path as the person named it), or what is on screen
     (`data`, `live`: an open assembly, sent as it is shown; `live` is what `shown` read of the open documents its
-    components follow). `name`: the cloud document's name, when not the file's."""
+    components follow). `name`: the cloud document's name, when not the file's. `doc`: the open document `data` was
+    read from, when it is to become the cloud assembly (collab_enable: `asmmove.finish` replaces only that tab, and
+    only while it still holds `data`)."""
 
     path: Path | None
     link: Path | None
     data: dict | None = None
     live: dict | None = None
     name: str | None = None
+    doc: object | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
 @dataclasses.dataclass
@@ -129,23 +132,35 @@ class Plan:
         return [s.path for s in self.order() if s.kind == "assembly" and s.origin in ("file", "outside")]
 
 
+def followed(asm):
+    """The open documents the components of the open local assembly `asm` follow, as `Component.doc` follows them
+    (by the name in a component's `link`, a document of the component's kind with a body, not a cloud component):
+    (link name, document) pairs, each link once. Command lock held."""
+    live = getattr(asm, "live_docs", None) or {}
+    met: set[str] = set()
+    for c in asm._all_components():
+        link = c.link
+        if not isinstance(link, str) or link in met or c.ref is not None or c.follows is not None:
+            continue
+        d = live.get(link)
+        if d is None or d is asm or not c._shows(d):
+            continue
+        met.add(link)
+        yield link, d
+
+
 def shown(doc) -> dict[str, dict]:
     """What the open local assembly `doc` shows of each open document a component follows (by the name in the
     component's `link`, as `Component.doc` follows it), read with the command lock held so it can be used without:
     {"kind", "path"} for a document saved and unchanged (its file is what is shown), else {"kind", "data": its
     content as on screen, "folder": its file's folder, or None}. Open subassemblies it follows are looked into
     too. For `Top.live`."""
-    live = getattr(doc, "live_docs", None) or {}
     out: dict[str, dict] = {}
     todo, seen = [doc], {id(doc)}
     while todo:
         a = todo.pop()
-        for c in a._all_components():
-            link = c.link
-            if not isinstance(link, str) or link in out or c.ref is not None or c.follows is not None:
-                continue
-            d = live.get(link)
-            if d is None or d is doc or not c._shows(d):
+        for link, d in followed(a):
+            if link in out or d is doc:
                 continue
             kind, path = getattr(d, "kind", "part"), getattr(d, "path", None)
             if path and not getattr(d, "dirty", False):
@@ -280,6 +295,7 @@ class _Gather:
         self.busy: list[Source] = []  # the assemblies being read, from the top down
         self.label = ""  # the top being read, for refusals
         self.live: dict[str, dict] = {}  # what is on screen of the open documents components follow (`shown`)
+        self.screen = False  # (the assembly being read is one `shown` looked at: `live` applies to its components)
 
     def inside(self, p: Path) -> bool:
         return self.within is None or _under(p, self.within)
@@ -399,7 +415,7 @@ class _Gather:
         """The source of component `c` of the assembly `holder` (named `label`), found at `level`. A component that
         follows an open document (`self.live`) is that document as it is shown: its file when saved and unchanged,
         else its content on screen (a copy, WHY_UNSAVED)."""
-        seen = self.live.get(c.get("link")) if isinstance(c.get("link"), str) else None
+        seen = self.live.get(c.get("link")) if self.screen and isinstance(c.get("link"), str) else None
         if seen is not None and "path" in seen:
             c = {**c, "file": seen["path"]}
         elif seen is not None:
@@ -440,8 +456,12 @@ class _Gather:
                 why = WHY_UNREADABLE
             else:
                 origin = "file" if _root_of(path, self.roots) else "outside"
-                return self.add(Source(key, kind, name, origin, path, link, None, data, sha, holder, 0, []),
-                                path.parent, level)
+                screen, self.screen = self.screen, seen is not None  # (a closed file: not what `shown` read)
+                try:
+                    return self.add(Source(key, kind, name, origin, path, link, None, data, sha, holder, 0, []),
+                                    path.parent, level)
+                finally:
+                    self.screen = screen
         return self.copy(key, c, path, link, why, holder, path.parent, level, label, name)
 
     def copy(self, key: str | None, c: dict, path: Path | None, link: Path | None, why: str, holder: str,
@@ -484,6 +504,7 @@ def gather(tops: list[Top], *, roots: list[Path], within: Path | None) -> Plan:
     # (what is on screen first: a top given with its data is that data, even when another top uses its file)
     for i in sorted(range(len(tops)), key=lambda i: tops[i].data is None):
         g.live = tops[i].live or {}
+        g.screen = tops[i].data is not None or bool(g.live)
         got[i] = g.top(tops[i])
     keys: list[str] = []
     for i in range(len(tops)):

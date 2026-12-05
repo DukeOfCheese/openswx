@@ -25,7 +25,7 @@ from openswx.core.document import DocumentError  # noqa: E402
 from openswx.files import asmplan as P  # noqa: E402
 from openswx.files import transfer  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
-from test_files_asm_move import by_name, made, refs, robot, serve  # noqa: E402
+from test_files_asm_move import EDITED, at_robot, by_name, hook, made, refs, robot, serve  # noqa: E402
 from test_files_asm_plan import asm_file, comp, load, part_dict, part_file  # noqa: E402
 from test_files_transfer import assembly_using, call, move, saved_part, state_of  # noqa: E402
 from test_files_transfer import docs, events, net, server, trash  # noqa: E402, F401 (the fake collaboration server)
@@ -193,6 +193,47 @@ def test_a_solidworks_assembly_in_a_moved_folder_is_skipped(server, trash, docs)
     assert state_of(out, "Pin.oswprt")["state"] == "ok" and (docs / "Kit" / "Old.sldasm").exists()
 
 
+def gear(name: str = "Gear", depth: float = 12.5):
+    """An open part never saved (a sketched block), made the active document."""
+    S.new_part(name=name)
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 10])
+    S.extrude(sk, depth=depth)
+    return S.APP.active_doc
+
+
+def test_an_assembly_following_a_changed_part_is_listed_and_saved_on_confirm(server, trash, docs, events):
+    top = robot(docs)
+    part = gear()
+    S.open_part(str(top))
+    local = S.APP.active_doc
+    S.insert_component(source="Gear")  # (never saved: saving the assembly writes it beside it)
+    S.save_part(str(top))
+    assert (docs / "Gear.oswprt").exists() and not local.dirty
+    S.activate_document("Gear")
+    S.edit_feature("Boss-Extrude1", {"depth": 20})
+    assert part.dirty and not local.dirty
+    out = move("Robot.oswasm")
+    assert sorted(out["unsaved"]) == ["Gear", "Robot"]  # (Robot for what it follows)
+    out = move("Robot.oswasm", confirm_assemblies="copy")
+    assert out["failed"] == 0 and not part.dirty
+    assert depth(server.contents[by_name(server)["Gear"]["id"]]) == 20
+    assert depth(load(docs / "Gear.oswprt")) == 20
+
+
+def test_files_copy_of_an_open_assembly_sends_what_is_on_screen(server, trash, docs, events):
+    top = robot(docs)
+    gear()
+    S.open_part(str(top))
+    local = S.APP.active_doc
+    S.insert_component(source="Gear")  # (not saved)
+    before = top.read_bytes()
+    out = copy("Robot.oswasm")
+    assert out["failed"] == 0 and "Gear" in made(events)
+    assert {"document": by_name(server)["Gear"]["id"], "seq": 0} in refs(server, "Robot")
+    assert top.read_bytes() == before and local.dirty and not (docs / "Gear.oswprt").exists()  # (nothing saved)
+
+
 # ------------------------------------------------------------------------------------------------- collab_enable
 
 
@@ -222,6 +263,52 @@ def test_collab_enable_on_an_assembly_copies_and_opens_it_as_the_cloud_assembly(
     assert list(S.APP.documents) == order and S.APP.active == "Robot"  # (in the local tab's place)
     assert not any(x is local for x in S.APP.documents.values())
     assert D.client_for(S.APP.documents["Gear"]) is None  # (its open parts stay local)
+
+
+def test_collab_enable_keeps_an_assembly_edited_while_it_was_sent(server, trash, docs, events, net, monkeypatch):
+    serve(server, net)
+    top = robot(docs)
+    S.open_part(str(top))
+    local = S.APP.active_doc
+
+    def edit():
+        local.mate_counter += 1  # (changed while the move runs: not in what was sent)
+    at_robot(server, monkeypatch, edit)
+    out = S.collab_enable(project="p1")
+    robot_id = by_name(server)["Robot"]["id"]
+    item = next(i for i in out["items"] if i["name"] == "Robot")
+    assert (item["state"], item["reason"], item["doc_id"]) == ("failed", EDITED, robot_id)
+    assert S.APP.active_doc is local and D.client_for(local) is None  # (its tab and its edit stay)
+    assert any(D.client_for(d) is not None and D.client_for(d).document_id == robot_id
+               for d in S.APP.documents.values())  # (the cloud assembly is made and open beside it)
+    assert trashed(events) == [] and top.exists()
+
+
+def test_collab_enable_on_a_never_saved_assembly_replaces_only_that_one(server, trash, docs, events, net, monkeypatch):
+    from openswx.core.assembly import AssemblyDocument
+    serve(server, net)
+    gear()
+    S.new_assembly("First")
+    first = S.APP.active_doc
+    S.insert_component(source="Gear")
+    second = AssemblyDocument("Second")  # (another never-saved assembly, opened and edited while the move runs)
+    second.dirty = True
+
+    def switch():
+        S.APP.documents["Second"] = second
+        S.APP.active = "Second"
+
+    def before(request):
+        body = json.loads(request.content) if request.method == "POST" and request.url.path.endswith("/documents")             else None
+        if body is not None and body["name"] == "First":
+            switch()
+    hook(server, monkeypatch, before)
+    out = S.collab_enable(project="p1")
+    first_id = by_name(server)["First"]["id"]
+    assert out["shared"] is True and out["document_id"] == first_id
+    assert S.APP.documents.get("Second") is second and S.APP.active == "Second"  # (not closed: never sent)
+    assert not any(d is first for d in S.APP.documents.values())
+    assert D.client_for(S.APP.documents["First"]).document_id == first_id
 
 
 def test_collab_enable_asks_about_changed_files(server, trash, docs, events, net):

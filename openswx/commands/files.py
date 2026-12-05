@@ -257,7 +257,8 @@ def files_copy(root: str, key: str, to_root: str, to_key: str | None = None,
     Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
     local file stays; an openswx assembly (.oswasm), or a folder holding some, goes with every part and
     subassembly it uses, each once, as files_move does it, without asking first and keeping every local file
-    (open documents go as they are on screen; nothing is saved). A file changed since an earlier copy put it in
+    (open parts, the open assemblies copied, and the open documents those show go as they are on screen, unsaved
+    changes included; nothing is saved). A file changed since an earlier copy put it in
     the Cloud must be answered first: the answer is then {needs: "changed_files", moved: false, changed: [{path,
     name, kind, doc_id}]}; call again with changed_files {path: "cloud" or "upload"}. Returns {items: [{name,
     source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed}; run it with start_job to
@@ -330,16 +331,17 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     leaves), the confirmation asked (a move), the changed files asked about, the unsaved documents saved (a
     confirmed move), then transfer.move_in does the move."""
     from openswx.files import asmmove, asmplan, transfer
-    from openswx.files.asmplan import Top
     from openswx.session import unlocked
     real = src._resolve(entry.key)
     folder = real.is_dir()
     link = None if folder else src._item(entry.key)
     since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
-    with unlocked():  # (the disk is read, and the server asked, with the command lock let go)
+    with unlocked():  # (the assemblies are read with the command lock let go)
         tops = transfer.assembly_tops(asms, within)
-        plan = _run(lambda: asmmove.plan_move([Top(t, link if link is not None else t) for t in tops], to_key,
-                                              within=within, anchor=real.parent if folder else asmplan.AT_FIRST_TOP,
+    shown = transfer.tops_as_shown(tops, [link if link is not None else t for t in tops])  # (as on screen)
+    with unlocked():  # (the disk is read, and the server asked, with the command lock let go)
+        plan = _run(lambda: asmmove.plan_move(shown, to_key, within=within,
+                                              anchor=real.parent if folder else asmplan.AT_FIRST_TOP,
                                               answers=answers))
         own = {_norm(p) for p in [*asms, *plan.assembly_paths()]}
         mine = {_norm(s.path) for s in plan.sources.values() if s.path is not None} | own
@@ -369,30 +371,30 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
 def _unsaved(plan) -> list:
     """The open local documents of a move's plan with unsaved changes (command lock held): the parts and
     assemblies whose file the plan reads and that are changed, and the open assemblies of the plan that follow an
-    open document that is changed or was never saved (saving the assembly saves it)."""
+    open document that is changed or was never saved (saving the assembly saves it), with the changed documents
+    they follow that have a file of their own (listed, and saved, before the assembly)."""
     from openswx.collab import doc as client
     from openswx.files import transfer
+    from openswx.files.asmplan import followed
     out: list = []
+
+    def add(d) -> None:
+        if not any(x is d for x in out):
+            out.append(d)
     for s in plan.sources.values():
         if s.path is None or s.origin not in ("file", "outside"):
             continue
         d = transfer._open_doc(s.path)
-        if d is None or client.client_for(d) is not None or any(x is d for x in out):
+        if d is None or client.client_for(d) is not None:
             continue
-        if getattr(d, "dirty", False) or (getattr(d, "kind", "part") == "assembly" and _follows_unsaved(d)):
-            out.append(d)
+        follows = list(followed(d)) if getattr(d, "kind", "part") == "assembly" else []
+        unsaved = [f for _, f in follows if getattr(f, "dirty", False) or not getattr(f, "path", None)]
+        for f in unsaved:
+            if getattr(f, "path", None) and client.client_for(f) is None:
+                add(f)
+        if getattr(d, "dirty", False) or unsaved:
+            add(d)
     return out
-
-
-def _follows_unsaved(asm) -> bool:
-    live = getattr(asm, "live_docs", None) or {}
-    for c in asm._all_components():
-        d = live.get(c.link) if isinstance(c.link, str) and c.ref is None and c.follows is None else None
-        if d is None or d is asm or not c._shows(d):
-            continue
-        if getattr(d, "dirty", False) or not getattr(d, "path", None):
-            return True
-    return False
 
 
 @command(category="document")

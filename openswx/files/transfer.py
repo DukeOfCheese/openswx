@@ -924,6 +924,22 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     return result
 
 
+def tops_as_shown(paths: list[Path], links: list[Path]) -> list:
+    """The assemblies asked for (their files, and the paths as named), each as an `asmplan.Top` that goes as it is
+    on screen when it is open here (command lock held): an open local assembly with unsaved changes gives its
+    content, and every open one what `asmplan.shown` reads of the documents its components follow."""
+    from openswx.collab import doc as client
+    from openswx.files.asmplan import Top, shown
+    out = []
+    for path, link in zip(paths, links):
+        d = _open_doc(path, kind="assembly")
+        if d is None or client.client_for(d) is not None:
+            out.append(Top(path, link))
+        else:
+            out.append(Top(path, link, data=d.to_dict() if getattr(d, "dirty", False) else None, live=shown(d)))
+    return out
+
+
 def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], target: str, *, anchor, keep_local: bool,
                      within: Path | None, accepted, since: float | None, answers: dict[str, str],
                      on_progress: Progress | None) -> set[str]:
@@ -932,7 +948,6 @@ def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], targ
     assembly, with the reason). Returns the files it dealt with (normcase), which are not moved again one by
     one: the assemblies, the files they name, and the files of the plan."""
     from openswx.files import asmmove
-    from openswx.files.asmplan import Top
     from openswx.session import unlocked
     links = {_norm(real): link for real, link in asms}
     paths = [real for real, _ in asms]
@@ -942,7 +957,7 @@ def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], targ
             taken |= {_norm(r) for r in _refs(p, within)}
         tops = assembly_tops(paths, within)
     try:
-        plan = asmmove.move([Top(t, links[_norm(t)]) for t in tops], target, keep_local=keep_local, answers=answers,
+        plan = asmmove.move(tops_as_shown(tops, [links[_norm(t)] for t in tops]), target, keep_local=keep_local, answers=answers,
                             within=within, anchor=anchor, accepted=list(accepted), since=since,
                             reopen="none" if keep_local else "moved", on_progress=on_progress, result=result)
     except (DocumentError, OSError, ValueError) as exc:
