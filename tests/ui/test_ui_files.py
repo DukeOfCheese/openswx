@@ -509,6 +509,25 @@ def test_new_assembly_in_a_cloud_folder_for_an_editor_and_assemblies_listed_with
     page.evaluate("T.real()")
 
 
+def test_the_move_dialogs_name_a_windows_file_by_its_name(local):
+    page = local["page"]
+    folder = "C:" + chr(92) + "docs" + chr(92) + "Rigs" + chr(92)  # (C:\docs\Rigs\, as Windows writes it)
+    page.evaluate("""(p) => { window.app.fbAskMove({moving: [], unsaved: [], complete: true, assemblies: [p]},
+        {name: 'Brackets'}); }""", folder + "Cart.oswasm")
+    page.wait_for_function("T.open() && T.text().includes('Move to the Cloud')", timeout=30000)
+    text = page.evaluate("T.text()")
+    assert "Cart.oswasm" in text and folder not in text  # (the file's name, not its whole path)
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open()", timeout=30000)
+    page.evaluate("""(p) => { window.app.fbAskChanged([{path: p, name: 'Arm', kind: 'assembly', doc_id: 'd1'}]); }""",
+                  folder + "Arm.oswasm")
+    page.wait_for_function("T.open() && T.text().includes('Changed since copied')", timeout=30000)
+    text = page.evaluate("T.text()")
+    assert "Arm.oswasm changed since it was copied to the Cloud as Arm." in text and folder not in text
+    page.click("#modal-box .mb-foot .btn:text-is('Cancel')")
+    page.wait_for_function("!T.open()", timeout=30000)
+
+
 def test_no_script_errors(local):
     assert local["page"].errors == []
 

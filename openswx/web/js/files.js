@@ -807,8 +807,8 @@ const MIXIN = {
       return `<tr><td class="fb-mname">${esc(m.name)}</td><td>${esc(m.kind || "")}</td><td>${esc(detail)}</td><td>${m.folder ? `in ${esc(m.folder)}` : ""}</td></tr>`;
     }).join("");
     const unsaved = (res.unsaved || []).length
-      ? `<p>Unsaved changes to ${(res.unsaved || []).map((n) => `<b>${esc(String(n).split(/[\/]/).pop())}</b>`).join(", ")} are saved first.</p>` : "";
-    const others = (res.assemblies || []).map((p) => `<li title="${esc(p)}">${esc(String(p).split(/[\/]/).pop())}</li>`).join("");
+      ? `<p>Unsaved changes to ${(res.unsaved || []).map((n) => `<b>${esc(String(n).split(/[\\/]/).pop())}</b>`).join(", ")} are saved first.</p>` : "";
+    const others = (res.assemblies || []).map((p) => `<li title="${esc(p)}">${esc(String(p).split(/[\\/]/).pop())}</li>`).join("");
     const used = others || res.complete === false ? `${others ? `<p>These assemblies on this computer use files that leave:</p><ul class="fb-asms">${others}</ul>` : ""}
       ${res.complete === false ? `<p class="cl-warn">${esc(res.message || "Not every assembly could be checked: some may use these parts.")}</p>` : ""}
       <p><b>Copy to Cloud instead</b> keeps the local files, so the assemblies keep working. <b>Move anyway</b> sends them to the recycle bin once the server has them; the assemblies then show them as missing.</p>` : "";
@@ -824,7 +824,7 @@ const MIXIN = {
   fbAskChanged(changed) {
     const list = Array.isArray(changed) ? changed : [];
     const rows = list.map((c, i) => {
-      const asm = c.kind === "assembly", file = String(c.path).split(/[\/]/).pop();
+      const asm = c.kind === "assembly", file = String(c.path).split(/[\\/]/).pop();
       return `<div class="fb-changed" data-i="${i}"><p><b>${esc(file)}</b> changed since it was copied to the Cloud as <b>${esc(c.name)}</b>.</p>
         <label class="pm-check"><input type="radio" name="fb-ch-${i}" value="cloud"> ${asm ? "Use the cloud assembly" : "Use the cloud part"}</label>
         <label class="pm-check"><input type="radio" name="fb-ch-${i}" value="upload"> ${asm ? "Upload this file as a new assembly" : "Upload this file as a new part"}</label></div>`;
