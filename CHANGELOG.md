@@ -51,7 +51,9 @@ formats or commands; files are migrated automatically and the change is listed h
   - **Reuse of earlier moves and copies.** A part or assembly that an earlier move or copy already put in the
     Cloud is not made again: its components are pinned to that document's latest state (the list says so, as it
     may differ from the assembly's copy). A file changed since it was copied is asked about first, in **Changed
-    since copied**: use the cloud part, or upload the file as a new part (agents: `changed_files`).
+    since copied**: use the cloud part, or upload the file as a new part (agents: `changed_files`). An open
+    assembly sent as it is on screen (Move to Cloud on it, or a copy of it with unsaved changes) is always made
+    new, so what is on screen is never taken for an earlier copy of its file.
   - **Share an open assembly.** Collaborate › Move to Cloud (`collab_enable`) on an open local assembly copies it
     into a project as it is on screen, unsaved changes included, with the parts it uses. The open assembly
     becomes the cloud assembly; no local file is moved or changed.
