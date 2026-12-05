@@ -109,13 +109,13 @@ class Plan:
     folders: dict[tuple[str, ...], Path | None]
 
     def order(self) -> list[Source]:
-        """The order documents are made in: parts as gathered, then subassemblies by depth (the deepest last), then
-        the tops; each one after everything it uses."""
+        """The order documents are made in: parts as gathered, then assemblies by depth (the deepest last), the tops
+        last among those of one depth; each one after everything it uses (an assembly is deeper than all it uses,
+        even a top that another top's subassembly uses)."""
         tops = set(self.tops)
-        rest = [s for s in self.sources.values() if s.key not in tops]
-        parts = [s for s in rest if s.kind != "assembly"]
-        subs = sorted((s for s in rest if s.kind == "assembly"), key=lambda s: s.depth)
-        return parts + subs + sorted((self.sources[k] for k in self.tops), key=lambda s: s.depth)
+        parts = [s for s in self.sources.values() if s.kind != "assembly"]
+        asms = [s for s in self.sources.values() if s.kind == "assembly"]
+        return parts + sorted(asms, key=lambda s: (s.depth, s.key in tops))
 
     def leaving(self) -> list[Source]:
         """The sources whose local file leaves on a move (read from a file in a Local root), except a reused one
@@ -131,9 +131,23 @@ class _Unreadable(Exception):
     """A file or copy that cannot be read as what it should be (the reason)."""
 
 
-def _copy_key(data) -> str:
+def _copy_key(data, folder: Path | None = None) -> str:
+    """"copy:" + the SHA-256 of a copy's canonical JSON; with `folder` (an assembly copy whose components name files
+    relative to it), that folder too: the same copy held in two folders uses each folder's files, so it is two."""
     text = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+    if folder is not None:
+        text += "\0" + os.path.normcase(str(folder))
     return "copy:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _names_relative_files(data) -> bool:
+    """Whether an assembly copy has a component whose file is relative (taken from the folder it is held in)."""
+    comps = data.get("components") if isinstance(data, dict) else None
+    for c in comps if isinstance(comps, list) else ():
+        f = component_file(c, Path())
+        if f is not None and not f.is_absolute():
+            return True
+    return False
 
 
 def _under(p: Path, folder: Path) -> bool:
@@ -229,12 +243,22 @@ class _Gather:
         if within is not None and not ws:
             raise DocumentError(f"the agent workspace {str(within)!r} cannot be found")
         self.within = ws[0] if ws else None
+        # (the workspace as resolved and as named: a path inside either, as written, may be resolved)
+        self.within_named = [self.within] + ([Path(os.path.abspath(within))] if within is not None else [])
         self.sources: dict[str, Source] = {}
         self.busy: list[Source] = []  # the assemblies being read, from the top down
         self.label = ""  # the top being read, for refusals
 
     def inside(self, p: Path) -> bool:
         return self.within is None or _under(p, self.within)
+
+    def inside_as_named(self, p: Path) -> bool:
+        """Whether `p` (absolute, not resolved) is in the workspace as written (`..` taken out), so it may be
+        resolved: a path outside it is never touched."""
+        if self.within is None:
+            return True
+        q = Path(os.path.abspath(p))
+        return any(_under(q, w) for w in self.within_named)
 
     def refuse_cycle(self, key: str) -> None:
         keys = [s.key for s in self.busy]
@@ -341,8 +365,15 @@ class _Gather:
         link = component_file(c, folder if folder is not None else Path())
         path = None
         if link is not None and link.is_absolute():  # (an assembly never saved: only an absolute file can be used)
+            if not self.inside_as_named(link):  # (outside the workspace as written: never resolved, never opened)
+                path = Path(os.path.abspath(link))
+                key = "file:" + os.path.normcase(str(path))
+                if self.known(key, level):
+                    return key
+                return self.copy(key, c, path, link, WHY_WORKSPACE, holder, path.parent, level, label,
+                                 link.stem or "Part")
             try:
-                path = link.resolve()
+                path = link.resolve()  # (inside as written: a link may still lead out, checked below)
             except (OSError, RuntimeError, ValueError):
                 path = None
         if path is None:
@@ -378,7 +409,8 @@ class _Gather:
         if not isinstance(raw, dict) or not raw:  # (no copy: an empty part, as openswx shows it)
             raw = PartDocument(name or c["name"]).to_dict()
         if key is None:
-            key = _copy_key(raw)
+            relative = folder is not None and raw.get("format") == ASSEMBLY_FORMAT and _names_relative_files(raw)
+            key = _copy_key(raw, folder if relative else None)
             if self.known(key, level):
                 return key
             own = raw.get("name")

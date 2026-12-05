@@ -513,3 +513,78 @@ def test_an_oversized_file_is_not_read(root, monkeypatch):
     with pytest.raises(DocumentError, match=r"^A\.oswasm cannot be read as an openswx assembly: it is larger than "
                                             r"100 bytes$"):
         gather([top], root)
+
+
+# ------------------------------------------------------------------------------------------------- review fixes
+
+
+def test_a_top_used_through_another_tops_subassembly_comes_before_its_user(root):
+    p = part_file(root / "P.oswprt")
+    grip = asm_file(root / "Grip.oswasm", [comp("p", "P.oswprt", load(p))])
+    wrist = asm_file(root / "Wrist.oswasm", [comp("grip", "Grip.oswasm", load(grip))])
+    robot = asm_file(root / "Robot.oswasm", [comp("wrist", "Wrist.oswasm", load(wrist))])
+    plan = gather([robot, grip], root)
+    assert plan.tops == [key(robot), key(grip)]
+    assert [s.name for s in plan.order()] == ["P", "Grip", "Wrist", "Robot"]
+    made: set[str] = set()
+    for s in plan.order():  # (each one after everything it uses)
+        assert set(s.uses) <= made, s.name
+        made.add(s.key)
+
+
+def test_one_copy_in_two_folders_uses_each_folders_files(root):
+    pa = part_file(root / "a" / "P.oswprt", 1.0)
+    pb = part_file(root / "b" / "P.oswprt", 2.0)
+    grip = asm_dict("Grip", [comp("p", "P.oswprt", part_dict("P"))])  # (imported: no file; a relative part)
+    ha = asm_file(root / "a" / "HA.oswasm", [comp("grip", copy=grip)])
+    hb = asm_file(root / "b" / "HB.oswasm", [comp("grip", copy=grip)])
+    top = asm_file(root / "Top.oswasm", [comp("ha", "a/HA.oswasm", load(ha)), comp("hb", "b/HB.oswasm", load(hb))])
+    plan = gather([top], root)
+    grips = [s for s in plan.sources.values() if s.name == "Grip"]
+    assert len(grips) == 2
+    assert sorted(g.uses[0] for g in grips) == sorted([key(pa), key(pb)])
+    assert {g.holder: g.uses[0] for g in grips} == {key(ha): key(pa), key(hb): key(pb)}
+    # a copy naming no relative file stays one source wherever it is held
+    plain = asm_dict("Plain", [comp("q", copy=part_dict("Q"))])
+    ha = asm_file(root / "a" / "HA.oswasm", [comp("plain", copy=plain)])
+    hb = asm_file(root / "b" / "HB.oswasm", [comp("plain", copy=plain)])
+    top = asm_file(root / "Top.oswasm", [comp("ha", "a/HA.oswasm", load(ha)), comp("hb", "b/HB.oswasm", load(hb))])
+    assert len([s for s in gather([top], root).sources.values() if s.name == "Plain"]) == 1
+
+
+def test_a_path_outside_the_workspace_is_never_resolved(root, monkeypatch):
+    ws = root / "ws"
+    out = part_file(root / "out" / "P.oswprt")
+    inside = part_file(ws / "In.oswprt")
+    comps = [comp("abs", str(out), part_dict("P")), comp("in", "In.oswprt", load(inside))]
+    unc = r"\nowhere.invalid\share\x.oswprt"
+    if os.name == "nt":
+        comps.append(comp("unc", unc, part_dict("x")))
+    top = asm_file(ws / "A.oswasm", comps)
+    resolved: list[str] = []
+    real_resolve, real_realpath = Path.resolve, os.path.realpath
+
+    def spy_resolve(self, *a, **kw):
+        resolved.append(str(self))
+        if str(self).startswith("\\\\"):
+            raise OSError("not touched in this test")
+        return real_resolve(self, *a, **kw)
+
+    def spy_realpath(p, *a, **kw):
+        resolved.append(os.fspath(p))
+        if os.fspath(p).startswith("\\\\"):
+            raise OSError("not touched in this test")
+        return real_realpath(p, *a, **kw)
+
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+    monkeypatch.setattr(os.path, "realpath", spy_realpath)
+    plan = gather([top], root, within=ws)
+    monkeypatch.undo()
+    norm = {os.path.normcase(p) for p in resolved}
+    assert os.path.normcase(str(out)) not in norm and os.path.normcase(unc) not in norm, resolved
+    s = by_name(plan)
+    assert (s["P"].origin, s["P"].why) == ("copy", P.WHY_WORKSPACE)
+    assert s["P"].key == "file:" + os.path.normcase(str(out))
+    if os.name == "nt":
+        assert (s["x"].origin, s["x"].why) == ("copy", P.WHY_WORKSPACE)
+    assert s["In"].origin == "file"
