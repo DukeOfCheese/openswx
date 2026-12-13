@@ -431,9 +431,20 @@ def failed_moves(server: str) -> list[dict]:
 
 
 def _move_issue(r: dict) -> dict:
-    return {"id": f"move-{r['id']}", "kind": MOVE_FAILED, "doc_id": r.get("doc_id"), "part": r.get("name") or "",
-            "when": r.get("failed_at") or r.get("time") or r.get("started") or 0, "why": r.get("error") or "",
-            "who": [], "copy": None, "source": r.get("source"), "target": r.get("target")}
+    """A failed move as an issue. An assembly move's (`asm-move`) also says which of its documents are in the Cloud
+    (`created`: those with a `map` entry) and which are not (`not_created`), by name, in the order they are made;
+    `part` is the first assembly asked for, `source` its file."""
+    out = {"id": f"move-{r['id']}", "kind": MOVE_FAILED, "doc_id": r.get("doc_id"), "part": r.get("name") or "",
+           "when": r.get("failed_at") or r.get("time") or r.get("started") or 0, "why": r.get("error") or "",
+           "who": [], "copy": None, "source": r.get("source"), "target": r.get("target")}
+    if r.get("kind") == "asm-move":
+        made = r.get("map") if isinstance(r.get("map"), dict) else {}
+        plan = r.get("plan") if isinstance(r.get("plan"), list) else []
+        rows = [p for p in plan if isinstance(p, dict) and isinstance(p.get("key"), str)
+                and isinstance(p.get("name"), str)]  # (a damaged entry is passed over)
+        out["created"] = [p["name"] for p in rows if p["key"] in made]
+        out["not_created"] = [p["name"] for p in rows if p["key"] not in made]
+    return out
 
 
 def _held_issue(host: str, doc_id: str, why: str, client=None) -> dict:

@@ -4,14 +4,17 @@ Local -> Cloud is a move. For each part: its content is uploaded (with its impor
 does), the document is created in the target folder, and only once the server has answered with the document
 does the local file go to the system trash (never deleted outright). A part open in openswx stays open and
 becomes the cloud part; it goes as it is on screen, edits not saved to its file included, and closing it with
-"Don't save" while it is being sent does not take those edits back out of the cloud part. A folder goes in with its structure (its folders made first, then its parts, one by
-one); what is not an openswx part (assemblies, other files) is skipped, listed, and left where it is, and so is
-the folder that still holds it. `keep_local` (Copy to Cloud instead) uploads the same way and keeps the local
-file, and an open part stays the local one.
+"Don't save" while it is being sent does not take those edits back out of the cloud part. A folder goes in with
+its structure (its folders made first, then its assemblies, then its parts, one by one); what is not an openswx
+part or assembly (SOLIDWORKS assemblies, other files) is skipped, listed, and left where it is, and so is the
+folder that still holds it. The openswx assemblies (.oswasm) among what is moved go together, with every part
+and subassembly they use, as one assembly move (asmmove.py), each part once. `keep_local` (Copy to Cloud
+instead) uploads the same way and keeps the local file, and an open part stays the local one.
 
 Cloud -> Local is a copy: the part's current content (the open part when it is open here, else the server's, else,
-offline, what its store on this computer holds) is written as an .oswprt with its imported bodies put back. A
-cloud folder copies with its structure. A name already taken gets " (2)", " (3)"...
+offline, what its store on this computer holds) is written as an .oswprt with its imported bodies put back. A cloud
+assembly is copied by asmcopy.py: a folder of its own with one file per document state. A cloud folder copies with
+its structure. A name already taken gets " (2)", " (3)"...
 
 Every move is written down before anything is sent (`transfers.json`, beside the signed-in server's stores:
 transfer id, source file, target folder, the document's id once the server gave it, state, failure and when). The
@@ -32,6 +35,13 @@ transfers.json is read and written back under a lock file beside it (`_file_lock
 sharing a home do not lose each other's records. A damaged transfers.json is set aside (`.corrupt-<time>`) before
 fresh records are written. A cancelled job (files_move, files_copy with start_job) stops between files and
 finishes with what it did, the rest listed as skipped.
+
+An assembly move (plan C) moves local assemblies into the Cloud together with the parts they use. It has two more
+kinds of record. An `asm-move` is the whole move: the assemblies asked for (`tops`), what will be made (`plan`),
+and, as each document is made, what became of each source file (`map`). An `asm-doc` is one document of it, written
+down before that document is sent, so a retry can find it again. They are kept apart from the part records:
+finished `asm-move` records are limited by KEEP_ASSEMBLY_MOVES, and neither kind counts toward KEEP_DONE.
+`failed()` lists an `asm-move` as one failed move. `earlier()` says where a source file was last sent.
 """
 
 from __future__ import annotations
@@ -42,6 +52,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -55,11 +66,17 @@ from openswx.files.local import trash
 log = logging.getLogger(__name__)
 
 PART = ".oswprt"
+ASSEMBLY = ".oswasm"
+SLDASM_SKIPPED = ("SOLIDWORKS assemblies go into the Cloud once imported: open it, save it as an openswx assembly, "
+                  "then move that")
 MAX_ASSEMBLIES = 5000  # .oswasm files read by one assembly check, at most
 MAX_ASSEMBLY_BYTES = 256 * 2**20  # an .oswasm larger than this is not read by the check
 MAX_SCAN = 200_000  # folder entries looked at by one assembly check, at most
 KEEP_DONE = 200  # finished part moves and copies remembered (the newest)
 KEEP_FOLDERS = 2000  # folder records remembered (the newest)
+KEEP_ASSEMBLY_MOVES = 200  # finished assembly moves remembered (the newest)
+_ASM = ("asm-move", "asm-doc")  # record kinds of an assembly move
+_SHA = re.compile(r"[0-9a-f]{64}")
 LOCK_STALE = 10.0  # seconds: a records lock file older than this was left by a process that died
 LOCK_WAIT = 15.0  # seconds a write waits for another process's records lock
 # what making the lock file raises while another process holds it (elsewhere than on Windows, PermissionError is a
@@ -277,19 +294,30 @@ def _put(server: str | None, rec: dict) -> None:
     """Write one record (replacing the one with its id), atomically, with the records file locked (_file_lock).
     Finished moves beyond KEEP_DONE are dropped, the oldest first, and so are folder records beyond KEEP_FOLDERS
     (a folder record lets a retry put parts into the Cloud folder an earlier move made; one dropped makes a retry
-    of that folder's move make a new Cloud folder)."""
+    of that folder's move make a new Cloud folder), and finished assembly moves beyond KEEP_ASSEMBLY_MOVES."""
+    _put_many(server, [rec])
+
+
+def _put_many(server: str | None, recs: list[dict], remove: frozenset[str] = frozenset()) -> None:
+    """Write several records in one locked, atomic rewrite: each replaces the one with its id, and the records
+    whose ids are in `remove` are taken out. The limits of `_put` apply."""
     from openswx.collab import store
     p = _records_file(server)
     if p is None:
         raise DocumentError("not signed in to a collaboration server")
+    gone = {r["id"] for r in recs} | set(remove)
     with _MU:
         p.parent.mkdir(parents=True, exist_ok=True)
         with _file_lock(p):
-            rows = [r for r in _load_to_write(p) if r.get("id") != rec["id"]]
-            rows.append({**rec, "time": time.time()})
-            done = [r for r in rows if r.get("state") == "done" and r.get("kind") != "folder"]
+            rows = [r for r in _load_to_write(p) if r.get("id") not in gone]
+            now = time.time()
+            rows.extend({**r, "time": now} for r in recs)
+            done = [r for r in rows if r.get("state") == "done" and r.get("kind") != "folder"
+                    and r.get("kind") not in _ASM]
             folders = [r for r in rows if r.get("kind") == "folder"]
-            drop = {id(r) for r in done[:-KEEP_DONE]} | {id(r) for r in folders[:-KEEP_FOLDERS]}
+            asm = [r for r in rows if r.get("kind") == "asm-move" and r.get("state") == "done"]
+            drop = ({id(r) for r in done[:-KEEP_DONE]} | {id(r) for r in folders[:-KEEP_FOLDERS]}
+                    | {id(r) for r in asm[:-KEEP_ASSEMBLY_MOVES]})
             rows = [r for r in rows if id(r) not in drop]
             store._write_atomic(p, json.dumps({"transfers": rows}, indent=1).encode("utf-8"))
     from openswx.collab import issues
@@ -305,20 +333,32 @@ def records(server: str | None = None) -> list[dict]:
     return _load(server)
 
 
+def _strs(v) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _asm_ok(r: dict) -> bool:
+    """Whether an `asm-move` record read from disk has the shape the code relies on (anything else is passed
+    over, never trusted): `tops` a list of text, `map` a dict and `plan` a list when they are there."""
+    return _strs(r.get("tops")) and isinstance(r.get("map", {}), dict) and isinstance(r.get("plan", []), list)
+
+
 def failed(server: str | None = None) -> list[dict]:
     """The moves of the signed-in account that did not finish and are not running now: failed (`error` says why)
-    or cut short by openswx stopping (`error` says so). Each: {id, kind ("move" or "copy"), source (the local
-    file), target (the Cloud folder's key), project_id, folder_id, name, doc_id (once the server made it), state
-    ("started": not known to be in the Cloud; "created": in the Cloud, the local file not yet trashed), error,
-    started, time}. For the Sync issues list (a "move that failed")."""
+    or cut short by openswx stopping (`error` says so). Each: {id, kind ("move", "copy" or "asm-move"), source (the
+    local file), target (the Cloud folder's key), project_id, folder_id, name, doc_id (once the server made it),
+    state ("started": not known to be in the Cloud; "created": in the Cloud, the local file not yet trashed),
+    error, started, time}. An assembly move is one entry, however many documents it has (its `asm-doc` records are
+    not listed). For the Sync issues list (a "move that failed")."""
     me = _me()
     with _MU:
         active = set(_ACTIVE)
     out = []
     for r in _load(server):
-        if r.get("kind") not in ("move", "copy") or r.get("state") in ("done", "dropped") or r["id"] in active:
+        if r.get("kind") not in ("move", "copy", "asm-move") or r.get("state") in ("done", "dropped") \
+                or r["id"] in active:
             continue
-        if r.get("user") != me:
+        if r.get("user") != me or (r["kind"] == "asm-move" and not _asm_ok(r)):
             continue
         out.append({**r, "error": r.get("error") or INTERRUPTED})
     return out
@@ -326,16 +366,75 @@ def failed(server: str | None = None) -> list[dict]:
 
 def drop(server: str | None, transfer_id: str) -> bool:
     """Dismiss a failed move (the Sync issues list): its record is marked dropped, so it is no longer a failed
-    move and a later move of the file starts afresh. The local file and anything made in the Cloud stay as they
-    are. False when no failed move of the signed-in account has this id."""
+    move and a later move of the file starts afresh. For an assembly move, its document records are marked
+    dropped too. The local file and anything made in the Cloud stay as they are. False when no failed move of the
+    signed-in account has this id."""
     rec = next((r for r in failed(server) if r["id"] == transfer_id), None)
     if rec is None:
         return False
-    rows = [r for r in _load(server) if r.get("id") == transfer_id]
-    if not rows:
+    rows = _load(server)
+    mine = [r for r in rows if r.get("id") == transfer_id]
+    if not mine:
         return False
-    _put(server, {**rows[0], "state": "dropped"})
+    out = [{**mine[0], "state": "dropped"}]
+    if mine[0].get("kind") == "asm-move":
+        out += [{**r, "state": "dropped"} for r in rows if r.get("kind") == "asm-doc" and r.get("move") == transfer_id]
+    _put_many(server, out)
     return True
+
+
+def open_move(server: str | None, tops: list[str]) -> dict | None:
+    """This account's newest assembly move for the same set of `tops` that has not finished (started or created),
+    or None."""
+    me = _me()
+    want = set(tops)
+    for r in reversed(_load(server)):
+        if (r.get("kind") == "asm-move" and r.get("user") == me and r.get("state") in ("started", "created")
+                and _asm_ok(r) and set(r["tops"]) == want):
+            return r
+    return None
+
+
+def move_docs(server: str | None, move_id: str) -> dict[str, dict]:
+    """The `asm-doc` records of one assembly move, by source key (the newest of a source wins)."""
+    out = {}
+    for r in _load(server):
+        if r.get("kind") == "asm-doc" and r.get("move") == move_id and isinstance(r.get("source"), str):
+            out[r["source"]] = r
+    return out
+
+
+def _earlier_entry(doc_id, kind, via, sha) -> dict | None:
+    if not isinstance(doc_id, str) or not _cc()._ID.fullmatch(doc_id):
+        return None
+    if sha is not None and not (isinstance(sha, str) and _SHA.fullmatch(sha)):
+        return None
+    return {"doc_id": doc_id, "kind": kind, "via": via, "sha": sha}
+
+
+def earlier(server: str | None, source: str) -> dict | None:
+    """Where this account last sent `source` (a local file's key): the newest finished record for it, a part move
+    or copy (state done) or an assembly move's `map` entry. {doc_id, kind ("part" or "assembly"), via ("move": the
+    local file went to the trash; "copy": it was kept), sha}. A part move or copy names its file by its resolved path,
+    not by its key, so it is found by either: `source`, or "file:" + that path as `os.path.normcase` gives it (how an
+    assembly move keys a file). Records whose document id or hash is damaged are passed over."""
+    me = _me()
+    for r in reversed(_load(server)):
+        if r.get("user") != me or r.get("state") != "done":
+            continue
+        got = None
+        named = r.get("source")
+        if r.get("kind") in ("move", "copy") and isinstance(named, str) and (
+                named == source or "file:" + os.path.normcase(named) == source):
+            got = _earlier_entry(r.get("doc_id"), "part", "move" if r["kind"] == "move" else "copy", r.get("sha"))
+        elif r.get("kind") == "asm-move" and isinstance(r.get("map"), dict):
+            e = r["map"].get(source)
+            if isinstance(e, dict) and isinstance(e.get("kind"), str):
+                via = "move" if e.get("origin") == "file" and not e.get("kept") else "copy"
+                got = _earlier_entry(e.get("doc_id"), e["kind"], via, e.get("sha"))
+        if got is not None:
+            return got
+    return None
 
 
 def _open_record(server: str | None, source: str) -> dict | None:
@@ -390,6 +489,22 @@ def _features_sha(content: dict) -> str:
                                      default=str).encode("utf-8")).hexdigest()
 
 
+def content_sha(content: dict, kind: str) -> str:
+    """A hash of what a document holds. A part: its features (`_features_sha`). An assembly: its components, mates
+    and features, each item without its own top-level "id" (every gather makes the ids afresh; the refs inside
+    stay, so a changed ref is a changed assembly)."""
+    if kind != "assembly":
+        return _features_sha(content)
+    c = content if isinstance(content, dict) else {}
+    body = {}
+    for k in ("components", "mates", "features"):
+        items = c.get(k)
+        body[k] = [{a: b for a, b in i.items() if a != "id"} if isinstance(i, dict) else i
+                   for i in items] if isinstance(items, list) else []
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                     default=str).encode("utf-8")).hexdigest()
+
+
 def _same(a: Path, b: Path) -> bool:
     """Whether two paths are one file: the same file on disk (whatever the case of the names, on a disk that ignores
     it), else equal names (normcase: Windows ignores case)."""
@@ -409,10 +524,16 @@ def _file_key(p: Path) -> tuple | None:
 
 def _open_part(path: Path):
     """The open part whose file is `path` (command lock held), or None."""
+    return _open_doc(path, kind="part")
+
+
+def _open_doc(path: Path, *, kind: str | None = None):
+    """The open document of any kind (a part or an assembly; with `kind`, only of that kind) whose file is `path`
+    (command lock held), or None."""
     from openswx.session import APP
-    for d in APP.documents.values():
+    for d in list(APP.documents.values()):
         p = getattr(d, "path", None)
-        if p and getattr(d, "kind", "part") == "part":
+        if p and (kind is None or getattr(d, "kind", "part") == kind):
             try:
                 if _same(Path(p).resolve(), path):
                     return d
@@ -424,18 +545,28 @@ def _open_part(path: Path):
 def _file_content(path: Path) -> tuple[dict, dict[str, bytes]]:
     """A closed .oswprt as a cloud document's first state (read and checked, not rebuilt)."""
     from openswx.collab import blobs, doc as client
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise DocumentError(f"{path.name} cannot be read as an openswx part: {exc}") from exc
+    data = _checked_part(data, path.name)
+    sink: dict[str, bytes] = {}
+    return client.plain(blobs.externalize(data, sink)), sink
+
+
+def _checked_part(data, name: str) -> dict:
+    """`data`, as read from the part file `name`, migrated and checked (not rebuilt). DocumentError when it is not an
+    openswx part openswx can read (another format, a newer version, a damaged feature tree)."""
     from openswx.core.document import FORMAT, PartDocument
     from openswx.exchange import migrate
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("not an openswx part")
         data = migrate.migrate(data, FORMAT)
     except (ValueError, migrate.FormatError) as exc:
-        raise DocumentError(f"{path.name} cannot be read as an openswx part: {exc}") from exc
+        raise DocumentError(f"{name} cannot be read as an openswx part: {exc}") from exc
     PartDocument._validate(data)
-    sink: dict[str, bytes] = {}
-    return client.plain(blobs.externalize(data, sink)), sink
+    return data
 
 
 def _walk(top: Path) -> tuple[list[Path], list[Path]]:
@@ -571,6 +702,85 @@ def used_since(part: Path, since: float, accepted=()) -> Path | None:
     return None
 
 
+def assemblies_in(entries: list[Entry], within: Path | None = None) -> list[Path]:
+    """The openswx assemblies (.oswasm) the Local entries are or hold (resolved), as move_in finds them: in a
+    folder, not a link to a file outside the Local root, or (`within`, an agent's move) outside that folder."""
+    out = []
+    for e in entries:
+        root = _local(e.root)
+        p = root._resolve(e.key)
+        if p.is_dir():
+            for f in _walk(p)[1]:
+                if f.suffix.lower() != ASSEMBLY:
+                    continue
+                fr = f.resolve()
+                if (fr == root._real or fr.is_relative_to(root._real)) and (within is None or fr.is_relative_to(within)):
+                    out.append(fr)
+        elif p.suffix.lower() == ASSEMBLY:
+            out.append(p)
+    return out
+
+
+def _norm(p) -> str:
+    return os.path.normcase(str(p))
+
+
+def _refs(asm: Path, within: Path | None) -> list[Path]:
+    """The files the assembly `asm` names (each component's `file`), read without loading it; one outside `within`
+    (an agent's move) is taken as written and never resolved. None read from a file that cannot be read as an
+    assembly, or larger than MAX_ASSEMBLY_BYTES."""
+    from openswx.core.assembly import component_file
+    try:
+        if asm.stat().st_size > MAX_ASSEMBLY_BYTES:
+            return []
+        data = json.loads(asm.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return []
+    comps = data.get("components") if isinstance(data, dict) else None
+    out = []
+    for c in comps if isinstance(comps, list) else ():
+        q = component_file(c, asm.parent)
+        if q is None:
+            continue
+        q = Path(os.path.abspath(q))
+        if within is None or q.is_relative_to(within):
+            try:
+                q = q.resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+        out.append(q)
+    return out
+
+
+def assembly_tops(paths: list[Path], within: Path | None = None) -> list[Path]:
+    """Of the assemblies `paths` (resolved), the ones no other of them uses (as a component's file): the
+    assemblies an assembly move asks for, the others going as their subassemblies. Assemblies in a loop that none
+    of the tops reaches are tops too (the move then refuses the loop). Reads each assembly's components, without
+    the command lock held."""
+    keys = [_norm(p) for p in paths]
+    known = set(keys)
+    uses = {k: {_norm(r) for r in _refs(p, within)} & known - {k} for k, p in zip(keys, paths)}
+    used = set().union(*uses.values()) if uses else set()
+    tops = [k for k in keys if k not in used]
+
+    def reached(starts: list[str]) -> set[str]:
+        seen, todo = set(), list(starts)
+        while todo:
+            k = todo.pop()
+            if k not in seen:
+                seen.add(k)
+                todo.extend(uses[k])
+        return seen
+
+    got = reached(tops)
+    for k in keys:
+        if k not in got:
+            tops.append(k)
+            got |= reached([k])
+    by_key = dict(zip(keys, paths))
+    return [by_key[k] for k in keys if k in set(tops)]
+
+
 def parts_in(entries: list[Entry]) -> list[Path]:
     """The .oswprt files the Local entries are or hold (resolved), for the assembly check."""
     out = []
@@ -589,15 +799,23 @@ def parts_in(entries: list[Entry]) -> list[Path]:
 
 def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
             keep_local: bool = False, within: Path | None = None, accepted=(),
-            since: float | None = None) -> TransferResult:
-    """Move Local parts and folders (entries of a Local root) into a Cloud project or folder (its key): each part
-    becomes a cloud document there and its local file goes to the trash once the server has it (keep_local:
-    the file stays, and an open part stays the local one). Folders go with their structure, made first; what is
-    not an openswx part is skipped. on_progress(fraction, message) is called between files. Returns the result
-    per file and folder; a target that cannot be used (offline, a viewer's project, not a folder) raises.
-    within: an agent's move, confined to that folder: a file in a moved folder that leads outside it (a link) is
-    skipped. since / accepted: when the assembly check began and the assemblies it found that the person chose to
-    move anyway; a part that an assembly not counted then uses (see used_since) keeps its local file."""
+            since: float | None = None, changed_files: dict[str, str] | None = None) -> TransferResult:
+    """Move Local parts, assemblies and folders (entries of a Local root) into a Cloud project or folder (its key):
+    each part becomes a cloud document there and its local file goes to the trash once the server has it
+    (keep_local: the file stays, and an open part stays the local one). Folders go with their structure, made
+    first. The openswx assemblies (.oswasm) of the entries and folders go next, as one assembly move
+    (asmmove.move): the ones no other of them uses are the assemblies asked for, the rest their subassemblies;
+    every part and subassembly they use goes with them, each once, laid out below the moved folder's parent (a
+    single assembly: below its own folder, see asmplan.anchor_of); open assemblies whose files leave reopen as the
+    cloud assemblies (not on keep_local). Then the parts no assembly of the move uses, one by one. A SOLIDWORKS
+    assembly or any other file is skipped. Emptied folders go to the trash last. on_progress(fraction, message)
+    is called between files. Returns the result per file and folder; a target that cannot be used (offline, a
+    viewer's project, not a folder) raises. within: an agent's move, confined to that folder: a file in a moved
+    folder that leads outside it (a link) is skipped, and a component file outside it is never read (made from
+    the copy its assembly keeps). since / accepted: when the assembly check began and the assemblies it found
+    that the person chose to move anyway; a part that an assembly not counted then uses (see used_since) keeps
+    its local file. changed_files: for each file changed since it was copied to the Cloud, "cloud" or "upload"
+    (asmplan.answer); one not answered fails the assembly move, before anything of it is sent."""
     from openswx.files import cloud as cloud_mod
     guard = None if since is None else (lambda part: used_since(part, since, accepted))
     cloud = cloud_mod.root()
@@ -622,11 +840,13 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     emptied: list[Path] = []
     empty_before: set[str] = set()  # local folders (resolved, as text) that held nothing when the move began
     folder_jobs: list[tuple[Path, str]] = []  # (local folder, its local parent folder or "" for the target)
+    first_folder: Path | None = None  # (an assembly move lays out below the first moved folder's parent)
     for e in entries:
         root = _local(e.root)
         real = root._resolve(e.key)
         link = root._item(e.key)
         if real.is_dir():
+            first_folder = first_folder or real
             subs, inside = _walk(real)
             folder_jobs.append((real, ""))
             folder_jobs += [(s, str(s.parent)) for s in subs]
@@ -665,12 +885,25 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
         except (DocumentError, OSError, ValueError) as exc:
             made[str(folder)] = None
             result.add(folder.name, folder, "failed", f"the folder could not be made in the Cloud: {exc}")
+    asms = [(real, link) for real, link, _ in files if real.suffix.lower() == ASSEMBLY]
+    taken: set[str] = set()  # (the files the assembly move dealt with: not moved again one by one)
+    if asms and result.cancelled:
+        for real, _ in asms:
+            result.add(real.name, real, "skipped", CANCELLED)
+    elif asms:
+        from openswx.files import asmplan
+        anchor = first_folder.parent if first_folder is not None else asmplan.AT_FIRST_TOP
+        taken = _move_assemblies(result, asms, cloud_folder_key, anchor=anchor, keep_local=keep_local, within=within,
+                                 accepted=accepted, since=since, answers=changed_files or {},
+                                 on_progress=on_progress)
     for real, link, parent in files:
+        if real.suffix.lower() == ASSEMBLY or _norm(real) in taken:
+            continue  # (the assembly move listed it)
         if result.cancelled or not progress(f"Moving {real.name}"):
             result.add(real.name, real, "skipped", CANCELLED)
             continue
         if real.suffix.lower() != PART:
-            why = ("assemblies stay on this computer for now" if real.suffix.lower() in (".oswasm", ".sldasm")
+            why = (SLDASM_SKIPPED if real.suffix.lower() == ".sldasm"
                    else "only openswx parts (.oswprt) go into the Cloud: open it and share it to put it there")
             result.add(real.name, real, "skipped", why)
             continue
@@ -693,6 +926,51 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
                 log.info("could not trash the emptied folder %s: %s", folder, exc)
     _done(result, on_progress)
     return result
+
+
+def tops_as_shown(paths: list[Path], links: list[Path]) -> list:
+    """The assemblies asked for (their files, and the paths as named), each as an `asmplan.Top` that goes as it is
+    on screen when it is open here (command lock held): an open local assembly with unsaved changes gives its
+    content, and every open one what `asmplan.shown` reads of the documents its components follow."""
+    from openswx.collab import doc as client
+    from openswx.files.asmplan import Top, shown
+    out = []
+    for path, link in zip(paths, links):
+        d = _open_doc(path, kind="assembly")
+        if d is None or client.client_for(d) is not None:
+            out.append(Top(path, link))
+        else:
+            out.append(Top(path, link, data=d.to_dict() if getattr(d, "dirty", False) else None, live=shown(d)))
+    return out
+
+
+def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], target: str, *, anchor, keep_local: bool,
+                     within: Path | None, accepted, since: float | None, answers: dict[str, str],
+                     on_progress: Progress | None) -> set[str]:
+    """move_in's assembly move: the assemblies `asms` ((resolved file, the path to trash)) and all they use, as one
+    asmmove.move into `target`; its items are added to `result` (a move that cannot start: one failed item per
+    assembly, with the reason). Returns the files it dealt with (normcase), which are not moved again one by
+    one: the assemblies, the files they name, and the files of the plan."""
+    from openswx.files import asmmove
+    from openswx.session import unlocked
+    links = {_norm(real): link for real, link in asms}
+    paths = [real for real, _ in asms]
+    taken = set(links)
+    with unlocked():  # (the assemblies are read with the command lock let go)
+        for p in paths:
+            taken |= {_norm(r) for r in _refs(p, within)}
+        tops = assembly_tops(paths, within)
+    try:
+        plan = asmmove.move(tops_as_shown(tops, [links[_norm(t)] for t in tops]), target, keep_local=keep_local, answers=answers,
+                            within=within, anchor=anchor, accepted=list(accepted), since=since,
+                            reopen="none" if keep_local else "moved", on_progress=on_progress, result=result)
+    except (DocumentError, OSError, ValueError) as exc:
+        for real, _ in asms:
+            result.add(real.name, real, "failed", str(exc))
+        return taken
+    if plan is not None:
+        taken |= {_norm(s.path) for s in plan.sources.values() if s.path is not None}
+    return taken
 
 
 def _empty(folder: Path) -> bool:
@@ -878,8 +1156,10 @@ def _exists(doc_id: str) -> bool:
 def _find_made(server: str, rec: dict) -> str | None:
     """A document an earlier attempt made whose answer never came: in the record's folder, the record's name,
     made by this account since the transfer began, not claimed by another record, and with the features of the
-    content sent (its first state). None when there is none, or the content sent is not known."""
-    want = rec.get("features_sha")
+    content sent (its first state). None when there is none, or the content sent is not known. A record with a `content_sha` (an assembly move's document) compares that,
+    by the record's `doc_kind`; any other compares the features."""
+    sha = rec.get("content_sha")
+    want = sha or rec.get("features_sha")
     if not want:
         return None
     cc = _cc()
@@ -901,7 +1181,11 @@ def _find_made(server: str, rec: dict) -> str | None:
             if got.status_code >= 300:
                 continue
             body = got.json()
-            if isinstance(body, dict) and _features_sha(body.get("content") or {}) == want:
+            if not isinstance(body, dict):
+                continue
+            got_sha = (content_sha(body.get("content") or {}, rec.get("doc_kind", "part")) if sha
+                       else _features_sha(body.get("content") or {}))
+            if got_sha == want:
                 return d["id"]
     return None
 
@@ -913,8 +1197,9 @@ def copy_out(entries: list[Entry], local_folder_key: str | None, *, on_progress:
              to_root: str = "local") -> TransferResult:
     """Copy Cloud parts and folders (entries of the Cloud root) into a Local folder (its key in to_root): each part
     is written as an .oswprt with its imported bodies, from the open part when it is open here, else from the
-    server, else (offline) from what is kept on this computer. Folders copy with their structure; assemblies are
-    skipped. Name clashes get " (2)". on_progress(fraction, message) is called between files."""
+    server, else (offline) from what is kept on this computer. An assembly goes to asmcopy.copy_assembly: a folder of
+    its own with one file per document state. Folders copy with their structure. Name clashes get " (2)".
+    on_progress(fraction, message) is called between files."""
     from openswx.files import cloud as cloud_mod
     local = _local(to_root)
     dest = local._resolve(local_folder_key)
@@ -948,8 +1233,15 @@ def copy_out(entries: list[Entry], local_folder_key: str | None, *, on_progress:
         if result.cancelled or not _report(result, on_progress, i / len(jobs), f"Copying {e.name}"):
             result.add(e.name, e.key, "skipped", CANCELLED)
             continue
-        if e.kind != "part" or not e.doc_id:
-            result.add(e.name, e.key, "skipped", "assemblies are not copied out yet")
+        if e.kind not in ("part", "assembly") or not e.doc_id:
+            result.add(e.name, e.key, "skipped", "only parts and assemblies are copied out")
+            continue
+        if e.kind == "assembly":
+            from openswx.files.asmcopy import copy_assembly
+            try:
+                copy_assembly(cloud, e, into, result)
+            except (DocumentError, OSError, ValueError, LookupError) as exc:
+                result.add(e.name, e.key, "failed", str(exc), doc_id=e.doc_id)
             continue
         try:
             data = _cloud_content(cloud, e.doc_id)
@@ -970,19 +1262,23 @@ def _new_folder(parent: Path, name: str) -> Path:
     return p
 
 
-def _write_part(folder: Path, name: str, data: dict) -> Path:
-    """The part written whole into a hidden temporary file of its own, then put in place under its name or the next
-    free one, never over a file that took the name meanwhile (local._place). The temporary file never outlives
-    this call, and none left by another one is touched."""
+def _write_part(folder: Path, name: str, data: dict, suffix: str = PART) -> Path:
+    """The part (or, with suffix ASSEMBLY, the assembly) written whole into a hidden temporary file of its own, then
+    put in place under its name or the next free one, never over a file that took the name meanwhile
+    (local._place). The temporary file never outlives this call, and none left by another one is touched."""
     from openswx.collab.copies import _safe
     from openswx.files.local import _place, _unique
-    path = _unique(folder, _safe(name) + PART)
-    from openswx.core.document import FORMAT, part_version
+    path = _unique(folder, _safe(name) + suffix)
     body = {k: v for k, v in data.items() if not (isinstance(k, str) and k.startswith("~"))}
-    if "format" not in body:  # (a content without its header: the part as this openswx writes it)
-        body["format"], body["version"] = FORMAT, part_version()
+    if "format" not in body:  # (a content without its header: as this openswx writes it)
+        if suffix == ASSEMBLY:
+            from openswx.core.assembly import FORMAT as ASSEMBLY_FORMAT
+            body["format"], body["version"] = ASSEMBLY_FORMAT, 1
+        else:
+            from openswx.core.document import FORMAT, part_version
+            body["format"], body["version"] = FORMAT, part_version()
     body["name"] = path.stem
-    tmp = folder / f".{uuid.uuid4().hex}.oswprt.tmp"
+    tmp = folder / f".{uuid.uuid4().hex}{suffix}.tmp"
     made = False
     try:
         with open(tmp, "x", encoding="utf-8") as fh:
@@ -1059,33 +1355,33 @@ def _download(cloud, project_id: str, sha: str) -> bytes:
     return data
 
 
-def _stored_content(cloud, doc_id: str) -> dict:
-    """Offline: the part as its store on this computer has it (with changes not yet sent)."""
+def _stored_content(cloud, doc_id: str, noun: str = "part") -> dict:
+    """Offline: the part (or the `noun`) as its store on this computer has it (with changes not yet sent)."""
     from openswx_collab_core import Engine
 
     from openswx.collab import blobs as B, store
     host = cloud._host_dir()
     if doc_id not in store.kept_documents(host):
-        raise DocumentError("the collaboration server cannot be reached, and this part is not on this computer "
+        raise DocumentError(f"the collaboration server cannot be reached, and this {noun} is not on this computer "
                             "(it was never opened here): it can be copied once the server is back")
     try:
         st = store.DocStore(host, doc_id)
     except store.StoreInUse as exc:
-        raise DocumentError("this part is open in another openswx window: copy it from there") from exc
+        raise DocumentError(f"this {noun} is open in another openswx window: copy it from there") from exc
     try:
         loaded = st.load()
         if loaded is None:
-            raise DocumentError("this part is not on this computer yet; it can be copied once the server is back")
+            raise DocumentError(f"this {noun} is not on this computer yet; it can be copied once the server is back")
         live = Engine.load(*loaded).live()
         b = B.Blobs(st.blob_folder)
         try:
             return b.internalize(live)
         except B.MissingBlob as exc:
-            raise DocumentError("an imported body of this part is not on this computer; it can be copied once the "
+            raise DocumentError(f"an imported body of this {noun} is not on this computer; it can be copied once the "
                                 "server is back") from exc
         finally:
             b.close()
     except store.StoreCorrupt as exc:
-        raise DocumentError(f"what is kept of this part on this computer is damaged ({exc})") from exc
+        raise DocumentError(f"what is kept of this {noun} on this computer is damaged ({exc})") from exc
     finally:
         st.close()

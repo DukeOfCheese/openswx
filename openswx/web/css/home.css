@@ -494,3 +494,16 @@
 .us-root-new {
   margin-top: 6px;
 }
+.fb-moving {
+  border-collapse: collapse;
+  margin: 4px 0 10px;
+}
+.fb-moving td {
+  padding: 2px 12px 2px 0;
+}
+.fb-mname {
+  font-weight: 600;
+}
+.fb-changed {
+  margin: 0 0 12px;
+}

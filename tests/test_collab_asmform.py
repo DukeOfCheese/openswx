@@ -1,13 +1,17 @@
 """Tests: filling a cloud assembly from pinned states, renaming components and mates inside our own changes,
 and the engine's operations on a dict."""
 import copy
+import json
+from pathlib import Path
 
 import pytest
 
 from openswx.collab import asmform
 from openswx.collab.patch import PatchError
-from openswx.core.assembly import AssemblyDocument
+from core_helpers import S
+from openswx.core.assembly import AssemblyDocument, plane_ref
 from openswx.core.document import PartDocument
+from openswx.exchange import migrate
 
 A, B, C = "a" * 32, "b" * 32, "c" * 32
 
@@ -287,3 +291,190 @@ def test_apply_ops_refuses_hostile_ops(op):
         asmform.apply_ops({"mates": "no"}, [{"op": "insert", "list": ["mates"], "item": {"id": "n"}, "pos": "p"}])
     with pytest.raises(PatchError):
         asmform.apply_ops(d, [{"op": "set", "path": "name", "value": 1}])
+
+
+# ---- cloud_form: a local assembly's cloud form without building it ----
+
+NATIVE = Path(__file__).parent / "data" / "native"
+
+
+def _box(name, size):
+    S.new_part(name)
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [size, size])
+    S.extrude(sk, depth=size)
+
+
+def _pattern():
+    _box("Cube", 10)
+    _box("Slider", 5)
+    S.new_assembly("Line")
+    S.insert_component("Cube")
+    S.insert_component("Slider", position=[50, 0, 0])
+    S.component_pattern(["Slider-1"], "linear", count=3, spacing=20, direction=[0, 1, 0])
+    return S.APP.asm.to_dict()
+
+
+def _mirror():
+    _box("Cube", 10)
+    _box("Slider", 5)
+    S.new_assembly("Mirrored")
+    S.insert_component("Cube")
+    S.insert_component("Slider", position=[50, 0, 0])
+    asm = S.APP.asm
+    asm.add_mate("coincident", {"component": "Cube-1", "plane": plane_ref("Front")},
+                 {"component": "Slider-1", "plane": plane_ref("Front")}, aligned=True)
+    S.mirror_components(["Slider-1"], plane="Right")
+    S.save_alternate_position("Out")
+    S.save_display_state("Quiet", ["Cube-1"])
+    asm.add_explode_step(["Slider-1"], [0, 1, 0], 30)
+    asm.add_configuration("Light")
+    asm.suppress_component("Slider-2", True, "Light")
+    return asm.to_dict()
+
+
+def _nested():
+    inner = _pattern()
+    _box("Cube", 10)
+    S.new_assembly("Outer")
+    S.insert_component("Cube")
+    d = S.APP.asm.to_dict()
+    d["components"].append({"name": "Sub-1", "part": inner, "link": None, "x": [0, 0, 0, 0, 20, 0], "fixed": False})
+    return d
+
+
+def _pair():
+    return json.loads((NATIVE / "v1_pair.oswasm").read_text(encoding="utf-8"))
+
+
+def _refs(i, c=None):
+    return {"document": f"{i + 1:032x}", "seq": i + 1}
+
+
+def _counter(monkeypatch):
+    n = iter(range(1, 10 ** 6))
+    make = lambda: f"new.{next(n)}"  # noqa: E731
+    monkeypatch.setattr("openswx.collab.ids.new_id", make)
+    monkeypatch.setattr("openswx.core.assembly.new_id", make)
+    return make
+
+
+def _oracle(d):
+    asm = AssemblyDocument()
+    asm.load_dict(d, solve=False)
+    for i, c in enumerate(asm._all_components()):
+        c.ref = _refs(i)
+    return asm.to_dict(cloud=True)
+
+
+def _noid(d):
+    d = copy.deepcopy(d)
+    for k in ("components", "mates", "features"):
+        for x in d.get(k) or ():
+            x.pop("id", None)
+    return d
+
+
+def _damaged(d):
+    d = copy.deepcopy(d)
+    d["configurations"] = {"Default": 5, "Odd": {"suppressed": "x"}, "Light": {"suppressed": ["nobody"]}}
+    d["active_config"] = "Light"
+    d["display_state"] = "no"
+    d["mates"] = [5, {"id": "m1", "name": "M", "type": "nope"}, *d.get("mates", [])]
+    d["components"][0]["x"] = "far"
+    d["components"][0]["fixed"] = 1
+    d["components"][0]["note"] = "kept"
+    d["components"][0]["~marker"] = 1
+    d["components"][0]["derived"] = {}
+    d["extra_key"] = {"a": 1}
+    d["journal"] = []
+    d["active_alternate_position"] = 4
+    return d
+
+
+BUILDERS = {"pair": _pair, "pattern": _pattern, "mirror": _mirror, "nested": _nested}
+
+
+@pytest.mark.parametrize("variant", ["", "noid", "damaged"])
+@pytest.mark.parametrize("which", list(BUILDERS))
+def test_cloud_form_matches_the_loaded_document(monkeypatch, which, variant):
+    d = BUILDERS[which]()
+    d = {"": d, "noid": _noid(d), "damaged": _damaged(d)}[variant]
+    before = copy.deepcopy(d)
+    _counter(monkeypatch)
+    want = _oracle(d)
+    _counter(monkeypatch)  # (the counter starts again)
+    got = asmform.cloud_form(d, _refs)
+    assert got == want
+    assert json.dumps(got, sort_keys=True, default=str) == json.dumps(want, sort_keys=True, default=str)
+    assert d == before
+    assert all("part" not in c and "link" not in c and "file" not in c for c in got["components"])
+
+
+def test_cloud_form_builds_no_geometry(monkeypatch):
+    d = _pattern()
+
+    def refuse(*a, **k):
+        raise AssertionError("a part was built")
+
+    monkeypatch.setattr(PartDocument, "load_dict", refuse)
+    got = asmform.cloud_form(d, _refs)
+    assert [c["name"] for c in got["components"]][:2] == ["Cube-1", "Slider-1"]
+
+
+def test_an_instance_follows_its_seed_and_asks_for_no_ref():
+    d = _pattern()
+    asked = []
+    got = asmform.cloud_form(d, lambda i, c: asked.append(c["name"]) or _refs(i))
+    derived = [c for c in d["components"] if c.get("derived")]
+    assert derived and not set(asked) & {c["name"] for c in derived}
+    seed_ref = next(c["ref"] for c in got["components"] if c["name"] == "Slider-1")
+    assert all(c["ref"] == seed_ref for c in got["components"] if c.get("derived"))
+
+
+def test_existing_ids_are_kept(monkeypatch):
+    d = _mirror()
+    ids_in = [c["id"] for c in d["components"]], [m["id"] for m in d["mates"]]
+    _counter(monkeypatch)
+    got = asmform.cloud_form(d, _refs)
+    assert ([c["id"] for c in got["components"]], [m["id"] for m in got["mates"]]) == ids_in
+
+
+def test_missing_ids_come_from_the_given_function():
+    d = _noid(_mirror())
+    n = iter(range(1, 1000))
+    got = asmform.cloud_form(d, _refs, new_id=lambda: f"mine.{next(n)}")
+    made = [c["id"] for c in got["components"]] + [m["id"] for m in got["mates"]] + [f["id"] for f in got["features"]]
+    assert len(made) == len(set(made)) and all(x.startswith("mine.") for x in made)
+
+
+def test_duplicate_component_names_are_refused():
+    d = _pair()
+    d["components"][1]["name"] = d["components"][0]["name"]
+    with pytest.raises(ValueError, match="two components are named v1_bracket-1"):
+        asmform.cloud_form(d, _refs)
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d["components"][0].pop("name"),
+    lambda d: d["components"][0].update(name=""),
+    lambda d: d["components"][0].update(name=5),
+    lambda d: d["components"][0].update(derived=[1]),
+    lambda d: d["components"].append(7),
+    lambda d: d.update(components="no"),
+    lambda d: d.update(format="openswx-part"),
+])
+def test_a_hostile_file_is_refused(change):
+    d = _pair()
+    change(d)
+    with pytest.raises(ValueError):
+        asmform.cloud_form(d, _refs)
+
+
+def test_a_newer_format_is_refused():
+    d = _pair()
+    d["version"] = migrate.CURRENT["openswx-assembly"] + 1
+    with pytest.raises(ValueError, match="newer"):
+        asmform.cloud_form(d, _refs)
+    with pytest.raises(ValueError):
+        asmform.cloud_form([], _refs)

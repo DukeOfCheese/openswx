@@ -37,8 +37,30 @@ formats or commands; files are migrated automatically and the change is listed h
     version=...)`, `replace_component(..., document_id=...)`, `collab_fetch_state` to use one inside a batch).
     Agents make a new cloud assembly with `collab_new_assembly`, and read another document's history with
     `collab_history(document_id=..., after=..., before=...)`. A local part cannot go into a cloud assembly (move
-    it to the Cloud first), nor a cloud part into a local one. Moving a local assembly to the Cloud is not
-    available yet: make a new assembly in the Cloud and insert cloud parts.
+    it to the Cloud first), nor a cloud part into a local one.
+  - **Move a local assembly in.** Dragging a local `.oswasm` onto a cloud folder (or Move to Cloud… on it) moves
+    it into the Cloud with every part and subassembly it uses, each once, however many components use it. The
+    cloud folders keep the local layout, and each component is pinned to the document its file became. A part
+    whose file is gone, or one imported from STEP and kept only in the assembly, is made from the copy the
+    assembly keeps. **Move to the Cloud** first lists what will go, where, and which documents are new; unsaved
+    changes are saved first; the local files go to the recycle bin only once the server has the whole assembly,
+    and an open assembly then reopens as the cloud one. Moving a folder moves its assemblies with it, each part
+    once. A move that stops partway can be run again without making anything twice, and a failed one shows in
+    Sync issues with what is in the Cloud and what was not sent. Agents: `files_move` (it always asks first:
+    `confirm_assemblies`) and `files_copy` (every local file stays).
+  - **Reuse of earlier moves and copies.** A part or assembly that an earlier move or copy already put in the
+    Cloud is not made again: its components are pinned to that document's latest state (the list says so, as it
+    may differ from the assembly's copy). A file changed since it was copied is asked about first, in **Changed
+    since copied**: use the cloud part, or upload the file as a new part (agents: `changed_files`). An open
+    assembly sent as it is on screen (Move to Cloud on it, or a copy of it with unsaved changes) is always made
+    new, so what is on screen is never taken for an earlier copy of its file.
+  - **Share an open assembly.** Collaborate › Move to Cloud (`collab_enable`) on an open local assembly copies it
+    into a project as it is on screen, unsaved changes included, with the parts it uses. The open assembly
+    becomes the cloud assembly; no local file is moved or changed.
+  - **Copy a cloud assembly out.** Dragging a cloud assembly onto a Local folder (`files_copy`) saves it into a
+    new folder named after it: the assembly as an `.oswasm` and one file for each part and subassembly state it
+    pins, so the copy opens as a working local assembly. Offline it is made from what is kept on this computer;
+    a part that is not here is listed as skipped and shows as a placeholder.
   - **Edit in context.** Edit Part in context on a cloud part opens the part in the assembly, and returning to
     the assembly re-pins the components you edited to the state your last edit made (once the server has
     answered every edit; one it refused is dropped and is the part's Sync issue). Closing the part's tab, or

@@ -306,6 +306,10 @@ class Proxy:
     def close(self) -> None:
         self.closed = True
         self.down()
+        try:  # (on Linux, close alone leaves the socket listening while _accept waits in accept(); this stops it)
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:  # (Windows refuses shutdown on a listening socket; close is enough there)
+            pass
         self.sock.close()
 
 

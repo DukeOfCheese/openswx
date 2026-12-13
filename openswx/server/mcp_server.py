@@ -79,9 +79,12 @@ enable_toolset(name) adds an area's tools to this connection.
 
 Files: files_roots() and files_list(root, key) browse what Home's file browser shows, the documents folder (root
 'local') and, signed in to a collaboration server, the Cloud (root 'cloud': organisations, projects, folders,
-parts, each part with its sync state); files_open, files_mkdir, files_rename, files_move, files_copy and
+parts and assemblies, each with its sync state); files_open, files_mkdir, files_rename, files_move, files_copy and
 files_delete act on them ('document' toolset). Moving a local part into the Cloud makes it a cloud part and sends
-the local file to the recycle bin; copying a cloud part out saves an .oswprt. Problems syncing a cloud part are
+the local file to the recycle bin; a local assembly goes with every part and subassembly it uses (files_move asks
+first with what will go, and changed_files answers for files changed since an earlier copy; files_copy and
+collab_enable on the open assembly keep the local files); copying a cloud part out saves an .oswprt, and a cloud
+assembly a new folder with one file per part and subassembly. Problems syncing a cloud part are
 in collab_issues, with collab_issue_open, collab_issue_apply (make a refused change again) and
 collab_issue_dismiss ('collab' toolset). A cloud assembly pins each component to a state of a cloud part or
 subassembly: insert_component(document_id=...) puts one in (collab_insertable lists what can go in), and
@@ -132,7 +135,8 @@ TOOLSETS = {
                "(collab_updates to review, collab_update to re-pin; edit_in_context on a cloud part, then "
                "return_to_assembly re-pins it, collab_apply_repins at once), the Sync issues list (collab_issues, "
                "collab_issue_open, collab_issue_apply, collab_issue_dismiss), locks, history, named versions, "
-               "presence. Folders, and moving parts into and out of the Cloud, are the files_* tools of the "
+               "presence; collab_enable shares the open part, or copies the open assembly in with its parts. "
+               "Folders, and moving parts and assemblies into and out of the Cloud, are the files_* tools of the "
                "'document' toolset", ("collab",)),
 }
 # commands that remove or overwrite something the user may not get back
