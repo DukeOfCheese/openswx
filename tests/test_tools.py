@@ -32,7 +32,7 @@ def test_survey_run_is_resumable_and_compares(tmp_path):
     assert rows["a.SLDPRT"]["outcome"] == "exact" and rows["a.SLDPRT"]["parametric"] is True
     assert rows["b.sldprt"]["outcome"] == "exact" and rows["b.sldprt"]["parametric"] is False
     assert rows["c.sldprt"]["outcome"] == "inexact" and rows["d.sldprt"]["outcome"] == "timeout"
-    assert survey.summary(rows) == {"parts": 4, "exact": 2, "fully_parametric": 1,
+    assert survey.summary(rows) == {"parts": 4, "exact": 2, "fully_parametric": 1, "partial": 0,
                                     "by_outcome": {"exact": 2, "inexact": 1, "timeout": 1}}
 
     after = {**before, "c.sldprt": exact, "a.SLDPRT": (None, "the child process crashed"), "b.sldprt": exact}
@@ -55,6 +55,17 @@ def test_parts_are_keyed_by_their_path_in_the_corpus(tmp_path):
     out = tmp_path / "r.jsonl"
     survey.run(str(tmp_path), str(out), 10, None, False, rebuild=lambda path: ({"volume": 1.0, "stored_volume": 1.0}, None))
     assert sorted(survey.load(str(out))) == ["a/part.sldprt", "b/part.sldprt"]
+
+
+def test_survey_counts_partial_opens():
+    """A partial open (the stored body stands in for the tree from a feature on) is exact, not parametric, and
+    names the feature where the editable history stops."""
+    row = survey.classify({"volume": 2.0, "stored_volume": 2.0, "features": ["Sketch1", "Boss-Extrude1", "Stored body (rest)"],
+                           "imported": ["Stored body (rest)"], "skipped": [],
+                           "partial": {"feature": "Flat-Pattern1", "reason": "not supported"}}, None)
+    assert row["outcome"] == "exact" and row["parametric"] is False and row["partial"] == "Flat-Pattern1"
+    assert "partial" not in survey.classify({"volume": 1.0, "stored_volume": 1.0, "partial": None}, None)
+    assert survey.summary({"p": row})["partial"] == 1
 
 
 def test_a_rebuild_that_raises_does_not_end_the_survey(tmp_path):

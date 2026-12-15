@@ -19,7 +19,7 @@ from .features import (_draft_variants, _fillet_radii, _helix, _hole_variants, _
                        _scale_factor)
 from .features_weld import _path_lines, _weld_arcs, _weld_member
 from .patterns import _try_pattern
-from .rebuild import _rebuild, _rebuild_worker, rebuild_isolated, rebuild_part
+from .rebuild import REST, _rebuild, _rebuild_worker, rebuild_isolated, rebuild_part
 from .sketches import (_REL_TYPES, _around_origin, _chords, _closing_arcs, _consume, _decoded_relations, _edges_sketch,
                        _half_sections, _loose_axes, _orient_arcs, _reach, _revolve_angles, _section_sketches,
                        _settle_arcs, _sketch_dict, _sketch_dimensions)
@@ -35,5 +35,5 @@ __all__ = [
     "_edges_sketch", "_section_sketches", "_half_sections", "_consume", "_draft_variants", "_path_lines",
     "_weld_member", "_weld_arcs", "_around_origin", "_fillet_radii", "_closing_arcs", "_helix", "_chords",
     "_faces_on_body", "_tagged_faces", "_import_delta", "_body_key", "_lump", "_hole_variants", "_plane",
-    "_settle_arcs", "_off_boundary_edges", "rebuild_part", "_rebuild", "_rebuild_worker", "rebuild_isolated",
+    "_settle_arcs", "_off_boundary_edges", "rebuild_part", "_rebuild", "_rebuild_worker", "rebuild_isolated", "REST",
 ]
