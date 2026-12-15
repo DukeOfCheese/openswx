@@ -6,6 +6,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Changed
+
+- Rebuilding a SOLIDWORKS part's feature history spends less time measuring candidate bodies (bounding boxes,
+  volumes and stored face centres are computed once instead of repeatedly; about 12 % faster on a part with
+  many sampled candidates). The rebuilt histories are unchanged.
+
 ## 0.6.0 (2026-12-15)
 
 Cloud assemblies edited live with your project, Home as one file browser for local files and cloud parts, offline
@@ -92,9 +98,6 @@ protocol 2 and needs openswx-collab server 0.2; openswx needs build123d 0.14.
 
 ### Changed
 
-- Rebuilding a SOLIDWORKS part's feature history spends less time measuring candidate bodies (bounding boxes,
-  volumes and stored face centres are computed once instead of repeatedly; about 12 % faster on a part with
-  many sampled candidates). The rebuilt histories are unchanged.
 - **Breaking: openswx now needs build123d 0.14 or later** (it was 0.13). Drawing views use build123d's new
   `drawing_view`, which replaces the deprecated `project_to_viewport`. Collinear outline edges that touch now
   come back as one line, so a view shows no break where, for example, an inclined face meets a flat one. A source
