@@ -190,6 +190,9 @@ def _try_planes(doc: PartDocument, oracle: _Oracle, sketches: dict, kind: str, n
 
 
 REST = "Stored body (rest)"  # the imported feature that stands in for the part of the tree not rebuilt
+# (in a rebuild_isolated child) reported as the feature being tried while a partial open brings the stored body in:
+# when that crashes the geometry kernel, the parent gives up the partial open instead of retrying the rebuild
+PARTIAL = "\x00partial open"
 _FALLBACK: list = [None]  # (a rebuild whose finished body differed: what a partial open starts from)
 
 
@@ -217,6 +220,8 @@ def _stop_here(doc: PartDocument, tree: list, f: dict, exc: Exception, mark: int
     reason = (f"{_kind(f['name'], f['cls'])} not supported" if "not supported" in msg or "not decoded" in msg
               else f"{_kind(f['name'], f['cls'])}: {msg or type(exc).__name__}")
     _log(f"partial open: the history stops at {f['name']} ({reason})")
+    if _PROGRESS[0]:
+        _PROGRESS[0].send(("feature", PARTIAL, str(exc)))
     got = _lump(doc, oracle, REST)
     if got is None:
         raise exc
@@ -245,6 +250,8 @@ def _open_partial(doc: PartDocument, fb: dict, exc: RebuildError) -> dict:
         reason = f"{_kind(at, cls)} not supported; the body changes across it"
     else:
         reason = f"the rebuilt body differed from the stored one; {at} is the first feature that could not be checked against it"
+    if _PROGRESS[0]:
+        _PROGRESS[0].send(("feature", PARTIAL, str(exc)))
     got = _lump(doc, oracle, REST)
     if got is None:
         raise exc
@@ -839,7 +846,9 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                         # (the angle is written as a parameter of the length class: radians)
                         _try(doc, oracle, "draft", name, _draft_variants(doc, oracle, angles or [math.degrees(x / 1000.0) for x in lengths]))
                     else:  # not decoded yet: its exact contribution, taken from the stored body, as an imported feature
-                        if cls not in FIXED_BASE and (f.get("id") is None or not _tagged_faces(
+                        # (not a surface feature: its sheet can end up in a solid that a later knit or thicken makes,
+                        # whose faces carry that feature's id; leaving it out only finds that out at the very end)
+                        if cls not in FIXED_BASE and "Surf" not in (cls or "") and (f.get("id") is None or not _tagged_faces(
                                 path, config, f["id"], oracle, face_cache, anywhere=True)):
                             # no face of the stored body carries its id: it made none, so it is left out; the final
                             # comparison checks that the body does not change across it (else the part opens up to it)
@@ -1023,7 +1032,7 @@ def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.
         # the child end stays open here until the child is done: on Windows the child copies the handle out of
         # this process after it starts, and closing it first can leave the child unconnected (it then hangs).
         # A crash is seen through the process sentinel instead of the end of the pipe.
-        current, result = None, None
+        current, result, partial = None, None, None
         try:
             while result is None:
                 left = deadline - time.monotonic()
@@ -1039,6 +1048,8 @@ def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.
                     msg = parent.recv()
                     if msg[0] == "feature":
                         current = msg[1]
+                        if current == PARTIAL:
+                            partial = msg[2]  # (why the history stopped where the partial open starts)
                         if progress and len(msg) == 4:
                             progress(msg[2] / max(1, msg[3]), f"{current} (feature {msg[2] + 1} of {msg[3]})")
                     elif msg[0] == "stage":
@@ -1059,6 +1070,10 @@ def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.
             if status != "ok":
                 raise RebuildError(data)
             return data, report
+        if current == PARTIAL:  # (the history was not rebuilt anyway: the stored body opens, as without partial open)
+            # (worded as a plain refusal: it happens every time, so open_part may remember it like any other)
+            raise RebuildError(f"{partial.removeprefix('RebuildError: ')}; the geometry kernel failed bringing in the "
+                               "stored body for the rest")
         if current is None or current in avoid or len(avoid) >= 3:
             raise RebuildError("the geometry kernel crashed while rebuilding the history")
         avoid.add(current)

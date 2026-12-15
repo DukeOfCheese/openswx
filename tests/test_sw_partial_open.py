@@ -137,3 +137,42 @@ def test_history_report_is_not_written_for_a_full_rebuild(tmp_path):
     assert r["partial"] is None
     assert doc.history_report is None
     assert "history_report" not in doc.to_dict()
+
+
+def test_unknown_surface_feature_is_not_left_out(tmp_path, monkeypatch):
+    """A surface feature that is not decoded is never left out as neutral, even with no face carrying its id: its
+    sheet can become part of a solid that a later knit or thicken makes (whose faces carry another id)."""
+    from openswx.exchange.sw_rebuild import RebuildError, rebuild_part
+    _tree(monkeypatch, lambda fs: fs + [{"name": "Surface-Trim1", "cls": "moTrimRefSurface_c", "id": 999, "params": []}])
+    doc = PartDocument("t")
+    try:
+        r = rebuild_part(_sw_part(tmp_path, "fil_r5"), doc)
+    except RebuildError:
+        return  # (refused: the stored body opens, as before partial open)
+    assert "Surface-Trim1" not in r["neutral"]
+
+
+def _crash_in_partial_open(path, config, conn, avoid=frozenset(), budget=150.0):
+    """A rebuild_isolated child that stops at a feature and crashes the kernel bringing the stored body in."""
+    import os
+    from openswx.exchange.sw_rebuild.rebuild import PARTIAL
+    conn.send(("feature", "Draft1", 3, 9))
+    conn.send(("feature", PARTIAL, "Draft1: no variant builds"))
+    conn.close()
+    os._exit(3)
+
+
+def test_a_crash_bringing_in_the_stored_body_gives_up_the_partial_open(tmp_path, monkeypatch):
+    """When the partial open itself crashes the geometry kernel, the rebuild is not tried again (the history was
+    not going to be rebuilt anyway): rebuild_isolated says why the history stopped, and the stored body opens."""
+    from openswx.exchange.sw_rebuild import RebuildError
+    from openswx.exchange.sw_rebuild import rebuild as rb
+    starts = []
+    real = rb._rebuild_worker
+    monkeypatch.setattr(rb, "_rebuild_worker", _crash_in_partial_open)
+    import multiprocessing.context as mpc
+    real_start = mpc.SpawnProcess.start
+    monkeypatch.setattr(mpc.SpawnProcess, "start", lambda self: (starts.append(1), real_start(self))[1])
+    with pytest.raises(RebuildError, match="Draft1: no variant builds; the geometry kernel failed bringing in the stored body"):
+        rb.rebuild_isolated(_sw_part(tmp_path, "fil_r5"), timeout=60.0)
+    assert len(starts) == 1 and real is not _crash_in_partial_open
