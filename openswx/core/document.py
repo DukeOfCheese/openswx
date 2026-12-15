@@ -1062,6 +1062,9 @@ class PartDocument:
                 # (sketches: shown or hidden in the graphics area; None for features that are not sketches)
                 "hidden": self.sketch_hidden(f["name"], absorbers) if f["name"] in self.ctx.sketches else None,
                 "rolled_back": self.rollback is not None and i >= self.rollback,
+                # (an imported SOLIDWORKS body: why its feature history was not rebuilt)
+                **({"history_not_rebuilt": f["params"]["history_not_rebuilt"]}
+                   if f["params"].get("history_not_rebuilt") else {}),
             })
         return items
 

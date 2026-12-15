@@ -6,7 +6,8 @@
   openswx render FILE -o out.png      a picture (--view isometric|front|top|..., --size 1600x1200)
   openswx massprops FILE              mass properties as JSON
   openswx check FILE                  the file's requirements and a rebuild check; exit status 1 if any fails; for a
-                                      SOLIDWORKS part the report has a "history" summary (rebuilt or not, and why)
+                                      SOLIDWORKS part the report has a "history" summary (rebuilt or not, and why);
+                                      --require-history also fails it when that history was not rebuilt
   openswx drawing FILE -o out.pdf     the file's drawing (or a standard three-view one) as .pdf .dxf .svg
   openswx script FILE [-o out.py]     the document as a Python script (when its history was recorded)
   openswx diff A B                    what changed between two .oswprt / .oswasm files
@@ -70,6 +71,9 @@ def add_parsers(sub) -> None:
     p = sub.add_parser("check", help="check a file's requirements and that it rebuilds (exit 1 on failure)")
     p.add_argument("file")
     p.add_argument("--review", action="store_true", help="also run the design review; its errors fail the check")
+    p.add_argument("--require-history", action="store_true",
+                   help=".sldprt: fail when its feature history was not rebuilt as editable features (the stored body was "
+                        "opened instead, or the editable history stops part way)")
     p = sub.add_parser("drawing", help="export a file's drawing (headless)")
     p.add_argument("file")
     p.add_argument("-o", "--output", required=True)
@@ -138,6 +142,8 @@ def run(a) -> int:
             if res.get("warning"):
                 report["warnings"] = [res["warning"]]
             ok = req["ok"] and not broken
+            if a.require_history and hist is not None and (not hist["rebuilt"] or hist.get("partial")):
+                ok = False  # (the report's "history" says why)
             if a.review and model.get("kind", "part") == "part":
                 rev = S.call("review_model", {}, "ui")
                 report["review"] = rev["findings"]

@@ -90,3 +90,47 @@ def test_massprops_stdout_stays_json(tmp_path, monkeypatch, capsys):
     cap = capsys.readouterr()
     assert json.loads(cap.out)["volume"] == pytest.approx(_stored_volume(path), rel=1e-6)
     assert "feature history was not rebuilt" in cap.err
+
+
+def test_require_history_fails_the_check_when_the_history_is_not_rebuilt(tmp_path, monkeypatch, capsys):
+    path = _sw_part(tmp_path, "fil_r5")
+    _refuse(monkeypatch)
+    assert main(["check", path, "--require-history"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["history"] == {"rebuilt": False, "reason": REASON}
+
+
+def test_require_history_passes_a_rebuilt_history_and_files_without_one(tmp_path, monkeypatch, capsys):
+    import openswx.exchange.sw_rebuild as sw_rebuild
+    from openswx.core.document import PartDocument
+    path = _sw_part(tmp_path, "fil_r5")
+
+    def in_process(p, config=None, timeout=300.0, progress=None):
+        doc = PartDocument(Path(p).stem)
+        return doc.to_dict(), sw_rebuild.rebuild_part(p, doc, config)
+    monkeypatch.setattr(sw_rebuild, "rebuild_isolated", in_process)
+    assert main(["check", path, "--require-history"]) == 0
+    S.new_part("Blk")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [-10, -10], [10, 10])
+    S.extrude(sk, depth=5)
+    src = S.save_part(str(tmp_path / "Blk"))["saved"]
+    S.close_document("Blk")
+    capsys.readouterr()
+    assert main(["check", src, "--require-history"]) == 0  # (no SOLIDWORKS history to require)
+
+
+def test_the_feature_tree_keeps_why_the_history_was_not_rebuilt(tmp_path, monkeypatch):
+    """The open warning is a toast in the app; the tree carries the reason for as long as the part is open,
+    and after it is saved and opened again."""
+    path = _sw_part(tmp_path, "fil_r5")
+    _refuse(monkeypatch)
+    res = S.call("open_part", {"path": path})
+    assert "not rebuilt" in res["warning"]
+    flagged = [f for f in S.call("get_model", {})["features"] if f.get("history_not_rebuilt")]
+    assert [f["type"] for f in flagged] == ["import"] and flagged[0]["history_not_rebuilt"] == REASON
+    saved = S.call("save_part", {"path": str(tmp_path / "flat.oswprt")})["saved"]
+    S.call("close_document", {"name": res["model"]["name"]})
+    S.call("open_part", {"path": saved})
+    again = [f for f in S.call("get_model", {})["features"] if f.get("history_not_rebuilt")]
+    assert [f["history_not_rebuilt"] for f in again] == [REASON]

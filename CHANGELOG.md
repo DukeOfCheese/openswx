@@ -6,6 +6,15 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Changed
+
+- **Say when a SOLIDWORKS part's feature history was not rebuilt, and why** (refs #24). In the app, the
+  FeatureManager tree shows a notice with the reason above the part and marks the imported body, for as long as
+  the part is open and after it is saved (the warning at open used to disappear after a few seconds). On the
+  command line, `openswx convert`, `render`, `massprops`, `drawing` and `script` print the warning on stderr, and
+  `openswx check` adds a `history` summary to its report; `openswx check --require-history` fails when the
+  history was not rebuilt as editable features.
+
 ## 0.6.0 (2026-12-15)
 
 Cloud assemblies edited live with your project, Home as one file browser for local files and cloud parts, offline
@@ -91,10 +100,6 @@ protocol 2 and needs openswx-collab server 0.2; openswx needs build123d 0.14.
   `taskbar_previews` turns this off.
 
 ### Changed
-
-- `openswx convert`, `render`, `massprops`, `drawing` and `script` print a warning on stderr when a SOLIDWORKS
-  part's feature history was not rebuilt (and why), and `openswx check` adds a `history` summary to its report
-  (refs #24).
 
 - **Breaking: openswx now needs build123d 0.14 or later** (it was 0.13). Drawing views use build123d's new
   `drawing_view`, which replaces the deprecated `project_to_viewport`. Collinear outline edges that touch now

@@ -197,6 +197,30 @@
   font-weight: 700;
   flex: none;
 }
+.t-row .badge.warn {
+  background: var(--warn);
+}
+/* a SOLIDWORKS part opened as its stored body (tree.js): why its feature history was not rebuilt */
+.t-notice {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  margin: 2px 4px 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--warn);
+  border-radius: var(--r-field);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.t-notice svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+  color: var(--warn);
+}
 .t-row.renaming .lbl {
   display: none;
 }
