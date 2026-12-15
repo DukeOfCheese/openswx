@@ -6,6 +6,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+## 0.6.0 (2026-12-15)
+
+Cloud assemblies edited live with your project, Home as one file browser for local files and cloud parts, offline
+editing of cloud parts, and agents that build multi-part designs as assemblies. Live collaboration now speaks
+protocol 2 and needs openswx-collab server 0.2; openswx needs build123d 0.14.
+
 ### Added
 
 - **Cloud assemblies.** An assembly can live in the Cloud and be edited live by everyone in its project, as a
@@ -177,9 +183,8 @@ formats or commands; files are migrated automatically and the change is listed h
     read only (0444) for you; with autosave on, closing a local part writes it, even when you choose "Don't
     save", and every unsaved local part that has a file is written a moment after the next change to any part,
     including one left unsaved before autosave was turned on; Sync issues belong to the account signed in, so another account on the same computer neither sees
-    nor applies yours. Home's separate Local and Cloud tabs are gone. This needs openswx-collab server 0.2 with
-    folder delete and format upgrade (as for 2a, openswx is not released until `openswx-collab-core` and that
-    server are published).
+    nor applies yours. Home's separate Local and Cloud tabs are gone. This needs openswx-collab server 0.2 (with
+    folder delete and format upgrade).
 - Live collaboration speaks protocol 2 and **needs openswx-collab server 0.2** (the Rust server); a 0.1.x server
   is named as too old, and openswx 0.5 or earlier cannot use a 0.2 server. An edit to a cloud part never waits for
   the server, and a change the server refuses is undone a moment later with a toast saying who changed it first.
