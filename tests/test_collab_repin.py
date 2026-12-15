@@ -567,7 +567,8 @@ def test_answers_queued_for_an_assembly_that_does_not_pump_are_only_those_waited
 def burst_after_return(w, close_assembly):
     """50 edits made in context offline, return (a re-pin waiting on all 50), then 600 more edits of the part, still
     offline; on reconnect one batch answers all 650 in send order (the waits first). (assembly, its client, the part's
-    client.)"""
+    client, how many assembly changes were sent before the answers came: the applier thread may make the re-pin
+    before the caller looks.)"""
     asm, ac, pc, _ = edit_bracket(w)
     w.net.drop(BRACKET)
     waits = [edit_property(pc, i) for i in range(50)]
@@ -584,16 +585,16 @@ def burst_after_return(w, close_assembly):
         ac.cache.put(BRACKET, 55, w.fake.states[(BRACKET, 5)], {})  # (here already: nothing to fetch)
     w.net.connect(BRACKET, welcome(5))  # (back: the engine sends all 650 again)
     settle(pc)
+    sent = len(asm_changes(w))
     with S.APP.lock:  # (one batch: the applier thread waits meanwhile)
         for i, cid_ in enumerate(waits + later):
             pc.on_frame(accepted(cid_, 6 + i))
     settle(pc)
-    return asm, ac, pc
+    return asm, ac, pc, sent
 
 
 def test_a_burst_that_starts_with_the_waits_re_pins_the_open_assembly(w):
-    asm, ac, pc = burst_after_return(w, close_assembly=False)
-    sent = len(asm_changes(w))
+    asm, ac, pc, sent = burst_after_return(w, close_assembly=False)
     settle(ac)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
@@ -605,7 +606,7 @@ def test_a_burst_that_starts_with_the_waits_re_pins_the_open_assembly(w):
 
 
 def test_a_burst_that_starts_with_the_waits_re_pins_after_a_restart(w):
-    _, _, pc = burst_after_return(w, close_assembly=True)  # (the assembly closed while the answers come)
+    _, _, pc, _ = burst_after_return(w, close_assembly=True)  # (the assembly closed while the answers come)
     pc.close()
     S.APP.documents.clear()
     S.APP.active = None
@@ -622,7 +623,7 @@ def test_a_burst_that_starts_with_the_waits_re_pins_after_a_restart(w):
 
 
 def test_a_burst_with_the_assembly_closed_re_pins_when_it_opens_again(w):
-    _, _, pc = burst_after_return(w, close_assembly=True)  # (the part stays open: its answers, not its meta)
+    _, _, pc, _ = burst_after_return(w, close_assembly=True)  # (the part stays open: its answers, not its meta)
     sent = len(asm_changes(w))
     _, asm, ac = open_rig(w)
     settle(ac)
