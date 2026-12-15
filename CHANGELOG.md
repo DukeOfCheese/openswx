@@ -92,6 +92,10 @@ protocol 2 and needs openswx-collab server 0.2; openswx needs build123d 0.14.
 
 ### Changed
 
+- `openswx convert`, `render`, `massprops`, `drawing` and `script` print a warning on stderr when a SOLIDWORKS
+  part's feature history was not rebuilt (and why), and `openswx check` adds a `history` summary to its report
+  (refs #24).
+
 - **Breaking: openswx now needs build123d 0.14 or later** (it was 0.13). Drawing views use build123d's new
   `drawing_view`, which replaces the deprecated `project_to_viewport`. Collinear outline edges that touch now
   come back as one line, so a view shows no break where, for example, an inclined face meets a flat one. A source

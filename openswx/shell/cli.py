@@ -1,10 +1,12 @@
 """Headless command-line tools: one-shot jobs on a file, for scripts and CI (no window, no server).
 
   openswx convert IN OUT              any format openswx opens -> .step .iges .stl .3mf .glb .brep .x_t .oswprt
-                                      (and formats plugins added)
+                                      (and formats plugins added); warnings (for example a SOLIDWORKS part whose
+                                      feature history was not rebuilt, and why) go to stderr, never stdout
   openswx render FILE -o out.png      a picture (--view isometric|front|top|..., --size 1600x1200)
   openswx massprops FILE              mass properties as JSON
-  openswx check FILE                  the file's requirements and a rebuild check; exit status 1 if any fails
+  openswx check FILE                  the file's requirements and a rebuild check; exit status 1 if any fails; for a
+                                      SOLIDWORKS part the report has a "history" summary (rebuilt or not, and why)
   openswx drawing FILE -o out.pdf     the file's drawing (or a standard three-view one) as .pdf .dxf .svg
   openswx script FILE [-o out.py]     the document as a Python script (when its history was recorded)
   openswx diff A B                    what changed between two .oswprt / .oswasm files
@@ -18,6 +20,33 @@ import sys
 from pathlib import Path
 
 COMMANDS = ("convert", "render", "massprops", "check", "drawing", "script", "diff")
+
+
+def history_summary(res: dict) -> dict | None:
+    """What `open_part` did about a SOLIDWORKS part's feature history, or None when no history was asked for."""
+    fh = res.get("feature_history")
+    if fh:
+        out = {"rebuilt": True, "features": fh.get("features"), "imported": fh.get("imported_geometry"),
+               "not_rebuilt": fh.get("not_rebuilt"), "volume_mm3": fh.get("volume_mm3"),
+               "stored_volume_mm3": fh.get("stored_volume_mm3")}
+        for k in ("partial", "notes"):
+            if k in fh:
+                out[k] = fh[k]
+        return out
+    prefix = "feature history not rebuilt: "
+    for n in res.get("notes") or []:
+        if isinstance(n, str) and n.startswith(prefix):
+            return {"rebuilt": False, "reason": n[len(prefix):]}
+    return None
+
+
+def warn(res: dict) -> None:
+    """Pass `open_part`'s warning on to stderr (stdout is parsed by scripts and stays unchanged)."""
+    if res.get("warning"):
+        print(f"openswx: warning: {res['warning']}", file=sys.stderr)
+    h = history_summary(res)
+    if h and h.get("partial") and res.get("geometry"):
+        print(f"openswx: note: {res['geometry']}", file=sys.stderr)
 
 
 def exports() -> dict[str, str]:
@@ -64,13 +93,14 @@ def run(a) -> int:
     def open_(path: str, history: bool = True):
         if not Path(path).exists():
             raise S.CommandError(f"no such file: {path}")
-        S.call("open_part", {"path": str(Path(path).resolve()), **({} if history else {"history": False})}, "ui")
+        return S.call("open_part", {"path": str(Path(path).resolve()), **({} if history else {"history": False})},
+                      "ui")
 
     try:
         if a.cmd == "convert":
             out = Path(a.output)
             ext = out.suffix.lower()
-            open_(a.input, not a.no_history)
+            warn(open_(a.input, not a.no_history))
             if ext in (".oswprt", ".oswasm"):
                 r = S.call("save_part", {"path": str(out.resolve())}, "ui")
                 print(r["saved"])
@@ -86,21 +116,27 @@ def run(a) -> int:
                 w, h = (int(x) for x in a.size.lower().split("x"))
             except ValueError:
                 return fail("--size must look like 1600x1200")
-            open_(a.file)
+            warn(open_(a.file))
             r = S.call("get_view_image", {"view": a.view, "width": w, "height": h}, "ui")
             Path(a.output).write_bytes(base64.b64decode(r["png_base64"]))
             print(Path(a.output).resolve())
             return 0
         if a.cmd == "massprops":
-            open_(a.file)
+            warn(open_(a.file))
             print(json.dumps(S.call("get_mass_properties", {}, "ui"), indent=1, default=str))
             return 0
         if a.cmd == "check":
-            open_(a.file)
+            res = open_(a.file)
+            warn(res)
             model = S.call("get_model", {}, "ui")
             broken = [f["name"] for f in model.get("features", []) if f.get("status") == "error"]
             req = S.call("check_requirements", {}, "ui")
             report = {"file": str(Path(a.file).resolve()), "rebuild_errors": broken, "requirements": req["requirements"]}
+            hist = history_summary(res)
+            if hist is not None:
+                report["history"] = hist
+            if res.get("warning"):
+                report["warnings"] = [res["warning"]]
             ok = req["ok"] and not broken
             if a.review and model.get("kind", "part") == "part":
                 rev = S.call("review_model", {}, "ui")
@@ -110,7 +146,7 @@ def run(a) -> int:
             print(json.dumps(report, indent=1, default=str))
             return 0 if ok else 1
         if a.cmd == "drawing":
-            open_(a.file)
+            warn(open_(a.file))
             doc = S.APP.active_doc
             if not (getattr(doc, "drawing", None) and doc.drawing.get("sheets")):
                 S.call("drawing_new", {}, "ui")
@@ -118,7 +154,7 @@ def run(a) -> int:
             print(Path(a.output).resolve())
             return 0
         if a.cmd == "script":
-            open_(a.file)
+            warn(open_(a.file))
             r = S.call("export_script", {"path": str(Path(a.output).resolve())} if a.output else {}, "ui")
             print(r["path"] if a.output else r["script"], end="" if not a.output else "\n")
             return 0
