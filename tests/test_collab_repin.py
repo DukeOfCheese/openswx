@@ -992,22 +992,57 @@ def test_a_closed_part_is_never_loaded_under_the_lock(w, monkeypatch):
     with S.APP.lock:  # (the applier must not make the re-pin first)
         S.return_to_assembly()  # (a pending re-pin: a is not answered)
     assert len(ac.repins) == 1
-    held, real = [], ST.from_store
+    held, real, release = [], ST.from_store, threading.Event()
 
     def recording(host, doc_id):
         held.append(S.lock_held())
+        release.wait(10)  # (the store read takes a while: make_repins returns before it ends)
         return real(host, doc_id)
     monkeypatch.setattr(ST, "from_store", recording)
-    with S.APP.lock:
-        accept(pc, a, 6)  # (answered in the part's store; its state at seq 6 is nowhere else)
-        pc.close()  # (closed: only its store has the state)
-        ac.make_repins(fetch=False)  # (the cache lacks it: a thread gets it from the store)
-        assert not any(held)
-        assert ref_of(asm, "Bracket-1") == PIN5
+    try:
+        with S.APP.lock:
+            accept(pc, a, 6)  # (answered in the part's store; its state at seq 6 is nowhere else)
+            pc.close()  # (closed: only its store has the state)
+            ac.make_repins(fetch=False)  # (the cache lacks it: a thread gets it from the store)
+            assert not any(held)
+            assert ref_of(asm, "Bracket-1") == PIN5  # (not made without its state)
+    finally:
+        release.set()
     t = ac._repin_thread
     assert t is not None
     t.join(10)
     assert held and not any(held)  # (loaded, off the lock)
+    settle(ac)  # (the applier makes it, under the lock)
+    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
+
+
+def test_a_closed_parts_state_loaded_at_once_is_made_by_the_caller(w, monkeypatch):
+    """The thread may load the state before make_repins looks at the cache again (as on a slow runner): the caller
+    makes the re-pin then, under the lock it holds; the store is still read off the lock."""
+    from openswx.collab import states as ST
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    with S.APP.lock:
+        S.return_to_assembly()
+    held, real, later = [], ST.from_store, ac._fetch_later
+
+    def recording(host, doc_id):
+        held.append(S.lock_held())
+        return real(host, doc_id)
+
+    def at_once(keys):
+        later(keys)
+        if ac._repin_thread is not None:
+            ac._repin_thread.join(10)  # (done before the caller goes on)
+    monkeypatch.setattr(ST, "from_store", recording)
+    monkeypatch.setattr(ac, "_fetch_later", at_once)
+    with S.APP.lock:
+        accept(pc, a, 6)
+        pc.close()
+        got = ac.make_repins(fetch=False)
+        assert held == [False]  # (loaded by the thread, off the lock)
+        assert [m["seq"] for m in got["made"]] == [6]
+        assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
     settle(ac)
     assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
 
