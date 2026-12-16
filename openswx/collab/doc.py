@@ -2312,7 +2312,7 @@ class DocClient:
         full copy of the part, held in memory while the part stays open: the server may be out of reach by the time
         a copy is saved. If it cannot be read now (an imported body not readable), Save a copy tries again then."""
         with self._close_mu:
-            if self.closed:
+            if self.closed:  # (a second concurrent caller returns before the first has detached and closed the store)
                 return
             self.closed = True
         doc = self.doc

@@ -414,6 +414,17 @@ def test_two_closes_at_once_detach_once(net, monkeypatch):
     real = net.detach
     monkeypatch.setattr(net, "detach", lambda doc_id, client=None: (detached.append(doc_id), real(doc_id, client))[1])
     barrier, errors = threading.Barrier(2), []
+    inside = threading.Barrier(2)
+    real_newer = c._newer
+
+    def newer():  # (both threads meet here: on an unguarded close both have passed the closed check)
+        try:
+            inside.wait(0.5)
+        except threading.BrokenBarrierError:
+            pass
+        return real_newer()
+
+    monkeypatch.setattr(c, "_newer", newer)
 
     def run():
         try:

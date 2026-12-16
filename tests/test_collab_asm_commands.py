@@ -181,25 +181,27 @@ def test_open_again_right_after_its_tab_closed_opens_it_again(world):
 
 
 def test_opening_again_while_the_old_client_closes_keeps_the_new_socket(world):
-    old = []
+    olds = []
     for _ in range(20):
         S.collab_open(document_id=BASE)
-        c = D.CLIENTS[BASE]
-        old.append(c)
-        with S.APP.lock:  # (closed, and opened again before the applier has closed its client)
+        old = D.CLIENTS[BASE]
+        with S.APP.lock:  # (its tab closed, and opened again before the applier has closed its client)
             S.close_document.__wrapped__(name=S.APP.active)
-        S.collab_open(document_id=BASE)  # (closes the old client itself, or leaves it to the applier)
-        t = threading.Thread(target=lambda c=c: c.pump(wait=1))
-        t.start()
-        t.join(10)
-        assert world.net.clients[BASE] is D.CLIENTS[BASE] and D.CLIENTS[BASE] is not c
-        old.append(D.CLIENTS[BASE])
+        real_close = old.close
+        old.close = lambda: None  # (open leaves it alive: its close comes late, after the new client attached)
+        S.collab_open(document_id=BASE)
+        new = D.CLIENTS[BASE]
+        assert new is not old and world.net.clients[BASE] is new
+        del old.close
+        real_close()  # (the late close of the replaced client, on another thread's schedule)
+        assert old.closed and world.net.clients[BASE] is new and BASE in world.net.up
+        olds.append(old)
         with S.APP.lock:
             S.close_document.__wrapped__(name=S.APP.active)
-        D.CLIENTS[BASE].pump(wait=1)
-        old.pop()
-    assert all(c.closed for c in old)
-    assert BASE not in D.CLIENTS
+        new.pump(wait=1)
+        assert new.closed
+        olds.append(new)
+    assert all(c.closed for c in olds) and BASE not in D.CLIENTS
 
 
 def test_a_part_whose_tab_closed_before_its_first_pump_is_closed(world):
