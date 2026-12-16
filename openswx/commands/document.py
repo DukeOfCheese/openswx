@@ -62,9 +62,12 @@ def new_part(name: str | None = None) -> dict:
 def open_part(path: str, history: bool = True) -> dict:
     """Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes
     (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base
-    feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features when
-    every feature is understood and the result matches the file's embedded Parasolid body; otherwise that body
-    is imported as one feature. .sldasm: components (each part read natively) at their
+    feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features, checked
+    against the file's embedded Parasolid body. A feature that cannot be rebuilt ends the editable history there
+    (partial open): the features before it stay editable and the stored body comes in as one imported feature for
+    the rest; feature_history.partial says where it stopped and why, and feature_history.notes why other features
+    were imported or left out. When not even the first solid feature can be rebuilt, the stored body is imported
+    as one feature. .sldasm: components (each part read natively) at their
     saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS,
     installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's
     progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the
@@ -226,12 +229,20 @@ def _open(p: Path, history: bool) -> dict:
                 doc._undo.clear()
                 doc.path, doc.dirty = None, False
                 _sw_properties(doc, info)
-                return {"model": doc.summary(), "geometry": "feature history rebuilt from the file (editable)",
+                return {"model": doc.summary(),
+                        "geometry": "feature history rebuilt from the file (editable)" + (
+                            f" up to {report['partial']['feature']}; the stored body stands in for the rest"
+                            if (report.get("partial") or {}).get("feature") else
+                            "; the stored body corrects the result" if report.get("partial") else ""),
                         "feature_history": {"features": report["features"],
                                             "volume_mm3": round(report["volume"], 6),
                                             "stored_volume_mm3": round(report["stored_volume"], 6),
                                             "not_rebuilt": report["skipped"],
-                                            "imported_geometry": report.get("imported", [])},
+                                            "imported_geometry": report.get("imported", []),
+                                            # partial open: where the editable history stops and why (the stored
+                                            # body stands in for the rest); why features are imported or left out
+                                            **({"partial": report["partial"]} if report.get("partial") else {}),
+                                            **({"notes": report["notes"]} if report.get("notes") else {})},
                         "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
         if ext == ".sldprt":
             jobs.progress(None, "reading the stored body")

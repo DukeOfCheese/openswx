@@ -26,7 +26,7 @@ from openswx.core.document import _KNOWN_KEYS, DocumentError, PartDocument, _coe
 
 # top-level keys no feature depends on: a change to them rebuilds nothing (and so do keys this version does
 # not know, and anything under a "~" key, such as a sketch's last answer "~solved")
-NO_REBUILD = frozenset({"properties", "appearance", "named_views", "render", "pmi"})
+NO_REBUILD = frozenset({"properties", "appearance", "named_views", "render", "pmi", "history_report"})
 _CONSTANT = frozenset({"format", "version"})  # (to_dict writes this version's own; never attributes)
 _KEEP_ON_UNSET = frozenset({"name", "next_id"})  # (no default of their own: they stay as they are)
 _ABSENT = object()
