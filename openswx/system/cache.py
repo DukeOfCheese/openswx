@@ -2,10 +2,11 @@
 rebuilt feature history. Opening the same file again (or the same part in another assembly) then takes moments
 instead of a full read or rebuild.
 
-Entries are keyed by the file's bytes (SHA-1), what was asked of it (configuration, kind) and the code that
+Entries are keyed by the file's bytes (SHA-256), what was asked of it (configuration, kind) and the code that
 produced them (openswx's version plus the reader modules' own bytes, so a changed reader never serves an old
 result). They live in OPENSWX_CACHE, else the user's cache folder (%LOCALAPPDATA%\\openswx\\cache on Windows);
-OPENSWX_CACHE=off turns the cache off. The oldest entries go once the folder passes 1 GB.
+OPENSWX_CACHE=off turns the cache off. The oldest entries go once the folder passes 1 GB (entries
+from before SHA-256 keys are never read again and are left to this pruning).
 """
 from __future__ import annotations
 
@@ -59,7 +60,7 @@ def code_tag() -> str:
     """openswx's version and the bytes of the modules whose output is cached (a frozen build: the program)."""
     if _TAG[0] is None:
         from openswx import __version__
-        h = hashlib.sha1(__version__.encode())
+        h = hashlib.sha256(__version__.encode())
         here = Path(__file__).resolve().parent.parent
         found = False
         for tree in _TREES:
@@ -89,7 +90,7 @@ def _digest(path: Path) -> str | None:
         return hit
     try:
         with path.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha1").hexdigest()
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
     except OSError:
         return None
     # only store a digest once the file is old enough that a same-size rewrite cannot keep its timestamps (a file
@@ -108,7 +109,7 @@ def key(path: str, *what) -> str | None:
     digest = _digest(Path(path))
     if digest is None:
         return None
-    h = hashlib.sha1(digest.encode())
+    h = hashlib.sha256(digest.encode())
     h.update(json.dumps([code_tag(), *what], default=str).encode())
     return h.hexdigest()
 

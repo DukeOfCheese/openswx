@@ -457,7 +457,7 @@ def _journal(name: str, arguments) -> None:
 
 def _fingerprint(doc) -> str | None:
     try:
-        return hashlib.sha1(json.dumps(doc.to_dict(), default=str).encode("utf-8")).hexdigest()
+        return hashlib.sha256(json.dumps(doc.to_dict(), default=str).encode("utf-8")).hexdigest()
     except Exception:  # noqa: BLE001 - a document that cannot be written out is reported when it is saved
         return None
 

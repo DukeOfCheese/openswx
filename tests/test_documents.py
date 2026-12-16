@@ -269,6 +269,13 @@ def test_disk_cache_for_files(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENSWX_CACHE", str(tmp_path / "cache"))
     k = cache.key(str(src), "x")
     assert k and k != cache.key(str(src), "y") and cache.get_json("history", k) is None
+    import hashlib
+    import json
+    assert len(k) == 64
+    h = hashlib.sha256(hashlib.sha256(src.read_bytes()).hexdigest().encode())
+    h.update(json.dumps([cache.code_tag(), "x"], default=str).encode())
+    assert k == h.hexdigest()
+    assert len(cache.code_tag()) == 16
     cache.put_json("history", k, {"ok": True, "n": 3})
     assert cache.get_json("history", k) == {"ok": True, "n": 3}
     cache.put_shape("body", k, Box(10, 20, 30), {"notes": ["a"]})
@@ -277,6 +284,29 @@ def test_disk_cache_for_files(tmp_path, monkeypatch):
     src.write_bytes(b"two")  # the file changed: a new key, nothing cached for it
     assert cache.key(str(src), "x") != k and cache.get_json("history", cache.key(str(src), "x")) is None
     assert cache.clear() == 3
+
+
+def test_old_and_foreign_cache_files_are_harmless(tmp_path, monkeypatch):
+    import json
+    from openswx.system import cache
+    old = "ab12cd34" * 5  # a 40-character key of the SHA-1 days
+    folder = tmp_path / "cache"
+    folder.mkdir()
+    monkeypatch.setenv("OPENSWX_CACHE", str(folder))
+    (folder / f"history-{old}.json").write_text(json.dumps({"ok": 1}))
+    (folder / f"body-{old}.brep").write_bytes(b"\x00junk\xff" * 50)
+    (folder / "not-a-cache-entry").write_text("hello")
+    src = tmp_path / "part.bin"
+    src.write_bytes(b"one")
+    k = cache.key(str(src), "x")
+    assert k and len(k) == 64
+    cache.put_json("history", k, {"n": 1})
+    assert cache.get_json("history", k) == {"n": 1}
+    assert cache.get_json("history", old) in ({"ok": 1}, None)
+    monkeypatch.setattr(cache, "LIMIT", 1)
+    cache._prune(folder)
+    assert not (folder / f"body-{old}.brep").exists()
+    assert not (folder / f"history-{old}.json").exists()
 
 
 def test_disk_cache_rehashes_recent_files(tmp_path, monkeypatch):

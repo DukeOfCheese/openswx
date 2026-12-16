@@ -979,7 +979,7 @@ class PartDocument:
         if len(cache) > 600:  # (the oldest half goes, instead of all of it)
             for k in list(cache)[:300]:
                 cache.pop(k, None)
-        chain = hashlib.sha1(repr((ctx.flat, sorted(ctx.unfold.items()))).encode())
+        chain = hashlib.sha256(repr((ctx.flat, sorted(ctx.unfold.items()))).encode())
         reuse = True
         bodies: list[tuple[str, object]] = []  # (feature, body after it): which feature made each face
         for f in self.features:
