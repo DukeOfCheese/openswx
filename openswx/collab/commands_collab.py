@@ -1023,14 +1023,22 @@ def edit_cloud_in_context(asm, comp) -> dict:
     ac = asm._collab
     asm_name = next((n for n, d in APP.documents.items() if d is asm), None)
     document, from_seq = key
+    not_part = f"the document {comp.name} is pinned to is not a part: open it with collab_open"
+    kinds = ac.resolved.kinds if ac.resolved is not None else {}
+    if kinds.get(document) == "assembly":  # (the server's word, before anything opens; any other value is unknown)
+        raise DocumentError(not_part)
+    open_before = {id(d) for d in APP.documents.values()}
     open_cloud_document(document)
     if not any(d is asm for d in APP.documents.values()) or not asm.cloud or client.client_for(asm) is not ac:
         raise DocumentError(f"{asm.name} was closed meanwhile: nothing is edited in its context")
     pc = client.CLIENTS.get(document)
     part_name = next((n for n, d in APP.documents.items() if pc is not None and d is pc.doc), None)
     if pc is None or pc.closed or pc.KIND != "part" or part_name is None:
+        if pc is not None and part_name is not None and id(pc.doc) not in open_before:
+            from openswx.commands.document import close_document
+            close_document.__wrapped__(part_name)  # (a tab this call opened goes again; one open before stays)
         APP.active = asm_name
-        raise DocumentError(f"the document {comp.name} is pinned to is not a part: open it with collab_open")
+        raise DocumentError(not_part)
     APP.context = {"assembly": asm_name, "component": comp.name, "part": part_name,
                    "cloud": {"host": ac.host, "assembly": ac.doc_id, "component": comp.id, "document": document,
                              "components": [x.id for x in asm._all_components() if x.state_key == key],

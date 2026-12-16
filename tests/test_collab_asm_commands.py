@@ -671,3 +671,42 @@ def test_a_component_is_named_after_its_document_when_the_state_has_no_name(worl
     world.fake.down = True
     assert S.insert_component(document_id=BRACKET, seq=5)["component"] == "Bracket-5"  # (offline)
     assert [x.name for x in asm.components][-5:] == ["Bracket-3", "Bracket-4", "Base-2", "Base-3", "Bracket-5"]
+
+
+# ------------------------------------------------------------------------- edit in context on a non-part
+
+
+def _tabs():
+    return list(S.APP.documents), S.APP.active
+
+
+def test_edit_in_context_on_a_component_pinned_to_an_assembly_opens_nothing(world):
+    _, asm, ac = open_rig(world)
+    ac.resolved.kinds[BRACKET] = "assembly"  # (the server's kind; the state reads as a part)
+    before = _tabs()
+    with pytest.raises(FAILS, match="is not a part: open it with collab_open"):
+        S.edit_in_context(component="Bracket-1")
+    assert _tabs() == before and BRACKET not in D.CLIENTS
+
+
+def test_a_non_part_open_before_stays_open(world):
+    _, asm, ac = open_rig(world)
+    S.collab_open(document_id=BRACKET)
+    S.APP.active = next(n for n, d in S.APP.documents.items() if d is asm)
+    ac.resolved.kinds[BRACKET] = "assembly"
+    before = _tabs()
+    with pytest.raises(FAILS, match="is not a part"):
+        S.edit_in_context(component="Bracket-1")
+    assert _tabs() == before and len(before[0]) == 2
+
+
+@pytest.mark.parametrize("kind", [5, None, "PART", "", ["part"]])
+def test_an_unknown_kind_is_checked_after_opening_and_a_new_tab_is_closed(world, kind):
+    _, asm, ac = open_rig(world)
+    ac.resolved.kinds[BRACKET] = kind
+    world.fake.docs[BRACKET]["kind"] = "assembly"  # (what the opened document really is)
+    world.fake.states[(BRACKET, 5)] = assembly_of((BASE, 3))
+    before = _tabs()
+    with pytest.raises(FAILS):
+        S.edit_in_context(component="Bracket-1")
+    assert _tabs()[0] == before[0] and S.APP.context is None
