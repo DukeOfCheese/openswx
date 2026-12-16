@@ -1010,12 +1010,14 @@ class AsmClient(D.DocClient):
         return out
 
     def _state_here(self, key: tuple[str, int]) -> bool:
-        """Whether state `key` is in the cache, put there from the part's engine (open here, or its store) when that
-        is at that seq (no network)."""
+        """Whether state `key` is in the cache, put there from the part's engine (open here; its store too, but never
+        under the command lock) when that is at that seq (no network)."""
         from openswx.collab import blobs as B
         if self.cache.has(*key):
             return True
-        stored = ST.from_store(self.host, key[0])
+        stored = ST.from_open_client(self.host, key[0])
+        if stored is None and not S.lock_held():
+            stored = ST.from_store(self.host, key[0])
         if stored is None or stored[0] != key[1]:
             return False
         sink: dict[str, bytes] = {}

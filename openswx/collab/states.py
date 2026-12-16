@@ -387,9 +387,20 @@ def _plain(doc) -> dict:
     return json.loads(json.dumps(doc, default=dict))
 
 
-def from_store(host: str, doc_id: str) -> tuple[int, dict] | None:
-    """A kept document's confirmed seq and content (blobs back in), for inserting it offline: the open client's engine
-    when it is open, else the engine its store loads. None when it is not kept here or cannot be read."""
+_GATES: dict[tuple[str, str], threading.Lock] = {}
+_GATES_MU = threading.Lock()
+
+
+def store_gate(host: str, doc_id: str) -> threading.Lock:
+    """One in-process mutex per (host, document) for taking its store: a short read (`from_store`) and an open
+    (`DocClient._open_store`) take turns here, so an open never meets the read's store lock and goes online only."""
+    with _GATES_MU:
+        return _GATES.setdefault((host, doc_id), threading.Lock())
+
+
+def from_open_client(host: str, doc_id: str) -> tuple[int, dict] | None:
+    """A kept document's confirmed seq and content (blobs back in) from its open client's engine; None when it is not
+    open here. Memory only: it never touches the disk, so the command lock may be held."""
     if not (isinstance(doc_id, str) and asmform.valid_ref({"document": doc_id, "seq": 0})):
         return None
     try:
@@ -398,24 +409,39 @@ def from_store(host: str, doc_id: str) -> tuple[int, dict] | None:
                 with c.mu:
                     seq, content = c.engine.seq, _plain(c.engine.confirmed())
                 return seq, _internalized(content, getattr(c, "blobs", None))
+    except (OSError, ValueError, RuntimeError, B.MissingBlob):
+        return None
+    return None
+
+
+def from_store(host: str, doc_id: str) -> tuple[int, dict] | None:
+    """A kept document's confirmed seq and content (blobs back in), for inserting it offline: the open client's engine
+    when it is open, else the engine its store loads. None when it is not kept here or cannot be read."""
+    if not (isinstance(doc_id, str) and asmform.valid_ref({"document": doc_id, "seq": 0})):
+        return None
+    try:
+        opened = from_open_client(host, doc_id)
+        if opened is not None:
+            return opened
         from openswx_collab_core import Engine
         from openswx.collab.store import DocStore
-        try:
-            store = DocStore(host, doc_id)
-        except StoreInUse:
-            return None
-        try:
+        with store_gate(host, doc_id):  # (an open of it meanwhile waits for this short read)
             try:
-                loaded = store.load()
-            except StoreCorrupt as exc:
-                loaded = (exc.snapshot, exc.records)
-            if loaded is None:
+                store = DocStore(host, doc_id)
+            except StoreInUse:
                 return None
-            eng = Engine.load(*loaded)
-            seq, content = eng.seq, _plain(eng.confirmed())
-            return seq, _internalized(content, B.Blobs(store.blob_folder, limit=MEMORY_BLOBS))
-        finally:
-            store.close()
+            try:
+                try:
+                    loaded = store.load()
+                except StoreCorrupt as exc:
+                    loaded = (exc.snapshot, exc.records)
+                if loaded is None:
+                    return None
+                eng = Engine.load(*loaded)
+                seq, content = eng.seq, _plain(eng.confirmed())
+                return seq, _internalized(content, B.Blobs(store.blob_folder, limit=MEMORY_BLOBS))
+            finally:
+                store.close()
     except (OSError, ValueError, RuntimeError, B.MissingBlob):
         return None
 

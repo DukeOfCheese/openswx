@@ -973,3 +973,30 @@ def test_add_repin_to_store_gives_up_without_a_usable_store(w):
     assert A.add_repin_to_store(HOST, ASM, {"components": "x", "document": BRACKET, "from_seq": 5,
                                             "waits": ["a" * 32]}) is False  # (not a re-pin)
     assert A.add_repin_to_store(HOST, ASM, {"document": BRACKET}) is False
+
+
+def test_a_closed_part_is_never_loaded_under_the_lock(w, monkeypatch):
+    from openswx.collab import states as ST
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    with S.APP.lock:  # (the applier must not make the re-pin first)
+        S.return_to_assembly()  # (a pending re-pin: a is not answered)
+    assert len(ac.repins) == 1
+    held, real = [], ST.from_store
+
+    def recording(host, doc_id):
+        held.append(S.lock_held())
+        return real(host, doc_id)
+    monkeypatch.setattr(ST, "from_store", recording)
+    with S.APP.lock:
+        accept(pc, a, 6)  # (answered in the part's store; its state at seq 6 is nowhere else)
+        pc.close()  # (closed: only its store has the state)
+        ac.make_repins(fetch=False)  # (the cache lacks it: a thread gets it from the store)
+        assert not any(held)
+        assert ref_of(asm, "Bracket-1") == PIN5
+    t = ac._repin_thread
+    assert t is not None
+    t.join(10)
+    assert held and not any(held)  # (loaded, off the lock)
+    settle(ac)
+    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
