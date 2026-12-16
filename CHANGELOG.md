@@ -6,7 +6,27 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- Cloud documents named like Windows devices (`con`, `NUL`, `COM1`, `LPT9` and so on) are now copied out and kept
+  on this computer under safe names ending in an underscore.
+- Home stays open when you reopen it while a file is opening, and New Assembly shows as disabled (not missing) in
+  a cloud folder while you are offline.
+- Closing a cloud part and opening it again quickly no longer drops the new connection or closes the part twice.
+- Update marks on a cloud assembly's components stay correct when two components share a name.
+- Edit Part in context: if the assembly was closed while you were editing, the part is pinned again when the
+  assembly opens; a part you stop syncing is no longer followed by the assembly's components; it keeps working
+  after the assembly's or the part's file is renamed and never returns to a different document that took the tab's
+  name; and on a component pinned to something that is not a part it no longer leaves its tab open.
+- Move to the Cloud: a damaged transfer record is ignored, a retry after two lost answers adopts the newest
+  document, and a part's local file is kept when another program saved an assembly that uses it during the move.
+
 ### Changed
+
+- The disk cache for parts of cloud assemblies now keys on SHA-256, so it fills again once after you update;
+  old entries are removed by the usual 1 GB limit.
+- Home's "Partly on this computer" label no longer checks thousands of files for each assembly row, so drive
+  listings are faster, and collaboration pauses less while cloud parts sync.
 
 - **Say when a SOLIDWORKS part's feature history was not rebuilt, and why** (refs #24). In the app, the
   FeatureManager tree shows a notice with the reason above the part and marks the imported body, for as long as
