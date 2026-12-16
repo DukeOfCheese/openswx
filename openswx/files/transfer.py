@@ -647,7 +647,7 @@ def _is_link(path: str) -> bool:
 
 def _assembly_files(state: dict):
     """The .oswasm files of the Local roots, with the bounds of the assembly check (see assembly_check): links to
-    folders (symbolic links and Windows junctions) not followed, hidden folders and files skipped, at most MAX_SCAN
+    folders (symbolic links and Windows junctions) not followed, hidden folders and files skipped, only regular files, at most MAX_SCAN
     folder entries and MAX_ASSEMBLIES files, none larger than MAX_ASSEMBLY_BYTES (those are listed in
     state["oversize"]). state["complete"] becomes False when a bound or an unreadable folder left a file unlooked at."""
     state.setdefault("oversize", [])
@@ -679,7 +679,10 @@ def _assembly_files(state: dict):
                     return
                 p = Path(dirpath) / f
                 try:
-                    if p.stat().st_size > MAX_ASSEMBLY_BYTES:
+                    st = p.stat()
+                    if not stat.S_ISREG(st.st_mode):  # (a pipe or a device named like an assembly: never read)
+                        continue
+                    if st.st_size > MAX_ASSEMBLY_BYTES:
                         state["complete"] = False  # (not read: it may use a part)
                         state["oversize"].append(p)
                         continue

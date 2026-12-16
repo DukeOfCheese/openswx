@@ -931,6 +931,34 @@ def test_a_cloud_synced_folder_is_walked_and_a_junction_is_not(server, docs, mon
     assert transfer.written_since(time.time() - 60) == (([box.resolve()] if walked else []), True)
 
 
+def test_a_file_named_like_an_assembly_that_is_no_regular_file_is_never_read(server, docs, monkeypatch):
+    import stat as st_
+    gear = saved_part(docs / "Gear.oswprt")
+    box = assembly_using(docs / "Box.oswasm", gear)
+    pipe = docs / "Pipe.oswasm"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(pipe)  # (reading it would wait for a writer for ever)
+    else:  # (Windows: a file that says it is a FIFO)
+        pipe.write_bytes(b"")
+        real = Path.stat
+
+        def fake_stat(self, *a, **k):
+            got = real(self, *a, **k)
+            if self.name != "Pipe.oswasm":
+                return got
+            return os.stat_result((st_.S_IFIFO | 0o644,) + tuple(got)[1:])
+        monkeypatch.setattr(Path, "stat", fake_stat)
+    read = []
+    real_read = transfer.Path.read_text
+
+    def recording(self, *a, **k):
+        read.append(self.name)
+        return real_read(self, *a, **k)
+    monkeypatch.setattr(transfer.Path, "read_text", recording)
+    assert transfer.written_since(time.time() - 60) == ([box.resolve()], True)
+    assert "Pipe.oswasm" not in read
+
+
 def test_an_open_assembly_outside_the_local_roots_keeps_its_part(server, trash, docs, tmp_path):
     gear = saved_part(docs / "Gear.oswprt")
     elsewhere = assembly_using(tmp_path / "elsewhere" / "Box.oswasm", gear)  # (the check does not look there)
