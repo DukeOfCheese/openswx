@@ -54,6 +54,7 @@ import logging
 import math
 import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -625,17 +626,23 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
     return sorted(set(out)), state["complete"]
 
 
+_NAME_SURROGATE = 0x20000000  # (a reparse tag's bit for "this names another file or folder": links, mount points)
+
+
 def _is_link(path: str) -> bool:
-    """Whether `path` is a link to a folder: a symbolic link, or on Windows a junction or other reparse point."""
+    """Whether `path` is a link to a folder: a symbolic link, or on Windows a junction (a mount point) or another
+    reparse point whose tag names another place. Other reparse points are folders like any other: OneDrive's Files
+    On-Demand folders are reparse points (a cloud tag) and are walked."""
     if os.path.islink(path):
         return True
-    isjunction = getattr(os.path, "isjunction", None)
-    if isjunction is not None:
-        return isjunction(path)
+    isjunction = getattr(os.path, "isjunction", None)  # (Python 3.12 and later)
+    if isjunction is not None and isjunction(path):
+        return True
     try:
-        return bool(os.lstat(path).st_file_attributes & 0x400)  # (FILE_ATTRIBUTE_REPARSE_POINT)
-    except (OSError, AttributeError):
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)  # (0 off Windows, and for a folder that is no reparse point)
+    except OSError:
         return False
+    return tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003) or bool(tag & _NAME_SURROGATE)
 
 
 def _assembly_files(state: dict):

@@ -904,6 +904,33 @@ def test_the_walk_does_not_follow_a_link_to_a_folder(server, docs, tmp_path):
     assert transfer.written_since(time.time() - 60) == ([], True)
 
 
+class _Reparse:
+    """What os.lstat gives for a folder that is a reparse point: OneDrive's Files On-Demand (a cloud tag) or a mount
+    point (a junction)."""
+
+    def __init__(self, real, tag):
+        self.st_mode, self.st_file_attributes, self.st_reparse_tag = real.st_mode, 0x400, tag
+
+    def __getattr__(self, name):
+        raise AttributeError(name)
+
+
+@pytest.mark.parametrize("tag,walked", [(0x9000601A, True),  # (IO_REPARSE_TAG_CLOUD_6: a OneDrive folder)
+                                        (0xA0000003, False),  # (IO_REPARSE_TAG_MOUNT_POINT: a junction)
+                                        (0xA000000C, False)])  # (IO_REPARSE_TAG_SYMLINK: a name surrogate)
+def test_a_cloud_synced_folder_is_walked_and_a_junction_is_not(server, docs, monkeypatch, tag, walked):
+    gear = saved_part(docs / "Gear.oswprt")
+    box = assembly_using(docs / "OneDrive" / "Box.oswasm", gear)
+    real_lstat, folder = os.lstat, os.path.normcase(str(docs / "OneDrive"))
+
+    def lstat(p, *a, **k):
+        st = real_lstat(p, *a, **k)
+        return _Reparse(st, tag) if os.path.normcase(os.fspath(p)) == folder else st
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.delattr(os.path, "isjunction", raising=False)  # (Python 3.11)
+    assert transfer.written_since(time.time() - 60) == (([box.resolve()] if walked else []), True)
+
+
 def test_an_open_assembly_outside_the_local_roots_keeps_its_part(server, trash, docs, tmp_path):
     gear = saved_part(docs / "Gear.oswprt")
     elsewhere = assembly_using(tmp_path / "elsewhere" / "Box.oswasm", gear)  # (the check does not look there)
