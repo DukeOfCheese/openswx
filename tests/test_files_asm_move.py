@@ -667,6 +667,16 @@ def test_an_assembly_written_by_another_process_keeps_its_parts(server, docs, ev
     assert base.exists() and not top.exists()
 
 
+def test_an_assembly_that_cannot_be_looked_at_keeps_the_parts_of_a_move(server, docs, events, bin_, monkeypatch):
+    top = robot(docs)
+    since = time.time()
+    monkeypatch.setattr(transfer, "RETRY_AFTER", 0.0)
+    at_robot(server, monkeypatch, lambda: (docs / "Half.oswasm").write_text('{"compon', encoding="utf-8"))
+    _, result = go(top, since=since)
+    assert items(result)["Base"][:2] == ("failed", transfer.UNSURE)
+    assert (docs / "Base.oswprt").exists()
+
+
 def test_the_moving_assemblies_saved_first_do_not_keep_their_parts(server, docs, events, bin_):
     from openswx.core import assembly as asm
     top = robot(docs)

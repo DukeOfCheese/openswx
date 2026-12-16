@@ -524,9 +524,10 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
     users = [*accepted, *plan.assembly_paths()]
     when = math.inf if since is None else since  # (no check before the move: only the open assemblies count)
     written: list[Path] = []
+    complete = True
     if since is not None:
         with unlocked():  # (the disk is read with the command lock let go, just before it is taken)
-            written = transfer.written_since(since)
+            written, complete = transfer.written_since(since)
     trashed: list[Path] = []
     seen: set = set()
     with APP.lock:  # (between commands: nothing opens or saves a file while it is checked and trashed)
@@ -551,9 +552,13 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
             if now != s.sha or transfer._open_doc(s.path) is not None:
                 kept[s.key] = CHANGED.format(kind=s.kind, name=name)
                 continue
-            user = transfer.used_since(s.path, when, users, written)
+            unknown: list[Path] = []
+            user = transfer.used_since(s.path, when, users, written, unknown)
             if user is not None:
                 kept[s.key] = USED.format(user=user.name, kind=s.kind, name=name)
+                continue
+            if since is not None and (unknown or not complete):
+                kept[s.key] = transfer.UNSURE
                 continue
             link = s.link if s.link is not None else s.path
             if not _same_path(_resolved(link), s.path):  # (a folder link retargeted meanwhile: another file there)
