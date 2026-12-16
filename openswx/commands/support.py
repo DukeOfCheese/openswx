@@ -1009,4 +1009,16 @@ def _context_now() -> dict | None:
         if names is None:
             return None
         ctx["assembly"], ctx["part"], ctx["component"] = names
+        return ctx if ctx.get("assembly") in APP.documents else None
+    held = ctx.get("local")
+    if isinstance(held, dict):  # a local one is held by its two documents: their tabs are found by identity
+        keys = {id(d): k for k, d in APP.documents.items()}
+        asm_name, part_name = keys.get(id(held.get("assembly"))), keys.get(id(held.get("part")))
+        if asm_name is None or part_name is None:
+            APP.context = None  # (a document of it was closed: do not keep them alive)
+            return None
+        comp = next((c for c in getattr(held["assembly"], "components", ()) if c.id == held.get("component")), None)
+        ctx["assembly"], ctx["part"] = asm_name, part_name
+        ctx["component"] = comp.name if comp is not None else ctx.get("component")
+        return ctx
     return ctx if ctx.get("assembly") in APP.documents else None
