@@ -373,6 +373,25 @@ def test_detach_closes_the_socket_and_stops(server, make_net):
     net.send("doc1", b"x")  # (nothing to send it on: dropped)
 
 
+def test_a_late_detach_of_a_replaced_client_keeps_the_new_connection(server, make_net):
+    net = make_net()
+    old, new = FakeClient(server.url), FakeClient(server.url)
+    net.attach(old)
+    connected(server, 0, old)
+    net.attach(new)  # (the same document id: the old connection is replaced)
+    connected(server, 1)
+    net.detach("doc1", old)  # (the old client's close, late)
+    time.sleep(0.1)
+    assert server.conns[1]["closed"] is None
+    server.send(1, welcome(0))
+    wait_for(lambda: new.welcomed, what="the new client's welcome")
+    net.send("doc1", msgpack.packb({"t": "ping"}))
+    wait_for(lambda: server.frames(1, "ping"), what="the new socket's frame")
+    net.detach("doc1", new)
+    wait_for(lambda: server.conns[1]["closed"] is not None, what="the close")
+    assert not net.online("doc1")
+
+
 def test_detach_from_inside_a_callback_does_not_deadlock(server, make_net):
     net = make_net()
 

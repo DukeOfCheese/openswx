@@ -125,8 +125,8 @@ class Network(Protocol):
         """Start connecting `client.doc_id` (to `client.server`), calling the client's hello, on_frame,
         on_disconnected and on_state as the connection goes."""
 
-    def detach(self, doc_id: str) -> None:
-        """Stop: close the document's socket and forget it."""
+    def detach(self, doc_id: str, client: "DocClient | None" = None) -> None:
+        """Stop: close the document's socket and forget it (with `client`, only if the socket is that client's)."""
 
     def send(self, doc_id: str, frame: bytes) -> None:
         """Send a frame on the document's socket; dropped when no socket is open."""
@@ -353,6 +353,7 @@ class DocClient:
         # may have another run meanwhile, and that one's end must not let the applier in before the first's)
         self.busy = 0
         self.closed = False
+        self._close_mu = threading.Lock()  # (close runs its body once, whichever thread comes first)
         self.shown = False  # the part has been seen in APP.documents (only then does leaving it close us)
         self.state, self.error = "connecting", None
         self.welcomed = False  # on this connection
@@ -469,6 +470,7 @@ class DocClient:
             self._fill(self.doc)
         self.doc._collab = self
         self.doc.dirty = False
+        self.shown = self._shown_here()  # (covers collab_enable: the part was already open)
         APPLIER.start()
         changed()
 
@@ -2309,8 +2311,10 @@ class DocClient:
         it for Save a copy (this version's reading of it is never written under the newer version). That content is a
         full copy of the part, held in memory while the part stays open: the server may be out of reach by the time
         a copy is saved. If it cannot be read now (an imported body not readable), Save a copy tries again then."""
-        if self.closed:
-            return
+        with self._close_mu:
+            if self.closed:  # (a second concurrent caller returns before the first has detached and closed the store)
+                return
+            self.closed = True
         doc = self.doc
         newer = self._newer() or getattr(doc, "newer_format", None)
         if doc is not None and getattr(doc, "_collab", None) is self and newer:
@@ -2320,10 +2324,9 @@ class DocClient:
                 log.exception("could not keep the content of %s", self.doc_id)
                 doc.newer_source = None
             doc.view_only = {"reason": "newer_format", "message": S.VIEW_ONLY_WORDS["newer_format"]}
-        self.closed = True
         if self.network is not None:
             try:
-                self.network.detach(self.doc_id)
+                self.network.detach(self.doc_id, self)
             except Exception:  # noqa: BLE001
                 log.exception("detach of %s failed", self.doc_id)
         self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)

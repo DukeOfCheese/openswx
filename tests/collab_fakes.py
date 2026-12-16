@@ -34,7 +34,9 @@ class FakeNet:
         if self.on_attach is not None:
             self.on_attach(client)
 
-    def detach(self, doc_id):
+    def detach(self, doc_id, client=None):
+        if client is not None and self.clients.get(doc_id) is not client:
+            return
         self.clients.pop(doc_id, None)
         self.up.discard(doc_id)
 
