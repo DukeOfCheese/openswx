@@ -6,6 +6,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Changed
+
+- Rebuilding a SOLIDWORKS part's feature history spends less time measuring candidate bodies (bounding boxes,
+  volumes and stored face centres are computed once instead of repeatedly; about 12 % faster on a part with
+  many sampled candidates). The rebuilt histories are unchanged.
+
 ## 0.6.0 (2026-12-15)
 
 Cloud assemblies edited live with your project, Home as one file browser for local files and cloud parts, offline
