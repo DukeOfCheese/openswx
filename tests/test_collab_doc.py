@@ -1309,3 +1309,23 @@ def test_a_fill_keeps_this_users_view_and_takes_the_servers_counters(net):
     assert (doc.rollback, doc.display_state) == (2, "Shaded")
     assert doc.next_id == 77 and doc.counters == {"Sketch": 5}
     assert doc.journal is None  # (the commands that built it are not known for a part that changed under them)
+
+
+def test_answers_are_written_after_the_lock_is_let_go(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    held, real = [], DocStore.write_meta
+
+    def recording(self, **fields):
+        held.append(S.lock_held())
+        return real(self, **fields)
+    monkeypatch.setattr(DocStore, "write_meta", recording)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    cid = net.changes("doc1")[-1]["change_id"]
+    with S.APP.lock:  # (the applier waits: the frame is pumped by this thread, then the lock is let go)
+        c.on_frame(accepted(cid, 1))
+        held.clear()
+    settle(c)
+    c.pump()
+    assert held and not any(held)
+    assert DocStore.read_meta_of(HOST, "doc1")["accepted"] == {cid: 1}

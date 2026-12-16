@@ -387,9 +387,9 @@ def _plain(doc) -> dict:
     return json.loads(json.dumps(doc, default=dict))
 
 
-def from_store(host: str, doc_id: str) -> tuple[int, dict] | None:
-    """A kept document's confirmed seq and content (blobs back in), for inserting it offline: the open client's engine
-    when it is open, else the engine its store loads. None when it is not kept here or cannot be read."""
+def from_open_client(host: str, doc_id: str) -> tuple[int, dict] | None:
+    """A kept document's confirmed seq and content (blobs back in) from its open client's engine; None when it is not
+    open here. Memory only: it never touches the disk, so the command lock may be held."""
     if not (isinstance(doc_id, str) and asmform.valid_ref({"document": doc_id, "seq": 0})):
         return None
     try:
@@ -398,6 +398,20 @@ def from_store(host: str, doc_id: str) -> tuple[int, dict] | None:
                 with c.mu:
                     seq, content = c.engine.seq, _plain(c.engine.confirmed())
                 return seq, _internalized(content, getattr(c, "blobs", None))
+    except (OSError, ValueError, RuntimeError, B.MissingBlob):
+        return None
+    return None
+
+
+def from_store(host: str, doc_id: str) -> tuple[int, dict] | None:
+    """A kept document's confirmed seq and content (blobs back in), for inserting it offline: the open client's engine
+    when it is open, else the engine its store loads. None when it is not kept here or cannot be read."""
+    if not (isinstance(doc_id, str) and asmform.valid_ref({"document": doc_id, "seq": 0})):
+        return None
+    try:
+        opened = from_open_client(host, doc_id)
+        if opened is not None:
+            return opened
         from openswx_collab_core import Engine
         from openswx.collab.store import DocStore
         try:

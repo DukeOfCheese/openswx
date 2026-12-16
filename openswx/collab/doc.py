@@ -396,6 +396,8 @@ class DocClient:
         with _OWN_MU:  # (this user's changes to this document in this process: kept when it is opened again)
             self._own_rec = OWN.setdefault((self.host, doc_id), _Own())
         self.answers: tuple[dict, list, dict] = ({}, [], {})  # (read_answers: from the store's meta, then received)
+        self._flush_mu = threading.Lock()  # (taken after the command lock is let go, never with it held)
+        self._flush_due = False  # (a pump left answers to write: `pump` writes them once the command lock is let go)
         self._answers_dirty = False  # (answers not written to the store's meta yet: `_flush_answers`)
         self._answers_new: tuple[dict, list, dict] = ({}, [], {})  # (answers the open assemblies were not given yet)
         self.watch: dict[str, None] = {}  # (change ids pending re-pins wait for: their answers kept past the window)
@@ -796,6 +798,10 @@ class DocClient:
             return False
         finally:
             S.APP.lock.release()
+            with self._flush_mu:  # (one writer at a time: a pump that finds nothing waits for the one writing)
+                if self._flush_due:  # (the fsync of the answers is not the lock's to wait for)
+                    self._flush_due = False
+                    self._flush_answers()
             if gone:
                 self.close()
 
@@ -832,7 +838,7 @@ class DocClient:
         if self.records_since >= SNAPSHOT_EVERY:  # (keep the queue short, the snapshot not far behind)
             with self.mu:
                 self._snapshot()
-        self._flush_answers()
+        self._flush_due = True  # (`pump` writes the answers after it lets go of the lock)
         self._report()
 
     def _receive_locked(self, frame: bytes) -> dict | None:
