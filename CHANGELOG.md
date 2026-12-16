@@ -8,6 +8,14 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Opening a SOLIDWORKS part with its history no longer throws the whole rebuilt history away when one feature
+  cannot be rebuilt (partial open). The features before it stay editable and the stored body comes in as one
+  imported feature, **Stored body (rest)**, for that feature and everything after it, so the part still opens
+  exactly as saved. `open_part` says where the history stops and why in `feature_history.partial` (for example
+  "Fillet (moSomethingNew_c) not supported"), and why other features were imported or left out in
+  `feature_history.notes`; the part keeps both in `history_report`, also through a save. A feature that is not
+  decoded and that no face of the stored body comes from is left out with a note, as long as the finished body
+  still matches the stored one; when it does not, the part opens up to that feature instead (refs #24).
 - Rebuilding a SOLIDWORKS part's feature history spends less time measuring candidate bodies (bounding boxes,
   volumes and stored face centres are computed once instead of repeatedly; about 12 % faster on a part with
   many sampled candidates). The rebuilt histories are unchanged.

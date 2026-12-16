@@ -28,12 +28,14 @@ def part_version() -> int:
     return migrate.CURRENT[FORMAT]
 _KNOWN_KEYS = {"format", "version", "name", "units", "material", "appearance", "properties", "drawing", "study", "features",
                "rollback", "counters", "next_id", "variables", "configurations", "active_config", "folders",
-               "design_table", "named_views", "pmi", "render", "tolerances", "journal", "requirements", "blocks", "display_states", "display_state"}
+               "design_table", "named_views", "pmi", "render", "tolerances", "journal", "requirements", "blocks", "display_states", "display_state",
+               "history_report"}
 # container types load_dict reads; a file that gives any of them another type is refused before it is used
 _PART_TYPES = {"name": str, "units": str, "material": dict, "appearance": dict, "properties": dict,
                "drawing": dict, "study": dict, "features": list, "counters": dict, "variables": dict,
                "configurations": dict, "folders": list, "named_views": dict, "pmi": list, "render": dict,
-               "tolerances": dict, "requirements": list, "blocks": dict, "display_states": dict}
+               "tolerances": dict, "requirements": list, "blocks": dict, "display_states": dict,
+               "history_report": dict}
 _TYPE_WORDS = {str: "a string", bool: "true or false", list: "a list", dict: "an object"}
 _FEATURE_TYPES = {"name": str, "type": str, "params": dict}
 
@@ -50,7 +52,7 @@ _DEFAULTS = {"units": "mm", "material": {"name": None, "density": 1000.0},
              "counters": {}, "variables": {}, "configurations": {"Default": {"suppressed": {}, "values": {}}},
              "active_config": "Default", "folders": [], "design_table": None, "named_views": {}, "pmi": [],
              "render": {}, "tolerances": {}, "requirements": [], "blocks": {}, "display_states": {},
-             "display_state": None, "journal": None}
+             "display_state": None, "journal": None, "history_report": None}
 
 
 def default_value(key: str):
@@ -229,6 +231,9 @@ class PartDocument:
         self.configurations: dict[str, dict] = {"Default": {"suppressed": {}, "values": {}}}
         self.active_config = "Default"
         self.flattened = False  # sheet metal Flatten
+        # a part opened from another CAD file: why features are not editable (imported, left out) and where a
+        # partial open stopped ({"source", "partial": {feature, class, reason, rest} | None, "neutral", "notes"})
+        self.history_report: dict | None = None
         self.folders: list[dict] = []  # FeatureManager folders: {"name", "features": [names]}
         self.design_table: dict | None = None  # {"columns": [...], "rows": [{"name", "values": [...]}]}
         self.dim_values: dict[str, float] = {}
@@ -253,6 +258,7 @@ class PartDocument:
             "requirements": getattr(self, "requirements", []),
             "blocks": getattr(self, "blocks", {}),  # sketch blocks (commands_blocks.py)
             "display_states": getattr(self, "display_states", {}), "display_state": getattr(self, "display_state", None),
+            **({"history_report": self.history_report} if getattr(self, "history_report", None) else {}),
             # the commands that built the document, when all of them are known (export_script replays them)
             **({"journal": self.journal} if getattr(self, "journal", None) is not None else {}),
             **getattr(self, "_extra", {}),  # (keys of the file this version does not use: written back)
@@ -318,7 +324,7 @@ class PartDocument:
         self.material = d.get("material", self.material)
         for key in ("units", "appearance", "properties", "drawing", "study", "features", "rollback", "counters",
                     "variables", "configurations", "active_config", "folders", "design_table", "named_views", "pmi",
-                    "render", "tolerances", "requirements", "blocks", "display_states"):
+                    "render", "tolerances", "requirements", "blocks", "display_states", "history_report"):
             setattr(self, key, d[key] if key in d else default_value(key))
         _coerce(self.features, self.configurations)
         self.next_id = d.get("next_id", len(self.features) + 1)
@@ -1081,6 +1087,7 @@ class PartDocument:
             "derived_configurations": {n: c["parent"] for n, c in self.configurations.items() if c.get("parent")}, "design_table": self.design_table is not None,
             "named_views": getattr(self, "named_views", {}), "pmi": getattr(self, "pmi", []),
             "render": getattr(self, "render", {}),
+            **({"history_report": self.history_report} if getattr(self, "history_report", None) else {}),
             "bodies": mp["bodies"], "volume_mm3": round(mp["volume"], 6),
             "errors": {k: v["error"] for k, v in self.state.items() if v.get("error")},
         }

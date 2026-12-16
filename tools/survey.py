@@ -13,7 +13,8 @@ files are part of this repository, and none should be committed. Result files ho
 only. openswx reads the files natively: SOLIDWORKS is not started.
 
 Outcome of a part: exact (rebuilt history gives the stored body) - with `parametric` true when no feature
-had to be imported from the stored body; inexact; timeout; crash; error (with the reason).
+had to be imported from the stored body, and `partial` naming the feature where a partial open stopped (the
+stored body stands in for it and the rest); inexact; timeout; crash; error (with the reason).
 """
 
 from __future__ import annotations
@@ -52,7 +53,9 @@ def classify(report: dict | None, error: str | None) -> dict:
     imported = report.get("imported") or []
     return {"outcome": "exact" if exact else "inexact", "parametric": exact and not imported,
             "features": len(report.get("features") or []), "imported": len(imported),
-            "not_rebuilt": len(report.get("skipped") or []), "volume": vol, "stored_volume": stored}
+            "not_rebuilt": len(report.get("skipped") or []), "volume": vol, "stored_volume": stored,
+            # partial open: the editable history stops at this feature, the stored body stands in for the rest
+            **({"partial": (report["partial"] or {}).get("feature") or True} if report.get("partial") else {})}
 
 
 def run(corpus: str, out: str, timeout: float, limit: int | None, smallest_first: bool, rebuild=None, jobs: int = 1,
@@ -105,7 +108,8 @@ def summary(rows: dict[str, dict]) -> dict:
     for r in rows.values():
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
     return {"parts": len(rows), "exact": counts.get("exact", 0),
-            "fully_parametric": sum(1 for r in rows.values() if r.get("parametric")), "by_outcome": dict(sorted(counts.items()))}
+            "fully_parametric": sum(1 for r in rows.values() if r.get("parametric")),
+            "partial": sum(1 for r in rows.values() if r.get("partial")), "by_outcome": dict(sorted(counts.items()))}
 
 
 def compare(before: dict[str, dict], after: dict[str, dict]) -> dict:
