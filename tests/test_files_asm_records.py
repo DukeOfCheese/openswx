@@ -245,6 +245,39 @@ def test_find_made_hostile_listing(server, monkeypatch):
     assert transfer._find_made(SERVER, rec) == good
 
 
+@pytest.mark.parametrize("damage", [{"started": "soon"}, {"started": [1]}, {"started": {"a": 1}},
+                                    {"started": float("nan")}, {"started": 10**400}, {"project_id": None},
+                                    {"project_id": 5}, {"project_id": ""}, {"project_id": "../p9"}])
+def test_find_made_skips_a_damaged_record(server, damage):
+    """Hostile: transfers.json. A garbage `started` or a missing project id finds nothing and raises nothing."""
+    feats = {"features": [{"id": "e", "type": "extrude"}]}
+    rec = {"id": _id(1), "kind": "asm-doc", "move": _id(2), "doc_kind": "part", "name": "Gear",
+           "project_id": "p1", "folder_id": None, "user": "u1", "state": "started", "started": 100.0,
+           "content_sha": transfer.content_sha(feats, "part")}
+    did = server.doc("p1", "Gear")
+    server.docs[did].update(seq=0, created_at=time.time() + 1)
+    server.contents[did] = feats
+    assert transfer._find_made(SERVER, rec) == did  # (the same record, undamaged, finds it)
+    before = len(server.requests)
+    assert transfer._find_made(SERVER, {**rec, **damage}) is None
+    assert not any(".." in path for _, path, _ in server.requests[before:])
+    no_project = {k: v for k, v in rec.items() if k != "project_id"}
+    assert transfer._find_made(SERVER, no_project) is None
+
+
+def test_a_well_formed_data_sha_of_other_content_remakes_an_on_screen_top():
+    """`data_sha` only matters for a top sent as it is on screen (no saved sha): there another top's hash is not
+    "sent as now", so the document is made again. (A saved file's top is judged by its file's hash, so the same
+    record adopts: see the `other-hex-data_sha` case above.)"""
+    from types import SimpleNamespace
+
+    from openswx.files import asmmove
+    s = SimpleNamespace(kind="assembly", origin="file", sha=None, data={"name": "Robot"}, key="k")
+    rec = {"content_sha": SHA, "data_sha": "cd" * 32}
+    assert asmmove._on_screen(s) and not asmmove._sent_as_now(s, rec, {})
+    assert asmmove._sent_as_now(SimpleNamespace(kind="assembly", origin="file", sha=SHA, data={}, key="k"), rec, {})
+
+
 # ------------------------------------------------------------------------------------------- failed, drop
 
 

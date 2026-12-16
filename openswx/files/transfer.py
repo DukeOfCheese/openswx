@@ -1163,8 +1163,9 @@ def is_hash(v: object) -> bool:
 def _find_made(server: str, rec: dict) -> str | None:
     """A document an earlier attempt made whose answer never came: in the record's folder, the record's name,
     made by this account since the transfer began, not claimed by another record, and with the features of the
-    content sent (its first state). The newest such document (by `created_at`, then id) when several match: with two lost answers, the later attempt's. None when there is none, or the content sent is not known. A record with a `content_sha` (an assembly move's document) compares that,
-    by the record's `doc_kind`; any other compares the features."""
+    content sent (its first state). When several match (two lost answers), the newest by `created_at`, then id:
+    the later attempt's. None when there is none, or the content sent is not known. A record with a `content_sha`
+    (an assembly move's document) compares that, by the record's `doc_kind`; any other compares the features."""
     sha = rec.get("content_sha")
     if sha is not None and not is_hash(sha):
         return None  # (a damaged record's word is not taken)
@@ -1173,12 +1174,18 @@ def _find_made(server: str, rec: dict) -> str | None:
         return None
     cc = _cc()
     me = _me()
-    claimed = {r.get("doc_id") for r in _load(server) if r.get("id") != rec["id"]}
-    started = float(rec.get("started") or 0) - FIND_SLACK
+    claimed = {r.get("doc_id") for r in _load(server) if r.get("id") != rec.get("id")}
+    try:
+        started = float(rec.get("started") or 0) - FIND_SLACK
+    except (TypeError, ValueError, OverflowError):
+        return None
+    pid = rec.get("project_id")
+    if not isinstance(pid, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid) is None or math.isnan(started):
+        return None
     best: tuple[float, str] | None = None
     seen: set[str] = set()
     with cc._server() as s:
-        rows = cc._ok(s.get(f"/api/projects/{rec['project_id']}/documents",
+        rows = cc._ok(s.get(f"/api/projects/{pid}/documents",
                             params={"folder": rec.get("folder_id") or "root"}), "looking for the part in the Cloud")
         for d in rows if isinstance(rows, list) else []:
             if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d["id"] in claimed \
