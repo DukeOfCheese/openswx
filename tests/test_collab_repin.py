@@ -1010,3 +1010,23 @@ def test_a_closed_part_is_never_loaded_under_the_lock(w, monkeypatch):
     assert held and not any(held)  # (loaded, off the lock)
     settle(ac)
     assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
+
+
+def test_add_repin_to_store_waits_for_the_assembly_closing_on_another_thread(w):
+    _, asm, ac = open_rig(w)
+    entered, release = threading.Event(), threading.Event()
+    real = ac._snapshot
+
+    def slow_snapshot():
+        entered.set()
+        release.wait(10)
+        return real()
+    ac._snapshot = slow_snapshot
+    t = threading.Thread(target=ac.close)  # (closing: its store not let go yet)
+    t.start()
+    assert entered.wait(10)
+    threading.Timer(0.3, release.set).start()
+    rp = {"components": ["c1"], "document": BRACKET, "from_seq": 5, "waits": ["a" * 32]}
+    assert A.add_repin_to_store(HOST, ASM, rp) is True  # (waited for the close, then took the store)
+    t.join(10)
+    assert store.DocStore.read_meta_of(HOST, ASM)["repins"] == [rp]

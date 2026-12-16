@@ -187,13 +187,17 @@ def add_repin_to_store(host: str, assembly: str, rp: dict) -> bool:
     """A re-pin ({components, document, from_seq, waits}) added to the pending re-pins in the store of assembly
     `assembly`, which is not open here (merge_repin: it is made when the assembly opens again). False, and nothing
     written, when `rp` is not a re-pin `read_repins` would keep, or the store cannot be taken (open in another window)
-    or has no meta, or cannot be written; never raises for a damaged store."""
+    or has no meta, or cannot be written; never raises for a damaged store. A close of the assembly in progress on
+    another thread is waited for first (doc.DocClient.wait_closed)."""
     try:
         new = _new_repin(rp)
     except (KeyError, TypeError):
         return False
     if not read_repins([new]):
         return False
+    closing = D.CLIENTS.get(assembly)
+    if closing is not None and closing.closed:  # (its close, on another thread, has not let the store go yet)
+        closing.wait_closed()
     from openswx.collab.store import DocStore
     return DocStore.edit_meta_of(host, assembly, lambda meta: {
         "repins": merge_repin(read_repins(meta.get("repins")), new)})

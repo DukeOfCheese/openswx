@@ -112,6 +112,7 @@ UPGRADE_TRIES = 5  # reconnects after upgrades refused stale in a row (someone k
 # kept past that window until the assembly no longer waits for them, so no burst of later answers can push them out.
 OWN_KEPT = 10_000
 ANSWERS_KEPT = 500
+CLOSE_WAIT = 10.0  # (seconds a second close, or an edit of the store's meta, waits for a close in progress)
 WATCH_KEPT = 10_000  # (change ids watched for re-pins: asmdoc.WAITS_KEPT for each of asmdoc.MAX_REPINS)
 CHANGE_ID_MAX = 200  # (characters of a change id kept in the answers)
 _HEX64 = re.compile(rb"[0-9a-f]{64}")  # (a blob hash, as the engine's saved state holds it: `_collect_blobs`)
@@ -355,6 +356,8 @@ class DocClient:
         self.busy = 0
         self.closed = False
         self._close_mu = threading.Lock()  # (close runs its body once, whichever thread comes first)
+        self._close_done = threading.Event()  # (set when that body has run: the store is let go; `wait_closed`)
+        self._closer: threading.Thread | None = None  # (the thread running it: it never waits for itself)
         self.shown = False  # the part has been seen in APP.documents (only then does leaving it close us)
         self.state, self.error = "connecting", None
         self.welcomed = False  # on this connection
@@ -626,7 +629,14 @@ class DocClient:
         self._feature_json = None
 
     def _abort(self) -> None:
-        self.closed = True
+        with self._close_mu:
+            self.closed = True
+        try:
+            self._abort_body()
+        finally:
+            self._close_done.set()  # (a later close has nothing to wait for)
+
+    def _abort_body(self) -> None:
         if self.network is not None:
             try:
                 self.network.detach(self.doc_id)
@@ -2326,9 +2336,29 @@ class DocClient:
         full copy of the part, held in memory while the part stays open: the server may be out of reach by the time
         a copy is saved. If it cannot be read now (an imported body not readable), Save a copy tries again then."""
         with self._close_mu:
-            if self.closed:  # (a second concurrent caller returns before the first has detached and closed the store)
-                return
-            self.closed = True
+            if self.closed:  # (a second caller waits for the first to have let the store go: `wait_closed`)
+                first = False
+            else:
+                first, self.closed, self._closer = True, True, threading.current_thread()
+        if not first:
+            self.wait_closed()
+            return
+        try:
+            self._close()
+        finally:
+            self._close_done.set()
+
+    def wait_closed(self, timeout: float = CLOSE_WAIT) -> bool:
+        """Wait (at most `timeout` seconds) for a close in progress on another thread to have let the store go, so a
+        new client, or an edit of the store's meta, can take it. True at once when no close has begun, on the closing
+        thread itself, or after an open that failed (`_abort`). Nothing in close takes the command lock, so a caller
+        holding it never deadlocks; the timeout bounds the wait anyway (then the store may still be held)."""
+        with self._close_mu:
+            if not self.closed or self._closer is threading.current_thread():
+                return True
+        return self._close_done.wait(timeout)
+
+    def _close(self) -> None:
         doc = self.doc
         newer = self._newer() or getattr(doc, "newer_format", None)
         if doc is not None and getattr(doc, "_collab", None) is self and newer:
@@ -2344,6 +2374,9 @@ class DocClient:
             except Exception:  # noqa: BLE001
                 log.exception("detach of %s failed", self.doc_id)
         with self._wmu:  # (no flush writes between the last snapshot and the store going: it may be a new client's)
+            with self.mu:  # (a flush took its snapshot and waits for `_wmu`: it will find no store, so write a newer one)
+                if self._wticket > self._wdone:
+                    self._answers_dirty = True
             self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)
             with self.cond:
                 if self.store is not None:

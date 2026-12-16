@@ -177,7 +177,7 @@ def test_open_again_right_after_its_tab_closed_opens_it_again(world):
     S.collab_open(document_id=ASM)
     assert getattr(S.APP.active_doc, "kind", "part") == "assembly" and S.APP.asm is not asm
     assert [x.name for x in S.APP.asm.components] == ["Base-1", "Bracket-1", "Bracket-2"]
-    assert c.closed and D.CLIENTS[ASM] is not c
+    assert c.closed and D.CLIENTS[ASM] is not c and D.CLIENTS[ASM].store is not None  # (the old store was let go)
 
 
 def test_opening_again_while_the_old_client_closes_keeps_the_new_socket(world):

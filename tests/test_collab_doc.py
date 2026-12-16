@@ -1397,6 +1397,76 @@ def test_a_flush_never_writes_after_close(net, monkeypatch):
     assert len(log) == n
 
 
+class _GateFirstFlush:
+    """Wraps a client's `_wmu`: the first thread other than `closer` to take it with a snapshot not yet written (a
+    flush between its snapshot and its write) says so and waits for `release` before it takes the lock."""
+
+    def __init__(self, c, closer):
+        self.c, self.inner, self.closer = c, c._wmu, closer
+        self.entered, self.release, self.done = threading.Event(), threading.Event(), False
+
+    def __enter__(self):
+        if (not self.done and threading.current_thread() is not self.closer
+                and self.c._wticket > self.c._wdone):
+            self.done = True
+            self.entered.set()
+            self.release.wait(10)
+        return self.inner.__enter__()
+
+    def __exit__(self, *exc):
+        return self.inner.__exit__(*exc)
+
+
+def test_answers_a_flush_had_not_written_yet_are_written_by_close(net):
+    doc = block_part()
+    c = share(net, doc)
+    gate = c._wmu = _GateFirstFlush(c, threading.current_thread())
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    cid = net.changes("doc1")[-1]["change_id"]
+    c.on_frame(accepted(cid, 1))  # (the applier takes the answers' snapshot, then waits before it writes it)
+    assert gate.entered.wait(10)
+    c.close()  # (another thread closes: the answers are no longer marked to write)
+    gate.release.set()
+    time.sleep(0.3)  # (the held flush goes on: the store is gone, it writes nothing)
+    assert DocStore.read_meta_of(HOST, "doc1")["accepted"] == {cid: 1}
+
+
+def test_opening_again_while_the_old_client_closes_waits_for_its_store(net):
+    doc = block_part()
+    old = share(net, doc)
+    entered, release = threading.Event(), threading.Event()
+    real = old._snapshot
+
+    def slow_snapshot():
+        entered.set()
+        release.wait(10)
+        return real()
+    old._snapshot = slow_snapshot
+    t = threading.Thread(target=old.close)  # (the old client closes on another thread: held while it has its store)
+    t.start()
+    assert entered.wait(10)
+    threading.Timer(0.3, release.set).start()
+    D.DocClient.open(SERVER, "doc1", META, network=net, timeout=5)  # (waits for the close in progress: its store)
+    t.join(10)
+    new = D.CLIENTS["doc1"]
+    assert new is not old and new.store is not None and new.store_note is None
+
+
+def test_a_close_on_the_closing_thread_never_waits_for_itself(net):
+    doc = block_part()
+    c = share(net, doc)
+    real, again = c._snapshot, []
+
+    def snapshot_then_close():
+        t0 = time.monotonic()
+        c.close()  # (the same thread, inside its own close: returns at once)
+        again.append(time.monotonic() - t0)
+        return real()
+    c._snapshot = snapshot_then_close
+    c.close()
+    assert again and again[0] < 1 and c.store is None
+
+
 def test_an_open_waits_out_a_read_of_the_closed_store(monkeypatch):
     import types
     from openswx.collab import states as ST
