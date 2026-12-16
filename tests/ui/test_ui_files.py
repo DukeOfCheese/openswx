@@ -102,12 +102,19 @@ def row(name: str) -> str:
 
 @pytest.fixture(scope="module")
 def browser():
-    """One Playwright for the module (a second sync_playwright cannot start while the first runs)."""
+    """One Playwright for the module (a second sync_playwright cannot start while the first runs).
+
+    OPENSWX_UI_BROWSER picks the engine: chromium (the default), webkit or firefox; an unknown name fails here.
+    """
+    name = os.environ.get("OPENSWX_UI_BROWSER", "chromium")
     with sync_api.sync_playwright() as p:
+        engine = getattr(p, name, None)
+        if name not in ("chromium", "webkit", "firefox") or engine is None:
+            pytest.fail(f"OPENSWX_UI_BROWSER={name!r} is not a browser (chromium, webkit or firefox)")
         try:
-            b = p.chromium.launch()
+            b = engine.launch()
         except Exception as exc:  # noqa: BLE001 - no browser binary on this machine
-            pytest.skip(f"no browser to drive: {exc}")
+            pytest.skip(f"no {name} to drive: {exc}")
         yield b
         b.close()
 
@@ -698,6 +705,7 @@ def test_a_project_s_folders_and_new_folder_in_the_cloud(cloud):
 
 def test_dragging_a_local_part_onto_a_cloud_folder_moves_it_to_the_cloud(cloud):
     page, docs = cloud["page"], cloud["docs"]
+    ensure_brackets(page)  # (a run of the drag tests alone makes the folder here)
     make_part(page, docs / "Plate.oswprt", "Plate")
     page.dblclick(row("Brackets"))  # (the tree knows the way down to it)
     page.wait_for_function("T.crumbs().at(-1) === 'Brackets'")
@@ -954,8 +962,19 @@ def test_copying_a_cloud_assembly_out_says_what_was_copied_and_what_was_skipped(
 
 def test_dragging_a_cloud_part_onto_a_local_folder_copies_it(cloud):
     page, docs = cloud["page"], cloud["docs"]
+    ensure_brackets(page)
+    page.dblclick(row("Brackets"))
+    page.wait_for_function("T.crumbs().at(-1) === 'Brackets'")
+    if not page.locator(row("Plate")).count():  # (run alone: put the part there first, through the same drag)
+        make_part(page, docs / "Plate.oswprt", "Plate")
+        target = expand_to(page, "Brackets")
+        page.click(node("local|"))
+        page.wait_for_selector(row("Plate.oswprt"))
+        page.drag_and_drop(row("Plate.oswprt"), target)
+        page.wait_for_function("!document.querySelector(\"#home .fb-row[data-key='Plate.oswprt']\")", timeout=30000)
     page.click(expand_to(page, "Brackets"))
     page.wait_for_selector(row("Plate"))
+    (docs / "Plate.oswprt").unlink(missing_ok=True)  # (the copy must be made by the drag, not found already)
     page.drag_and_drop(row("Plate"), node("local|"))
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('Copied to this computer')", timeout=30000)
     assert page.evaluate("window.app.fb.hint") == "Copy to this computer"
