@@ -174,6 +174,14 @@ class StateCache:
         with self._mu:
             return self._path(doc, seq).is_file()
 
+    def known(self, doc: str, seq: int) -> bool:
+        """Whether the index lists the state: no file system call once the index is loaded (a listing's label may be
+        stale until the next open, which resolves the tree for real with `has`)."""
+        if not _valid(doc, seq):
+            return False
+        with self._mu:
+            return f"{doc}/{seq}" in self._load()
+
     def get(self, doc: str, seq: int) -> dict | None:
         """The state's content with its blobs back in, or None (not kept; a file that cannot be read is removed)."""
         if not _valid(doc, seq):

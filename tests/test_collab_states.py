@@ -414,3 +414,66 @@ def test_http_fetch_network_error_project_and_blob_failures():
     for bad in ("../x", "a" * 33):
         with pytest.raises(ST.Gone):
             R.http_fetch("http://s.test", client=serve(down))(bad, 1)
+
+
+# ------------------------------------------------------------------------ the index answers "is it here?"
+
+_SERVER = "http://collab.test:8787"
+_ASM = "a" * 32
+
+
+def test_known_follows_put_and_drop():
+    c = ST.StateCache(HOST)
+    d = did(7)
+    assert c.known(d, 1) is False
+    c.put(d, 1, part(), {})
+    assert c.known(d, 1) is True
+    c.drop(d)
+    assert c.known(d, 1) is False
+    for bad in (("../x", 1), ("a" * 32, -1), (5, 1)):
+        assert c.known(*bad) is False
+
+
+def _store_meta(tree):
+    from openswx.collab import ids
+    folder = ids.folder() / "docs" / ids.host_of(_SERVER) / _ASM
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"kind": "assembly", "tree": tree}), encoding="utf-8")
+
+
+def test_missing_states_reads_the_index_not_the_disk(monkeypatch):
+    from pathlib import Path
+
+    from openswx.collab import ids, syncstate
+    pairs = [[did(i), 1] for i in range(1, 5001)]
+    cache = ST.cache_for(ids.host_of(_SERVER))
+    for d, s in pairs[:3]:
+        cache.put(d, s, part(), {})  # (the real writer, for a few)
+    index = json.loads((cache.root / "index.json").read_text(encoding="utf-8"))
+    for d, s in pairs[3:]:  # (the rest laid down directly: 5,000 saves of a growing index would take minutes)
+        (cache.root / d).mkdir()
+        (cache.root / d / f"{s}.json").write_text("{}", encoding="utf-8")
+        index[f"{d}/{s}"] = {"bytes": 2, "used": 1.0, "blobs": []}
+    (cache.root / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    cache._index = None
+    cache._load()
+    assert all(cache.known(d, s) for d, s in pairs)
+    _store_meta(pairs)
+    calls = []
+    real = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda self: calls.append(self) or real(self))
+    assert syncstate._missing_states(_SERVER, _ASM) is False
+    assert calls == []
+    cache.drop(pairs[2500][0])
+    assert syncstate._missing_states(_SERVER, _ASM) is True
+
+
+@pytest.mark.parametrize("tree", ["x", [[1]], [["a" * 32, "5"]], [["../..", 1]], [None] * 10**6, {"a": 1}])
+def test_missing_states_hostile_tree(tree, monkeypatch):
+    from openswx.collab import ids, syncstate
+    _store_meta(tree)
+    seen = []
+    cache = ST.cache_for(ids.host_of(_SERVER))
+    monkeypatch.setattr(cache, "known", lambda d, s: seen.append((d, s)) or True)
+    assert syncstate._missing_states(_SERVER, _ASM) is False
+    assert len(seen) <= syncstate.MAX_TREE
