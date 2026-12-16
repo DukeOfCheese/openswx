@@ -1496,6 +1496,30 @@ def test_an_open_waits_out_a_read_of_the_closed_store(monkeypatch):
     stub.store.close()
 
 
+def test_an_edit_of_a_kept_meta_waits_out_a_read_of_the_store(monkeypatch):
+    from openswx.collab import states as ST
+    doc_id = "d" * 32
+    kept = DocStore(HOST, doc_id)
+    kept.snapshot(D.Engine("u1.clientid1", {"k": 1}, 4).save())
+    kept.write_meta(held_reason=None)
+    kept.close()
+    entered, release = threading.Event(), threading.Event()
+    real = DocStore.load
+
+    def slow_load(self):
+        entered.set()
+        release.wait(10)
+        return real(self)
+    monkeypatch.setattr(DocStore, "load", slow_load)
+    reader = threading.Thread(target=ST.from_store, args=(HOST, doc_id))  # (the re-pin thread's short read)
+    reader.start()
+    assert entered.wait(10)
+    threading.Timer(0.3, release.set).start()
+    assert DocStore.edit_meta_of(HOST, doc_id, lambda meta: {"watch": ["ab" * 16]}) is True  # (waited its turn)
+    reader.join(10)
+    assert DocStore.read_meta_of(HOST, doc_id)["watch"] == ["ab" * 16]
+
+
 @pytest.mark.parametrize("doc_id", ["../doc1", "..\\doc1", "", "a/b", None, 5])
 def test_from_open_client_refuses_a_bad_id(doc_id):
     from openswx.collab import states as ST

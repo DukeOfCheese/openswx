@@ -305,11 +305,14 @@ class DocStore:
         writes the fields `edit(meta)` returns (only `_META_KEYS`; None takes one out; an unknown one raises
         ValueError, as write_meta does) and lets the store go. False, and `edit` not called, when the store is in
         use (open here or in another window), unusable, has no meta, or its meta is not an object; False when the
-        write fails."""
+        write fails. It takes the store at its turn after a short read of it (`states.store_gate`, as an open does),
+        so the re-pin thread reading it never makes the edit fail."""
+        from openswx.collab.states import store_gate  # (states imports this module)
         try:
             if not (ids.folder() / "docs" / _safe_host(host) / _safe_doc_id(doc_id) / "meta.json").exists():
                 return False  # (never kept: no store is taken, so none is created)
-            st = DocStore(host, doc_id)
+            with store_gate(host, doc_id):  # (nothing is waited for under it: the read and an open take it briefly)
+                st = DocStore(host, doc_id)
         except (StoreInUse, OSError, ValueError):
             return False
         try:
