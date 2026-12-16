@@ -754,6 +754,66 @@ def test_an_assembly_saved_before_the_check_or_accepted_does_not_keep_the_part(s
     assert out["ok"] == 1 and not gear.exists()
 
 
+def test_an_assembly_saved_by_another_process_during_the_upload_keeps_its_part(server, trash, docs, monkeypatch):
+    """Written straight to the disk (not through openswx, so not in assembly.SAVED) while the part is sent."""
+    gear = saved_part(docs / "Gear.oswprt")
+    out = during_create(server, monkeypatch, lambda: assembly_using(docs / "Other.oswasm", gear),
+                        key="Gear.oswprt")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "Other.oswasm" in item["reason"]
+    assert gear.exists() and not (trash / "Gear.oswprt").exists() and len(server.created()) == 1
+
+
+def test_written_since_lists_only_new_assemblies_this_process_did_not_save(server, docs):
+    from openswx.core import assembly as asm
+    gear = saved_part(docs / "Gear.oswprt")
+    old = assembly_using(docs / "Old.oswasm", gear)
+    import os
+    os.utime(old, (time.time() - 3600, time.time() - 3600))
+    since = time.time()
+    new = assembly_using(docs / "New.oswasm", gear)
+    mine = assembly_using(docs / "Mine.oswasm", gear)
+    asm._note_saved(mine)
+    assert transfer.written_since(since) == [new.resolve()]
+    assert transfer.used_since(gear, since, accepted=[mine], written=[new.resolve()]) == new.resolve()
+    assert transfer.used_since(gear, since, accepted=[mine, new], written=[new.resolve()]) is None
+
+
+def test_hostile_newer_assembly_files_do_not_stop_a_move_or_keep_its_parts(server, trash, docs, tmp_path,
+                                                                           monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    other = docs / "Other"
+    other.mkdir()
+    (other / "Bad.oswasm").write_text("{not json", encoding="utf-8")
+    (other / "Empty.oswasm").write_bytes(b"")
+    (other / "Big.oswasm").write_bytes(b" " * 3000)
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLY_BYTES", 2000)
+    (other / "NotAnAssembly.oswasm").write_text("[1, 2]", encoding="utf-8")
+    (other / "Away.oswasm").write_text(json.dumps({"components": [{"file": "../../x"}]}), encoding="utf-8")
+    outside = tmp_path / "outside" / "Out.oswasm"
+    outside.parent.mkdir()
+    outside.write_text("{}", encoding="utf-8")
+    try:
+        (other / "Link.oswasm").symlink_to(outside)
+    except OSError:
+        pass  # (no links on this system: the rest still runs)
+    assert transfer.written_since(time.time() - 60) is not None
+    out = move("Gear.oswprt", confirm_assemblies="move")  # (the oversize file makes the check incomplete)
+    assert out.get("ok") == 1, out
+    assert not gear.exists()
+
+
+def test_written_since_stops_at_the_scan_bound(server, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    for d in range(5):
+        for f in range(10):
+            assembly_using(docs / f"d{d}" / f"A{f}.oswasm", gear)
+    since = time.time() - 60
+    assert len(transfer.written_since(since)) == 50
+    monkeypatch.setattr(transfer, "MAX_SCAN", 10)
+    assert len(transfer.written_since(since)) <= 10
+
+
 def test_an_open_assembly_outside_the_local_roots_keeps_its_part(server, trash, docs, tmp_path):
     gear = saved_part(docs / "Gear.oswprt")
     elsewhere = assembly_using(tmp_path / "elsewhere" / "Box.oswasm", gear)  # (the check does not look there)

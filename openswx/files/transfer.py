@@ -611,7 +611,24 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
     if not wanted:
         return [], True
     out: list[Path] = []
-    complete = True
+    state = {"complete": True}
+    for p in _assembly_files(state):
+        try:
+            refs = referenced_files(p)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            continue
+        if any(os.path.normcase(str(r)) in wanted or (keys and _file_key(r) in keys) for r in refs):
+            try:
+                out.append(p.resolve())
+            except OSError:
+                continue
+    return sorted(set(out)), state["complete"]
+
+
+def _assembly_files(state: dict):
+    """The .oswasm files of the Local roots, with the bounds of the assembly check (see assembly_check): links to
+    folders not followed, hidden folders and files skipped, at most MAX_SCAN folder entries and MAX_ASSEMBLIES files,
+    none larger than MAX_ASSEMBLY_BYTES. state["complete"] becomes False when a bound left a file unlooked at."""
     seen_files = scanned = 0
     seen_roots: set[str] = set()
     for root in _local_roots().values():
@@ -624,28 +641,46 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
             scanned += len(dirnames) + len(filenames)
             if scanned > MAX_SCAN:
                 log.warning("assembly check stopped after %d entries", MAX_SCAN)
-                return sorted(set(out)), False
+                state["complete"] = False
+                return
             for f in filenames:
                 if not f.lower().endswith(".oswasm") or f.startswith("."):
                     continue
                 seen_files += 1
                 if seen_files > MAX_ASSEMBLIES:
                     log.warning("assembly check stopped after %d assemblies", MAX_ASSEMBLIES)
-                    return sorted(set(out)), False
+                    state["complete"] = False
+                    return
                 p = Path(dirpath) / f
                 try:
                     if p.stat().st_size > MAX_ASSEMBLY_BYTES:
-                        complete = False  # (not read: it may use a part)
+                        state["complete"] = False  # (not read: it may use a part)
                         continue
-                    refs = referenced_files(p)
-                except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+                except OSError:
                     continue
-                if any(os.path.normcase(str(r)) in wanted or (keys and _file_key(r) in keys) for r in refs):
-                    try:
-                        out.append(p.resolve())
-                    except OSError:
-                        continue
-    return sorted(set(out)), complete
+                yield p
+
+
+WRITTEN_SLACK = 2.0  # seconds: a file system's clock is coarser than ours (a file saved at `since` may read earlier)
+
+
+def written_since(since: float) -> list[Path]:
+    """The .oswasm files in the Local roots written at `since` or a little before (WRITTEN_SLACK) that this process
+    did not save (not in assembly.SAVED, which used_since reads): what another program saved meanwhile. Bounded as
+    the assembly check is (see _assembly_files). Their paths, resolved, sorted."""
+    from openswx.core import assembly as asm
+    mine = {os.path.normcase(str(p)) for _, p in list(asm.SAVED)}
+    out: set[Path] = set()
+    for p in _assembly_files({"complete": True}):
+        try:
+            if p.stat().st_mtime < since - WRITTEN_SLACK:
+                continue
+            q = p.resolve()
+        except OSError:
+            continue
+        if os.path.normcase(str(q)) not in mine:
+            out.add(q)
+    return sorted(out)
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -655,11 +690,12 @@ def _same_file(a: Path, b: Path) -> bool:
     return ka is not None and ka == _file_key(b)
 
 
-def used_since(part: Path, since: float, accepted=()) -> Path | None:
+def used_since(part: Path, since: float, accepted=(), written=()) -> Path | None:
     """An assembly that uses `part` and that the assembly check before the move could not have counted (command
     lock held): one open in this session that refers to the part's file, or one this process saved at `since` or
-    later. Assemblies in `accepted` (the ones the person was shown and chose to move anyway) do not count. Its
-    path, or None."""
+    later, or one of `written` (see written_since, read with the lock free just before) that refers to the part.
+    Assemblies in `accepted` (the ones the person was shown and chose to move anyway) do not count. Its path, or
+    None."""
     from openswx.core import assembly as asm
     from openswx.session import APP
     skip = {os.path.normcase(str(Path(a))) for a in accepted}
@@ -700,6 +736,15 @@ def used_since(part: Path, since: float, accepted=()) -> Path | None:
             continue
         if any(_same_file(r, part) for r in refs):
             return saved
+    for w in written:
+        if counted(w):
+            continue
+        try:
+            refs = asm.referenced_files(w)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            continue
+        if any(_same_file(r, part) for r in refs):
+            return Path(w)
     return None
 
 
@@ -798,6 +843,20 @@ def parts_in(entries: list[Entry]) -> list[Path]:
 # ------------------------------------------------------------------------------------------- moving in
 
 
+class _Guard:
+    """What move_in asks before a part's file goes to the trash: `scan()` reads the disk for assemblies another
+    process wrote (command lock not held), then `guard(part, written)` names an assembly that uses the part."""
+
+    def __init__(self, since: float, accepted) -> None:
+        self.since, self.accepted = since, accepted
+
+    def scan(self) -> list[Path]:
+        return written_since(self.since)
+
+    def __call__(self, part: Path, written=()) -> Path | None:
+        return used_since(part, self.since, self.accepted, written)
+
+
 def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
             keep_local: bool = False, within: Path | None = None, accepted=(),
             since: float | None = None, changed_files: dict[str, str] | None = None) -> TransferResult:
@@ -818,7 +877,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     its local file. changed_files: for each file changed since it was copied to the Cloud, "cloud" or "upload"
     (asmplan.answer); one not answered fails the assembly move, before anything of it is sent."""
     from openswx.files import cloud as cloud_mod
-    guard = None if since is None else (lambda part: used_since(part, since, accepted))
+    guard = None if since is None else _Guard(since, accepted)
     cloud = cloud_mod.root()
     kind, ident = cloud_mod._parse(cloud_folder_key)
     if kind not in ("project", "folder"):
@@ -1099,8 +1158,13 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
     it stays, and the move fails. guard(real), when given, names an assembly that started using the part since the
     move was checked: the file stays then too (the assembly would show it missing)."""
     from openswx.session import APP
+    from openswx.session import unlocked
     from openswx.system import recent
     if not keep_local:
+        written: list[Path] = []
+        if guard is not None:
+            with unlocked():  # (the disk is read with the command lock let go, just before it is taken)
+                written = guard.scan()
         with APP.lock:  # (between commands: nothing opens or saves the file while it is checked and trashed)
             try:
                 now = _sha_file(real)
@@ -1114,7 +1178,7 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
                 raise DocumentError(f"it changed while it was being moved (opened or saved meanwhile), so the "
                                     f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
                                     f"was when the move began")
-            user = guard(real) if guard is not None else None
+            user = guard(real, written) if guard is not None else None
             if user is not None:
                 raise DocumentError(f"the assembly {user.name} started using it while it was being moved, so the "
                                     f"local file was kept; the cloud part {rec.get('name')!r} holds it as well")

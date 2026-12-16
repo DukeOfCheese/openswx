@@ -520,9 +520,13 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
     """Step 2 of `finish`, with the command lock held once for every file: each file that leaves is looked at again
     and goes to the trash only if it may (see `finish`); the reason each other one is kept is added to `kept`.
     Returns the files trashed."""
-    from openswx.session import APP
+    from openswx.session import APP, unlocked
     users = [*accepted, *plan.assembly_paths()]
     when = math.inf if since is None else since  # (no check before the move: only the open assemblies count)
+    written: list[Path] = []
+    if since is not None:
+        with unlocked():  # (the disk is read with the command lock let go, just before it is taken)
+            written = transfer.written_since(since)
     trashed: list[Path] = []
     seen: set = set()
     with APP.lock:  # (between commands: nothing opens or saves a file while it is checked and trashed)
@@ -547,7 +551,7 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
             if now != s.sha or transfer._open_doc(s.path) is not None:
                 kept[s.key] = CHANGED.format(kind=s.kind, name=name)
                 continue
-            user = transfer.used_since(s.path, when, users)
+            user = transfer.used_since(s.path, when, users, written)
             if user is not None:
                 kept[s.key] = USED.format(user=user.name, kind=s.kind, name=name)
                 continue
