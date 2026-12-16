@@ -6,21 +6,27 @@ move, `open_move`, `move_docs` and `earlier`. Against the fake server of test_fi
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import json
 import os
 import time
 
+import httpx
 import pytest
 
 pytest.importorskip("openswx_collab_core")
 pytest.importorskip("httpx")
 pytest.importorskip("msgpack")
 
-from openswx.collab import store  # noqa: E402
+from openswx.collab import auth, store  # noqa: E402
+from openswx.core.document import DocumentError  # noqa: E402
 from openswx.files import transfer  # noqa: E402
 from test_collab_doc import SERVER  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home for every test)
 from test_files_transfer import events, server  # noqa: E402, F401 (the fake collaboration server)
+from test_files_transfer import docs, net  # noqa: E402, F401
+from test_files_asm_move import _nothing_is_trashed, hook, made, plan, posted, robot, send, stopped  # noqa: E402, F401
 
 SHA = "ab" * 32
 
@@ -157,6 +163,86 @@ def test_find_made_without_a_content_hash_still_compares_features(server):
     server.docs[did].update(seq=0, created_at=time.time() + 1)
     server.contents[did] = feats
     assert transfer._find_made(SERVER, rec) == did
+
+
+def _lose_the_top(server, monkeypatch, events):
+    def lose(request):
+        body = posted(request)
+        if body is not None and body["name"] == "Robot" and "Robot" not in made(events):
+            server.lose_answer = True
+    hook(server, monkeypatch, lose)
+
+
+@pytest.mark.parametrize("field", ["content_sha", "data_sha"])
+@pytest.mark.parametrize("bad", [5, [], {"a": 1}, "x" * 10**6, "A" * 64, None, "cd" * 32],
+                         ids=["int", "list", "dict", "huge", "upper", "none", "other-hex"])
+def test_hostile_hashes_in_a_record_never_adopt(server, docs, events, monkeypatch, field, bad):
+    """Hostile: transfers.json. A hash that is not 64 lowercase hex counts for none: the top is made again."""
+    top = robot(docs)
+    _lose_the_top(server, monkeypatch, events)
+    stopped(plan(top, docs))
+    assert made(events).count("Robot") == 1
+    [rec] = [r for r in transfer.records(SERVER) if r["kind"] == "asm-doc" and r["name"] == "Robot"]
+    transfer._put(SERVER, {**rec, field: bad})
+    server.lose_answer = False
+    try:
+        send(plan(top, docs))
+    except DocumentError:
+        pass
+    # (a well-formed `data_sha` only matters for a top sent as it is on screen; this one is a saved file's)
+    assert made(events).count("Robot") == (1 if (field, bad) == ("data_sha", "cd" * 32) else 2)
+
+
+def test_two_lost_answers_adopt_the_later_top(server):
+    feats = {"features": [{"id": "e", "type": "extrude"}]}
+    sha = transfer.content_sha(feats, "part")
+    rec = {"id": _id(1), "kind": "asm-doc", "move": _id(2), "doc_kind": "part", "name": "Gear",
+           "project_id": "p1", "folder_id": None, "user": "u1", "state": "started", "started": 150.0,
+           "content_sha": sha}
+    ids_ = {}
+    for at in (100, 200):  # (the earlier one listed first)
+        did = server.doc("p1", "Gear")
+        server.docs[did].update(seq=0, created_at=at)
+        server.contents[did] = feats
+        ids_[at] = did
+    assert transfer.FIND_SLACK >= 100
+    assert transfer._find_made(SERVER, rec) == ids_[200]
+
+
+def test_find_made_hostile_listing(server, monkeypatch):
+    feats = {"features": [{"id": "e", "type": "extrude"}]}
+    rec = {"id": _id(1), "kind": "asm-doc", "move": _id(2), "doc_kind": "part", "name": "Gear",
+           "project_id": "p1", "folder_id": None, "user": "u1", "state": "started", "started": 100.0,
+           "content_sha": transfer.content_sha(feats, "part")}
+    for at in (True, "200", "NAN", "INF", None):
+        did = server.doc("p1", "Gear")
+        server.docs[did].update(seq=0, created_at=at)
+        server.contents[did] = feats
+    good = server.doc("p1", "Gear")
+    server.docs[good].update(seq=0, created_at=120)
+    server.contents[good] = feats
+    missing = server.doc("p1", "Gear")
+    server.docs[missing].update(seq=0)
+    server.docs[missing].pop("created_at", None)
+    server.contents[missing] = feats
+    real = server.handler
+
+    def listing(request):
+        resp = real(request)
+        if request.method == "GET" and request.url.path.endswith("/documents") and resp.status_code == 200:
+            rows = json.loads(resp.content)
+            for row in rows:  # (the fake's JSON cannot carry NaN or infinity; the real server's could be anything)
+                if row.get("created_at") == "NAN":
+                    row["created_at"] = float("nan")
+                elif row.get("created_at") == "INF":
+                    row["created_at"] = float("inf")
+            body = json.dumps([*rows, rows[-1], 5, "x", None, [1]])  # (a duplicate; non-dicts)
+            return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+        return resp
+    mock = httpx.MockTransport(listing)
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    assert transfer._find_made(SERVER, rec) == good
 
 
 # ------------------------------------------------------------------------------------------- failed, drop
