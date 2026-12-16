@@ -23,6 +23,7 @@ const MIXIN = {
       if (opts.children) tw.onclick = (e) => { e.stopPropagation(); opts.toggle(); };
       r.append(tw, el("span", "", icon(opts.icon)), el("span", "lbl", escapeHtml(opts.label)));
       if (opts.error) { const b = el("span", "badge", "!"); b.title = opts.error; r.append(b); }
+      else if (opts.warn) { const b = el("span", "badge warn", "!"); b.title = opts.warn; r.append(b); }
       if (opts.title) r.title = opts.title;
       if (opts.selected) r.classList.add("selected");
       if (opts.hidden) { r.classList.add("t-hidden"); r.title = `${r.title ? r.title + " " : ""}(hidden)`; }
@@ -39,6 +40,14 @@ const MIXIN = {
       if (opts.folder) r.dataset.folder = opts.folder;
       tree.append(r); return r;
     };
+    // a SOLIDWORKS part opened as its stored body: say so for as long as it is open (the warning toast at open
+    // is gone after a few seconds), with why its feature history was not rebuilt
+    const flat = m.features.find((f) => f.history_not_rebuilt);
+    if (flat) {
+      const n = el("div", "t-notice", icon("warning") + `<span><b>Feature history not rebuilt.</b> ${escapeHtml(flat.name)} is the body stored in the file, not editable features: ${escapeHtml(flat.history_not_rebuilt)}</span>`);
+      n.setAttribute("role", "note");
+      tree.append(n);
+    }
     const mat = m.material.name ? m.material.name : "<not specified>";
     row({ icon: "part", label: `${m.name}  (Default) <<Default>_Display State 1>`, cls: "t-root" });
     for (const [k, l] of [["history", "History"], ["sensors", "Sensors"], ["annotations", "Annotations"]]) row({ icon: k, label: l, depth: 0.6 });
@@ -62,8 +71,9 @@ const MIXIN = {
       const cls = [f.suppressed ? "suppressed" : "", f.rolled_back ? "rolled" : "", f.status === "error" ? "error" : ""].join(" ");
       const hidden = this.treeItemHidden(f.name);
       const eye = f.type === "sketch" && f.hidden != null ? { hidden, toggle: () => this.toggleSketchVisibility(f.name) } : null;
-      const r = row({ icon: f.suppressed ? "suppress" : TYPE_ICON[f.type] || "part", label, depth, error: f.error, eye,
-        title: f.error || f.type,
+      const warn = f.history_not_rebuilt ? `Feature history not rebuilt: ${f.history_not_rebuilt}` : null;
+      const r = row({ icon: f.suppressed ? "suppress" : TYPE_ICON[f.type] || "part", label, depth, error: f.error, warn, eye,
+        title: f.error || warn || f.type,
         children: kids.length > 0, open, toggle: () => { open ? this.expanded.delete(f.name) : this.expanded.add(f.name); this.renderTree(); },
         selected: this.selection.some((s) => s.kind === "feature" && s.id === f.name), feature: depth < 1 ? f.name : null,
         hidden,

@@ -8,6 +8,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- **Say when a SOLIDWORKS part's feature history was not rebuilt, and why** (refs #24). In the app, the
+  FeatureManager tree shows a notice with the reason above the part and marks the imported body, for as long as
+  the part is open and after it is saved (the warning at open used to disappear after a few seconds). On the
+  command line, `openswx convert`, `render`, `massprops`, `drawing` and `script` print the warning on stderr, and
+  `openswx check` adds a `history` summary to its report; `openswx check --require-history` fails when the
+  history was not rebuilt as editable features.
 - Opening a SOLIDWORKS part with its history no longer throws the whole rebuilt history away when one feature
   cannot be rebuilt (partial open). The features before it stay editable and the stored body comes in as one
   imported feature, **Stored body (rest)**, for that feature and everything after it, so the part still opens

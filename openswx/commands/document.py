@@ -257,6 +257,9 @@ def _open(p: Path, history: bool) -> dict:
                     raise
                 native_error = str(exc)
             else:
+                if history_error:  # (kept on the feature, so the feature tree says so for as long as the part is open
+                    # and after it is saved: the warning below is only seen once)
+                    feat["params"]["history_not_rebuilt"] = history_error
                 _sw_properties(doc, info)
                 res = {"model": doc.summary(), "geometry": "read natively from the embedded Parasolid data",
                        "notes": feat["params"].get("notes", []) + ([f"feature history not rebuilt: {history_error}"]
