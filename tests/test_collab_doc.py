@@ -1329,3 +1329,117 @@ def test_answers_are_written_after_the_lock_is_let_go(net, monkeypatch):
     c.pump()
     assert held and not any(held)
     assert DocStore.read_meta_of(HOST, "doc1")["accepted"] == {cid: 1}
+
+
+def _hold_first_write(monkeypatch, log):
+    """DocStore.write_meta: the first call says it is in, waits for `release`, then both it and later ones are logged
+    (by the time they finish) as ("write", fields); close is logged as ("close",)."""
+    entered, release, first = threading.Event(), threading.Event(), []
+    real, real_close = DocStore.write_meta, DocStore.close
+
+    def write_meta(self, **fields):
+        if not first:
+            first.append(1)
+            entered.set()
+            release.wait(10)
+        out = real(self, **fields)
+        log.append(("write", fields))
+        return out
+
+    def close(self):
+        log.append(("close",))
+        return real_close(self)
+    monkeypatch.setattr(DocStore, "write_meta", write_meta)
+    monkeypatch.setattr(DocStore, "close", close)
+    return entered, release
+
+
+def test_an_older_answer_write_never_lands_after_a_newer_one(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    log: list = []
+    entered, release = _hold_first_write(monkeypatch, log)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    cid = net.changes("doc1")[-1]["change_id"]
+    c.on_frame(accepted(cid, 1))  # (the applier writes the answer: held in write_meta)
+    assert entered.wait(10)
+    watched = "ab" * 16
+    t = threading.Thread(target=c.watch_changes, args=([watched],))  # (a command: its newer snapshot is written too)
+    t.start()
+    time.sleep(0.3)
+    release.set()
+    t.join(10)
+    settle(c)
+    meta = DocStore.read_meta_of(HOST, "doc1")
+    assert meta["watch"] == [watched] and meta["accepted"] == {cid: 1}
+
+
+def test_a_flush_never_writes_after_close(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    log: list = []
+    entered, release = _hold_first_write(monkeypatch, log)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    c.on_frame(accepted(net.changes("doc1")[-1]["change_id"], 1))
+    assert entered.wait(10)
+    t = threading.Thread(target=c.close)
+    t.start()
+    time.sleep(0.3)
+    release.set()
+    t.join(10)
+    time.sleep(0.5)  # (the held write finishes, before or after the close)
+    kinds = [e[0] for e in log]
+    assert "close" in kinds and "write" in kinds
+    assert "write" not in kinds[kinds.index("close"):]  # (the held write finished before the store was closed)
+    n = len(log)
+    c._answers_dirty = True
+    c._flush_answers()  # (after close: no store, nothing written, no one else's store reached)
+    assert len(log) == n
+
+
+def test_an_open_waits_out_a_read_of_the_closed_store(monkeypatch):
+    import types
+    from openswx.collab import states as ST
+    doc_id = "d" * 32
+    kept = DocStore(HOST, doc_id)  # (a closed part's store: a snapshot and nothing else)
+    kept.snapshot(D.Engine("u1.clientid1", {"k": 1}, 4).save())
+    kept.close()
+    entered, release = threading.Event(), threading.Event()
+    real = DocStore.load
+
+    def slow_load(self):
+        entered.set()
+        release.wait(10)
+        return real(self)
+    monkeypatch.setattr(DocStore, "load", slow_load)
+    reader = threading.Thread(target=ST.from_store, args=(HOST, doc_id))
+    reader.start()
+    assert entered.wait(10)
+    stub = types.SimpleNamespace(host=HOST, doc_id=doc_id, NOUN="part", store=None, store_note=None)
+    opener = threading.Thread(target=D.DocClient._open_store, args=(stub,))
+    opener.start()
+    time.sleep(0.3)
+    release.set()
+    reader.join(10)
+    opener.join(10)
+    assert stub.store is not None and stub.store_note is None  # (not online only: it got its store)
+    stub.store.close()
+
+
+@pytest.mark.parametrize("doc_id", ["../doc1", "..\\doc1", "", "a/b", None, 5])
+def test_from_open_client_refuses_a_bad_id(doc_id):
+    from openswx.collab import states as ST
+    assert ST.from_open_client(HOST, doc_id) is None
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("engine"), ValueError("content"), OSError("blob")])
+def test_from_open_client_survives_an_engine_that_raises(monkeypatch, exc):
+    import types
+    from openswx.collab import states as ST
+
+    def confirmed():
+        raise exc
+    stub = types.SimpleNamespace(doc_id="d" * 32, mu=threading.RLock(),
+                                 engine=types.SimpleNamespace(seq=3, confirmed=confirmed))
+    monkeypatch.setattr(ST, "_open_clients", lambda host: [stub])
+    assert ST.from_open_client(HOST, "d" * 32) is None

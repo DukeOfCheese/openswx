@@ -76,6 +76,7 @@ from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode
 from openswx import session as S
 from openswx.collab import blobs as B
 from openswx.collab import copies, ids, issues, patch, protected, syncstate
+from openswx.collab.states import store_gate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (FORMAT, DocumentError, PartDocument, consumed_sketches, feature_refs, part_version,
                                    rename_dimension_refs, rename_refs)
@@ -396,7 +397,10 @@ class DocClient:
         with _OWN_MU:  # (this user's changes to this document in this process: kept when it is opened again)
             self._own_rec = OWN.setdefault((self.host, doc_id), _Own())
         self.answers: tuple[dict, list, dict] = ({}, [], {})  # (read_answers: from the store's meta, then received)
-        self._flush_mu = threading.Lock()  # (taken after the command lock is let go, never with it held)
+        self._wmu = threading.RLock()  # (the store's meta writes, in the order their snapshots were taken, and close:
+        #                                 taken after `mu` is let go and never with it held; nothing under it takes
+        #                                 the command lock)
+        self._wticket = self._wdone = 0  # (the snapshots taken, the last one written: an older one is never written)
         self._flush_due = False  # (a pump left answers to write: `pump` writes them once the command lock is let go)
         self._answers_dirty = False  # (answers not written to the store's meta yet: `_flush_answers`)
         self._answers_new: tuple[dict, list, dict] = ({}, [], {})  # (answers the open assemblies were not given yet)
@@ -509,7 +513,8 @@ class DocClient:
 
     def _open_store(self) -> None:
         try:
-            self.store = DocStore(self.host, self.doc_id)
+            with store_gate(self.host, self.doc_id):  # (waits out a short read of this store by `states.from_store`)
+                self.store = DocStore(self.host, self.doc_id)
         except StoreInUse:
             self.store = None
             self.store_note = (f"this {self.NOUN} is open in another openswx window: here it is online only (no "
@@ -798,10 +803,9 @@ class DocClient:
             return False
         finally:
             S.APP.lock.release()
-            with self._flush_mu:  # (one writer at a time: a pump that finds nothing waits for the one writing)
-                if self._flush_due:  # (the fsync of the answers is not the lock's to wait for)
-                    self._flush_due = False
-                    self._flush_answers()
+            if self._flush_due:  # (the fsync of the answers is not the lock's to wait for)
+                self._flush_due = False
+                self._flush_answers()
             if gone:
                 self.close()
 
@@ -1668,21 +1672,25 @@ class DocClient:
         (`part_answered`: queued for the applier, so any thread and lock may call this). Called at the end of each
         pump, of the wait for the welcome, of a command that gave changes up, and at close."""
         with self.mu:
-            snap = None
+            snap = ticket = None
             if self._answers_dirty:
                 acc, ref, rep = self.answers
                 snap = {"accepted": dict(acc), "refused": list(ref), "replaced": dict(rep) or None,
                         "watch": list(self.watch) or None}
                 self._answers_dirty = False
+                self._wticket += 1
+                ticket = self._wticket
             new = None
             if notify and any(self._answers_new):
                 new, self._answers_new = self._answers_new, ({}, [], {})
-        store = self.store
-        if snap is not None and store is not None:
-            try:
-                store.write_meta(**snap)
-            except OSError:
-                log.exception("could not write the answers of %s", self.doc_id)
+        with self._wmu:  # (also with nothing to write: what another thread is writing is on disk when this returns)
+            store = self.store  # (None once close has run: a flush after it writes nothing, into no new client's store)
+            if snap is not None and store is not None and ticket > self._wdone:  # (a newer snapshot is there already)
+                self._wdone = ticket
+                try:
+                    store.write_meta(**snap)
+                except OSError:
+                    log.exception("could not write the answers of %s", self.doc_id)
         if new is None:
             return
         for c in list(CLIENTS.values()):
@@ -2335,14 +2343,15 @@ class DocClient:
                 self.network.detach(self.doc_id, self)
             except Exception:  # noqa: BLE001
                 log.exception("detach of %s failed", self.doc_id)
-        self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)
-        with self.cond:
-            if self.store is not None:
-                self._snapshot()
-                self.store.close()
-                self.store = None
-            self.state = "closed"
-            self.cond.notify_all()
+        with self._wmu:  # (no flush writes between the last snapshot and the store going: it may be a new client's)
+            self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)
+            with self.cond:
+                if self.store is not None:
+                    self._snapshot()
+                    self.store.close()
+                    self.store = None
+                self.state = "closed"
+                self.cond.notify_all()
         if self.blobs is not None:
             self.blobs.close()  # (a temporary folder goes; the store's stays)
         if self.doc is not None and getattr(self.doc, "_collab", None) is self:
