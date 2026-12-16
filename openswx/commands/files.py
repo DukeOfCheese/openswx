@@ -280,9 +280,6 @@ def _progress(fraction: float, message: str) -> None:
     jobs.progress(fraction, message)  # (in a job: shown, and a cancel stops it between files)
 
 
-INCOMPLETE = "the Local folders hold too many assemblies to check them all: some not looked at may use these parts"
-
-
 def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool, confirm: str | None,
             changed_files=None) -> dict:
     from openswx.files import asmplan, transfer
@@ -303,20 +300,24 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
                                       within=within)
         keep = not move
         users: list = []
+        cut: frozenset = frozenset()  # (what cut the check short, shown and moved anyway: no longer keeps a file)
         since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
         if move:
             with unlocked():  # (it only reads the disk, perhaps for a long while: other commands run meanwhile)
                 parts = transfer.parts_in([entry])
-                users, complete = transfer.assembly_check(parts)
+                check = transfer.assembly_check(parts)
+            users, complete = check
             if (users or not complete) and confirm is None:
                 out = {"needs": "confirm_assemblies", "assemblies": [str(p) for p in users],
                        "parts": [str(p) for p in parts], "moved": False, "complete": complete}
                 if not complete:
-                    out["message"] = INCOMPLETE
+                    out["message"] = transfer.incomplete_message(check)
                 return out
             keep = confirm == "copy"
+            cut = check.cut
         return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep,
-                                             within=within, accepted=users, since=since)).to_dict()
+                                             within=within, accepted=users, since=since,
+                                             accepted_cut=cut)).to_dict()
     if isinstance(src, Cloud) and isinstance(dst, Local):
         entry = _run(src.stat, key)
         out = _run(lambda: transfer.copy_out([entry], to_key, on_progress=_progress, to_root=to_root)).to_dict()
@@ -357,7 +358,8 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
         mine = {_norm(s.path) for s in plan.sources.values() if s.path is not None} | own
         loose = [p for p in transfer.parts_in([entry]) if _norm(p) not in mine] if folder else []
         leaving = [s.path for s in plan.leaving()] + loose
-        users, complete = transfer.assembly_check(leaving) if move else ([], True)
+        check = transfer.assembly_check(leaving) if move else transfer.Scan([], True)
+        users, complete = check
         users = [u for u in users if _norm(u) not in own]
     unsaved = _unsaved(plan) if move else []
     if move and confirm is None:  # (an assembly move always asks first)
@@ -365,7 +367,7 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
                "unsaved": [d.name for d in unsaved], "assemblies": [str(p) for p in users],
                "parts": [str(p) for p in leaving], "complete": complete}
         if not complete:
-            out["message"] = INCOMPLETE
+            out["message"] = transfer.incomplete_message(check)
         return out
     changed = asmplan.listing(plan)["changed"]
     if changed:
@@ -379,7 +381,8 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
             return {"needs": "changed_files", "moved": False, "changed": changed}
     keep = confirm == "copy" if move else True
     return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep, within=within,
-                                         accepted=users, since=since, changed_files=answers)).to_dict()
+                                         accepted=users, since=since, changed_files=answers,
+                                         accepted_cut=check.cut)).to_dict()
 
 
 def _unsaved(plan) -> list:

@@ -673,7 +673,7 @@ def test_an_assembly_that_cannot_be_looked_at_keeps_the_parts_of_a_move(server, 
     monkeypatch.setattr(transfer, "RETRY_AFTER", 0.0)
     at_robot(server, monkeypatch, lambda: (docs / "Half.oswasm").write_text('{"compon', encoding="utf-8"))
     _, result = go(top, since=since)
-    assert items(result)["Base"][:2] == ("failed", transfer.UNSURE)
+    assert items(result)["Base"][:2] == ("failed", transfer.UNSURE.format(name="Half.oswasm", why=transfer.NOT_READ))
     assert (docs / "Base.oswprt").exists()
 
 

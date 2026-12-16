@@ -598,7 +598,8 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
     looked at every assembly. Bounded: Local roots only (links to folders not followed, hidden folders skipped),
     at most MAX_ASSEMBLIES files and MAX_SCAN folder entries, none larger than MAX_ASSEMBLY_BYTES; hitting a bound
     makes the check incomplete (an assembly not looked at may use a part). A file that cannot be read as an
-    assembly is skipped (it is not one openswx can open either)."""
+    assembly is skipped (it is not one openswx can open either). A Scan: its `cut` and `unsure` say why it is
+    incomplete (incomplete_message)."""
     from openswx.core.assembly import referenced_files
     wanted, keys = set(), set()
     for p in paths:
@@ -610,7 +611,7 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
         if k is not None:
             keys.add(k)
     if not wanted:
-        return [], True
+        return Scan([], True)
     out: list[Path] = []
     state = {"complete": True}
     for p in _assembly_files(state):
@@ -623,7 +624,7 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
                 out.append(p.resolve())
             except OSError:
                 continue
-    return sorted(set(out)), state["complete"]
+    return Scan(sorted(set(out)), state["complete"], state["cut"], [(p, TOO_BIG) for p in state["oversize"]])
 
 
 _NAME_SURROGATE = 0x20000000  # (a reparse tag's bit for "this names another file or folder": links, mount points)
@@ -647,14 +648,17 @@ def _is_link(path: str) -> bool:
 
 def _assembly_files(state: dict):
     """The .oswasm files of the Local roots, with the bounds of the assembly check (see assembly_check): links to
-    folders (symbolic links and Windows junctions) not followed, hidden folders and files skipped, only regular files, at most MAX_SCAN
-    folder entries and MAX_ASSEMBLIES files, none larger than MAX_ASSEMBLY_BYTES (those are listed in
-    state["oversize"]). state["complete"] becomes False when a bound or an unreadable folder left a file unlooked at."""
+    folders (symbolic links and Windows junctions) not followed, hidden folders and files skipped, regular files
+    only, at most MAX_SCAN folder entries and MAX_ASSEMBLIES files, none larger than MAX_ASSEMBLY_BYTES (those are
+    listed in state["oversize"]). state["complete"] becomes False when a bound or an unreadable folder left a file
+    unlooked at; state["cut"] says which (cut_words)."""
     state.setdefault("oversize", [])
     state["whole"] = True  # (False once a bound or an unreadable folder cut the walk short)
+    state["cut"] = set()  # (why: cut_words)
 
     def failed(exc: OSError) -> None:
         state["complete"] = state["whole"] = False  # (a folder that could not be listed: it may hold an assembly)
+        state["cut"].add(("folder", str(exc.filename or "")))
     seen_files = scanned = 0
     seen_roots: set[str] = set()
     for root in _local_roots().values():
@@ -668,6 +672,7 @@ def _assembly_files(state: dict):
             if scanned > MAX_SCAN:
                 log.warning("assembly check stopped after %d entries", MAX_SCAN)
                 state["complete"] = state["whole"] = False
+                state["cut"].add(("scan", ""))
                 return
             for f in filenames:
                 if not f.lower().endswith(".oswasm") or f.startswith("."):
@@ -676,6 +681,7 @@ def _assembly_files(state: dict):
                 if seen_files > MAX_ASSEMBLIES:
                     log.warning("assembly check stopped after %d assemblies", MAX_ASSEMBLIES)
                     state["complete"] = state["whole"] = False
+                    state["cut"].add(("assemblies", ""))
                     return
                 p = Path(dirpath) / f
                 try:
@@ -694,8 +700,74 @@ def _assembly_files(state: dict):
 WRITTEN_SLACK = 2.0  # seconds: a file system's clock is coarser than ours (a file saved at `since` may read earlier)
 RETRY_AFTER = 0.2  # seconds: a new assembly that cannot be read yet may be half written (a save is not atomic)
 
-UNSURE = ("an assembly that was saved while it was being moved could not be looked at (too big, not readable yet, "
-          "or past the check's limits), so the local file was kept: it is in the Cloud as well")
+NOT_READ, TOO_BIG = "could not be read", "is too big to check"
+UNSURE = ("the assembly {name}, saved while it was being moved, {why}, so the local file was kept: it is in the Cloud "
+          "as well")
+CUT_SHORT = ("the check for assemblies saved while it was being moved was cut short ({what}), so the local file was "
+             "kept: it is in the Cloud as well")
+NAMED = 3  # (folders or assemblies named in a message; the others counted)
+
+
+class Scan(tuple):
+    """What a walk of the Local roots for assemblies found: the pair (paths, complete), with why it is not complete:
+    `cut`, a set of (kind, detail) for what cut the walk short ("folder", its path: it could not be listed;
+    "scan": past MAX_SCAN entries; "assemblies": past MAX_ASSEMBLIES files), and `unsure`, (path, NOT_READ or
+    TOO_BIG) for each assembly that counted but could not be looked at."""
+
+    cut: frozenset
+    unsure: tuple
+
+    def __new__(cls, paths: list[Path], complete: bool, cut=(), unsure=()):
+        self = super().__new__(cls, (paths, complete))
+        self.cut, self.unsure = frozenset(cut), tuple(unsure)
+        return self
+
+
+def _some(names: list[str]) -> str:
+    shown = ", ".join(names[:NAMED])
+    return shown if len(names) <= NAMED else f"{shown} and {len(names) - NAMED} more"
+
+
+def cut_words(cut) -> str:
+    """What cut a walk short (Scan.cut), in words."""
+    out = []
+    folders = sorted(d for k, d in cut if k == "folder")
+    if folders:
+        out.append(f"the folder{'s' if len(folders) > 1 else ''} {_some(folders)} could not be read")
+    if any(k == "assemblies" for k, _ in cut):
+        out.append(f"the Local folders hold too many assemblies to check them all, more than {MAX_ASSEMBLIES}")
+    if any(k == "scan" for k, _ in cut):
+        out.append(f"the Local folders hold too many files and folders to check them all, more than {MAX_SCAN}")
+    return "; ".join(out)
+
+
+def incomplete_message(check: Scan) -> str:
+    """Why the assembly check before a move (assembly_check) did not look at every assembly, for the person asked
+    to confirm the move."""
+    words = [cut_words(check.cut)] if check.cut else []
+    big = [Path(p).name for p, _ in check.unsure]
+    if big:
+        words.append(f"{'the assemblies' if len(big) > 1 else 'the assembly'} {_some(big)} "
+                     f"{'are' if len(big) > 1 else 'is'} too big to check")
+    why = "; ".join(words) or "the check was cut short"
+    return f"not every assembly in the Local folders could be checked ({why}): one not looked at may use these parts"
+
+
+def kept_reason(scan, unknown=(), accepted_cut=frozenset()) -> str | None:
+    """Why a part's local file is kept although no assembly is known to use it, or None: an assembly saved while it
+    was being moved could not be looked at (`scan`, written_since: unsure; or `unknown`, from used_since), or the
+    check was cut short by something the person was not shown when they chose to move anyway (`accepted_cut`: the
+    Scan.cut of the check before the move, which no longer stops the trash)."""
+    unsure = [*getattr(scan, "unsure", ()), *((p, NOT_READ) for p in unknown)]
+    if unsure:
+        p, why = unsure[0]
+        return UNSURE.format(name=Path(p).name, why=why)
+    new = getattr(scan, "cut", frozenset()) - frozenset(accepted_cut)
+    if new:
+        return CUT_SHORT.format(what=cut_words(new))
+    if not scan[1] and not getattr(scan, "cut", None):  # (incomplete for no reason it gave: kept, when in doubt)
+        return CUT_SHORT.format(what="for a reason not known")
+    return None
 
 
 def _recent(p: Path, since: float) -> bool:
@@ -710,12 +782,13 @@ def written_since(since: float) -> tuple[list[Path], bool]:
     since then (an entry of assembly.SAVED saved at `since` or later is read by used_since on its own), resolved
     and sorted; whether nothing new could have been missed). Not complete: a new assembly that is too big, one
     that cannot be parsed (after one retry: it may be half written), a folder that could not be listed, or the
-    scan's bounds (see _assembly_files). Call it with the command lock free."""
+    scan's bounds (see _assembly_files). Call it with the command lock free. A Scan: its `cut` and `unsure` say why
+    it is not complete (kept_reason)."""
     from openswx.core import assembly as asm
     mine = {os.path.normcase(str(p)) for t, p in list(asm.SAVED) if t >= since}
     state: dict = {}
     out: set[Path] = set()
-    whole = True
+    unsure: list[tuple[Path, str]] = []
     unreadable: list[Path] = []
     for p in _assembly_files(state):
         try:
@@ -737,14 +810,14 @@ def written_since(since: float) -> tuple[list[Path], bool]:
             try:
                 asm.referenced_files(q)
             except (OSError, ValueError, UnicodeDecodeError, RecursionError):
-                whole = False
+                unsure.append((q, NOT_READ))
     for p in state["oversize"]:
         try:
             if _recent(p, since):
-                whole = False
+                unsure.append((p, TOO_BIG))
         except OSError:
-            whole = False
-    return sorted(out), whole and state["whole"]
+            unsure.append((p, NOT_READ))
+    return Scan(sorted(out), not unsure and state["whole"], state["cut"], unsure)
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -916,10 +989,10 @@ class _Guard:
     """What move_in asks before a part's file goes to the trash: `scan()` reads the disk for assemblies another
     process wrote (command lock not held), then `guard(part, written)` names an assembly that uses the part."""
 
-    def __init__(self, since: float, accepted) -> None:
-        self.since, self.accepted = since, accepted
+    def __init__(self, since: float, accepted, accepted_cut=frozenset()) -> None:
+        self.since, self.accepted, self.accepted_cut = since, accepted, frozenset(accepted_cut)
 
-    def scan(self) -> tuple[list[Path], bool]:
+    def scan(self) -> Scan:
         return written_since(self.since)
 
     def __call__(self, part: Path, written=(), unknown: list | None = None) -> Path | None:
@@ -928,7 +1001,8 @@ class _Guard:
 
 def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
             keep_local: bool = False, within: Path | None = None, accepted=(),
-            since: float | None = None, changed_files: dict[str, str] | None = None) -> TransferResult:
+            since: float | None = None, changed_files: dict[str, str] | None = None,
+            accepted_cut=frozenset()) -> TransferResult:
     """Move Local parts, assemblies and folders (entries of a Local root) into a Cloud project or folder (its key):
     each part becomes a cloud document there and its local file goes to the trash once the server has it
     (keep_local: the file stays, and an open part stays the local one). Folders go with their structure, made
@@ -943,10 +1017,12 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     folder that leads outside it (a link) is skipped, and a component file outside it is never read (made from
     the copy its assembly keeps). since / accepted: when the assembly check began and the assemblies it found
     that the person chose to move anyway; a part that an assembly not counted then uses (see used_since) keeps
-    its local file. changed_files: for each file changed since it was copied to the Cloud, "cloud" or "upload"
+    its local file. accepted_cut: what cut that check short (Scan.cut) when the person chose to move anyway: it
+    no longer keeps a file (kept_reason). changed_files: for each file changed since it was copied to the Cloud,
+    "cloud" or "upload"
     (asmplan.answer); one not answered fails the assembly move, before anything of it is sent."""
     from openswx.files import cloud as cloud_mod
-    guard = None if since is None else _Guard(since, accepted)
+    guard = None if since is None else _Guard(since, accepted, accepted_cut)
     cloud = cloud_mod.root()
     kind, ident = cloud_mod._parse(cloud_folder_key)
     if kind not in ("project", "folder"):
@@ -1024,7 +1100,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
         anchor = first_folder.parent if first_folder is not None else asmplan.AT_FIRST_TOP
         taken = _move_assemblies(result, asms, cloud_folder_key, anchor=anchor, keep_local=keep_local, within=within,
                                  accepted=accepted, since=since, answers=changed_files or {},
-                                 on_progress=on_progress)
+                                 on_progress=on_progress, accepted_cut=accepted_cut)
     for real, link, parent in files:
         if real.suffix.lower() == ASSEMBLY or _norm(real) in taken:
             continue  # (the assembly move listed it)
@@ -1075,7 +1151,7 @@ def tops_as_shown(paths: list[Path], links: list[Path]) -> list:
 
 def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], target: str, *, anchor, keep_local: bool,
                      within: Path | None, accepted, since: float | None, answers: dict[str, str],
-                     on_progress: Progress | None) -> set[str]:
+                     on_progress: Progress | None, accepted_cut=frozenset()) -> set[str]:
     """move_in's assembly move: the assemblies `asms` ((resolved file, the path to trash)) and all they use, as one
     asmmove.move into `target`; its items are added to `result` (a move that cannot start: one failed item per
     assembly, with the reason). Returns the files it dealt with (normcase), which are not moved again one by
@@ -1092,7 +1168,8 @@ def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], targ
     try:
         plan = asmmove.move(tops_as_shown(tops, [links[_norm(t)] for t in tops]), target, keep_local=keep_local, answers=answers,
                             within=within, anchor=anchor, accepted=list(accepted), since=since,
-                            reopen="none" if keep_local else "moved", on_progress=on_progress, result=result)
+                            reopen="none" if keep_local else "moved", on_progress=on_progress, result=result,
+                            accepted_cut=accepted_cut)
     except (DocumentError, OSError, ValueError) as exc:
         for real, _ in asms:
             result.add(real.name, real, "failed", str(exc))
@@ -1230,11 +1307,11 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
     from openswx.session import unlocked
     from openswx.system import recent
     if not keep_local:
-        written: list[Path] = []
-        complete = True
+        scan = Scan([], True)
         if guard is not None:
             with unlocked():  # (the disk is read with the command lock let go, just before it is taken)
-                written, complete = guard.scan()
+                scan = guard.scan()
+        written = scan[0]
         with APP.lock:  # (between commands: nothing opens or saves the file while it is checked and trashed)
             try:
                 now = _sha_file(real)
@@ -1253,8 +1330,9 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
             if user is not None:
                 raise DocumentError(f"the assembly {user.name} started using it while it was being moved, so the "
                                     f"local file was kept; the cloud part {rec.get('name')!r} holds it as well")
-            if guard is not None and (unknown or not complete):
-                raise DocumentError(UNSURE)
+            why = kept_reason(scan, unknown, guard.accepted_cut) if guard is not None else None
+            if why is not None:
+                raise DocumentError(why)
             try:
                 trash(link)
             except FileNotFoundError:

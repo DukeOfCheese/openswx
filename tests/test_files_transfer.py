@@ -798,6 +798,72 @@ def test_an_assembly_this_process_saved_before_and_another_rewrote_during_the_mo
     assert item["state"] == "failed" and "Box.oswasm" in item["reason"] and gear.exists()
 
 
+def unreadable(monkeypatch, locked: list) -> None:
+    """The folders in `locked` (a list that may grow) cannot be listed: the walk reports each and skips it."""
+    real = os.walk
+
+    def walk(top, *a, onerror=None, **k):
+        for dirpath, dirnames, filenames in real(top, *a, onerror=onerror, **k):
+            shut = {os.path.normcase(str(Path(p).resolve())) for p in locked}
+            for d in list(dirnames):
+                p = os.path.join(dirpath, d)
+                if onerror is not None and os.path.normcase(str(Path(p).resolve())) in shut:
+                    dirnames.remove(d)
+                    onerror(PermissionError(13, "Access is denied", p))
+            yield dirpath, dirnames, filenames
+    monkeypatch.setattr(os, "walk", walk)
+
+
+def test_a_folder_that_cannot_be_read_is_named_and_a_confirmed_move_goes(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    (docs / "Locked").mkdir()
+    unreadable(monkeypatch, [docs / "Locked"])
+    out = move("Gear.oswprt")
+    assert out["needs"] == "confirm_assemblies" and out["complete"] is False
+    assert "Locked" in out["message"] and "too many" not in out["message"]
+    time.sleep(transfer.WRITTEN_SLACK + 0.3)
+    out = move("Gear.oswprt", confirm_assemblies="move")  # (the same folder is still unreadable: chosen anyway)
+    assert out["ok"] == 1, out
+    assert not gear.exists()
+
+
+def test_a_confirmed_move_past_the_assembly_bound_goes(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    for i in range(5):
+        (docs / f"Other{i}.oswasm").write_text(json.dumps({"components": []}), encoding="utf-8")
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLIES", 2)
+    out = move("Gear.oswprt")
+    assert out["needs"] == "confirm_assemblies" and "too many assemblies" in out["message"]
+    out = move("Gear.oswprt", confirm_assemblies="move")
+    assert out["ok"] == 1, out
+    assert not gear.exists()
+
+
+def test_a_folder_that_becomes_unreadable_during_a_confirmed_move_keeps_the_part(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    (docs / "Locked").mkdir()
+    (docs / "Later").mkdir()
+    locked = [docs / "Locked"]
+    unreadable(monkeypatch, locked)
+    out = during_create(server, monkeypatch, lambda: locked.append(docs / "Later"), key="Gear.oswprt",
+                        confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "Later" in item["reason"] and gear.exists()
+    assert "Locked" not in item["reason"]  # (the one chosen anyway is not the reason)
+
+
+def test_a_recent_unreadable_assembly_keeps_the_part_of_a_confirmed_incomplete_move(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    (docs / "Locked").mkdir()
+    unreadable(monkeypatch, [docs / "Locked"])
+    monkeypatch.setattr(transfer, "RETRY_AFTER", 0.0)
+    out = during_create(server, monkeypatch, lambda: (docs / "Half.oswasm").write_text('{"compon', encoding="utf-8"),
+                        key="Gear.oswprt", confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and gear.exists()
+    assert "Half.oswasm" in item["reason"] and "could not be read" in item["reason"], item["reason"]
+
+
 def test_hostile_newer_assembly_files_written_during_the_upload_keep_the_part_and_raise_nothing(
         server, trash, docs, tmp_path, monkeypatch):
     gear = saved_part(docs / "Gear.oswprt")
@@ -819,7 +885,7 @@ def test_hostile_newer_assembly_files_written_during_the_upload_keep_the_part_an
     monkeypatch.setattr(transfer, "RETRY_AFTER", 0.0)
     out = during_create(server, monkeypatch, write, key="Gear.oswprt", confirm_assemblies="move")
     item = state_of(out, "Gear.oswprt")
-    assert item["state"] == "failed" and "could not be looked at" in item["reason"] and gear.exists()
+    assert item["state"] == "failed" and "could not be read" in item["reason"] and gear.exists()
 
 
 def test_hostile_newer_assembly_files_that_are_all_readable_do_not_keep_the_part(server, trash, docs, tmp_path):
@@ -840,7 +906,8 @@ def test_a_new_oversize_assembly_keeps_the_part(server, trash, docs, monkeypatch
     out = during_create(server, monkeypatch, lambda: (docs / "Big.oswasm").write_bytes(b" " * 3000),
                         key="Gear.oswprt", confirm_assemblies="move")
     item = state_of(out, "Gear.oswprt")
-    assert item["state"] == "failed" and "could not be looked at" in item["reason"] and gear.exists()
+    assert item["state"] == "failed" and gear.exists()
+    assert "Big.oswasm" in item["reason"] and "too big to check" in item["reason"]
 
 
 def test_a_new_assembly_past_the_scan_bound_keeps_the_part(server, trash, docs, monkeypatch):
@@ -852,7 +919,8 @@ def test_a_new_assembly_past_the_scan_bound_keeps_the_part(server, trash, docs, 
             assembly_using(docs / "many" / f"A{i}.oswasm", docs / "Elsewhere.oswprt")
     out = during_create(server, monkeypatch, write, key="Gear.oswprt", confirm_assemblies="move")
     item = state_of(out, "Gear.oswprt")
-    assert item["state"] == "failed" and "could not be looked at" in item["reason"] and gear.exists()
+    assert item["state"] == "failed" and gear.exists()
+    assert "cut short" in item["reason"] and "too many files and folders" in item["reason"]
 
 
 def test_a_new_half_written_assembly_keeps_the_part(server, trash, docs, monkeypatch):
@@ -862,7 +930,8 @@ def test_a_new_half_written_assembly_keeps_the_part(server, trash, docs, monkeyp
     out = during_create(server, monkeypatch, lambda: (docs / "Half.oswasm").write_text(whole[:20], encoding="utf-8"),
                         key="Gear.oswprt", confirm_assemblies="move")
     item = state_of(out, "Gear.oswprt")
-    assert item["state"] == "failed" and "could not be looked at" in item["reason"] and gear.exists()
+    assert item["state"] == "failed" and gear.exists()
+    assert "Half.oswasm" in item["reason"] and "could not be read" in item["reason"]
 
 
 def test_a_half_written_assembly_finished_within_the_retry_is_read(server, docs, monkeypatch):
