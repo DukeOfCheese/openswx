@@ -2345,6 +2345,13 @@ class DocClient:
             del CLIENTS[self.doc_id]
         if not CLIENTS:
             S.remove_command_hook(HOOK)
+        for other in list(CLIENTS.values()):  # (an open assembly whose components follow this part lets them go)
+            told = getattr(other, "part_closed", None)
+            if told is not None:
+                try:
+                    told(self.doc_id)
+                except Exception:  # noqa: BLE001 - the others are told anyway
+                    log.exception("could not tell %s that %s was closed", other.doc_id, self.doc_id)
         changed()
 
 
