@@ -138,16 +138,26 @@ def test_a_study_runs_as_a_job_with_a_progress_toast(page):
     assert "Static study" in result["toast"] and "Cancel" in result["toast"] and result["after"] == ""
 
 
-def test_assembly_dialogs(page):
+def test_assembly_dialogs(server, page):
+    # (alone, nothing earlier has loaded the page or made a part: it does both itself)
+    if not page.evaluate("!!(window.app && window.T)"):
+        page.goto(f"{server}/?token={TOKEN}")
+        page.wait_for_function("window.app && window.app.version >= 0")
+        page.evaluate(HELPERS)
     page.evaluate("""async () => {
+        T.close();
+        await T.run('new_part', {name: 'AsmPart'});
+        const sk = (await T.run('create_sketch', {plane: 'Top'})).result.sketch;
+        await T.run('sketch_rectangle', {sketch: sk, corner1: [0, 0], corner2: [20, 10]});
+        await T.run('extrude', {sketch: sk, depth: 5});
         await T.run('new_assembly', {name: 'UiAsm'});
-        await T.run('insert_component', {source: 'UiPart'});
-        await T.run('insert_component', {source: 'UiPart', position: [60, 0, 0]});
+        await T.run('insert_component', {source: 'AsmPart'});
+        await T.run('insert_component', {source: 'AsmPart', position: [60, 0, 0]});
         await window.app.refresh();
         await window.app.asmConfigDialog();
     }""")
     page.wait_for_function("T.open()")
-    assert "UiPart-1" in page.evaluate("T.text()") and "UiPart-2" in page.evaluate("T.text()")
+    assert "AsmPart-1" in page.evaluate("T.text()") and "AsmPart-2" in page.evaluate("T.text()")
     page.evaluate("async () => { T.close(); await window.app.displayStatesDialog(); }")
     assert "No display states yet" in page.evaluate("T.text()")
     page.evaluate("T.close()")

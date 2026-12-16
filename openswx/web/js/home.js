@@ -30,7 +30,10 @@ const MIXIN = {
   homeShow(tab = null) {
     this.fbState();
     if (tab) { this.homeTab = tab; this.fbOpenAt(tab); }
-    this.homeAt = this.model ? this.homeSnapshot() : null; // (what was active when it opened; at start-up: the first one shown)
+    this.homeShown = (this.homeShown || 0) + 1; // (fbOpenEntry hides Home at its end only if this did not move)
+    // what was active when it opened; at start-up: the first one shown. While a file is opening (fbOpenEntry) the
+    // document about to arrive is not a change from what Home was opened over: the first one shown is taken.
+    this.homeAt = this.model && !this.fbOpening ? this.homeSnapshot() : null;
     this.homeOpen = true;
     $("#home").classList.remove("hidden");
     this.homeRender();

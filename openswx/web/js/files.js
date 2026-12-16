@@ -283,9 +283,13 @@ const MIXIN = {
     const off = (ok) => (ok ? "" : " disabled");
     const btn = (act, ic, label, ok, tip = "") => `<button class="btn fb-act" data-act="${act}"${off(ok)}${!ok && need ? need : tip ? ` title="${esc(tip)}"` : ""}>${icon(ic)}<span>${label}</span></button>`;
     const inside = !cloud || kind === "project" || kind === "folder"; // (not in the Cloud's top or an organisation)
+    // (offline the entry's `can` is cut down to open: an editor or owner still sees New Assembly, disabled; a role
+    // that is anything else, as a listing can say, does not)
+    const maker = !cloud || can(cur, "create");
+    const showAsm = maker || (offline && ["owner", "editor"].includes(cur.role));
     bar.innerHTML = [
       inside ? btn("part", "part", "New Part", !cloud || can(cur, "create"), cloud ? "A new cloud part here" : "A new, empty part") : "",
-      inside && (!cloud || can(cur, "create")) ? btn("assembly", "assembly", "New Assembly", true, cloud ? "A new cloud assembly here" : "Put parts together") : "", // (a viewer does not see it)
+      inside && showAsm ? btn("assembly", "assembly", "New Assembly", maker, cloud ? "A new cloud assembly here" : "Put parts together") : "", // (a viewer does not see it)
       inside ? btn("folder", "folder", "New Folder", can(cur, "mkdir") || (!cloud && !fb.listing?.unreadable)) : "",
       kind === "" && cloud ? btn("org", "people", "New Organisation…", !offline) : "",
       kind === "org" ? btn("project", "folder", "New Project…", !offline) : "",
@@ -467,12 +471,18 @@ const MIXIN = {
     const fb = this.fbState();
     if (x.kind === "folder") return this.fbGo([...fb.trail, x]);
     if (!can(x, "open")) return this.toast(`${esc(x.name)} cannot be opened here`);
-    const r = await this.commandOrJob("files_open", { root: x.root, key: x.key });
-    await this.refresh();
+    const shown = this.homeShown; // (Home shown again while this opens stays: the user asked for it after the click)
+    this.fbOpening = (this.fbOpening || 0) + 1;
+    let r;
+    try {
+      r = await this.commandOrJob("files_open", { root: x.root, key: x.key });
+      await this.refresh();
+    } finally { this.fbOpening--; }
     if (!r.ok) return this.toast(r.error, "err");
     if (r.result?.warning) this.toast(r.result.warning, "warn");
     if (x.doc_id) this.refreshCollab();
-    this.homeHide(); this.vp.zoomFit(false);
+    if (this.homeShown === shown) this.homeHide();
+    this.vp.zoomFit(false);
   },
 
   fbNameDialog(title, value, okLabel, fn) {
