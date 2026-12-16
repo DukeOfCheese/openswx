@@ -392,8 +392,9 @@ def newer(client) -> list[dict]:
 
 
 def marks(client) -> dict[str, str]:
-    """Component name -> "version" (a named version newer than its pin) or "edits" (newer edits)."""
-    return {name: "version" if r["update_available"] else "edits" for r, name in _live_rows(client)}
+    """Component id -> "version" (a named version newer than its pin) or "edits" (newer edits). By id: a peer can
+    write two components one name."""
+    return {r["component"]: "version" if r["update_available"] else "edits" for r, _ in _live_rows(client)}
 
 
 def _viewer(client) -> bool:

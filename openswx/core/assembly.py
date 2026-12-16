@@ -1623,7 +1623,7 @@ class AssemblyDocument:
         version newer than the pin; "edits": newer edits; None)."""
         r = c.ref if isinstance(c.ref, dict) else {}
         return {"document": r.get("document"), "seq": r.get("seq"), "version": r.get("version"),
-                "placeholder": c.placeholder, "deleted": c.deleted, "update": marks.get(c.name),
+                "placeholder": c.placeholder, "deleted": c.deleted, "update": marks.get(c.id),
                 "pending_repin": c.id in pending}
 
     def topology(self) -> dict:
