@@ -39,8 +39,6 @@ from openswx.files import transfer as T
 log = logging.getLogger(__name__)
 
 WHAT = "copying the assembly"
-# names Windows keeps for devices, whatever the extension: such a file name gets "_" in front
-_RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))})
 _INSTANCE = re.compile(r"-\d+$")
 MAX_STEM = 110  # characters of a name before " (2)" and the extension (copies._safe keeps 120)
 
@@ -55,8 +53,7 @@ def fetch_for(server: str, cache: ST.StateCache):
 def _stem(name) -> str:
     """A name as a file name on every OS: `copies._safe`, and never a name Windows keeps for a device."""
     from openswx.collab.copies import _safe
-    s = _safe(name if isinstance(name, str) else "")[:MAX_STEM].rstrip(" .") or "Part"
-    return "_" + s if s.split(".")[0].strip().upper() in _RESERVED else s
+    return _safe(name if isinstance(name, str) else "")[:MAX_STEM].rstrip(" .") or "Part"
 
 
 def _kind(state) -> str | None:

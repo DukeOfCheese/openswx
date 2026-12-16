@@ -36,10 +36,16 @@ def worth_keeping(rolled_back: list[dict], now_ms: int) -> bool:
     return any(r.get("offline") or now_ms - int(r.get("at_ms") or 0) > COPY_AFTER_MS for r in rolled_back)
 
 
+_DEVICE = re.compile(r"(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])", re.IGNORECASE)
+
+
 def _safe(name: str) -> str:
-    """A part name as a file name on every OS (no separators, reserved characters or trailing dots)."""
+    """A part name as a file name on every OS (no separators, reserved characters, trailing dots or spaces, and
+    never a Windows device name before the first dot)."""
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "Part")).strip().rstrip(".")
-    return s[:120] or "Part"
+    if _DEVICE.fullmatch(s.split(".")[0].rstrip(" ")):  # (Windows keeps these for devices, whatever the extension)
+        s = "_" + s
+    return s[:120].rstrip(" .") or "Part"
 
 
 def name_for(part_name: str, when: datetime.datetime) -> str:
