@@ -8,6 +8,7 @@ change made in context, as one assembly change, or, while those changes wait for
 (kept in the assembly's store meta) that is made once they are accepted.
 """
 import contextlib
+import threading
 
 import pytest
 
@@ -862,7 +863,9 @@ def test_a_part_tab_closed_stops_its_components_following_after_one_pump(w):
     edit_part(pc)
     S.return_to_assembly()
     assert asm.component("Bracket-1").link == out["editing"]
-    pc.close()  # (from this thread, which holds no lock of the assembly's)
+    t = threading.Thread(target=pc.close)  # (another thread, which holds no lock of the assembly's)
+    t.start()
+    t.join()
     settle(ac)
     assert all(c.link is None and c.follows is None for c in asm.components)
 
@@ -899,9 +902,7 @@ def test_edit_in_context_ended_with_the_assembly_closed_re_pins_when_it_opens_ag
     sent = len(asm_changes(w))
     accept(pc2, a, 6)
     settle(ac)
-    if ac.repins:
-        S.collab_apply_repins()
-    [change] = asm_changes(w, sent)  # (one change)
+    [change] = asm_changes(w, sent)  # (one change, made by the applier: the state was fetched or is here)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
     assert ac.repins == []
 

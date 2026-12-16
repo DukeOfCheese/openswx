@@ -307,11 +307,16 @@ class DocStore:
         use (open here or in another window), unusable, has no meta, or its meta is not an object; False when the
         write fails."""
         try:
+            if not (ids.folder() / "docs" / _safe_host(host) / _safe_doc_id(doc_id) / "meta.json").exists():
+                return False  # (never kept: no store is taken, so none is created)
             st = DocStore(host, doc_id)
         except (StoreInUse, OSError, ValueError):
             return False
         try:
-            meta = st.read_meta()
+            try:
+                meta = st.read_meta()
+            except (OSError, RecursionError):  # (unreadable, a folder, nested without end)
+                return False
             if not isinstance(meta, dict):
                 return False
             try:
