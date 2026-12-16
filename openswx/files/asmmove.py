@@ -272,8 +272,10 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
         remove, rec = frozenset({rec["id"]}) if isinstance(rec, dict) and isinstance(rec.get("id"), str) \
             else frozenset(), None
     if rec is not None:
-        found = rec.get("content_sha") is not None and isinstance(rec.get("name"), str)
-        doc_id = rec.get("doc_id") or (transfer._find_made(server, rec) if found else None)
+        # (a hash that is not 64 lowercase hex is a damaged record's: it counts for none, and nothing is adopted)
+        sound = all(k not in rec or transfer.is_hash(rec[k]) for k in ("content_sha", "data_sha"))
+        found = sound and rec.get("content_sha") is not None and isinstance(rec.get("name"), str)
+        doc_id = (rec.get("doc_id") or (transfer._find_made(server, rec) if found else None)) if sound else None
         if doc_id and transfer._exists(doc_id) and _sent_as_now(s, rec, amap):
             if rec.get("sha") != s.sha:
                 raise DocumentError(
@@ -352,7 +354,8 @@ def _sent_as_now(s: Source, rec: dict, amap: dict) -> bool:
     file's hash."""
     if not _on_screen(s):
         return True
-    if s.kind != "assembly" or rec.get("data_sha") != _data_sha(s) or not isinstance(rec.get("content_sha"), str):
+    if s.kind != "assembly" or not transfer.is_hash(rec.get("data_sha")) or rec["data_sha"] != _data_sha(s) \
+            or not transfer.is_hash(rec.get("content_sha")):
         return False
     try:
         content, _ = _assembly_content(s, amap)
