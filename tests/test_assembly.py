@@ -200,6 +200,21 @@ def test_get_mesh_in_context_after_a_rename(tmp_path, monkeypatch):
         _close_context_docs()
 
 
+@pytest.mark.parametrize("closed", ["Fx", "CtxPlate"])
+def test_closing_a_document_of_the_context_drops_it(tmp_path, monkeypatch, closed):
+    """The context holds its two documents: once either is closed it must not keep it alive."""
+    try:
+        _context_fixture(tmp_path, monkeypatch)
+        assert S.APP.context is not None
+        S.close_document(closed)
+        S.get_model()
+        assert S.APP.context is None
+        S.get_mesh()
+        assert S.APP.context is None
+    finally:
+        _close_context_docs()
+
+
 @pytest.mark.parametrize("bad", [None, 5, "x" * 10_000, "No-Such-1"])
 def test_edit_in_context_refuses_a_bad_component_and_keeps_the_context(bad):
     S.new_part("CtxPlate")
@@ -209,7 +224,10 @@ def test_edit_in_context_refuses_a_bad_component_and_keeps_the_context(bad):
     S.new_assembly("CtxBad")
     S.insert_component("CtxPlate")
     try:
+        S.edit_in_context("CtxPlate-1")  # a context exists ...
+        S.activate_document("CtxBad")
         before = S.APP.context
+        assert before is not None
         with pytest.raises(S.CommandError):
             S.edit_in_context(bad)
         assert S.APP.context is before and S.APP.active == "CtxBad"
