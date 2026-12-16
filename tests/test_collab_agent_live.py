@@ -95,11 +95,15 @@ def test_an_agent_builds_updates_and_edits_in_context(world):
     accepted = next(d for d in a.call("collab_status")["documents"] if d["document_id"] == part)["seq"]
     assert accepted > before
     back = a.mcp("return_to_assembly")
-    if back["repin"]["pending"]:
-        a.mcp("collab_apply_repins")
+    wait_for(lambda: next((d["pending"] == 0 and d["seq"] >= accepted for d in a.call("collab_status")["documents"]
+                           if d["document_id"] == part), False), timeout=30, what="the part's edits accepted")
+    out = a.mcp("collab_apply_repins")  # (unconditionally: whichever path made the pin, it is asserted either way)
+    made = (back["repin"]["made"], out["made"])
+    assert "Plate-1" in made[0] + made[1]
+    assert not (made[0] and made[1])  # (made once, not twice)
+    assert out["dropped"] == [] and out["waiting"] == []
     assert pinned(a, "Plate-1")["cloud"]["seq"] == accepted
-    out = a.mcp("collab_apply_repins")
-    assert out == {"made": [], "dropped": [], "waiting": []}
+    assert a.mcp("collab_apply_repins") == {"made": [], "dropped": [], "waiting": []}
 
     # a viewer gets the words, not a silent failure
     cyd.call("collab_open", document_id=rig_id)

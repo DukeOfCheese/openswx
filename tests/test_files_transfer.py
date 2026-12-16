@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import shutil
 import threading
 import time
@@ -597,7 +598,9 @@ def test_an_assembly_check_cut_short_asks_first(server, trash, docs, monkeypatch
     monkeypatch.setattr(transfer, "MAX_SCAN", 200_000)
     monkeypatch.setattr(transfer, "MAX_ASSEMBLY_BYTES", 5)
     assert transfer.assembly_check([gear])[1] is False  # (an assembly too large to read: not looked at)
-    assert move("Gear.oswprt", confirm_assemblies="move")["ok"] == 1
+    time.sleep(transfer.WRITTEN_SLACK + 0.3)
+    out = move("Gear.oswprt", confirm_assemblies="move")
+    assert out["ok"] == 1, out
 
 
 # ------------------------------------------------------------------------------- a part of a newer format
@@ -752,6 +755,277 @@ def test_an_assembly_saved_before_the_check_or_accepted_does_not_keep_the_part(s
     asm._note_saved(box)  # (saved before the move: the check finds it and the person chose to move anyway)
     out = move("Gear.oswprt", confirm_assemblies="move")
     assert out["ok"] == 1 and not gear.exists()
+
+
+def test_an_assembly_saved_by_another_process_during_the_upload_keeps_its_part(server, trash, docs, monkeypatch):
+    """Written straight to the disk (not through openswx, so not in assembly.SAVED) while the part is sent."""
+    gear = saved_part(docs / "Gear.oswprt")
+    out = during_create(server, monkeypatch, lambda: assembly_using(docs / "Other.oswasm", gear),
+                        key="Gear.oswprt")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "Other.oswasm" in item["reason"]
+    assert gear.exists() and not (trash / "Gear.oswprt").exists() and len(server.created()) == 1
+
+
+def test_written_since_lists_only_new_assemblies_this_process_did_not_save(server, docs):
+    from openswx.core import assembly as asm
+    gear = saved_part(docs / "Gear.oswprt")
+    before = assembly_using(docs / "Before.oswasm", gear)
+    asm._note_saved(before)  # (saved by this process before the move began: another process may rewrite it)
+    time.sleep(0.05)
+    since = time.time()
+    asm.SAVED.append((time.time(), (docs / "Mine.oswasm").resolve()))
+    new = assembly_using(docs / "New.oswasm", gear)
+    mine = assembly_using(docs / "Mine.oswasm", gear)
+    paths, complete = transfer.written_since(since)
+    assert complete and paths == sorted([new.resolve(), before.resolve()])
+    unknown = []
+    assert transfer.used_since(gear, since, accepted=[mine, before], written=[new.resolve()],
+                               unknown=unknown) == new.resolve() and unknown == []
+    assert transfer.used_since(gear, since, accepted=[mine, new], written=[new.resolve()]) is None
+
+
+def test_an_assembly_this_process_saved_before_and_another_rewrote_during_the_move_keeps_its_part(
+        server, trash, docs, monkeypatch):
+    from openswx.core import assembly as asm
+    gear = saved_part(docs / "Gear.oswprt")
+    other = saved_part(docs / "Other.oswprt")
+    box = assembly_using(docs / "Box.oswasm", other)
+    asm._note_saved(box)  # (saved here before the move)
+    out = during_create(server, monkeypatch, lambda: assembly_using(box, gear), key="Gear.oswprt",
+                        confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "Box.oswasm" in item["reason"] and gear.exists()
+
+
+def unreadable(monkeypatch, locked: list) -> None:
+    """The folders in `locked` (a list that may grow) cannot be listed: the walk reports each and skips it."""
+    real = os.walk
+
+    def walk(top, *a, onerror=None, **k):
+        for dirpath, dirnames, filenames in real(top, *a, onerror=onerror, **k):
+            shut = {os.path.normcase(str(Path(p).resolve())) for p in locked}
+            for d in list(dirnames):
+                p = os.path.join(dirpath, d)
+                if onerror is not None and os.path.normcase(str(Path(p).resolve())) in shut:
+                    dirnames.remove(d)
+                    onerror(PermissionError(13, "Access is denied", p))
+            yield dirpath, dirnames, filenames
+    monkeypatch.setattr(os, "walk", walk)
+
+
+def test_a_folder_that_cannot_be_read_is_named_and_a_confirmed_move_goes(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    (docs / "Locked").mkdir()
+    unreadable(monkeypatch, [docs / "Locked"])
+    out = move("Gear.oswprt")
+    assert out["needs"] == "confirm_assemblies" and out["complete"] is False
+    assert "Locked" in out["message"] and "too many" not in out["message"]
+    time.sleep(transfer.WRITTEN_SLACK + 0.3)
+    out = move("Gear.oswprt", confirm_assemblies="move")  # (the same folder is still unreadable: chosen anyway)
+    assert out["ok"] == 1, out
+    assert not gear.exists()
+
+
+def test_a_confirmed_move_past_the_assembly_bound_goes(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    for i in range(5):
+        (docs / f"Other{i}.oswasm").write_text(json.dumps({"components": []}), encoding="utf-8")
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLIES", 2)
+    out = move("Gear.oswprt")
+    assert out["needs"] == "confirm_assemblies" and "too many assemblies" in out["message"]
+    out = move("Gear.oswprt", confirm_assemblies="move")
+    assert out["ok"] == 1, out
+    assert not gear.exists()
+
+
+def test_a_folder_that_becomes_unreadable_during_a_confirmed_move_keeps_the_part(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    (docs / "Locked").mkdir()
+    (docs / "Later").mkdir()
+    locked = [docs / "Locked"]
+    unreadable(monkeypatch, locked)
+    out = during_create(server, monkeypatch, lambda: locked.append(docs / "Later"), key="Gear.oswprt",
+                        confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "Later" in item["reason"] and gear.exists()
+    assert "Locked" not in item["reason"]  # (the one chosen anyway is not the reason)
+
+
+def test_a_recent_unreadable_assembly_keeps_the_part_of_a_confirmed_incomplete_move(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    (docs / "Locked").mkdir()
+    unreadable(monkeypatch, [docs / "Locked"])
+    monkeypatch.setattr(transfer, "RETRY_AFTER", 0.0)
+    out = during_create(server, monkeypatch, lambda: (docs / "Half.oswasm").write_text('{"compon', encoding="utf-8"),
+                        key="Gear.oswprt", confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and gear.exists()
+    assert "Half.oswasm" in item["reason"] and "could not be read" in item["reason"], item["reason"]
+
+
+def test_hostile_newer_assembly_files_written_during_the_upload_keep_the_part_and_raise_nothing(
+        server, trash, docs, tmp_path, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    other = docs / "Other"
+    outside = tmp_path / "outside" / "Out.oswasm"
+    outside.parent.mkdir()
+    outside.write_text("{}", encoding="utf-8")
+
+    def write():
+        other.mkdir()
+        (other / "Bad.oswasm").write_text("{not json", encoding="utf-8")
+        (other / "Empty.oswasm").write_bytes(b"")
+        (other / "Not.oswasm").write_text("[1, 2]", encoding="utf-8")
+        (other / "Away.oswasm").write_text(json.dumps({"components": [{"file": "../../x"}]}), encoding="utf-8")
+        try:
+            (other / "Link.oswasm").symlink_to(outside)
+        except OSError:
+            pass  # (no links on this system: the rest still runs)
+    monkeypatch.setattr(transfer, "RETRY_AFTER", 0.0)
+    out = during_create(server, monkeypatch, write, key="Gear.oswprt", confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and "could not be read" in item["reason"] and gear.exists()
+
+
+def test_hostile_newer_assembly_files_that_are_all_readable_do_not_keep_the_part(server, trash, docs, tmp_path):
+    gear = saved_part(docs / "Gear.oswprt")
+    other = docs / "Other"
+    other.mkdir()
+    (other / "Not.oswasm").write_text(json.dumps({"components": [5, None, {"file": 7}, {"file": ""}]}),
+                                      encoding="utf-8")
+    (other / "Away.oswasm").write_text(json.dumps({"components": [{"file": "../../x"}]}), encoding="utf-8")
+    out = move("Gear.oswprt")
+    assert out.get("ok") == 1, out
+    assert not gear.exists()
+
+
+def test_a_new_oversize_assembly_keeps_the_part(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    monkeypatch.setattr(transfer, "MAX_ASSEMBLY_BYTES", 2000)
+    out = during_create(server, monkeypatch, lambda: (docs / "Big.oswasm").write_bytes(b" " * 3000),
+                        key="Gear.oswprt", confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and gear.exists()
+    assert "Big.oswasm" in item["reason"] and "too big to check" in item["reason"]
+
+
+def test_a_new_assembly_past_the_scan_bound_keeps_the_part(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    monkeypatch.setattr(transfer, "MAX_SCAN", 20)
+
+    def write():
+        for i in range(30):
+            assembly_using(docs / "many" / f"A{i}.oswasm", docs / "Elsewhere.oswprt")
+    out = during_create(server, monkeypatch, write, key="Gear.oswprt", confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and gear.exists()
+    assert "cut short" in item["reason"] and "too many files and folders" in item["reason"]
+
+
+def test_a_new_half_written_assembly_keeps_the_part(server, trash, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    monkeypatch.setattr(transfer, "RETRY_AFTER", 0.0)
+    whole = json.dumps({"components": [{"file": str(gear)}]})
+    out = during_create(server, monkeypatch, lambda: (docs / "Half.oswasm").write_text(whole[:20], encoding="utf-8"),
+                        key="Gear.oswprt", confirm_assemblies="move")
+    item = state_of(out, "Gear.oswprt")
+    assert item["state"] == "failed" and gear.exists()
+    assert "Half.oswasm" in item["reason"] and "could not be read" in item["reason"]
+
+
+def test_a_half_written_assembly_finished_within_the_retry_is_read(server, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    half = docs / "Half.oswasm"
+    whole = json.dumps({"components": [{"file": str(gear)}]})
+    half.write_text(whole[:20], encoding="utf-8")
+    monkeypatch.setattr(transfer.time, "sleep", lambda s: half.write_text(whole, encoding="utf-8"))
+    paths, complete = transfer.written_since(time.time() - 60)
+    assert complete and paths == [half.resolve()]
+
+
+def test_written_since_stops_at_the_scan_bound(server, docs, monkeypatch):
+    gear = saved_part(docs / "Gear.oswprt")
+    for f in range(50):
+        assembly_using(docs / "many" / f"A{f}.oswasm", gear)
+    since = time.time() - 60
+    paths, complete = transfer.written_since(since)
+    assert len(paths) == 50 and complete
+    monkeypatch.setattr(transfer, "MAX_SCAN", 10)
+    assert transfer.written_since(since) == ([], False)  # (the folder's 50 entries are past the bound: none read)
+
+
+def test_written_since_sees_a_file_whose_mtime_is_old_but_that_was_just_copied_in(server, docs):
+    gear = saved_part(docs / "Gear.oswprt")
+    f = assembly_using(docs / "Copied.oswasm", gear)
+    os.utime(f, (time.time() - 3600, time.time() - 3600))  # (a copy that kept its mtime: ctime is now)
+    assert transfer.written_since(time.time() - 60) == ([f.resolve()], True)
+
+
+def test_the_walk_does_not_follow_a_link_to_a_folder(server, docs, tmp_path):
+    gear = saved_part(docs / "Gear.oswprt")
+    elsewhere = tmp_path / "elsewhere"
+    assembly_using(elsewhere / "Box.oswasm", gear)
+    try:
+        (docs / "Link").symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("this system does not let the tests make links")
+    assert transfer.written_since(time.time() - 60) == ([], True)
+
+
+class _Reparse:
+    """What os.lstat gives for a folder that is a reparse point: OneDrive's Files On-Demand (a cloud tag) or a mount
+    point (a junction)."""
+
+    def __init__(self, real, tag):
+        self.st_mode, self.st_file_attributes, self.st_reparse_tag = real.st_mode, 0x400, tag
+
+    def __getattr__(self, name):
+        raise AttributeError(name)
+
+
+@pytest.mark.parametrize("tag,walked", [(0x9000601A, True),  # (IO_REPARSE_TAG_CLOUD_6: a OneDrive folder)
+                                        (0xA0000003, False),  # (IO_REPARSE_TAG_MOUNT_POINT: a junction)
+                                        (0xA000000C, False)])  # (IO_REPARSE_TAG_SYMLINK: a name surrogate)
+def test_a_cloud_synced_folder_is_walked_and_a_junction_is_not(server, docs, monkeypatch, tag, walked):
+    gear = saved_part(docs / "Gear.oswprt")
+    box = assembly_using(docs / "OneDrive" / "Box.oswasm", gear)
+    real_lstat, folder = os.lstat, os.path.normcase(str(docs / "OneDrive"))
+
+    def lstat(p, *a, **k):
+        st = real_lstat(p, *a, **k)
+        return _Reparse(st, tag) if os.path.normcase(os.fspath(p)) == folder else st
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.delattr(os.path, "isjunction", raising=False)  # (Python 3.11)
+    assert transfer.written_since(time.time() - 60) == (([box.resolve()] if walked else []), True)
+
+
+def test_a_file_named_like_an_assembly_that_is_no_regular_file_is_never_read(server, docs, monkeypatch):
+    import stat as st_
+    gear = saved_part(docs / "Gear.oswprt")
+    box = assembly_using(docs / "Box.oswasm", gear)
+    pipe = docs / "Pipe.oswasm"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(pipe)  # (reading it would wait for a writer for ever)
+    else:  # (Windows: a file that says it is a FIFO)
+        pipe.write_bytes(b"")
+        real = Path.stat
+
+        def fake_stat(self, *a, **k):
+            got = real(self, *a, **k)
+            if self.name != "Pipe.oswasm":
+                return got
+            return os.stat_result((st_.S_IFIFO | 0o644,) + tuple(got)[1:])
+        monkeypatch.setattr(Path, "stat", fake_stat)
+    read = []
+    real_read = transfer.Path.read_text
+
+    def recording(self, *a, **k):
+        read.append(self.name)
+        return real_read(self, *a, **k)
+    monkeypatch.setattr(transfer.Path, "read_text", recording)
+    assert transfer.written_since(time.time() - 60) == ([box.resolve()], True)
+    assert "Pipe.oswasm" not in read
 
 
 def test_an_open_assembly_outside_the_local_roots_keeps_its_part(server, trash, docs, tmp_path):

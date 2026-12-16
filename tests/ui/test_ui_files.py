@@ -102,12 +102,20 @@ def row(name: str) -> str:
 
 @pytest.fixture(scope="module")
 def browser():
-    """One Playwright for the module (a second sync_playwright cannot start while the first runs)."""
+    """One Playwright for the module (a second sync_playwright cannot start while the first runs).
+
+    OPENSWX_UI_BROWSER picks the engine: chromium (the default), webkit or firefox; an unknown name fails here.
+    """
+    name = os.environ.get("OPENSWX_UI_BROWSER", "chromium")
     with sync_api.sync_playwright() as p:
+        if name not in ("chromium", "webkit", "firefox"):
+            pytest.fail(f"OPENSWX_UI_BROWSER={name!r} is not a browser (chromium, webkit or firefox)")
         try:
-            b = p.chromium.launch()
+            b = getattr(p, name).launch()
         except Exception as exc:  # noqa: BLE001 - no browser binary on this machine
-            pytest.skip(f"no browser to drive: {exc}")
+            if os.environ.get("CI"):  # (a CI run that tests nothing must not pass)
+                pytest.fail(f"no {name} to drive: {exc}")
+            pytest.skip(f"no {name} to drive: {exc}")
         yield b
         b.close()
 
@@ -419,7 +427,93 @@ def test_offline_a_banner_says_so_and_write_actions_are_disabled(local):
     items = page.evaluate("[...document.querySelectorAll('#ctxmenu .cx-item')].map((e) => e.innerText.trim())")
     assert "Open" in items and not any(i.startswith(("Rename", "Delete", "Move")) for i in items)
     page.mouse.click(5, 790)
+    page.evaluate("document.querySelector('#ctxmenu').classList.add('hidden')")  # (a click at the edge may not reach the page's handler)
     page.evaluate("T.setOffline(false); T.real()")
+
+
+def test_home_shown_again_while_a_file_opens_stays_shown(local):
+    page, docs = local["page"], local["docs"]
+    make_part(page, docs / "Slow one.oswprt", "Slow one")
+    page.evaluate("window.app.homeShow('local')")
+    page.wait_for_selector(row("Slow one.oswprt"))
+    page.evaluate("document.querySelector('#ctxmenu').classList.add('hidden')")  # (an earlier test's menu may still be up)
+    page.evaluate("""() => {
+        const app = window.app, real = app._realApi;
+        app.api = async (url, body) => {
+          if (body && body.name === 'files_open') await new Promise((r) => setTimeout(r, 500));
+          return real(url, body);
+        };
+    }""")
+    try:
+        page.dblclick(row("Slow one.oswprt"))
+        page.evaluate("window.app.homeShow()")  # (before the open answers)
+        page.wait_for_function("window.app.model.name === 'Slow one'")
+        page.wait_for_function("!window.app.fbOpening")  # (fbOpenEntry has run to its end)
+        page.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        assert page.evaluate(SHOWN)
+    finally:
+        page.evaluate("window.app.api = window.app._realApi")
+
+
+def offline_editor_listing(page, role):
+    """A cloud project listing, offline, whose parent entry has this role (any value, as a hostile server sends it)."""
+    page.evaluate("""(role) => {
+      const signedIn = {signed_in: true, server: 'https://collab.example', user: 'Ada'};
+      const proj = {root: 'cloud', key: 'project:p1', name: 'Proj', kind: 'folder', path: ['Org', 'Proj'], can: ['open']};
+      if (role !== null) proj.role = role;  // (null: the field is missing)
+      const org = {root: 'cloud', key: 'org:o1', name: 'Org', kind: 'folder', path: ['Org'], role: 'owner', can: ['open']};
+      T.fake({
+        files_roots: () => ({roots: [{root: 'local', key: '', name: 'docs', kind: 'folder', path: [], can: ['create', 'mkdir', 'open']},
+          {root: 'cloud', key: '', name: 'Cloud', kind: 'folder', path: [], sync: signedIn, can: ['open']}]}),
+        files_list: (a) => {
+          if (a.root !== 'cloud') return null;
+          if (!a.key) return {parent: {root: 'cloud', key: '', name: 'Cloud', path: [], sync: signedIn, can: ['open']}, entries: [org], unreadable: false};
+          if (a.key === 'org:o1') return {parent: org, entries: [proj], unreadable: false};
+          return {parent: {...proj, sync: {offline: true, saved_at: 1700000000}}, entries: [], unreadable: false};
+        },
+        collab_status: () => ({available: true, signed_in: true, server: 'https://collab.example', user: {id: 'u1', name: 'Ada'}, documents: []}),
+        collab_members: () => ({members: [], invites: []}),
+        collab_project_members: () => ({members: []}),
+      });
+    }""", role)
+    page.evaluate("window.app.homeShow('cloud')")
+    page.wait_for_function(SHOWN)
+    page.click(node("cloud|"))
+    page.dblclick(row("Org"))
+    page.dblclick(row("Proj"))
+    page.wait_for_selector("#home .fb-banner.offline")
+
+
+def test_new_assembly_is_disabled_not_hidden_offline(local):
+    page = local["page"]
+    page.evaluate("window.app.api = window.app._realApi")
+    page.evaluate(CLOUD_FAKE, STATES)
+    page.evaluate("window.app.homeShow('cloud')")
+    page.wait_for_function(SHOWN)
+    page.click(node("cloud|"))
+    page.dblclick(row("Org"))
+    page.dblclick(row("Proj"))
+    page.wait_for_function("T.rows().length === 8")
+    btn = "#home .fb-bar [data-act='assembly']"
+    assert page.is_visible(btn) and page.is_enabled(btn)
+    page.evaluate("T.setOffline(true); window.app.homeRender()")
+    page.wait_for_selector("#home .fb-banner.offline")
+    assert page.is_visible(btn) and page.is_disabled(btn)
+    assert page.get_attribute(btn, "title") == "Needs a connection to the server"
+    page.evaluate("T.setOffline(false); window.app.homeRender()")
+    page.wait_for_function("!document.querySelector('#home .fb-banner.offline')")
+    assert page.is_visible(btn) and page.is_enabled(btn)
+    page.evaluate("T.real()")
+
+
+@pytest.mark.parametrize("role", ["viewer", None, 5, "<b>x</b>"])
+def test_offline_new_assembly_is_not_offered_for_a_role_that_is_not_an_editor_s(local, role):
+    page = local["page"]
+    page.evaluate("window.app.api = window.app._realApi")
+    offline_editor_listing(page, role)
+    assert page.locator("#home .fb-bar [data-act='assembly']").count() == 0
+    assert not page.evaluate("[...document.querySelectorAll('#home .fb-bar b')].length")
+    page.evaluate("T.real()")
 
 
 ISSUES = """() => {
@@ -579,6 +673,18 @@ def go_rover(page):
     page.wait_for_function("JSON.stringify(T.crumbs()) === JSON.stringify(['Cloud', 'Robotics', 'Rover'])")
 
 
+def ensure_brackets(page) -> None:
+    """The Brackets folder under Rover (made by the first cloud test; a test run alone makes it here)."""
+    go_rover(page)
+    if page.locator(row("Brackets")).count():
+        return
+    page.click("#home .fb-bar [data-act='folder']")
+    page.wait_for_function("T.open() && document.querySelector('#fb-name')")
+    page.fill("#fb-name", "Brackets")
+    page.evaluate("T.ok()")
+    page.wait_for_selector(row("Brackets"))
+
+
 def expand_to(page, label: str) -> str:
     """Expand the Cloud tree down to the node called label (under Robotics › Rover); its selector."""
     page.evaluate("window.app.fbReveal()")
@@ -600,6 +706,7 @@ def test_a_project_s_folders_and_new_folder_in_the_cloud(cloud):
 
 def test_dragging_a_local_part_onto_a_cloud_folder_moves_it_to_the_cloud(cloud):
     page, docs = cloud["page"], cloud["docs"]
+    ensure_brackets(page)  # (a run of the drag tests alone makes the folder here)
     make_part(page, docs / "Plate.oswprt", "Plate")
     page.dblclick(row("Brackets"))  # (the tree knows the way down to it)
     page.wait_for_function("T.crumbs().at(-1) === 'Brackets'")
@@ -609,6 +716,7 @@ def test_dragging_a_local_part_onto_a_cloud_folder_moves_it_to_the_cloud(cloud):
     page.drag_and_drop(row("Plate.oswprt"), target)
     page.wait_for_function("!document.querySelector(\"#home .fb-row[data-key='Plate.oswprt']\")", timeout=30000)
     assert page.evaluate("window.app.fb.hint") == "Move to Cloud"
+    cloud["plate"] = True  # (the next drag test finds the part in the cloud; run alone, it puts it there itself)
     assert not (docs / "Plate.oswprt").exists() and (cloud["trash"] / "Plate.oswprt").exists()  # (in the recycle bin once the server had it)
     page.click(target)
     page.wait_for_selector(row("Plate"))
@@ -617,12 +725,16 @@ def test_dragging_a_local_part_onto_a_cloud_folder_moves_it_to_the_cloud(cloud):
 
 def test_the_assembly_prompt_offers_copy_to_cloud_instead_and_move_anyway(cloud):
     page, docs = cloud["page"], cloud["docs"]
+    ensure_brackets(page)
+    page.dblclick(row("Brackets"))  # (the tree knows the way down to it, as it did after the test before)
+    page.wait_for_function("T.crumbs().at(-1) === 'Brackets'")
     make_part(page, docs / "Wheel.oswprt", "Wheel")
+    target = expand_to(page, "Brackets")  # (while Brackets is the folder shown: the tree opens the way down to it)
     (docs / "Cart.oswasm").write_text(json.dumps({"components": [{"name": "w", "file": "Wheel.oswprt", "part": {}}]}),
                                       encoding="utf-8")
     page.click(node("local|"))
     page.wait_for_selector(row("Wheel.oswprt"))
-    page.drag_and_drop(row("Wheel.oswprt"), expand_to(page, "Brackets"))
+    page.drag_and_drop(row("Wheel.oswprt"), target)
     page.wait_for_function("T.open() && T.text().includes('Cart.oswasm')", timeout=30000)
     buttons = page.evaluate("[...document.querySelectorAll('#modal-box .mb-foot .btn')].map((b) => b.textContent)")
     assert "Copy to Cloud instead" in buttons and "Move anyway" in buttons
@@ -852,8 +964,19 @@ def test_copying_a_cloud_assembly_out_says_what_was_copied_and_what_was_skipped(
 
 def test_dragging_a_cloud_part_onto_a_local_folder_copies_it(cloud):
     page, docs = cloud["page"], cloud["docs"]
+    ensure_brackets(page)
+    page.dblclick(row("Brackets"))
+    page.wait_for_function("T.crumbs().at(-1) === 'Brackets'")
+    if not cloud.get("plate"):  # (run alone: put the part there first, through the same drag)
+        make_part(page, docs / "Plate.oswprt", "Plate")
+        target = expand_to(page, "Brackets")
+        page.click(node("local|"))
+        page.wait_for_selector(row("Plate.oswprt"))
+        page.drag_and_drop(row("Plate.oswprt"), target)
+        page.wait_for_function("!document.querySelector(\"#home .fb-row[data-key='Plate.oswprt']\")", timeout=30000)
     page.click(expand_to(page, "Brackets"))
     page.wait_for_selector(row("Plate"))
+    (docs / "Plate.oswprt").unlink(missing_ok=True)  # (the copy must be made by the drag, not found already)
     page.drag_and_drop(row("Plate"), node("local|"))
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('Copied to this computer')", timeout=30000)
     assert page.evaluate("window.app.fb.hint") == "Copy to this computer"
@@ -911,7 +1034,7 @@ def test_double_click_opens_a_cloud_part(cloud):
 
 def test_new_assembly_in_a_live_cloud_folder_creates_it_there_and_opens_it(cloud):
     page = cloud["page"]
-    go_rover(page)
+    ensure_brackets(page)
     page.dblclick(row("Brackets"))
     page.wait_for_function("T.crumbs().join('/') === 'Cloud/Robotics/Rover/Brackets'")
     page.click("#home .fb-bar [data-act='assembly']")
@@ -926,4 +1049,4 @@ def test_new_assembly_in_a_live_cloud_folder_creates_it_there_and_opens_it(cloud
     page.wait_for_function("T.crumbs().join('/') === 'Cloud/Robotics/Rover/Brackets' && T.rows().includes('Frame')", timeout=30000)
     assert page.get_attribute(f"{row('Frame')} .fb-sync", "data-s") in ("up", "waiting")
     svg = "e => e.closest('.fb-row').querySelector('svg').innerHTML"
-    assert page.eval_on_selector(f"{row('Frame')} .fb-name", svg) != page.eval_on_selector(f"{row('Plate')} .fb-name", svg)  # (the assembly's icon, not a part's)
+    assert "#icon-assembly" in page.eval_on_selector(f"{row('Frame')} .fb-name", svg)  # (the assembly's icon, not a part's)

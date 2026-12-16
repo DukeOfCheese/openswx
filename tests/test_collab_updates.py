@@ -648,3 +648,28 @@ def test_a_pin_moved_since_the_last_check_is_checked_again(w):
                            "value": True}]))
     settle(c)
     assert updates.CHECKER.settle() and w.fake.count("GET", REFS) == n
+
+
+def test_marks_are_per_component_when_two_share_a_name(w):
+    _, asm, c = opened(w)
+    base, bracket = asm.component("Base-1"), asm.component("Bracket-1")
+    kid = bracket.id
+    rows = [row(asm, "Base-1", BASE, 3, 3), row(asm, "Bracket-1", BRACKET, 5, 6)]  # (only Bracket moved on)
+    base.name = "Bracket-1"  # (a peer can write that: two components, one name, pinned to different documents)
+    w.fake.references[ASM] = rows
+    checked(c)
+    assert updates.marks(c) == {kid: "edits"}
+    by_doc = {x["cloud"]["document"]: x["cloud"]["update"] for x in asm.summary()["components"]
+              if x["name"] == "Bracket-1"}
+    assert by_doc[BASE] is None and by_doc[BRACKET] == "edits"
+
+
+@pytest.mark.parametrize("ref", ["u9.nobody.1", "0" * 32, 5, None, "x" * 10_000])
+def test_rows_naming_unknown_or_bad_ids_mark_nothing(w, ref):
+    _, asm, c = opened(w)
+    bracket_moved_on(w, asm)
+    checked(c)
+    assert updates.marks(c)  # (the friendly rows mark)
+    c.references = {**c.references, "rows": [{**r, "component": ref} for r in c.references["rows"]]}
+    assert updates.marks(c) == {}
+    assert asm.summary()["components"]  # (the summary still lists)

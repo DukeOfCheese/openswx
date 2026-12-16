@@ -160,6 +160,49 @@ def _within(repins: list[dict]) -> list[dict]:
     return out[::-1]
 
 
+def merge_repin(repins: list[dict], new: dict) -> list[dict]:
+    """`repins` with `new` added: merged into the one of the same part and pin (its components and waits joined, the
+    later state wins), which then goes last (the newest is kept the longest); else `new` goes last. Within the limits
+    (`_within`). Neither `repins` nor its entries are changed."""
+    same = next((x for x in repins if x["document"] == new["document"] and x["from_seq"] == new["from_seq"]), None)
+    if same is None:
+        return _within([*repins, new])
+    merged = dict(same)
+    merged["components"] = list(dict.fromkeys(same["components"] + new["components"]))[:MAX_REPIN_COMPONENTS]
+    merged["waits"] = list(dict.fromkeys(same["waits"] + new["waits"]))[-WAITS_KEPT:]
+    if new.get("seq") is not None and (same.get("seq") is None or new["seq"] > same["seq"]):
+        merged["seq"] = new["seq"]
+    if new.get("refused"):
+        merged["refused"] = True
+    return _within([x for x in repins if x is not same] + [merged])
+
+
+def _new_repin(rp: dict) -> dict:
+    """A re-pin as `add_repin` takes it, rebuilt from its four fields and bounded."""
+    return {"components": list(dict.fromkeys(rp["components"]))[:MAX_REPIN_COMPONENTS], "document": rp["document"],
+            "from_seq": rp["from_seq"], "waits": list(dict.fromkeys(rp["waits"]))[-WAITS_KEPT:]}  # (the newest)
+
+
+def add_repin_to_store(host: str, assembly: str, rp: dict) -> bool:
+    """A re-pin ({components, document, from_seq, waits}) added to the pending re-pins in the store of assembly
+    `assembly`, which is not open here (merge_repin: it is made when the assembly opens again). False, and nothing
+    written, when `rp` is not a re-pin `read_repins` would keep, or the store cannot be taken (open in another window)
+    or has no meta, or cannot be written; never raises for a damaged store. A close of the assembly in progress on
+    another thread is waited for first (doc.DocClient.wait_closed)."""
+    try:
+        new = _new_repin(rp)
+    except (KeyError, TypeError):
+        return False
+    if not read_repins([new]):
+        return False
+    closing = D.CLIENTS.get(assembly)
+    if closing is not None and closing.closed:  # (its close, on another thread, has not let the store go yet)
+        closing.wait_closed()
+    from openswx.collab.store import DocStore
+    return DocStore.edit_meta_of(host, assembly, lambda meta: {
+        "repins": merge_repin(read_repins(meta.get("repins")), new)})
+
+
 def fold(rp: dict, answers: tuple[dict, list, dict]) -> bool:
     """Take `answers` (doc.read_answers: accepted, refused, replaced) into the pending re-pin `rp`, in place: an
     accepted change leaves its waits (its seq kept when higher), a change made again is waited for under its new id,
@@ -270,6 +313,7 @@ class AsmClient(D.DocClient):
         # (answers part clients handed over, joined per part, only those the re-pins wait for: `_take_answers`)
         self._answers_in: dict[str, tuple[dict, list, dict]] = {}
         self._watched: dict[str, set] = {}  # (part -> the change ids its part client was told the re-pins wait for)
+        self._follow_due = False  # (a part the components follow was closed: the applier points them away from it)
 
     # ------------------------------------------------------------------------------------------- opening
 
@@ -658,7 +702,7 @@ class AsmClient(D.DocClient):
             updates.poke(self, throttle=m.get("t") == "reference.update")
 
     def update_marks(self) -> dict[str, str]:
-        """Component name -> "version" | "edits": the components whose document moved on (the summary's markers)."""
+        """Component id -> "version" | "edits": the components whose document moved on (the summary's markers)."""
         return updates.marks(self)
 
     def cloud_banner(self) -> dict | None:
@@ -789,10 +833,18 @@ class AsmClient(D.DocClient):
         if isinstance(cl, dict) and cl.get("assembly") == self.doc_id and cl.get("host") == self.host:
             for i in cl.get("components") or []:
                 want[i] = (cl.get("document"), cl.get("from_seq"))
-        for rp in self.repins:
+        for rp in list(self.repins):
             for i in rp["components"]:
                 want.setdefault(i, (rp["document"], rp["from_seq"]))
         return want
+
+    def part_closed(self, document: str) -> None:
+        """A cloud part client of this process was closed (any thread, any lock): when components follow it, the
+        applier points them away from it (`follow`, in the next pump)."""
+        if self.closed or document not in {d for d, _ in self._followed().values()}:
+            return
+        self._follow_due = True
+        D.APPLIER.poke()
 
     def follow(self) -> None:
         """Point the components that follow an open part at it (their local `link`: shown live, never written), the
@@ -877,6 +929,9 @@ class AsmClient(D.DocClient):
                 cc.settle_cloud_context()
             except Exception:  # noqa: BLE001 - the next pump or command tries again
                 log.exception("could not end Edit Part in context on %s", self.doc_id)
+        if self._follow_due and not self.closed:
+            self._follow_due = False
+            self.follow()
         if self._repins_due and not self.closed and self.repins and self.doc is not None:
             self._repins_due = False
             try:
@@ -907,14 +962,39 @@ class AsmClient(D.DocClient):
                 log.exception("could not write the pending re-pins of %s", self.doc_id)
                 return
         # (kept here now: the part need not keep the answers of the changes no longer waited for. A part not open here
-        # is not told; what it keeps is bounded by doc.WATCH_KEPT)
+        # has them taken out of its meta's `watch` (one locked write; if its store is in use, they stay, bounded by
+        # doc.WATCH_KEPT))
         now = self._waited()
         for document, ids in self._watched.items():
             left = ids - now.get(document, set())
-            pc = self._part_client(document) if left else None
+            if not left:
+                continue
+            pc = self._part_client(document)
             if pc is not None:
                 pc.unwatch_changes(left, keep=now.get(document, set()))
+            else:
+                self._unwatch_in_store(document, left, now.get(document, set()))
         self._watched = now
+
+    def _unwatch_in_store(self, document: str, left: set, keep: set) -> None:
+        """Take the change ids `left` (and those they were made again as, unless in `keep`) out of the `watch` of the
+        meta of part `document`, which is not open here (what `unwatch_changes` does for an open one)."""
+        from openswx.collab.store import DocStore
+
+        def edit(meta: dict) -> dict:
+            rep = D.read_answers(meta)[2]
+            gone = set()
+            for k in left:
+                for _ in range(16):  # (made again, perhaps more than once: a bounded walk)
+                    if k in keep:
+                        break
+                    gone.add(k)
+                    if k not in rep:
+                        break
+                    k = rep[k]
+            return {"watch": [x for x in D.read_watch(meta) if x not in gone] or None}
+
+        DocStore.edit_meta_of(self.host, document, edit)
 
     def _answers(self, document: str) -> tuple[dict, list, dict]:
         """The answers to this user's changes of part `document`: its open client's, else its store's meta."""
@@ -934,12 +1014,14 @@ class AsmClient(D.DocClient):
         return out
 
     def _state_here(self, key: tuple[str, int]) -> bool:
-        """Whether state `key` is in the cache, put there from the part's engine (open here, or its store) when that
-        is at that seq (no network)."""
+        """Whether state `key` is in the cache, put there from the part's engine (open here; its store too, but never
+        under the command lock) when that is at that seq (no network)."""
         from openswx.collab import blobs as B
         if self.cache.has(*key):
             return True
-        stored = ST.from_store(self.host, key[0])
+        stored = ST.from_open_client(self.host, key[0])
+        if stored is None and not S.lock_held():
+            stored = ST.from_store(self.host, key[0])
         if stored is None or stored[0] != key[1]:
             return False
         sink: dict[str, bytes] = {}
@@ -1000,25 +1082,12 @@ class AsmClient(D.DocClient):
         (its components and waits joined: the later state wins), kept in the store's meta, then made when it can be
         (make_repins; make=False: by the applier, as soon as it can, or when the assembly opens again). Returns
         make_repins's answer (make=False: nothing made yet)."""
-        new = {"components": list(dict.fromkeys(rp["components"]))[:MAX_REPIN_COMPONENTS], "document": rp["document"],
-               "from_seq": rp["from_seq"], "waits": list(dict.fromkeys(rp["waits"]))[-WAITS_KEPT:]}  # (the newest)
+        new = _new_repin(rp)
         pc = self._part_client(new["document"])
         if pc is not None:  # (their answers kept by the part until they are taken in here: never pushed out)
             self._watched.setdefault(new["document"], set()).update(pc.watch_changes(new["waits"]))
         fold(new, self._answers(new["document"]))  # (what is answered already: its seq, or refused; at most WAITS_KEPT)
-        same = next((x for x in self.repins if x["document"] == new["document"] and x["from_seq"] == new["from_seq"]),
-                    None)
-        if same is not None:
-            same["components"] = list(dict.fromkeys(same["components"] + new["components"]))[:MAX_REPIN_COMPONENTS]
-            same["waits"] = list(dict.fromkeys(same["waits"] + new["waits"]))[-WAITS_KEPT:]
-            if new.get("seq") is not None and (same.get("seq") is None or new["seq"] > same["seq"]):
-                same["seq"] = new["seq"]
-            if new.get("refused"):
-                same["refused"] = True
-            self.repins = [x for x in self.repins if x is not same] + [same]  # (the newest: kept the longest)
-        else:
-            self.repins = [*self.repins, new]
-        self.repins = _within(self.repins)
+        self.repins = merge_repin(self.repins, new)
         self._write_repins()
         try:
             if not make:

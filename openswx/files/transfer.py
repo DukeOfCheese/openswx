@@ -51,8 +51,10 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -596,7 +598,8 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
     looked at every assembly. Bounded: Local roots only (links to folders not followed, hidden folders skipped),
     at most MAX_ASSEMBLIES files and MAX_SCAN folder entries, none larger than MAX_ASSEMBLY_BYTES; hitting a bound
     makes the check incomplete (an assembly not looked at may use a part). A file that cannot be read as an
-    assembly is skipped (it is not one openswx can open either)."""
+    assembly is skipped (it is not one openswx can open either). A Scan: its `cut` and `unsure` say why it is
+    incomplete (incomplete_message)."""
     from openswx.core.assembly import referenced_files
     wanted, keys = set(), set()
     for p in paths:
@@ -608,9 +611,54 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
         if k is not None:
             keys.add(k)
     if not wanted:
-        return [], True
+        return Scan([], True)
     out: list[Path] = []
-    complete = True
+    state = {"complete": True}
+    for p in _assembly_files(state):
+        try:
+            refs = referenced_files(p)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            continue
+        if any(os.path.normcase(str(r)) in wanted or (keys and _file_key(r) in keys) for r in refs):
+            try:
+                out.append(p.resolve())
+            except OSError:
+                continue
+    return Scan(sorted(set(out)), state["complete"], state["cut"], [(p, TOO_BIG) for p in state["oversize"]])
+
+
+_NAME_SURROGATE = 0x20000000  # (a reparse tag's bit for "this names another file or folder": links, mount points)
+
+
+def _is_link(path: str) -> bool:
+    """Whether `path` is a link to a folder: a symbolic link, or on Windows a junction (a mount point) or another
+    reparse point whose tag names another place. Other reparse points are folders like any other: OneDrive's Files
+    On-Demand folders are reparse points (a cloud tag) and are walked."""
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)  # (Python 3.12 and later)
+    if isjunction is not None and isjunction(path):
+        return True
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)  # (0 off Windows, and for a folder that is no reparse point)
+    except OSError:
+        return False
+    return tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003) or bool(tag & _NAME_SURROGATE)
+
+
+def _assembly_files(state: dict):
+    """The .oswasm files of the Local roots, with the bounds of the assembly check (see assembly_check): links to
+    folders (symbolic links and Windows junctions) not followed, hidden folders and files skipped, regular files
+    only, at most MAX_SCAN folder entries and MAX_ASSEMBLIES files, none larger than MAX_ASSEMBLY_BYTES (those are
+    listed in state["oversize"]). state["complete"] becomes False when a bound or an unreadable folder left a file
+    unlooked at; state["cut"] says which (cut_words)."""
+    state.setdefault("oversize", [])
+    state["whole"] = True  # (False once a bound or an unreadable folder cut the walk short)
+    state["cut"] = set()  # (why: cut_words)
+
+    def failed(exc: OSError) -> None:
+        state["complete"] = state["whole"] = False  # (a folder that could not be listed: it may hold an assembly)
+        state["cut"].add(("folder", str(exc.filename or "")))
     seen_files = scanned = 0
     seen_roots: set[str] = set()
     for root in _local_roots().values():
@@ -618,33 +666,158 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
         if str(top) in seen_roots:
             continue
         seen_roots.add(str(top))
-        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False, onerror=failed):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and not _is_link(os.path.join(dirpath, d))]
             scanned += len(dirnames) + len(filenames)
             if scanned > MAX_SCAN:
                 log.warning("assembly check stopped after %d entries", MAX_SCAN)
-                return sorted(set(out)), False
+                state["complete"] = state["whole"] = False
+                state["cut"].add(("scan", ""))
+                return
             for f in filenames:
                 if not f.lower().endswith(".oswasm") or f.startswith("."):
                     continue
                 seen_files += 1
                 if seen_files > MAX_ASSEMBLIES:
                     log.warning("assembly check stopped after %d assemblies", MAX_ASSEMBLIES)
-                    return sorted(set(out)), False
+                    state["complete"] = state["whole"] = False
+                    state["cut"].add(("assemblies", ""))
+                    return
                 p = Path(dirpath) / f
                 try:
-                    if p.stat().st_size > MAX_ASSEMBLY_BYTES:
-                        complete = False  # (not read: it may use a part)
+                    st = p.stat()
+                    if not stat.S_ISREG(st.st_mode):  # (a pipe or a device named like an assembly: never read)
                         continue
-                    refs = referenced_files(p)
-                except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+                    if st.st_size > MAX_ASSEMBLY_BYTES:
+                        state["complete"] = False  # (not read: it may use a part)
+                        state["oversize"].append(p)
+                        continue
+                except OSError:
                     continue
-                if any(os.path.normcase(str(r)) in wanted or (keys and _file_key(r) in keys) for r in refs):
-                    try:
-                        out.append(p.resolve())
-                    except OSError:
-                        continue
-    return sorted(set(out)), complete
+                yield p
+
+
+WRITTEN_SLACK = 2.0  # seconds: a file system's clock is coarser than ours (a file saved at `since` may read earlier)
+RETRY_AFTER = 0.2  # seconds: a new assembly that cannot be read yet may be half written (a save is not atomic)
+
+NOT_READ, TOO_BIG = "could not be read", "is too big to check"
+UNSURE = ("the assembly {name}, saved while it was being moved, {why}, so the local file was kept: it is in the Cloud "
+          "as well")
+CUT_SHORT = ("the check for assemblies saved while it was being moved was cut short ({what}), so the local file was "
+             "kept: it is in the Cloud as well")
+NAMED = 3  # (folders or assemblies named in a message; the others counted)
+
+
+class Scan(tuple):
+    """What a walk of the Local roots for assemblies found: the pair (paths, complete), with why it is not complete:
+    `cut`, a set of (kind, detail) for what cut the walk short ("folder", its path: it could not be listed;
+    "scan": past MAX_SCAN entries; "assemblies": past MAX_ASSEMBLIES files), and `unsure`, (path, NOT_READ or
+    TOO_BIG) for each assembly that counted but could not be looked at."""
+
+    cut: frozenset
+    unsure: tuple
+
+    def __new__(cls, paths: list[Path], complete: bool, cut=(), unsure=()):
+        self = super().__new__(cls, (paths, complete))
+        self.cut, self.unsure = frozenset(cut), tuple(unsure)
+        return self
+
+
+def _some(names: list[str]) -> str:
+    shown = ", ".join(names[:NAMED])
+    return shown if len(names) <= NAMED else f"{shown} and {len(names) - NAMED} more"
+
+
+def cut_words(cut) -> str:
+    """What cut a walk short (Scan.cut), in words."""
+    out = []
+    folders = sorted(d for k, d in cut if k == "folder")
+    if folders:
+        out.append(f"the folder{'s' if len(folders) > 1 else ''} {_some(folders)} could not be read")
+    if any(k == "assemblies" for k, _ in cut):
+        out.append(f"the Local folders hold too many assemblies to check them all, more than {MAX_ASSEMBLIES}")
+    if any(k == "scan" for k, _ in cut):
+        out.append(f"the Local folders hold too many files and folders to check them all, more than {MAX_SCAN}")
+    return "; ".join(out)
+
+
+def incomplete_message(check: Scan) -> str:
+    """Why the assembly check before a move (assembly_check) did not look at every assembly, for the person asked
+    to confirm the move."""
+    words = [cut_words(check.cut)] if check.cut else []
+    big = [Path(p).name for p, _ in check.unsure]
+    if big:
+        words.append(f"{'the assemblies' if len(big) > 1 else 'the assembly'} {_some(big)} "
+                     f"{'are' if len(big) > 1 else 'is'} too big to check")
+    why = "; ".join(words) or "the check was cut short"
+    return f"not every assembly in the Local folders could be checked ({why}): one not looked at may use these parts"
+
+
+def kept_reason(scan, unknown=(), accepted_cut=frozenset()) -> str | None:
+    """Why a part's local file is kept although no assembly is known to use it, or None: an assembly saved while it
+    was being moved could not be looked at (`scan`, written_since: unsure; or `unknown`, from used_since), or the
+    check was cut short by something the person was not shown when they chose to move anyway (`accepted_cut`: the
+    Scan.cut of the check before the move, which no longer stops the trash)."""
+    unsure = [*getattr(scan, "unsure", ()), *((p, NOT_READ) for p in unknown)]
+    if unsure:
+        p, why = unsure[0]
+        return UNSURE.format(name=Path(p).name, why=why)
+    new = getattr(scan, "cut", frozenset()) - frozenset(accepted_cut)
+    if new:
+        return CUT_SHORT.format(what=cut_words(new))
+    if not scan[1] and not getattr(scan, "cut", None):  # (incomplete for no reason it gave: kept, when in doubt)
+        return CUT_SHORT.format(what="for a reason not known")
+    return None
+
+
+def _recent(p: Path, since: float) -> bool:
+    """Whether the file at p was written (or copied or synced in: its change time counts too) at `since` or a
+    little before."""
+    st = p.stat()
+    return max(st.st_mtime, st.st_ctime) >= since - WRITTEN_SLACK
+
+
+def written_since(since: float) -> tuple[list[Path], bool]:
+    """(the .oswasm files in the Local roots written at `since` or a little before that this process did not save
+    since then (an entry of assembly.SAVED saved at `since` or later is read by used_since on its own), resolved
+    and sorted; whether nothing new could have been missed). Not complete: a new assembly that is too big, one
+    that cannot be parsed (after one retry: it may be half written), a folder that could not be listed, or the
+    scan's bounds (see _assembly_files). Call it with the command lock free. A Scan: its `cut` and `unsure` say why
+    it is not complete (kept_reason)."""
+    from openswx.core import assembly as asm
+    mine = {os.path.normcase(str(p)) for t, p in list(asm.SAVED) if t >= since}
+    state: dict = {}
+    out: set[Path] = set()
+    unsure: list[tuple[Path, str]] = []
+    unreadable: list[Path] = []
+    for p in _assembly_files(state):
+        try:
+            if not _recent(p, since):
+                continue
+            q = p.resolve()
+        except OSError:
+            continue
+        if os.path.normcase(str(q)) in mine:
+            continue
+        out.add(q)
+        try:
+            asm.referenced_files(q)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            unreadable.append(q)
+    if unreadable:
+        time.sleep(RETRY_AFTER)
+        for q in unreadable:
+            try:
+                asm.referenced_files(q)
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+                unsure.append((q, NOT_READ))
+    for p in state["oversize"]:
+        try:
+            if _recent(p, since):
+                unsure.append((p, TOO_BIG))
+        except OSError:
+            unsure.append((p, NOT_READ))
+    return Scan(sorted(out), not unsure and state["whole"], state["cut"], unsure)
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -654,11 +827,13 @@ def _same_file(a: Path, b: Path) -> bool:
     return ka is not None and ka == _file_key(b)
 
 
-def used_since(part: Path, since: float, accepted=()) -> Path | None:
+def used_since(part: Path, since: float, accepted=(), written=(), unknown: list | None = None) -> Path | None:
     """An assembly that uses `part` and that the assembly check before the move could not have counted (command
     lock held): one open in this session that refers to the part's file, or one this process saved at `since` or
-    later. Assemblies in `accepted` (the ones the person was shown and chose to move anyway) do not count. Its
-    path, or None."""
+    later, or one of `written` (see written_since, read with the lock free just before) that refers to the part.
+    Assemblies in `accepted` (the ones the person was shown and chose to move anyway) do not count. Its path, or
+    None. A file of `written` that cannot be read now (changed since it was scanned, not a regular file, too big)
+    is added to `unknown`, when that list is given."""
     from openswx.core import assembly as asm
     from openswx.session import APP
     skip = {os.path.normcase(str(Path(a))) for a in accepted}
@@ -699,6 +874,19 @@ def used_since(part: Path, since: float, accepted=()) -> Path | None:
             continue
         if any(_same_file(r, part) for r in refs):
             return saved
+    for w in written:
+        if counted(w):
+            continue
+        try:
+            if not Path(w).is_file() or Path(w).stat().st_size > MAX_ASSEMBLY_BYTES:
+                raise OSError("not a regular file or too big")  # (never read a FIFO or an oversize file)
+            refs = asm.referenced_files(w)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            if unknown is not None:
+                unknown.append(Path(w))
+            continue
+        if any(_same_file(r, part) for r in refs):
+            return Path(w)
     return None
 
 
@@ -797,9 +985,24 @@ def parts_in(entries: list[Entry]) -> list[Path]:
 # ------------------------------------------------------------------------------------------- moving in
 
 
+class _Guard:
+    """What move_in asks before a part's file goes to the trash: `scan()` reads the disk for assemblies another
+    process wrote (command lock not held), then `guard(part, written)` names an assembly that uses the part."""
+
+    def __init__(self, since: float, accepted, accepted_cut=frozenset()) -> None:
+        self.since, self.accepted, self.accepted_cut = since, accepted, frozenset(accepted_cut)
+
+    def scan(self) -> Scan:
+        return written_since(self.since)
+
+    def __call__(self, part: Path, written=(), unknown: list | None = None) -> Path | None:
+        return used_since(part, self.since, self.accepted, written, unknown)
+
+
 def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
             keep_local: bool = False, within: Path | None = None, accepted=(),
-            since: float | None = None, changed_files: dict[str, str] | None = None) -> TransferResult:
+            since: float | None = None, changed_files: dict[str, str] | None = None,
+            accepted_cut=frozenset()) -> TransferResult:
     """Move Local parts, assemblies and folders (entries of a Local root) into a Cloud project or folder (its key):
     each part becomes a cloud document there and its local file goes to the trash once the server has it
     (keep_local: the file stays, and an open part stays the local one). Folders go with their structure, made
@@ -814,10 +1017,12 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     folder that leads outside it (a link) is skipped, and a component file outside it is never read (made from
     the copy its assembly keeps). since / accepted: when the assembly check began and the assemblies it found
     that the person chose to move anyway; a part that an assembly not counted then uses (see used_since) keeps
-    its local file. changed_files: for each file changed since it was copied to the Cloud, "cloud" or "upload"
+    its local file. accepted_cut: what cut that check short (Scan.cut) when the person chose to move anyway: it
+    no longer keeps a file (kept_reason). changed_files: for each file changed since it was copied to the Cloud,
+    "cloud" or "upload"
     (asmplan.answer); one not answered fails the assembly move, before anything of it is sent."""
     from openswx.files import cloud as cloud_mod
-    guard = None if since is None else (lambda part: used_since(part, since, accepted))
+    guard = None if since is None else _Guard(since, accepted, accepted_cut)
     cloud = cloud_mod.root()
     kind, ident = cloud_mod._parse(cloud_folder_key)
     if kind not in ("project", "folder"):
@@ -895,7 +1100,7 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
         anchor = first_folder.parent if first_folder is not None else asmplan.AT_FIRST_TOP
         taken = _move_assemblies(result, asms, cloud_folder_key, anchor=anchor, keep_local=keep_local, within=within,
                                  accepted=accepted, since=since, answers=changed_files or {},
-                                 on_progress=on_progress)
+                                 on_progress=on_progress, accepted_cut=accepted_cut)
     for real, link, parent in files:
         if real.suffix.lower() == ASSEMBLY or _norm(real) in taken:
             continue  # (the assembly move listed it)
@@ -946,7 +1151,7 @@ def tops_as_shown(paths: list[Path], links: list[Path]) -> list:
 
 def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], target: str, *, anchor, keep_local: bool,
                      within: Path | None, accepted, since: float | None, answers: dict[str, str],
-                     on_progress: Progress | None) -> set[str]:
+                     on_progress: Progress | None, accepted_cut=frozenset()) -> set[str]:
     """move_in's assembly move: the assemblies `asms` ((resolved file, the path to trash)) and all they use, as one
     asmmove.move into `target`; its items are added to `result` (a move that cannot start: one failed item per
     assembly, with the reason). Returns the files it dealt with (normcase), which are not moved again one by
@@ -963,7 +1168,8 @@ def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], targ
     try:
         plan = asmmove.move(tops_as_shown(tops, [links[_norm(t)] for t in tops]), target, keep_local=keep_local, answers=answers,
                             within=within, anchor=anchor, accepted=list(accepted), since=since,
-                            reopen="none" if keep_local else "moved", on_progress=on_progress, result=result)
+                            reopen="none" if keep_local else "moved", on_progress=on_progress, result=result,
+                            accepted_cut=accepted_cut)
     except (DocumentError, OSError, ValueError) as exc:
         for real, _ in asms:
             result.add(real.name, real, "failed", str(exc))
@@ -1098,8 +1304,14 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
     it stays, and the move fails. guard(real), when given, names an assembly that started using the part since the
     move was checked: the file stays then too (the assembly would show it missing)."""
     from openswx.session import APP
+    from openswx.session import unlocked
     from openswx.system import recent
     if not keep_local:
+        scan = Scan([], True)
+        if guard is not None:
+            with unlocked():  # (the disk is read with the command lock let go, just before it is taken)
+                scan = guard.scan()
+        written = scan[0]
         with APP.lock:  # (between commands: nothing opens or saves the file while it is checked and trashed)
             try:
                 now = _sha_file(real)
@@ -1113,10 +1325,14 @@ def _finish(result: TransferResult, server: str, rec: dict, real: Path, link: Pa
                 raise DocumentError(f"it changed while it was being moved (opened or saved meanwhile), so the "
                                     f"local file was kept; the cloud part {rec.get('name')!r} holds it as it "
                                     f"was when the move began")
-            user = guard(real) if guard is not None else None
+            unknown: list[Path] = []
+            user = guard(real, written, unknown) if guard is not None else None
             if user is not None:
                 raise DocumentError(f"the assembly {user.name} started using it while it was being moved, so the "
                                     f"local file was kept; the cloud part {rec.get('name')!r} holds it as well")
+            why = kept_reason(scan, unknown, guard.accepted_cut) if guard is not None else None
+            if why is not None:
+                raise DocumentError(why)
             try:
                 trash(link)
             except FileNotFoundError:
@@ -1153,30 +1369,52 @@ def _exists(doc_id: str) -> bool:
     return True
 
 
+def is_hash(v: object) -> bool:
+    """Whether `v` is a SHA-256 as this module writes one: 64 lowercase hex characters (a record read back from disk
+    is hostile input)."""
+    return isinstance(v, str) and len(v) == 64 and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+
+
 def _find_made(server: str, rec: dict) -> str | None:
     """A document an earlier attempt made whose answer never came: in the record's folder, the record's name,
     made by this account since the transfer began, not claimed by another record, and with the features of the
-    content sent (its first state). None when there is none, or the content sent is not known. A record with a `content_sha` (an assembly move's document) compares that,
-    by the record's `doc_kind`; any other compares the features."""
+    content sent (its first state). When several match (two lost answers), the newest by `created_at`, then id:
+    the later attempt's. None when there is none, or the content sent is not known. A record with a `content_sha`
+    (an assembly move's document) compares that, by the record's `doc_kind`; any other compares the features."""
     sha = rec.get("content_sha")
+    if sha is not None and not is_hash(sha):
+        return None  # (a damaged record's word is not taken)
     want = sha or rec.get("features_sha")
     if not want:
         return None
     cc = _cc()
     me = _me()
-    claimed = {r.get("doc_id") for r in _load(server) if r.get("id") != rec["id"]}
-    started = float(rec.get("started") or 0) - FIND_SLACK
+    claimed = {r.get("doc_id") for r in _load(server) if r.get("id") != rec.get("id")}
+    try:
+        started = float(rec.get("started") or 0) - FIND_SLACK
+    except (TypeError, ValueError, OverflowError):
+        return None
+    pid = rec.get("project_id")
+    if not isinstance(pid, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid) is None or math.isnan(started):
+        return None
+    best: tuple[float, str] | None = None
+    seen: set[str] = set()
     with cc._server() as s:
-        rows = cc._ok(s.get(f"/api/projects/{rec['project_id']}/documents",
+        rows = cc._ok(s.get(f"/api/projects/{pid}/documents",
                             params={"folder": rec.get("folder_id") or "root"}), "looking for the part in the Cloud")
-        for d in rows or []:
-            if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d["id"] in claimed:
+        for d in rows if isinstance(rows, list) else []:
+            if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d["id"] in claimed \
+                    or d["id"] in seen:
                 continue
             made_at = d.get("created_at")
             if d.get("name") != rec.get("name") or str(d.get("created_by")) != me:
                 continue
-            if not isinstance(made_at, (int, float)) or made_at < started:
+            if isinstance(made_at, bool) or not isinstance(made_at, (int, float)) or not math.isfinite(made_at) \
+                    or made_at < started:
                 continue
+            seen.add(d["id"])
+            if best is not None and (made_at, d["id"]) <= best:
+                continue  # (an older match cannot win: not fetched)
             got = s.get(f"/api/documents/{d['id']}/content", params={"seq": 0})
             if got.status_code >= 300:
                 continue
@@ -1186,8 +1424,8 @@ def _find_made(server: str, rec: dict) -> str | None:
             got_sha = (content_sha(body.get("content") or {}, rec.get("doc_kind", "part")) if sha
                        else _features_sha(body.get("content") or {}))
             if got_sha == want:
-                return d["id"]
-    return None
+                best = (made_at, d["id"])
+    return best[1] if best else None
 
 
 # ------------------------------------------------------------------------------------------- copying out

@@ -76,6 +76,7 @@ from openswx_collab_core import Engine, EngineStopped, StateVersionError, decode
 from openswx import session as S
 from openswx.collab import blobs as B
 from openswx.collab import copies, ids, issues, patch, protected, syncstate
+from openswx.collab.states import store_gate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (FORMAT, DocumentError, PartDocument, consumed_sketches, feature_refs, part_version,
                                    rename_dimension_refs, rename_refs)
@@ -111,6 +112,7 @@ UPGRADE_TRIES = 5  # reconnects after upgrades refused stale in a row (someone k
 # kept past that window until the assembly no longer waits for them, so no burst of later answers can push them out.
 OWN_KEPT = 10_000
 ANSWERS_KEPT = 500
+CLOSE_WAIT = 10.0  # (seconds a second close, or an edit of the store's meta, waits for a close in progress)
 WATCH_KEPT = 10_000  # (change ids watched for re-pins: asmdoc.WAITS_KEPT for each of asmdoc.MAX_REPINS)
 CHANGE_ID_MAX = 200  # (characters of a change id kept in the answers)
 _HEX64 = re.compile(rb"[0-9a-f]{64}")  # (a blob hash, as the engine's saved state holds it: `_collect_blobs`)
@@ -125,8 +127,8 @@ class Network(Protocol):
         """Start connecting `client.doc_id` (to `client.server`), calling the client's hello, on_frame,
         on_disconnected and on_state as the connection goes."""
 
-    def detach(self, doc_id: str) -> None:
-        """Stop: close the document's socket and forget it."""
+    def detach(self, doc_id: str, client: "DocClient | None" = None) -> None:
+        """Stop: close the document's socket and forget it (with `client`, only if the socket is that client's)."""
 
     def send(self, doc_id: str, frame: bytes) -> None:
         """Send a frame on the document's socket; dropped when no socket is open."""
@@ -353,6 +355,9 @@ class DocClient:
         # may have another run meanwhile, and that one's end must not let the applier in before the first's)
         self.busy = 0
         self.closed = False
+        self._close_mu = threading.Lock()  # (close runs its body once, whichever thread comes first)
+        self._close_done = threading.Event()  # (set when that body has run: the store is let go; `wait_closed`)
+        self._closer: threading.Thread | None = None  # (the thread running it: it never waits for itself)
         self.shown = False  # the part has been seen in APP.documents (only then does leaving it close us)
         self.state, self.error = "connecting", None
         self.welcomed = False  # on this connection
@@ -395,6 +400,11 @@ class DocClient:
         with _OWN_MU:  # (this user's changes to this document in this process: kept when it is opened again)
             self._own_rec = OWN.setdefault((self.host, doc_id), _Own())
         self.answers: tuple[dict, list, dict] = ({}, [], {})  # (read_answers: from the store's meta, then received)
+        self._wmu = threading.RLock()  # (the store's meta writes, in the order their snapshots were taken, and close:
+        #                                 taken after `mu` is let go and never with it held; nothing under it takes
+        #                                 the command lock)
+        self._wticket = self._wdone = 0  # (the snapshots taken, the last one written: an older one is never written)
+        self._flush_due = False  # (a pump left answers to write: `pump` writes them once the command lock is let go)
         self._answers_dirty = False  # (answers not written to the store's meta yet: `_flush_answers`)
         self._answers_new: tuple[dict, list, dict] = ({}, [], {})  # (answers the open assemblies were not given yet)
         self.watch: dict[str, None] = {}  # (change ids pending re-pins wait for: their answers kept past the window)
@@ -469,6 +479,7 @@ class DocClient:
             self._fill(self.doc)
         self.doc._collab = self
         self.doc.dirty = False
+        self.shown = self._shown_here()  # (covers collab_enable: the part was already open)
         APPLIER.start()
         changed()
 
@@ -505,7 +516,8 @@ class DocClient:
 
     def _open_store(self) -> None:
         try:
-            self.store = DocStore(self.host, self.doc_id)
+            with store_gate(self.host, self.doc_id):  # (waits out a short read of this store by `states.from_store`)
+                self.store = DocStore(self.host, self.doc_id)
         except StoreInUse:
             self.store = None
             self.store_note = (f"this {self.NOUN} is open in another openswx window: here it is online only (no "
@@ -617,7 +629,14 @@ class DocClient:
         self._feature_json = None
 
     def _abort(self) -> None:
-        self.closed = True
+        with self._close_mu:
+            self.closed = True
+        try:
+            self._abort_body()
+        finally:
+            self._close_done.set()  # (a later close has nothing to wait for)
+
+    def _abort_body(self) -> None:
         if self.network is not None:
             try:
                 self.network.detach(self.doc_id)
@@ -794,6 +813,9 @@ class DocClient:
             return False
         finally:
             S.APP.lock.release()
+            if self._flush_due:  # (the fsync of the answers is not the lock's to wait for)
+                self._flush_due = False
+                self._flush_answers()
             if gone:
                 self.close()
 
@@ -830,7 +852,7 @@ class DocClient:
         if self.records_since >= SNAPSHOT_EVERY:  # (keep the queue short, the snapshot not far behind)
             with self.mu:
                 self._snapshot()
-        self._flush_answers()
+        self._flush_due = True  # (`pump` writes the answers after it lets go of the lock)
         self._report()
 
     def _receive_locked(self, frame: bytes) -> dict | None:
@@ -1660,21 +1682,25 @@ class DocClient:
         (`part_answered`: queued for the applier, so any thread and lock may call this). Called at the end of each
         pump, of the wait for the welcome, of a command that gave changes up, and at close."""
         with self.mu:
-            snap = None
+            snap = ticket = None
             if self._answers_dirty:
                 acc, ref, rep = self.answers
                 snap = {"accepted": dict(acc), "refused": list(ref), "replaced": dict(rep) or None,
                         "watch": list(self.watch) or None}
                 self._answers_dirty = False
+                self._wticket += 1
+                ticket = self._wticket
             new = None
             if notify and any(self._answers_new):
                 new, self._answers_new = self._answers_new, ({}, [], {})
-        store = self.store
-        if snap is not None and store is not None:
-            try:
-                store.write_meta(**snap)
-            except OSError:
-                log.exception("could not write the answers of %s", self.doc_id)
+        with self._wmu:  # (also with nothing to write: what another thread is writing is on disk when this returns)
+            store = self.store  # (None once close has run: a flush after it writes nothing, into no new client's store)
+            if snap is not None and store is not None and ticket > self._wdone:  # (a newer snapshot is there already)
+                self._wdone = ticket
+                try:
+                    store.write_meta(**snap)
+                except OSError:
+                    log.exception("could not write the answers of %s", self.doc_id)
         if new is None:
             return
         for c in list(CLIENTS.values()):
@@ -2309,8 +2335,30 @@ class DocClient:
         it for Save a copy (this version's reading of it is never written under the newer version). That content is a
         full copy of the part, held in memory while the part stays open: the server may be out of reach by the time
         a copy is saved. If it cannot be read now (an imported body not readable), Save a copy tries again then."""
-        if self.closed:
+        with self._close_mu:
+            if self.closed:  # (a second caller waits for the first to have let the store go: `wait_closed`)
+                first = False
+            else:
+                first, self.closed, self._closer = True, True, threading.current_thread()
+        if not first:
+            self.wait_closed()
             return
+        try:
+            self._close()
+        finally:
+            self._close_done.set()
+
+    def wait_closed(self, timeout: float = CLOSE_WAIT) -> bool:
+        """Wait (at most `timeout` seconds) for a close in progress on another thread to have let the store go, so a
+        new client, or an edit of the store's meta, can take it. True at once when no close has begun, on the closing
+        thread itself, or after an open that failed (`_abort`). Nothing in close takes the command lock, so a caller
+        holding it never deadlocks; the timeout bounds the wait anyway (then the store may still be held)."""
+        with self._close_mu:
+            if not self.closed or self._closer is threading.current_thread():
+                return True
+        return self._close_done.wait(timeout)
+
+    def _close(self) -> None:
         doc = self.doc
         newer = self._newer() or getattr(doc, "newer_format", None)
         if doc is not None and getattr(doc, "_collab", None) is self and newer:
@@ -2320,20 +2368,23 @@ class DocClient:
                 log.exception("could not keep the content of %s", self.doc_id)
                 doc.newer_source = None
             doc.view_only = {"reason": "newer_format", "message": S.VIEW_ONLY_WORDS["newer_format"]}
-        self.closed = True
         if self.network is not None:
             try:
-                self.network.detach(self.doc_id)
+                self.network.detach(self.doc_id, self)
             except Exception:  # noqa: BLE001
                 log.exception("detach of %s failed", self.doc_id)
-        self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)
-        with self.cond:
-            if self.store is not None:
-                self._snapshot()
-                self.store.close()
-                self.store = None
-            self.state = "closed"
-            self.cond.notify_all()
+        with self._wmu:  # (no flush writes between the last snapshot and the store going: it may be a new client's)
+            with self.mu:  # (a flush took its snapshot and waits for `_wmu`: it will find no store, so write a newer one)
+                if self._wticket > self._wdone:
+                    self._answers_dirty = True
+            self._flush_answers()  # (on disk before the store goes; an open assembly is told, as after a pump)
+            with self.cond:
+                if self.store is not None:
+                    self._snapshot()
+                    self.store.close()
+                    self.store = None
+                self.state = "closed"
+                self.cond.notify_all()
         if self.blobs is not None:
             self.blobs.close()  # (a temporary folder goes; the store's stays)
         if self.doc is not None and getattr(self.doc, "_collab", None) is self:
@@ -2342,6 +2393,13 @@ class DocClient:
             del CLIENTS[self.doc_id]
         if not CLIENTS:
             S.remove_command_hook(HOOK)
+        for other in list(CLIENTS.values()):  # (an open assembly whose components follow this part lets them go)
+            told = getattr(other, "part_closed", None)
+            if told is not None:
+                try:
+                    told(self.doc_id)
+                except Exception:  # noqa: BLE001 - the others are told anyway
+                    log.exception("could not tell %s that %s was closed", other.doc_id, self.doc_id)
         changed()
 
 

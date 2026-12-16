@@ -8,6 +8,7 @@ change made in context, as one assembly change, or, while those changes wait for
 (kept in the assembly's store meta) that is made once they are accepted.
 """
 import contextlib
+import threading
 
 import pytest
 
@@ -33,6 +34,20 @@ def w(world):  # noqa: F811
     D.OWN.clear()  # (this user's changes are counted per document in this process: none yet)
     yield world
     D.OWN.clear()
+
+
+def repin_now(ac) -> dict:
+    """Make the assembly's pending re-pins now, whatever the applier did meanwhile: wait for the thread that fetches
+    their states (at most 10 s; the test fails if it is still running), settle the client, then call
+    collab_apply_repins unconditionally. Returns its answer; nothing is left pending after it."""
+    t = ac._repin_thread
+    if t is not None:
+        t.join(10)
+        assert not t.is_alive(), "the re-pin's state was not fetched in 10 s"
+    settle(ac)
+    got = S.collab_apply_repins()
+    assert ac.repins == []
+    return got
 
 
 def edit_bracket(w, name="Bracket-1"):
@@ -615,8 +630,7 @@ def test_a_burst_that_starts_with_the_waits_re_pins_after_a_restart(w):
     sent = len(asm_changes(w))
     _, asm, ac = open_rig(w)
     settle(ac)
-    if ac.repins:  # (the state is fetched off the lock first: the applier makes it once it is here)
-        S.collab_apply_repins()
+    repin_now(ac)  # (the state is fetched off the lock first: the applier makes it once it is here)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
     assert ac.repins == []
@@ -627,8 +641,8 @@ def test_a_burst_with_the_assembly_closed_re_pins_when_it_opens_again(w):
     sent = len(asm_changes(w))
     _, asm, ac = open_rig(w)
     settle(ac)
-    if ac.repins:
-        S.collab_apply_repins()
+    # (the applier made the pin on its own: nothing was left for the command)
+    assert repin_now(ac) == {"made": [], "dropped": [], "waiting": []}
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
 
@@ -695,8 +709,7 @@ def test_closing_the_part_tab_returns_to_the_assembly(w):
     assert all(c.link is None and c.follows is None for c in asm.components)
     settle(pc)
     settle(ac)
-    if ac.repins:  # (the state is fetched off the lock first: the applier makes it once it is here)
-        S.collab_apply_repins()
+    repin_now(ac)  # (the state is fetched off the lock first: the applier makes it once it is here)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
     assert ac.repins == []
@@ -727,8 +740,7 @@ def test_closing_the_part_tab_with_edits_unanswered_leaves_a_pending_re_pin(w):
     sent = len(asm_changes(w))
     accept(pc2, a, 6)
     settle(ac)
-    if ac.repins:
-        S.collab_apply_repins()
+    repin_now(ac)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
 
@@ -774,8 +786,7 @@ def test_starting_another_edit_in_context_returns_from_the_first(w):
     S.edit_in_context(component="Base-1")  # (another part: the first session ends as a return)
     assert S.APP.context["cloud"]["document"] == BASE
     settle(ac)
-    if ac.repins:
-        S.collab_apply_repins()
+    repin_now(ac)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
 
@@ -833,3 +844,224 @@ def test_a_missing_blob_re_send_with_nothing_left_is_not_a_refusal():
     rp = {"components": ["c"], "document": BRACKET, "from_seq": 5, "waits": ["x", "y"]}
     assert A.judge(rp, ({"y": 7}, [], {"x": ""})) == ("accepted", 7, 0)
     assert A.fold(rp, ({"y": 7}, [], {"x": ""})) and not rp.get("refused") and rp["seq"] == 7
+
+
+# ------------------------------------------------------------------------------- re-pins of closed things
+
+
+def repin_notices(pc):
+    return [n["text"] for n in pc.notices if n["kind"] == "repin"]
+
+
+def test_collab_disable_of_a_part_with_a_pending_re_pin_stops_its_components_following(w):
+    asm, ac, pc, out = edit_bracket(w)
+    edit_part(pc)
+    S.return_to_assembly()  # (edits unanswered: a pending re-pin, the components still show the open part)
+    S.activate_document(name=pc.doc.name)
+    ids_ = [asm.component("Bracket-1").id, asm.component("Bracket-2").id]
+    assert ac.repins[0]["components"] == ids_
+    assert all(asm.component(n).link == out["editing"] for n in ("Bracket-1", "Bracket-2"))
+    before = asm.summary()["volume_mm3"]
+    S.collab_disable()
+    assert all(c.link is None and c.follows is None for c in asm.components)  # (at once, not on the next pump)
+    S.create_sketch("Top")  # (a local edit of the part now)
+    assert asm.summary()["volume_mm3"] == before
+
+
+def test_a_part_tab_closed_stops_its_components_following_after_one_pump(w):
+    asm, ac, pc, out = edit_bracket(w)
+    edit_part(pc)
+    S.return_to_assembly()
+    assert asm.component("Bracket-1").link == out["editing"]
+    t = threading.Thread(target=pc.close)  # (another thread, which holds no lock of the assembly's)
+    t.start()
+    t.join()
+    settle(ac)
+    assert all(c.link is None and c.follows is None for c in asm.components)
+
+
+def close_the_assembly_then_the_part(w):
+    """Edit in context, close the assembly's tab and client, then the part's tab (which ends the session)."""
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    ac.close()
+    S.APP.documents.pop(asm.name)
+    S.close_document(name=out["editing"])
+    assert S.APP.context is None
+    return asm, pc, a
+
+
+def test_edit_in_context_ended_with_the_assembly_closed_re_pins_when_it_opens_again(w):
+    w.fake.states[(BRACKET, 6)] = rev_a()
+    asm, pc, a = close_the_assembly_then_the_part(w)
+    ids_ = [asm.component("Bracket-1").id, asm.component("Bracket-2").id]
+    [rp] = store.DocStore.read_meta_of(HOST, ASM)["repins"]
+    assert rp == {"components": ids_, "document": BRACKET, "from_seq": 5, "waits": [a]}
+    assert repin_notices(pc) == [f"Your edits of {pc.cloud_name} made in the context of {asm.name} will be re-pinned "
+                                 f"there when {asm.name} opens again."]
+    pc.close()  # (the part's tab is gone: the edit is still queued in its store, and watched for)
+    assert a in store.DocStore.read_meta_of(HOST, BRACKET)["watch"]
+    S.APP.documents.clear()
+    S.APP.active = None
+    _, asm, ac = open_rig(w)
+    settle(ac)
+    assert [rp["waits"] for rp in ac.repins] == [[a]]  # (the assembly opened again: it waits for the answer)
+    S.collab_open(document_id=BRACKET)  # (its queued edit goes, and is accepted)
+    pc2 = D.CLIENTS[BRACKET]
+    sent_again(w, pc2, a)
+    sent = len(asm_changes(w))
+    accept(pc2, a, 6)
+    settle(ac)
+    [change] = asm_changes(w, sent)  # (one change, made by the applier: the state was fetched or is here)
+    assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
+    assert ac.repins == []
+
+
+def test_the_re_pin_cannot_be_written_while_the_assembly_store_is_in_use(w):
+    asm, ac, pc, out = edit_bracket(w)
+    edit_part(pc)
+    ac.close()
+    S.APP.documents.pop(asm.name)
+    with store.DocStore(HOST, ASM):  # (the assembly open in another window)
+        S.close_document(name=out["editing"])
+        assert S.APP.context is None
+    assert any("were not re-pinned" in t for t in repin_notices(pc))
+    assert not any("will be re-pinned" in t for t in repin_notices(pc))
+    assert not (store.DocStore.read_meta_of(HOST, ASM) or {}).get("repins")
+
+
+def test_a_closed_part_s_watched_ids_go_when_no_re_pin_waits(w):
+    asm, ac, pc, _ = edit_bracket(w)
+    a = edit_part(pc)
+    S.return_to_assembly()
+    assert a in pc.watch
+    ac.cache.put(BRACKET, 6, w.fake.states[(BRACKET, 5)], {})  # (the state is here: nothing to fetch)
+    with S.APP.lock:  # (the applier waits: the part is gone when the re-pin is made)
+        with pc.mu:
+            pc._answered(accepted={a: 6})
+        pc.close()
+    assert a in store.DocStore.read_meta_of(HOST, BRACKET)["watch"]
+    settle(ac)
+    assert ac.repins == []
+    assert a not in (store.DocStore.read_meta_of(HOST, BRACKET).get("watch") or [])
+
+
+@pytest.mark.parametrize("damaged", ["x", [1, None], [{"junk": i} for i in range(200)], {"repins": 1}])
+def test_add_repin_to_store_survives_damaged_meta(w, damaged):
+    _, asm, ac = open_rig(w)
+    ac.close()
+    S.APP.documents.clear()
+    with store.DocStore(HOST, ASM) as st:
+        st.write_meta(repins=damaged)
+    rp = {"components": ["c1"], "document": BRACKET, "from_seq": 5, "waits": ["a" * 32]}
+    assert A.add_repin_to_store(HOST, ASM, rp) is True
+    assert store.DocStore.read_meta_of(HOST, ASM)["repins"] == [rp]
+
+
+def test_add_repin_to_store_merges_with_a_kept_re_pin(w):
+    _, asm, ac = open_rig(w)
+    ac.close()
+    S.APP.documents.clear()
+    r1 = {"components": ["c1"], "document": BRACKET, "from_seq": 5, "waits": ["a" * 32]}
+    r2 = {"components": ["c2"], "document": BRACKET, "from_seq": 5, "waits": ["b" * 32]}
+    with store.DocStore(HOST, ASM) as st:
+        st.write_meta(repins=[r1])
+    assert A.add_repin_to_store(HOST, ASM, r2) is True
+    assert store.DocStore.read_meta_of(HOST, ASM)["repins"] == [
+        {"components": ["c1", "c2"], "document": BRACKET, "from_seq": 5, "waits": ["a" * 32, "b" * 32]}]
+
+
+def test_add_repin_to_store_gives_up_without_a_usable_store(w):
+    rp = {"components": ["c1"], "document": BRACKET, "from_seq": 5, "waits": ["a" * 32]}
+    assert A.add_repin_to_store(HOST, "never-kept", rp) is False  # (no store folder)
+    _, asm, ac = open_rig(w)
+    ac.close()
+    S.APP.documents.clear()
+    (ids.folder() / "docs" / store._safe_host(HOST) / ASM / "meta.json").write_text("[]", encoding="utf-8")
+    assert A.add_repin_to_store(HOST, ASM, rp) is False  # (meta not an object)
+    assert A.add_repin_to_store(HOST, "../evil", rp) is False
+    assert A.add_repin_to_store(HOST, ASM, {"components": "x", "document": BRACKET, "from_seq": 5,
+                                            "waits": ["a" * 32]}) is False  # (not a re-pin)
+    assert A.add_repin_to_store(HOST, ASM, {"document": BRACKET}) is False
+
+
+def test_a_closed_part_is_never_loaded_under_the_lock(w, monkeypatch):
+    from openswx.collab import states as ST
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    with S.APP.lock:  # (the applier must not make the re-pin first)
+        S.return_to_assembly()  # (a pending re-pin: a is not answered)
+    assert len(ac.repins) == 1
+    held, real, release = [], ST.from_store, threading.Event()
+
+    def recording(host, doc_id):
+        held.append(S.lock_held())
+        release.wait(10)  # (the store read takes a while: make_repins returns before it ends)
+        return real(host, doc_id)
+    monkeypatch.setattr(ST, "from_store", recording)
+    try:
+        with S.APP.lock:
+            accept(pc, a, 6)  # (answered in the part's store; its state at seq 6 is nowhere else)
+            pc.close()  # (closed: only its store has the state)
+            ac.make_repins(fetch=False)  # (the cache lacks it: a thread gets it from the store)
+            assert not any(held)
+            assert ref_of(asm, "Bracket-1") == PIN5  # (not made without its state)
+    finally:
+        release.set()
+    t = ac._repin_thread
+    assert t is not None
+    t.join(10)
+    assert held and not any(held)  # (loaded, off the lock)
+    settle(ac)  # (the applier makes it, under the lock)
+    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
+
+
+def test_a_closed_parts_state_loaded_at_once_is_made_by_the_caller(w, monkeypatch):
+    """The thread may load the state before make_repins looks at the cache again (as on a slow runner): the caller
+    makes the re-pin then, under the lock it holds; the store is still read off the lock."""
+    from openswx.collab import states as ST
+    asm, ac, pc, out = edit_bracket(w)
+    a = edit_part(pc)
+    with S.APP.lock:
+        S.return_to_assembly()
+    held, real, later = [], ST.from_store, ac._fetch_later
+
+    def recording(host, doc_id):
+        held.append(S.lock_held())
+        return real(host, doc_id)
+
+    def at_once(keys):
+        later(keys)
+        if ac._repin_thread is not None:
+            ac._repin_thread.join(10)  # (done before the caller goes on)
+    monkeypatch.setattr(ST, "from_store", recording)
+    monkeypatch.setattr(ac, "_fetch_later", at_once)
+    with S.APP.lock:
+        accept(pc, a, 6)
+        pc.close()
+        got = ac.make_repins(fetch=False)
+        assert held == [False]  # (loaded by the thread, off the lock)
+        assert [m["seq"] for m in got["made"]] == [6]
+        assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
+    settle(ac)
+    assert ref_of(asm, "Bracket-1") == {"document": BRACKET, "seq": 6} and ac.repins == []
+
+
+def test_add_repin_to_store_waits_for_the_assembly_closing_on_another_thread(w):
+    _, asm, ac = open_rig(w)
+    entered, release = threading.Event(), threading.Event()
+    real = ac._snapshot
+
+    def slow_snapshot():
+        entered.set()
+        release.wait(10)
+        return real()
+    ac._snapshot = slow_snapshot
+    t = threading.Thread(target=ac.close)  # (closing: its store not let go yet)
+    t.start()
+    assert entered.wait(10)
+    threading.Timer(0.3, release.set).start()
+    rp = {"components": ["c1"], "document": BRACKET, "from_seq": 5, "waits": ["a" * 32]}
+    assert A.add_repin_to_store(HOST, ASM, rp) is True  # (waited for the close, then took the store)
+    t.join(10)
+    assert store.DocStore.read_meta_of(HOST, ASM)["repins"] == [rp]

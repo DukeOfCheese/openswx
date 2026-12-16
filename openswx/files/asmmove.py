@@ -272,8 +272,10 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
         remove, rec = frozenset({rec["id"]}) if isinstance(rec, dict) and isinstance(rec.get("id"), str) \
             else frozenset(), None
     if rec is not None:
-        found = rec.get("content_sha") is not None and isinstance(rec.get("name"), str)
-        doc_id = rec.get("doc_id") or (transfer._find_made(server, rec) if found else None)
+        # (a hash that is not 64 lowercase hex is a damaged record's: it counts for none, and nothing is adopted)
+        sound = all(k not in rec or transfer.is_hash(rec[k]) for k in ("content_sha", "data_sha"))
+        found = sound and rec.get("content_sha") is not None and isinstance(rec.get("name"), str)
+        doc_id = (rec.get("doc_id") or (transfer._find_made(server, rec) if found else None)) if sound else None
         if doc_id and transfer._exists(doc_id) and _sent_as_now(s, rec, amap):
             if rec.get("sha") != s.sha:
                 raise DocumentError(
@@ -352,7 +354,8 @@ def _sent_as_now(s: Source, rec: dict, amap: dict) -> bool:
     file's hash."""
     if not _on_screen(s):
         return True
-    if s.kind != "assembly" or rec.get("data_sha") != _data_sha(s) or not isinstance(rec.get("content_sha"), str):
+    if s.kind != "assembly" or not transfer.is_hash(rec.get("data_sha")) or rec["data_sha"] != _data_sha(s) \
+            or not transfer.is_hash(rec.get("content_sha")):
         return False
     try:
         content, _ = _assembly_content(s, amap)
@@ -513,13 +516,18 @@ def _holds(doc, data) -> bool:
 
 
 def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float | None,
-                     kept: dict[str, str]) -> list[Path]:
+                     kept: dict[str, str], accepted_cut=frozenset()) -> list[Path]:
     """Step 2 of `finish`, with the command lock held once for every file: each file that leaves is looked at again
     and goes to the trash only if it may (see `finish`); the reason each other one is kept is added to `kept`.
     Returns the files trashed."""
-    from openswx.session import APP
+    from openswx.session import APP, unlocked
     users = [*accepted, *plan.assembly_paths()]
     when = math.inf if since is None else since  # (no check before the move: only the open assemblies count)
+    scan = transfer.Scan([], True)
+    if since is not None:
+        with unlocked():  # (the disk is read with the command lock let go, just before it is taken)
+            scan = transfer.written_since(since)
+    written = scan[0]
     trashed: list[Path] = []
     seen: set = set()
     with APP.lock:  # (between commands: nothing opens or saves a file while it is checked and trashed)
@@ -544,9 +552,14 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
             if now != s.sha or transfer._open_doc(s.path) is not None:
                 kept[s.key] = CHANGED.format(kind=s.kind, name=name)
                 continue
-            user = transfer.used_since(s.path, when, users)
+            unknown: list[Path] = []
+            user = transfer.used_since(s.path, when, users, written, unknown)
             if user is not None:
                 kept[s.key] = USED.format(user=user.name, kind=s.kind, name=name)
+                continue
+            why = transfer.kept_reason(scan, unknown, accepted_cut) if since is not None else None
+            if why is not None:
+                kept[s.key] = why
                 continue
             link = s.link if s.link is not None else s.path
             if not _same_path(_resolved(link), s.path):  # (a folder link retargeted meanwhile: another file there)
@@ -564,7 +577,7 @@ def _check_and_trash(plan: Plan, rec: dict, accepted: list[Path], since: float |
 
 
 def finish(plan: Plan, rec: dict, *, keep_local: bool, reopen: str, accepted: list[Path], since: float | None,
-           result: TransferResult, top: Top | None = None) -> None:
+           result: TransferResult, top: Top | None = None, accepted_cut=frozenset()) -> None:
     """The end of a move whose every document the server has acknowledged (`rec`: its `asm-move` record, state
     "created"):
 
@@ -578,7 +591,9 @@ def finish(plan: Plan, rec: dict, *, keep_local: bool, reopen: str, accepted: li
     2. unless keep_local, with the command lock held once for them all: each file that leaves goes to the system
        trash only when it still has the SHA-256 the move read, no open document has it as its file, and no
        assembly the person was not shown (not in `accepted`, not one of the move's own) started using it since
-       `since`; otherwise it is kept. Trashed files leave Recent.
+       `since`, and every assembly saved since could be looked at (transfer.kept_reason: what cut the check before
+       the move short, `accepted_cut`, chosen anyway, no longer keeps a file); otherwise it is kept. Trashed files
+       leave Recent.
     3. nothing kept: the move is done, its document records folded into its `map`. Something kept: the move stays
        a failed move (state "created", `error` naming the first file kept and why); moving the same assemblies
        again finishes it.
@@ -590,7 +605,7 @@ def finish(plan: Plan, rec: dict, *, keep_local: bool, reopen: str, accepted: li
     if reopen not in REOPEN:
         raise ValueError(f"reopen is one of {', '.join(REOPEN)}")
     kept = _reopen(plan, rec, reopen, keep_local, top)
-    trashed = [] if keep_local else _check_and_trash(plan, rec, accepted, since, kept)
+    trashed = [] if keep_local else _check_and_trash(plan, rec, accepted, since, kept, accepted_cut)
     for p in trashed:
         recent.remove(path=str(p))
     for s in plan.order():
@@ -764,7 +779,7 @@ def plan_move(tops: list[Top], target_key: str, *, within: Path | None, anchor, 
 
 def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[str, str], within: Path | None,
          anchor: Path | None, accepted: list[Path], since: float | None, reopen: str, on_progress: Progress | None,
-         result: TransferResult) -> Plan | None:
+         result: TransferResult, accepted_cut=frozenset()) -> Plan | None:
     """Move (keep_local: copy) local assemblies, with everything they use, into the Cloud project or folder
     `target_key`: the plan (`asmplan.plan_for`, with the command lock let go), then `send`, then `finish` (reopen,
     the checked trash, the record). Returns the plan, or None when the move stopped before every document was in
@@ -780,7 +795,8 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
 
     Files that changed since they were copied to the Cloud must each be answered in `answers` ({path: "cloud" or
     "upload"}); otherwise `Unanswered` (a DocumentError), before anything is sent. anchor: as for
-    `asmplan.plan_for` (AT_FIRST_TOP: below the first top's folder). accepted, since, reopen: as for `finish`."""
+    `asmplan.plan_for` (AT_FIRST_TOP: below the first top's folder). accepted, since, reopen, accepted_cut: as for
+    `finish`."""
     from openswx.files import cloud as cloud_mod
     from openswx.session import unlocked
     if reopen not in REOPEN:
@@ -816,7 +832,7 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
             first = plan.sources.get(plan.tops[0]) if plan.tops else None
             claim.take(plan.order(), rec, first, result)
         finish(plan, rec, keep_local=keep_local, reopen=reopen, accepted=accepted, since=since, result=result,
-               top=tops[0] if tops else None)
+               top=tops[0] if tops else None, accepted_cut=accepted_cut)
         return plan
     except Stopped:
         return None

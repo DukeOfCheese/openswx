@@ -52,7 +52,7 @@ import time
 import uuid
 import zlib
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 from openswx.collab import ids
 
@@ -298,6 +298,37 @@ class DocStore:
         except (OSError, ValueError, RecursionError):
             return None
         return m if isinstance(m, dict) else None
+
+    @staticmethod
+    def edit_meta_of(host: str, doc_id: str, edit: Callable[[dict], dict]) -> bool:
+        """Change a kept document's meta without it being open here: takes its store (its lock), reads its meta,
+        writes the fields `edit(meta)` returns (only `_META_KEYS`; None takes one out; an unknown one raises
+        ValueError, as write_meta does) and lets the store go. False, and `edit` not called, when the store is in
+        use (open here or in another window), unusable, has no meta, or its meta is not an object; False when the
+        write fails. It takes the store at its turn after a short read of it (`states.store_gate`, as an open does),
+        so the re-pin thread reading it never makes the edit fail."""
+        from openswx.collab.states import store_gate  # (states imports this module)
+        try:
+            if not (ids.folder() / "docs" / _safe_host(host) / _safe_doc_id(doc_id) / "meta.json").exists():
+                return False  # (never kept: no store is taken, so none is created)
+            with store_gate(host, doc_id):  # (nothing is waited for under it: the read and an open take it briefly)
+                st = DocStore(host, doc_id)
+        except (StoreInUse, OSError, ValueError):
+            return False
+        try:
+            try:
+                meta = st.read_meta()
+            except (OSError, RecursionError):  # (unreadable, a folder, nested without end)
+                return False
+            if not isinstance(meta, dict):
+                return False
+            try:
+                st.write_meta(**edit(meta))
+            except OSError:
+                return False
+            return True
+        finally:
+            st.close()
 
     def write_meta(self, **fields) -> dict:
         """Merge `fields` (name, project_id, project_name, role, client_id, held_reason, kind, tree, references,

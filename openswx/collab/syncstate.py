@@ -89,7 +89,7 @@ MAX_TREE = 5000  # (states of an assembly's `tree` looked for in the cache: a li
 
 def _missing_states(server: str, doc_id) -> bool:
     """Whether the closed assembly doc_id keeps a `tree` (store meta, hostile input) with a valid state that the
-    state cache lacks. Never raises."""
+    state cache's index lacks (the index, not the disk: a label may be stale until the next open). Never raises."""
     try:
         meta = store.DocStore.read_meta_of(ids.host_of(server), doc_id)
         tree = meta.get("tree") if meta else None
@@ -100,7 +100,7 @@ def _missing_states(server: str, doc_id) -> bool:
         for pair in tree[:MAX_TREE]:
             if isinstance(pair, (list, tuple)) and len(pair) == 2:
                 ref = asmform.valid_ref({"document": pair[0], "seq": pair[1]})
-                if ref is not None and not cache.has(*ref):
+                if ref is not None and not cache.known(*ref):
                     return True
     except Exception:  # (a listing's row: whatever the store or cache holds, it is not worth failing for)
         return False

@@ -412,3 +412,42 @@ def test_a_store_that_cannot_be_read_is_read_once_until_it_changes(home, opened,
     s.snapshot(_engine_state(1))  # (the files changed: read again)
     s.close()
     assert store.peek("h", "d1").error is None
+
+
+def test_edit_meta_of(home, opened):
+    s = opened("h", "d1")
+    s.write_meta(name="A", watch=["w1"])
+    s.close()
+    assert DocStore.edit_meta_of("h", "d1", lambda m: {"name": m["name"] + "B", "watch": None}) is True
+    assert DocStore.read_meta_of("h", "d1")["name"] == "AB" and "watch" not in DocStore.read_meta_of("h", "d1")
+    held = opened("h", "d1")  # (in use: not edited, `edit` not called)
+    called = []
+    assert DocStore.edit_meta_of("h", "d1", lambda m: called.append(m) or {"name": "X"}) is False
+    assert called == [] and held.read_meta()["name"] == "AB"
+    held.close()
+    assert DocStore.edit_meta_of("h", "nothing", lambda m: {"name": "X"}) is False  # (no store folder)
+    assert not list((ids.folder() / "docs" / "h").glob(".nothing*"))  # (and no lock file left)
+    assert DocStore.edit_meta_of("h", "../evil", lambda m: {"name": "X"}) is False  # (not a usable id)
+    (ids.folder() / "docs" / "h" / "d1" / "meta.json").write_text("[]", encoding="utf-8")
+    assert DocStore.edit_meta_of("h", "d1", lambda m: {"name": "X"}) is False  # (meta not a dict)
+    s = opened("h", "d2")
+    s.write_meta(name="A")
+    s.close()
+    with pytest.raises(ValueError):  # (an unknown field is a bug of the caller: not swallowed)
+        DocStore.edit_meta_of("h", "d2", lambda m: {"bogus": 1})
+    assert DocStore.read_meta_of("h", "d2")["name"] == "A"
+    assert opened("h", "d2")  # (the lock was let go)
+
+
+def test_edit_meta_of_survives_a_meta_it_cannot_read(home, opened):
+    s = opened("h", "d1")
+    s.write_meta(name="A")
+    s.close()
+    meta = ids.folder() / "docs" / "h" / "d1" / "meta.json"
+    meta.unlink()
+    meta.mkdir()  # (a folder where the file should be)
+    assert DocStore.edit_meta_of("h", "d1", lambda m: {"name": "X"}) is False
+    meta.rmdir()
+    meta.write_text("[" * 100_000, encoding="utf-8")  # (nested without end)
+    assert DocStore.edit_meta_of("h", "d1", lambda m: {"name": "X"}) is False
+    assert opened("h", "d1")  # (the lock was let go)

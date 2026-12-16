@@ -177,7 +177,41 @@ def test_open_again_right_after_its_tab_closed_opens_it_again(world):
     S.collab_open(document_id=ASM)
     assert getattr(S.APP.active_doc, "kind", "part") == "assembly" and S.APP.asm is not asm
     assert [x.name for x in S.APP.asm.components] == ["Base-1", "Bracket-1", "Bracket-2"]
-    assert c.closed and D.CLIENTS[ASM] is not c
+    assert c.closed and D.CLIENTS[ASM] is not c and D.CLIENTS[ASM].store is not None  # (the old store was let go)
+
+
+def test_opening_again_while_the_old_client_closes_keeps_the_new_socket(world):
+    olds = []
+    for _ in range(20):
+        S.collab_open(document_id=BASE)
+        old = D.CLIENTS[BASE]
+        with S.APP.lock:  # (its tab closed, and opened again before the applier has closed its client)
+            S.close_document.__wrapped__(name=S.APP.active)
+        real_close = old.close
+        old.close = lambda: None  # (open leaves it alive: its close comes late, after the new client attached)
+        S.collab_open(document_id=BASE)
+        new = D.CLIENTS[BASE]
+        assert new is not old and world.net.clients[BASE] is new
+        del old.close
+        real_close()  # (the late close of the replaced client, on another thread's schedule)
+        assert old.closed and world.net.clients[BASE] is new and BASE in world.net.up
+        olds.append(old)
+        with S.APP.lock:
+            S.close_document.__wrapped__(name=S.APP.active)
+        new.pump(wait=1)
+        assert new.closed
+        olds.append(new)
+    assert all(c.closed for c in olds) and BASE not in D.CLIENTS
+
+
+def test_a_part_whose_tab_closed_before_its_first_pump_is_closed(world):
+    open_rig(world)
+    S.collab_open(document_id=BASE)
+    with S.APP.lock:
+        S.close_document.__wrapped__(name=S.APP.active)
+    c = D.CLIENTS[BASE]
+    c.pump(wait=1)
+    assert c.closed and BASE not in D.CLIENTS
 
 
 def test_open_offline_from_the_store(world):
@@ -637,3 +671,42 @@ def test_a_component_is_named_after_its_document_when_the_state_has_no_name(worl
     world.fake.down = True
     assert S.insert_component(document_id=BRACKET, seq=5)["component"] == "Bracket-5"  # (offline)
     assert [x.name for x in asm.components][-5:] == ["Bracket-3", "Bracket-4", "Base-2", "Base-3", "Bracket-5"]
+
+
+# ------------------------------------------------------------------------- edit in context on a non-part
+
+
+def _tabs():
+    return list(S.APP.documents), S.APP.active
+
+
+def test_edit_in_context_on_a_component_pinned_to_an_assembly_opens_nothing(world):
+    _, asm, ac = open_rig(world)
+    ac.resolved.kinds[BRACKET] = "assembly"  # (the server's kind; the state reads as a part)
+    before = _tabs()
+    with pytest.raises(FAILS, match="is not a part: open it with collab_open"):
+        S.edit_in_context(component="Bracket-1")
+    assert _tabs() == before and BRACKET not in D.CLIENTS
+
+
+def test_a_non_part_open_before_stays_open(world):
+    _, asm, ac = open_rig(world)
+    S.collab_open(document_id=BRACKET)
+    S.APP.active = next(n for n, d in S.APP.documents.items() if d is asm)
+    ac.resolved.kinds[BRACKET] = "assembly"
+    before = _tabs()
+    with pytest.raises(FAILS, match="is not a part"):
+        S.edit_in_context(component="Bracket-1")
+    assert _tabs() == before and len(before[0]) == 2
+
+
+@pytest.mark.parametrize("kind", [5, None, "PART", "", ["part"]])
+def test_an_unknown_kind_is_checked_after_opening_and_a_new_tab_is_closed(world, kind):
+    _, asm, ac = open_rig(world)
+    ac.resolved.kinds[BRACKET] = kind
+    world.fake.docs[BRACKET]["kind"] = "assembly"  # (what the opened document really is)
+    world.fake.states[(BRACKET, 5)] = assembly_of((BASE, 3))
+    before = _tabs()
+    with pytest.raises(FAILS):
+        S.edit_in_context(component="Bracket-1")
+    assert _tabs()[0] == before[0] and S.APP.context is None

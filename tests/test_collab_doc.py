@@ -407,6 +407,40 @@ def test_closing_the_part_stops_its_client(net):
     assert c.closed and D.client_for(doc) is None and "doc1" not in net.clients
 
 
+def test_two_closes_at_once_detach_once(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    detached = []
+    real = net.detach
+    monkeypatch.setattr(net, "detach", lambda doc_id, client=None: (detached.append(doc_id), real(doc_id, client))[1])
+    barrier, errors = threading.Barrier(2), []
+    inside = threading.Barrier(2)
+    real_newer = c._newer
+
+    def newer():  # (both threads meet here: on an unguarded close both have passed the closed check)
+        try:
+            inside.wait(0.5)
+        except threading.BrokenBarrierError:
+            pass
+        return real_newer()
+
+    monkeypatch.setattr(c, "_newer", newer)
+
+    def run():
+        try:
+            barrier.wait(5)
+            c.close()
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert not errors and detached == ["doc1"] and c.closed
+
+
 def test_locks_a_page_took_are_freed_when_it_goes(net):
     """The UI passes its page's id as owner (and the cloud document's id): when the page is closed or crashes,
     what it still holds is released, even if another document is active by then."""
@@ -1275,3 +1309,231 @@ def test_a_fill_keeps_this_users_view_and_takes_the_servers_counters(net):
     assert (doc.rollback, doc.display_state) == (2, "Shaded")
     assert doc.next_id == 77 and doc.counters == {"Sketch": 5}
     assert doc.journal is None  # (the commands that built it are not known for a part that changed under them)
+
+
+def test_answers_are_written_after_the_lock_is_let_go(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    held, real = [], DocStore.write_meta
+
+    def recording(self, **fields):
+        held.append(S.lock_held())
+        return real(self, **fields)
+    monkeypatch.setattr(DocStore, "write_meta", recording)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    cid = net.changes("doc1")[-1]["change_id"]
+    with S.APP.lock:  # (the applier waits: the frame is pumped by this thread, then the lock is let go)
+        c.on_frame(accepted(cid, 1))
+        held.clear()
+    settle(c)
+    c.pump()
+    assert held and not any(held)
+    assert DocStore.read_meta_of(HOST, "doc1")["accepted"] == {cid: 1}
+
+
+def _hold_first_write(monkeypatch, log):
+    """DocStore.write_meta: the first call says it is in, waits for `release`, then both it and later ones are logged
+    (by the time they finish) as ("write", fields); close is logged as ("close",)."""
+    entered, release, first = threading.Event(), threading.Event(), []
+    real, real_close = DocStore.write_meta, DocStore.close
+
+    def write_meta(self, **fields):
+        if not first:
+            first.append(1)
+            entered.set()
+            release.wait(10)
+        out = real(self, **fields)
+        log.append(("write", fields))
+        return out
+
+    def close(self):
+        log.append(("close",))
+        return real_close(self)
+    monkeypatch.setattr(DocStore, "write_meta", write_meta)
+    monkeypatch.setattr(DocStore, "close", close)
+    return entered, release
+
+
+def test_an_older_answer_write_never_lands_after_a_newer_one(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    log: list = []
+    entered, release = _hold_first_write(monkeypatch, log)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    cid = net.changes("doc1")[-1]["change_id"]
+    c.on_frame(accepted(cid, 1))  # (the applier writes the answer: held in write_meta)
+    assert entered.wait(10)
+    watched = "ab" * 16
+    t = threading.Thread(target=c.watch_changes, args=([watched],))  # (a command: its newer snapshot is written too)
+    t.start()
+    time.sleep(0.3)
+    release.set()
+    t.join(10)
+    settle(c)
+    meta = DocStore.read_meta_of(HOST, "doc1")
+    assert meta["watch"] == [watched] and meta["accepted"] == {cid: 1}
+
+
+def test_a_flush_never_writes_after_close(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    log: list = []
+    entered, release = _hold_first_write(monkeypatch, log)
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    c.on_frame(accepted(net.changes("doc1")[-1]["change_id"], 1))
+    assert entered.wait(10)
+    t = threading.Thread(target=c.close)
+    t.start()
+    time.sleep(0.3)
+    release.set()
+    t.join(10)
+    time.sleep(0.5)  # (the held write finishes, before or after the close)
+    kinds = [e[0] for e in log]
+    assert "close" in kinds and "write" in kinds
+    assert "write" not in kinds[kinds.index("close"):]  # (the held write finished before the store was closed)
+    n = len(log)
+    c._answers_dirty = True
+    c._flush_answers()  # (after close: no store, nothing written, no one else's store reached)
+    assert len(log) == n
+
+
+class _GateFirstFlush:
+    """Wraps a client's `_wmu`: the first thread other than `closer` to take it with a snapshot not yet written (a
+    flush between its snapshot and its write) says so and waits for `release` before it takes the lock."""
+
+    def __init__(self, c, closer):
+        self.c, self.inner, self.closer = c, c._wmu, closer
+        self.entered, self.release, self.done = threading.Event(), threading.Event(), False
+
+    def __enter__(self):
+        if (not self.done and threading.current_thread() is not self.closer
+                and self.c._wticket > self.c._wdone):
+            self.done = True
+            self.entered.set()
+            self.release.wait(10)
+        return self.inner.__enter__()
+
+    def __exit__(self, *exc):
+        return self.inner.__exit__(*exc)
+
+
+def test_answers_a_flush_had_not_written_yet_are_written_by_close(net):
+    doc = block_part()
+    c = share(net, doc)
+    gate = c._wmu = _GateFirstFlush(c, threading.current_thread())
+    S.edit_feature("Boss-Extrude1", {"depth": 25})
+    cid = net.changes("doc1")[-1]["change_id"]
+    c.on_frame(accepted(cid, 1))  # (the applier takes the answers' snapshot, then waits before it writes it)
+    assert gate.entered.wait(10)
+    c.close()  # (another thread closes: the answers are no longer marked to write)
+    gate.release.set()
+    time.sleep(0.3)  # (the held flush goes on: the store is gone, it writes nothing)
+    assert DocStore.read_meta_of(HOST, "doc1")["accepted"] == {cid: 1}
+
+
+def test_opening_again_while_the_old_client_closes_waits_for_its_store(net):
+    doc = block_part()
+    old = share(net, doc)
+    entered, release = threading.Event(), threading.Event()
+    real = old._snapshot
+
+    def slow_snapshot():
+        entered.set()
+        release.wait(10)
+        return real()
+    old._snapshot = slow_snapshot
+    t = threading.Thread(target=old.close)  # (the old client closes on another thread: held while it has its store)
+    t.start()
+    assert entered.wait(10)
+    threading.Timer(0.3, release.set).start()
+    D.DocClient.open(SERVER, "doc1", META, network=net, timeout=5)  # (waits for the close in progress: its store)
+    t.join(10)
+    new = D.CLIENTS["doc1"]
+    assert new is not old and new.store is not None and new.store_note is None
+
+
+def test_a_close_on_the_closing_thread_never_waits_for_itself(net):
+    doc = block_part()
+    c = share(net, doc)
+    real, again = c._snapshot, []
+
+    def snapshot_then_close():
+        t0 = time.monotonic()
+        c.close()  # (the same thread, inside its own close: returns at once)
+        again.append(time.monotonic() - t0)
+        return real()
+    c._snapshot = snapshot_then_close
+    c.close()
+    assert again and again[0] < 1 and c.store is None
+
+
+def test_an_open_waits_out_a_read_of_the_closed_store(monkeypatch):
+    import types
+    from openswx.collab import states as ST
+    doc_id = "d" * 32
+    kept = DocStore(HOST, doc_id)  # (a closed part's store: a snapshot and nothing else)
+    kept.snapshot(D.Engine("u1.clientid1", {"k": 1}, 4).save())
+    kept.close()
+    entered, release = threading.Event(), threading.Event()
+    real = DocStore.load
+
+    def slow_load(self):
+        entered.set()
+        release.wait(10)
+        return real(self)
+    monkeypatch.setattr(DocStore, "load", slow_load)
+    reader = threading.Thread(target=ST.from_store, args=(HOST, doc_id))
+    reader.start()
+    assert entered.wait(10)
+    stub = types.SimpleNamespace(host=HOST, doc_id=doc_id, NOUN="part", store=None, store_note=None)
+    opener = threading.Thread(target=D.DocClient._open_store, args=(stub,))
+    opener.start()
+    time.sleep(0.3)
+    release.set()
+    reader.join(10)
+    opener.join(10)
+    assert stub.store is not None and stub.store_note is None  # (not online only: it got its store)
+    stub.store.close()
+
+
+def test_an_edit_of_a_kept_meta_waits_out_a_read_of_the_store(monkeypatch):
+    from openswx.collab import states as ST
+    doc_id = "d" * 32
+    kept = DocStore(HOST, doc_id)
+    kept.snapshot(D.Engine("u1.clientid1", {"k": 1}, 4).save())
+    kept.write_meta(held_reason=None)
+    kept.close()
+    entered, release = threading.Event(), threading.Event()
+    real = DocStore.load
+
+    def slow_load(self):
+        entered.set()
+        release.wait(10)
+        return real(self)
+    monkeypatch.setattr(DocStore, "load", slow_load)
+    reader = threading.Thread(target=ST.from_store, args=(HOST, doc_id))  # (the re-pin thread's short read)
+    reader.start()
+    assert entered.wait(10)
+    threading.Timer(0.3, release.set).start()
+    assert DocStore.edit_meta_of(HOST, doc_id, lambda meta: {"watch": ["ab" * 16]}) is True  # (waited its turn)
+    reader.join(10)
+    assert DocStore.read_meta_of(HOST, doc_id)["watch"] == ["ab" * 16]
+
+
+@pytest.mark.parametrize("doc_id", ["../doc1", "..\\doc1", "", "a/b", None, 5])
+def test_from_open_client_refuses_a_bad_id(doc_id):
+    from openswx.collab import states as ST
+    assert ST.from_open_client(HOST, doc_id) is None
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("engine"), ValueError("content"), OSError("blob")])
+def test_from_open_client_survives_an_engine_that_raises(monkeypatch, exc):
+    import types
+    from openswx.collab import states as ST
+
+    def confirmed():
+        raise exc
+    stub = types.SimpleNamespace(doc_id="d" * 32, mu=threading.RLock(),
+                                 engine=types.SimpleNamespace(seq=3, confirmed=confirmed))
+    monkeypatch.setattr(ST, "_open_clients", lambda host: [stub])
+    assert ST.from_open_client(HOST, "d" * 32) is None

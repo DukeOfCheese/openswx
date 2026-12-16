@@ -105,6 +105,18 @@ def test_other_assemblies_using_its_parts_are_named(server, trash, docs, events)
             assert sorted(trashed(events)) == ["Arm.oswprt", "Base.oswprt", "Robot.oswasm", "Wrist.oswasm"]
 
 
+def test_an_assembly_move_confirmed_with_a_folder_unread_trashes_its_files(server, trash, docs, events, monkeypatch):
+    from test_files_transfer import unreadable
+    rig(docs)
+    (docs / "Locked").mkdir()
+    unreadable(monkeypatch, [docs / "Locked"])
+    out = move("Robot.oswasm")
+    assert out["complete"] is False and "Locked" in out["message"] and "too many" not in out["message"]
+    out = move("Robot.oswasm", confirm_assemblies="move")  # (moved anyway: the same folder no longer keeps a file)
+    assert out["failed"] == 0, out
+    assert sorted(trashed(events)) == ["Arm.oswprt", "Base.oswprt", "Robot.oswasm", "Wrist.oswasm"]
+
+
 def test_unsaved_changes_are_listed_and_saved_on_confirm(server, trash, docs, events, net):
     rig(docs)
     arm = docs / "Wrist" / "Arm.oswprt"
