@@ -114,7 +114,7 @@ def save_now(app) -> list[str]:
     for name, kind, path, text in snaps:
         slug = _slug(name)
         seen.add(slug)
-        digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if _state["written"].get(slug) == digest:
             continue
         _write(d / f"{slug}.{'oswasm' if kind == 'assembly' else 'oswprt'}", text)
