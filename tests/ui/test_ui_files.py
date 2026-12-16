@@ -436,12 +436,15 @@ def test_home_shown_again_while_a_file_opens_stays_shown(local):
           return real(url, body);
         };
     }""")
-    page.dblclick(row("Slow one.oswprt"))
-    page.evaluate("window.app.homeShow()")  # (before the open answers)
-    page.wait_for_function("window.app.model.name === 'Slow one'")
-    page.wait_for_timeout(300)
-    assert page.evaluate(SHOWN)
-    page.evaluate("window.app.api = window.app._realApi")
+    try:
+        page.dblclick(row("Slow one.oswprt"))
+        page.evaluate("window.app.homeShow()")  # (before the open answers)
+        page.wait_for_function("window.app.model.name === 'Slow one'")
+        page.wait_for_function("!window.app.fbOpening")  # (fbOpenEntry has run to its end)
+        page.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        assert page.evaluate(SHOWN)
+    finally:
+        page.evaluate("window.app.api = window.app._realApi")
 
 
 def offline_editor_listing(page, role):
