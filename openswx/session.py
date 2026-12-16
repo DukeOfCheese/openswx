@@ -41,7 +41,7 @@ class Application:
         self.thermal_result = None
         self.modal_result = None
         self.buckling_result = None
-        self.context: dict | None = None  # editing a part in an assembly's context: {"assembly", "component", "part"}
+        self.context: dict | None = None  # editing a part in an assembly's context: names for display, plus "local": the two documents and the component id
         self.macro: list[dict] | None = None  # commands recorded since macro_start (None: not recording)
         self.running: dict[int, tuple] = {}  # thread id -> (command, start time) of the commands in progress
 

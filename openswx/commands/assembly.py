@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Literal
 
 from openswx import session as _S
-from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _import_file
+from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
 
 __all__ = ["new_assembly", "insert_component", "add_mate", "redefine_mate", "edit_mate", "delete_mate",
@@ -368,7 +368,8 @@ def edit_in_context(component: str) -> dict:
             if other.part is c.part:
                 other.link = name
         c.link = name
-    APP.context = {"assembly": APP.active, "component": component, "part": c.link}
+    APP.context = {"assembly": APP.active, "component": component, "part": c.link,
+                   "local": {"assembly": asm, "part": APP.documents[c.link], "component": c.id}}
     APP.active = c.link
     return {"editing": c.link, "component": component, "model": APP.active_doc.summary()}
 
@@ -387,7 +388,9 @@ def return_to_assembly() -> dict:
     if isinstance(ctx, dict) and isinstance(ctx.get("cloud"), dict):  # (held by the documents' ids, not tab names)
         from openswx.collab.commands_collab import return_cloud
         return return_cloud(ctx)
-    if not ctx or ctx["assembly"] not in APP.documents:
+    ctx = _context_now()  # (held by the documents, not their tab names)
+    if ctx is None:
+        APP.context = None
         raise DocumentError("not editing a part in an assembly's context")
     APP.context = None
     APP.active = ctx["assembly"]

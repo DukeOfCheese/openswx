@@ -140,6 +140,83 @@ def test_assembly_cuts_bom_and_edit_in_context(tmp_path):
         S.close_document(name)
 
 
+def _context_fixture(tmp_path, monkeypatch, name="Fx"):
+    """A saved local assembly with one saved part, Edit Part in context on it (the documents folder is tmp_path)."""
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENSWX_DOCUMENTS", str(tmp_path / "docs"))
+    S.call("files_roots", {})
+    S.new_part("CtxPlate")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [20, 20])
+    S.extrude(sk, depth=5)
+    S.new_assembly(name)
+    S.insert_component("CtxPlate")
+    S.save_part(str(tmp_path / "docs" / f"{name}.oswasm"))
+    S.edit_in_context("CtxPlate-1")
+    return S.APP.documents[name]
+
+
+def _close_context_docs():
+    S.APP.context = None
+    for n in list(S.APP.documents):
+        S.close_document(n)
+
+
+def test_return_to_assembly_after_its_file_was_renamed(tmp_path, monkeypatch):
+    """The assembly's tab takes the file's new name while its part is edited in context: return_to_assembly finds
+    the assembly by its document, not by the tab name it had."""
+    try:
+        asm = _context_fixture(tmp_path, monkeypatch)
+        S.call("files_rename", {"root": "local", "key": "Fx.oswasm", "name": "Fx2.oswasm"})
+        assert S.APP.documents.get("Fx2") is asm and "Fx" not in S.APP.documents
+        out = S.return_to_assembly()
+        assert S.APP.active == "Fx2" and S.APP.context is None
+        assert out == asm.summary()
+    finally:
+        _close_context_docs()
+
+
+def test_return_to_assembly_never_goes_to_another_document_with_its_name(tmp_path, monkeypatch):
+    try:
+        _context_fixture(tmp_path, monkeypatch)
+        S.APP.documents.pop("Fx")  # the assembly's tab is closed ...
+        from openswx.core.assembly import AssemblyDocument
+        S.APP.documents["Fx"] = AssemblyDocument("Fx")  # ... and another assembly takes its name
+        with pytest.raises(S.CommandError):
+            S.return_to_assembly()
+        assert S.APP.context is None
+    finally:
+        _close_context_docs()
+
+
+def test_get_mesh_in_context_after_a_rename(tmp_path, monkeypatch):
+    try:
+        _context_fixture(tmp_path, monkeypatch)
+        assert "context" in S.get_mesh()
+        S.call("files_rename", {"root": "local", "key": "Fx.oswasm", "name": "Fx3.oswasm"})
+        assert "context" in S.get_mesh()
+        assert S.get_model()["in_context"]["assembly"] == "Fx3"
+    finally:
+        _close_context_docs()
+
+
+@pytest.mark.parametrize("bad", [None, 5, "x" * 10_000, "No-Such-1"])
+def test_edit_in_context_refuses_a_bad_component_and_keeps_the_context(bad):
+    S.new_part("CtxPlate")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [20, 20])
+    S.extrude(sk, depth=5)
+    S.new_assembly("CtxBad")
+    S.insert_component("CtxPlate")
+    try:
+        before = S.APP.context
+        with pytest.raises(S.CommandError):
+            S.edit_in_context(bad)
+        assert S.APP.context is before and S.APP.active == "CtxBad"
+    finally:
+        _close_context_docs()
+
+
 def test_thickness_undercut_clearance_coupler_replace():
     """Thickness Analysis (a 2 mm shell), Undercut Detection (a side hole blocks a Y pull), Clearance
     Verification, the Linear Coupler mate (a dragged part leads) and Replace Components."""
