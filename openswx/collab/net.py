@@ -258,14 +258,16 @@ class Network:
                 if self._conns.get(conn.doc_id) is conn:
                     del self._conns[conn.doc_id]
 
-    def detach(self, doc_id: str) -> None:
+    def detach(self, doc_id: str, client=None) -> None:
         """Stop the document: close its socket and forget it. Never blocks, so it is safe from inside one of the
-        client's callbacks (they run on worker threads) and from the loop's own thread."""
+        client's callbacks (they run on worker threads) and from the loop's own thread. With `client`, only when
+        the connection is that client's (a late close of a replaced client leaves the new connection alone)."""
         with self._mu:
-            conn = self._conns.pop(doc_id, None)
+            conn = self._conns.get(doc_id)
+            if conn is None or (client is not None and conn.client is not client):
+                return
+            del self._conns[doc_id]
             loop = self._loop
-        if conn is None:
-            return
         conn.stopped = True
         with conn.lock:
             conn.live = False

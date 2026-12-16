@@ -180,6 +180,38 @@ def test_open_again_right_after_its_tab_closed_opens_it_again(world):
     assert c.closed and D.CLIENTS[ASM] is not c
 
 
+def test_opening_again_while_the_old_client_closes_keeps_the_new_socket(world):
+    old = []
+    for _ in range(20):
+        S.collab_open(document_id=BASE)
+        c = D.CLIENTS[BASE]
+        old.append(c)
+        with S.APP.lock:  # (closed, and opened again before the applier has closed its client)
+            S.close_document.__wrapped__(name=S.APP.active)
+        S.collab_open(document_id=BASE)  # (closes the old client itself, or leaves it to the applier)
+        t = threading.Thread(target=lambda c=c: c.pump(wait=1))
+        t.start()
+        t.join(10)
+        assert world.net.clients[BASE] is D.CLIENTS[BASE] and D.CLIENTS[BASE] is not c
+        old.append(D.CLIENTS[BASE])
+        with S.APP.lock:
+            S.close_document.__wrapped__(name=S.APP.active)
+        D.CLIENTS[BASE].pump(wait=1)
+        old.pop()
+    assert all(c.closed for c in old)
+    assert BASE not in D.CLIENTS
+
+
+def test_a_part_whose_tab_closed_before_its_first_pump_is_closed(world):
+    open_rig(world)
+    S.collab_open(document_id=BASE)
+    with S.APP.lock:
+        S.close_document.__wrapped__(name=S.APP.active)
+    c = D.CLIENTS[BASE]
+    c.pump(wait=1)
+    assert c.closed and BASE not in D.CLIENTS
+
+
 def test_open_offline_from_the_store(world):
     _, _, c = open_rig(world)
     c.close()

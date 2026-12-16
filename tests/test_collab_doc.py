@@ -407,6 +407,29 @@ def test_closing_the_part_stops_its_client(net):
     assert c.closed and D.client_for(doc) is None and "doc1" not in net.clients
 
 
+def test_two_closes_at_once_detach_once(net, monkeypatch):
+    doc = block_part()
+    c = share(net, doc)
+    detached = []
+    real = net.detach
+    monkeypatch.setattr(net, "detach", lambda doc_id, client=None: (detached.append(doc_id), real(doc_id, client))[1])
+    barrier, errors = threading.Barrier(2), []
+
+    def run():
+        try:
+            barrier.wait(5)
+            c.close()
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert not errors and detached == ["doc1"] and c.closed
+
+
 def test_locks_a_page_took_are_freed_when_it_goes(net):
     """The UI passes its page's id as owner (and the cloud document's id): when the page is closed or crashes,
     what it still holds is released, even if another document is active by then."""

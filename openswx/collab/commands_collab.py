@@ -626,6 +626,9 @@ def _open(document_id: str, info: dict | None = None) -> dict:
         key, n = f"{name} ({n})", n + 1
     doc.name = key
     APP.documents[key] = doc
+    opened = client.client_for(doc)
+    if opened is not None:
+        opened.shown = True  # (its tab was there: closing the tab before the first pump now closes the part)
     APP.active = key
     doc.dirty = False
     _remember(document_id, info, url)
