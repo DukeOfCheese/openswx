@@ -36,6 +36,20 @@ def w(world):  # noqa: F811
     D.OWN.clear()
 
 
+def repin_now(ac) -> dict:
+    """Make the assembly's pending re-pins now, whatever the applier did meanwhile: wait for the thread that fetches
+    their states (at most 10 s; the test fails if it is still running), settle the client, then call
+    collab_apply_repins unconditionally. Returns its answer; nothing is left pending after it."""
+    t = ac._repin_thread
+    if t is not None:
+        t.join(10)
+        assert not t.is_alive(), "the re-pin's state was not fetched in 10 s"
+    settle(ac)
+    got = S.collab_apply_repins()
+    assert ac.repins == []
+    return got
+
+
 def edit_bracket(w, name="Bracket-1"):
     """The Rig open, then `name` edited in context: (assembly, its client, the part's client, edit_in_context's answer)."""
     _, asm, ac = open_rig(w)
@@ -616,8 +630,7 @@ def test_a_burst_that_starts_with_the_waits_re_pins_after_a_restart(w):
     sent = len(asm_changes(w))
     _, asm, ac = open_rig(w)
     settle(ac)
-    if ac.repins:  # (the state is fetched off the lock first: the applier makes it once it is here)
-        S.collab_apply_repins()
+    repin_now(ac)  # (the state is fetched off the lock first: the applier makes it once it is here)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
     assert ac.repins == []
@@ -628,8 +641,8 @@ def test_a_burst_with_the_assembly_closed_re_pins_when_it_opens_again(w):
     sent = len(asm_changes(w))
     _, asm, ac = open_rig(w)
     settle(ac)
-    if ac.repins:
-        S.collab_apply_repins()
+    # (the applier made the pin on its own: nothing was left for the command)
+    assert repin_now(ac) == {"made": [], "dropped": [], "waiting": []}
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 55), (asm.component("Bracket-2").id, 55)}
 
@@ -696,8 +709,7 @@ def test_closing_the_part_tab_returns_to_the_assembly(w):
     assert all(c.link is None and c.follows is None for c in asm.components)
     settle(pc)
     settle(ac)
-    if ac.repins:  # (the state is fetched off the lock first: the applier makes it once it is here)
-        S.collab_apply_repins()
+    repin_now(ac)  # (the state is fetched off the lock first: the applier makes it once it is here)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
     assert ac.repins == []
@@ -728,8 +740,7 @@ def test_closing_the_part_tab_with_edits_unanswered_leaves_a_pending_re_pin(w):
     sent = len(asm_changes(w))
     accept(pc2, a, 6)
     settle(ac)
-    if ac.repins:
-        S.collab_apply_repins()
+    repin_now(ac)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
 
@@ -775,8 +786,7 @@ def test_starting_another_edit_in_context_returns_from_the_first(w):
     S.edit_in_context(component="Base-1")  # (another part: the first session ends as a return)
     assert S.APP.context["cloud"]["document"] == BASE
     settle(ac)
-    if ac.repins:
-        S.collab_apply_repins()
+    repin_now(ac)
     [change] = asm_changes(w, sent)
     assert ref_ops(change) == {(asm.component("Bracket-1").id, 6), (asm.component("Bracket-2").id, 6)}
 
