@@ -127,5 +127,9 @@ jobs:
             tests/test_files_cloud_assembly_live.py tests/test_collab_agent_live.py \
             tests/ui/test_ui_collab.py tests/ui/test_ui_files.py
       - name: Drag and drop on WebKit
+        if: ${{ !cancelled() }}
         # the engine of WKWebView and WebKitGTK (not the desktop shell itself); it needs the server like the step above
-        run: OPENSWX_UI_BROWSER=webkit python -m pytest -q -rs tests/ui/test_ui_files.py -k drag
+        # (CI is set: a missing WebKit fails the fixture instead of skipping; the server is checked here)
+        run: |
+          test -x "$OPENSWX_COLLAB_SERVER_BIN"
+          OPENSWX_UI_BROWSER=webkit python -m pytest -q -rs tests/ui/test_ui_files.py -k drag

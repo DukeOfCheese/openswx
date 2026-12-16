@@ -108,12 +108,13 @@ def browser():
     """
     name = os.environ.get("OPENSWX_UI_BROWSER", "chromium")
     with sync_api.sync_playwright() as p:
-        engine = getattr(p, name, None)
-        if name not in ("chromium", "webkit", "firefox") or engine is None:
+        if name not in ("chromium", "webkit", "firefox"):
             pytest.fail(f"OPENSWX_UI_BROWSER={name!r} is not a browser (chromium, webkit or firefox)")
         try:
-            b = engine.launch()
+            b = getattr(p, name).launch()
         except Exception as exc:  # noqa: BLE001 - no browser binary on this machine
+            if os.environ.get("CI"):  # (a CI run that tests nothing must not pass)
+                pytest.fail(f"no {name} to drive: {exc}")
             pytest.skip(f"no {name} to drive: {exc}")
         yield b
         b.close()
@@ -715,6 +716,7 @@ def test_dragging_a_local_part_onto_a_cloud_folder_moves_it_to_the_cloud(cloud):
     page.drag_and_drop(row("Plate.oswprt"), target)
     page.wait_for_function("!document.querySelector(\"#home .fb-row[data-key='Plate.oswprt']\")", timeout=30000)
     assert page.evaluate("window.app.fb.hint") == "Move to Cloud"
+    cloud["plate"] = True  # (the next drag test finds the part in the cloud; run alone, it puts it there itself)
     assert not (docs / "Plate.oswprt").exists() and (cloud["trash"] / "Plate.oswprt").exists()  # (in the recycle bin once the server had it)
     page.click(target)
     page.wait_for_selector(row("Plate"))
@@ -965,7 +967,7 @@ def test_dragging_a_cloud_part_onto_a_local_folder_copies_it(cloud):
     ensure_brackets(page)
     page.dblclick(row("Brackets"))
     page.wait_for_function("T.crumbs().at(-1) === 'Brackets'")
-    if not page.locator(row("Plate")).count():  # (run alone: put the part there first, through the same drag)
+    if not cloud.get("plate"):  # (run alone: put the part there first, through the same drag)
         make_part(page, docs / "Plate.oswprt", "Plate")
         target = expand_to(page, "Brackets")
         page.click(node("local|"))
