@@ -108,11 +108,12 @@ def _mesh_volume(shape, tol: float | None = None) -> float:
     return float(abs(np.einsum("ij,ij->i", v[t[:, 0]], np.cross(v[t[:, 1]], v[t[:, 2]])).sum()) / 6.0)
 
 
-def _triangles(shape, tol: float | None = None):
-    """The shape's surface as an (n, 3, 3) array of triangles (by default 0.1 % of its size), or None."""
+def _triangles(shape, tol: float | None = None, bb=None):
+    """The shape's surface as an (n, 3, 3) array of triangles (by default 0.1 % of its size), or None.
+    `bb`: the shape's bounding box, when the caller measured it in the same (not yet meshed) state."""
     try:
         if tol is None:
-            bb = shape.bounding_box()
+            bb = bb if bb is not None else shape.bounding_box()
             tol = max(1e-3 * (bb.max - bb.min).length, 1e-3)
         tri = _stl_triangles(shape, tol, 0.2)
     except Exception:
@@ -280,12 +281,13 @@ class _Oracle:
         if body is None:
             return -math.inf
         vol = body.volume
+        self._last = (body, vol)  # (_try_kinds reads the volume of the body just scored from here)
         if not math.isfinite(vol) or vol > 1e15 or (vol < 1e-9 and self.volume > 0):
             return -math.inf  # degenerate geometry
         # (candidates often build the same body again, e.g. other planes or ways round that give one result:
         # the shared volume is reused for a body with the same volume, area, extent and centroid)
         try:
-            bb, c = body.bounding_box(), body.center()
+            bb, c = body.bounding_box(optimal=False), body.center()  # (the key only tells bodies apart)
             key = tuple(round(v, 6) for v in (vol, sum(f.area for f in body.faces()), bb.min.X, bb.min.Y, bb.min.Z,
                                               bb.max.X, bb.max.Y, bb.max.Z, c.X, c.Y, c.Z))
         except Exception:
@@ -346,7 +348,7 @@ class _Oracle:
         rng = np.random.default_rng(0)
         n = 4000 if self.__dict__.get("_bool", [0, 0, 0])[2] >= 2 else 1200  # the ranking itself: more points
         pts = rng.uniform([bb.min.X, bb.min.Y, bb.min.Z], [bb.max.X, bb.max.Y, bb.max.Z], (n, 3))
-        mine = _triangles(body)
+        mine = _triangles(body, bb=bb)
         if mine is None or self._tris() is None:
             return 0.0
         ins = pts[_inside_mesh(mine, pts)]
@@ -459,7 +461,9 @@ def _try_kinds(doc: PartDocument, oracle: _Oracle, ftypes: list[str], name: str,
             return memo[0]
         if best_score[0] and not faces_ok():  # (a candidate with the tagged faces is in hand: one without them
             continue  # ranks below it whatever its score, so it is not scored)
-        s, v = oracle.score_ctx(ctx), _body_volume(ctx.body)
+        s = oracle.score_ctx(ctx)
+        last = getattr(oracle, "_last", (None,))
+        v = last[1] if last[0] is ctx.body and ctx.body is not None else _body_volume(ctx.body)
         exact = _exact(oracle, ctx.body, s0, v0, s, v, faces_ok)
         tagged = exact or _tagged_ok(oracle, ctx.body, s0, v0, s, v, faces_ok)
         if (tagged, s) > (best_score[0], best_score[1] + 1e-6):
@@ -508,7 +512,9 @@ def _tagged_faces(path: str, config, fid: int, oracle: "_Oracle", cache: dict, a
             cache["entries"] = part_face_ids(path, config)
         except Exception:
             cache["entries"] = []
-    faces = oracle.shape.faces()
+    centres = oracle.__dict__.get("_centres")
+    if centres is None:
+        centres = oracle.__dict__["_centres"] = [(fc, fc.center()) for fc in oracle.shape.faces()]
     out = []
     for e in cache["entries"]:
         if len(e["ids"]) < 2 or (e["ids"][1] != fid if not anywhere else fid not in e["ids"][1:]):
@@ -517,7 +523,7 @@ def _tagged_faces(path: str, config, fid: int, oracle: "_Oracle", cache: dict, a
         if not g or "center" not in g:
             continue
         c = g["center"]
-        best = min(faces, key=lambda fc: (fc.center() - Vector(*c)).length)
+        best = min(centres, key=lambda fc: (fc[1] - Vector(*c)).length)[0]
         out.append(best)
     return out
 

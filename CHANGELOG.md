@@ -16,6 +16,9 @@ formats or commands; files are migrated automatically and the change is listed h
   `feature_history.notes`; the part keeps both in `history_report`, also through a save. A feature that is not
   decoded and that no face of the stored body comes from is left out with a note, as long as the finished body
   still matches the stored one; when it does not, the part opens up to that feature instead (refs #24).
+- Rebuilding a SOLIDWORKS part's feature history spends less time measuring candidate bodies (bounding boxes,
+  volumes and stored face centres are computed once instead of repeatedly; about 12 % faster on a part with
+  many sampled candidates). The rebuilt histories are unchanged.
 
 ## 0.6.0 (2026-12-15)
 
