@@ -450,8 +450,8 @@ def test_live_set_library_on_a_used_library_offers_a_copy(live_world):
 def test_live_libraries_of_another_org_is_an_error(live_world):
     a, b = live_world["a"], live_world["b"]
     assert "no organisation" in a.fails("collab_libraries", org="0123456789abcdef0123456789abcdef")
-    other = b.call("collab_create_org", name="Elsewhere")
-    assert "no organisation" in a.fails("collab_libraries", org=other["id"])
+    other = a.call("collab_create_org", name="Elsewhere")  # (only the server's admin, Ada, makes organisations; Bob is not in it)
+    assert "no organisation" in b.fails("collab_libraries", org=other["id"])
 
 
 @live
