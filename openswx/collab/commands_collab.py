@@ -1294,7 +1294,8 @@ def _row(d: dict, p: dict, folders: dict) -> dict | None:
         return None
     seq = d.get("seq")
     return {"id": d["id"], "name": str(d.get("name") or ""), "kind": d.get("kind", "part"),
-            "library": p.get("kind") == "library", "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": cloud.place(p, d.get("folder_id"), folders),
+            "library": p.get("kind") == "library", "project_id": p["id"], "project": str(p.get("name") or p["id"]),
+            "path": cloud.place(p, d.get("folder_id"), folders),
             "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else None}
 
 
@@ -1357,7 +1358,8 @@ def _insertable_here(c, project_id) -> list[dict]:
             continue
         p = projects[meta["project_id"]]
         out.append({"id": doc_id, "name": str(meta.get("name") or ""), "kind": meta.get("kind") or "part",
-                    "library": p.get("kind") == "library", "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": cloud.place(p, None, {}),
+                    "library": p.get("kind") == "library", "project_id": p["id"],
+                    "project": str(p.get("name") or p["id"]), "path": cloud.place(p, None, {}),
                     "seq": got[0]})
     return out
 
@@ -1421,7 +1423,7 @@ def collab_set_library(project: str, library: bool) -> dict:
     library whose parts assemblies in other projects use cannot become a project: the answer is {converted: false,
     copy_instead: true, message (who uses it)} and nothing changed; the library stays for its users, and
     collab_copy_project makes a project of a copy of it. Otherwise returns the project {id, name, org_id, role,
-    kind, converted: true}."""
+    kind, converted}; converted is false when it already was what you asked for (nothing changed)."""
     from openswx.collab import auth
     from openswx.files import cloud
     with _server() as s:
@@ -1438,7 +1440,8 @@ def collab_set_library(project: str, library: bool) -> dict:
     made = _ok(r, what)
     if not isinstance(made, dict) or made.get("kind") != ("library" if library else "project"):
         raise DocumentError(_OLD_SERVER)
-    return {**made, "converted": True}
+    was = "library" if p.get("kind") == "library" else "project"
+    return {**made, "converted": was != made["kind"]}
 
 
 @command(mutates=False, category="collab")
@@ -1448,14 +1451,15 @@ def collab_copy_project(project: str, name: str | None = None, library: bool = F
     versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library:
     make the copy a library. This is how a library that other projects use becomes a project: the library stays
     as it is. Returns the new project {id, name, org_id, role, kind, org_visible} with {from (the source's id),
-    documents, folders, pins_to_source}; pins_to_source counts components that still use the source's older
-    states. Needs the server to be reachable (and to know copies: a server before 4b does not)."""
+    documents, folders, pins_to_source, pins_dropped}; pins_to_source counts components that still use the
+    source's older states; pins_dropped counts components of the copied assemblies that lost their part because
+    it lives in a project you cannot open (0 from a server that does not say). Needs the server to be reachable (and to know copies: a server before 4b does not)."""
     with _server() as s:
         p = _project(s, project)
         body = {"name": name if name is not None else f"{p['name'][:190]} (copy)",
                 "kind": "library" if library else "project"}
         r = s.post(f"/api/projects/{_id(p['id'], 'project')}/copy", json=body)
-    if r.status_code in (404, 405) and "detail" not in _json_or_none(r, {}):
+    if r.status_code == 405 or (r.status_code == 404 and not _json_or_none(r, {})):  # (no such route, not "no such project")
         raise DocumentError("copying the project: this server does not know copies; update openswx-collab")
     made = _ok(r, "copying the project")
     proj = made.get("project") if isinstance(made, dict) else None
@@ -1466,7 +1470,8 @@ def collab_copy_project(project: str, name: str | None = None, library: bool = F
         v = made.get(key)
         return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
     return {**proj, "from": made.get("from") if isinstance(made.get("from"), str) else p["id"],
-            "documents": count("documents"), "folders": count("folders"), "pins_to_source": count("pins_to_source")}
+            "documents": count("documents"), "folders": count("folders"), "pins_to_source": count("pins_to_source"),
+            "pins_dropped": count("pins_dropped")}
 
 
 def _json_or_none(r, default):
@@ -1490,6 +1495,8 @@ def _copy_instead(r) -> bool:
 
 _MAX_USED_ROWS = 500
 _MAX_USED_NAME = 200
+_MAX_USED_COMPONENTS = 500  # per assembly
+_MAX_USED_ID = 100  # an id; a component's name is cut at _MAX_USED_NAME
 
 
 @command(mutates=False, category="collab")
@@ -1509,9 +1516,12 @@ def collab_used_in(document_id: str) -> dict:
         d = row.get("document") if isinstance(row, dict) else None
         if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d[k] for k in ("id", "name", "project_id")):
             continue
+        if len(d["id"]) > _MAX_USED_ID or len(d["project_id"]) > _MAX_USED_ID:
+            continue
         comps = row.get("components")
         out.append({"id": d["id"], "name": d["name"][:_MAX_USED_NAME], "project_id": d["project_id"],
-                    "components": [{"component": c["component"], "seq": c["seq"]} for c in comps
+                    "components": [{"component": c["component"][:_MAX_USED_NAME], "seq": c["seq"]}
+                                   for c in comps[:_MAX_USED_COMPONENTS]
                                    if isinstance(c, dict) and isinstance(c.get("component"), str)
                                    and isinstance(c.get("seq"), int) and not isinstance(c.get("seq"), bool)]
                     if isinstance(comps, list) else []})
