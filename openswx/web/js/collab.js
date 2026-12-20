@@ -988,10 +988,12 @@ const MIXIN = {
   collabNewProjectDialog(org) {
     if (!org) return;
     this.modal("New Project", `<div class="field"><label>Name</label><input id="cl-pname2" maxlength="200"></div>
+      <label class="pm-check"><input id="cl-plib2" type="checkbox"> Library</label>
+      <p class="muted">A library holds parts the whole organisation shares: every member can open them and insert them into assemblies.</p>
       <p class="muted">In ${esc(org.name)}. You become its owner; add people to it on the Team list.</p>`, async () => {
       const name = $("#cl-pname2").value.trim();
       if (!name) { this.toast("Name the project", "err"); throw new Error("no name"); }
-      const p = await this.collabCmd("collab_create_project", { name, org: org.id });
+      const p = await this.collabCmd("collab_create_project", { name, org: org.id, ...($("#cl-plib2").checked ? { library: true } : {}) });
       if (!p) throw new Error("refused");
       this.fbCloudChanged(false);
     }, "folder");
@@ -1141,7 +1143,8 @@ const MIXIN = {
     const orgSel = orgs.length > 1 ? `<div class="field"><label>Organisation</label><select id="cl-org">${orgs.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></div>` : "";
     this.modal(`Share This ${what}`, `
       <div class="field"><label>Project</label><select id="cl-proj">${this.collabProjectOptions(orgs, '<option value="__new">New project...</option>')}</select></div>
-      <div id="cl-newp" class="hidden"><div class="field"><label>New project name</label><input id="cl-pname"></div>${orgSel}</div>
+      <div id="cl-newp" class="hidden"><div class="field"><label>New project name</label><input id="cl-pname"></div>${orgSel}
+        <label class="pm-check"><input id="cl-plib" type="checkbox"> Library (its parts are shared with the whole organisation)</label></div>
       <div class="field"><label>Name in the cloud</label><input id="cl-dname" value="${esc(this.model.name)}"></div>
       <p class="muted">Everyone in the project can open it and edit it at the same time. Changes go to the server as you make them;
         a sketch or feature you have open is locked for the others.</p>`, async () => {
@@ -1149,7 +1152,7 @@ const MIXIN = {
       if (project === "__new") {
         const name = $("#cl-pname").value.trim();
         if (!name) { this.toast("Name the new project", "err"); throw new Error("no name"); }
-        const made = await this.api("/api/command", { name: "collab_create_project", args: { name, org: $("#cl-org")?.value || null } });
+        const made = await this.api("/api/command", { name: "collab_create_project", args: { name, org: $("#cl-org")?.value || null, ...($("#cl-plib").checked ? { library: true } : {}) } });
         if (!made.ok) { this.toast(made.error, "err"); throw new Error(made.error); }
         project = made.result.id;
       }

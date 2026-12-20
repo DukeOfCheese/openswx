@@ -28,7 +28,7 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_remove_project_member", "collab_discard_held", "collab_revert", "collab_issues", "collab_issue_open",
            "collab_issue_apply", "collab_issue_dismiss", "collab_new_assembly", "collab_fetch_state",
            "collab_insertable", "collab_updates", "collab_update", "collab_apply_repins", "collab_libraries",
-           "collab_set_library", "collab_used_in"]
+           "collab_set_library", "collab_copy_project", "collab_used_in"]
 
 
 def _need():
@@ -1415,12 +1415,13 @@ def collab_libraries(org: str | None = None) -> dict:
 
 @command(mutates=False, category="collab")
 def collab_set_library(project: str, library: bool) -> dict:
-    """Turn a project into a library (library=True) or a library back into a project (library=False); you must own
-    it. A library's parts can be opened and inserted by every member of the organisation; a project's only by
-    its own members, so a library that becomes a project is no longer open to those who had no role in it. A library whose parts assemblies in other projects use cannot become a project: the answer is
-    {converted: false, copy_instead: true, message (who uses it)}, nothing changed; ask the owner, then make a
-    copy with collab_copy_project (it stays a library for its users). Otherwise returns the project {id, name,
-    org_id, role, kind, converted: true}."""
+    """Turn a project into a library (library=True) or a library back into a project (library=False); you must
+    own it. A library's parts can be opened and inserted by every member of the organisation; a project's only by
+    its own members, so a library that becomes a project is no longer open to those who had no role in it. A
+    library whose parts assemblies in other projects use cannot become a project: the answer is {converted: false,
+    copy_instead: true, message (who uses it)} and nothing changed; the library stays for its users, and
+    collab_copy_project makes a project of a copy of it. Otherwise returns the project {id, name, org_id, role,
+    kind, converted: true}."""
     from openswx.collab import auth
     from openswx.files import cloud
     with _server() as s:
@@ -1438,6 +1439,24 @@ def collab_set_library(project: str, library: bool) -> dict:
     if not isinstance(made, dict) or made.get("kind") != ("library" if library else "project"):
         raise DocumentError(_OLD_SERVER)
     return {**made, "converted": True}
+
+
+@command(mutates=False, category="collab")
+def collab_copy_project(project: str, name: str | None = None, library: bool = False) -> dict:
+    """Copy a project (id or name) into a new project in the same organisation; you become the new project's
+    owner. Its folders and documents are copied as they are now (each document's latest state, without history,
+    versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library:
+    make the copy a library. This is how a library that other projects use becomes a project: the library stays
+    as it is. Returns {id, name, org_id, role, kind, documents, folders, pins_to_source}; pins_to_source counts
+    components that still use the source's older states. Needs the server to be reachable."""
+    with _server() as s:
+        p = _project(s, project)
+        body = {"name": name if name is not None else f"{p['name'][:190]} (copy)", "kind": "library" if library else "project"}
+        r = s.post(f"/api/projects/{_id(p['id'], 'project')}/copy", json=body)
+    made = _ok(r, "copying the project")
+    if not isinstance(made, dict) or not isinstance(made.get("id"), str):
+        raise DocumentError("copying the project: the server's answer is not a project")
+    return made
 
 
 def _copy_instead(r) -> bool:

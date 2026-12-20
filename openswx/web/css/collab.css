@@ -647,3 +647,36 @@ button.pp-person:focus-visible {
   opacity: 0.7;
   font-size: 11.5px;
 }
+.ai-group.hidden {
+  display: none;
+}
+.ai-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 8px 0 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.75;
+}
+.ai-head svg {
+  width: 16px;
+  height: 16px;
+}
+.ui-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+  margin: 6px 0;
+  padding: 0;
+  list-style: none;
+}
+.ui-list .ui-comps {
+  display: block;
+  font-size: 11.5px;
+  opacity: 0.75;
+}

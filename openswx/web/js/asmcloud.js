@@ -188,15 +188,21 @@ const MIXIN = {
     const failed = (res.failed || []).map((f) => `<div class="muted">${esc(f.project)}: could not be listed</div>`).join("");
     body.innerHTML = `${res.note ? `<p class="muted">${esc(res.note)}</p>` : ""}
       <div class="field"><input id="ai-filter" placeholder="Filter" aria-label="Filter"></div>
-      <div class="pm-list ai-list">${docs.map((d) => `<button class="pm-rel ai-doc" data-id="${esc(d.id)}" data-name="${esc(d.name)}">${icon(d.kind === "assembly" ? "assembly" : "part")}
-        <span>${esc(d.name)}</span><span class="ai-path">${esc(d.path || d.project)}${d.kept ? " · on this computer" : ""}</span></button>`).join("")
-        || "<i>No parts or assemblies to insert</i>"}</div>${failed}
+      <div class="pm-list ai-list">${(() => {
+        const row = (d) => `<button class="pm-rel ai-doc" data-id="${esc(d.id)}" data-name="${esc(d.name)}">${icon(d.kind === "assembly" ? "assembly" : "part")}
+          <span>${esc(d.name)}</span><span class="ai-path">${esc(d.path || d.project)}${d.kept ? " · on this computer" : ""}</span></button>`;
+        const libs = docs.filter((d) => d.library === true), rest = docs.filter((d) => d.library !== true);
+        const group = (title, list) => `<div class="ai-group">${title ? `<div class="ai-head">${icon("library")}<span>${title}</span></div>` : ""}${list.map(row).join("")}</div>`;
+        return !docs.length ? "<i>No parts or assemblies to insert</i>"
+          : libs.length ? group("Libraries", libs) + (rest.length ? group("Other documents", rest) : "") : group("", rest);
+      })()}</div>${failed}
       <p class="ai-local muted">${esc(LOCAL_REFUSAL)}</p>
       ${replace ? `<label class="pm-check"><input id="rca" type="checkbox"> All instances</label>`
         : `<div class="field"><label>Position X, Y, Z (mm): blank to click where it goes</label><input id="comppos" value=""></div>`}`;
     $("#ai-filter").oninput = (e) => {
       const q = e.target.value.trim().toLowerCase();
       body.querySelectorAll(".ai-doc").forEach((b) => b.classList.toggle("hidden", !!q && !`${b.dataset.name} ${b.textContent}`.toLowerCase().includes(q)));
+      body.querySelectorAll(".ai-group").forEach((g) => g.classList.toggle("hidden", !g.querySelector(".ai-doc:not(.hidden)")));
     };
     body.querySelectorAll(".ai-doc").forEach((b) => {
       const d = docs.find((x) => x.id === b.dataset.id);
