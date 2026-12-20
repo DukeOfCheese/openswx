@@ -21,7 +21,7 @@ three-mesh-bvh 0.8.3 (openswx/web/vendor/three-mesh-bvh.module.js)
 
 Used as dependencies (installed separately; included in the desktop builds)
 ---------------------------------------------------------------------------
-OpenCASCADE Technology, through the OCP bindings (cadquery-ocp)
+OpenCASCADE Technology, through the nanocct bindings (nanocct)
   GNU LGPL 2.1 with the Open CASCADE exception; the bindings are Apache-2.0.
 build123d            Apache-2.0
 NumPy                BSD-3-Clause

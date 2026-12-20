@@ -7,7 +7,7 @@ name = "openswx"
 version = "0.6.0"
 description = "Open-source parametric CAD with a familiar layout and a built-in MCP server for AI agents"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 keywords = ["cad", "parametric", "solidworks", "mcp", "opencascade", "step", "parasolid"]
 classifiers = [
   "Development Status :: 3 - Alpha",
@@ -24,7 +24,7 @@ authors = [{ name = "The openswx authors" }]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
-  "build123d>=0.14,<0.15",  # 0.15 moved to the nanocct kernel (no OCP module); lift once ported
+  "build123d>=0.15",
   "numpy",
   "scipy",
   "fastapi",

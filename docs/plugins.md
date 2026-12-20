@@ -50,7 +50,7 @@ register_format(extension, name, *, reader=None, writer=None, id=None)
 | --- | --- |
 | `extension` | `".ncx"`, or a list of extensions (`[".ncx", ".ncxz"]`); the first is used for new files. Case does not matter. |
 | `name` | What dialogs and menus call the format, e.g. `"Neutral CAD eXchange"`. |
-| `reader(path)` | Reads the file. Returns a build123d `Shape` (or an OCP `TopoDS_Shape`) with at least one solid, or `(shape, notes)` where `notes` is a list of strings kept with the imported feature. |
+| `reader(path)` | Reads the file. Returns a build123d `Shape` (or a nanocct `TopoDS_Shape`) with at least one solid, or `(shape, notes)` where `notes` is a list of strings kept with the imported feature. |
 | `writer(shape, path)` | Writes the active document's body (a build123d `Shape`, in millimetres) to `path`. |
 | `id` | The name `export_file` takes as `format`. Default: the extension without the dot. |
 

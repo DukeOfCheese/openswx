@@ -21,7 +21,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            python: "3.11"   # the oldest supported version (pyproject.toml requires-python)
+            python: "3.12"   # the oldest supported version (pyproject.toml requires-python)
           - os: ubuntu-latest
             python: "3.13"
           - os: windows-latest

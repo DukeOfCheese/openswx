@@ -8,8 +8,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
-- openswx installs again: build123d is held below 0.15, which replaced the OCP kernel openswx uses
-  (`No module named 'OCP'` on a fresh install).
+- openswx installs and starts again on a fresh install (`No module named 'OCP'`): build123d 0.15 replaced the OCP
+  kernel bindings, and openswx now uses its replacement (see Changed).
 - Cloud documents named like Windows devices (`con`, `NUL`, `COM1`, `LPT9` and so on) are now copied out and kept
   on this computer under safe names starting with an underscore.
 - Home stays open when you reopen it while a file is opening, and New Assembly shows as disabled (not missing) in
@@ -28,6 +28,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- **Breaking: openswx now needs build123d 0.15 (OCCT bindings `nanocct`) and Python 3.12 or newer.** build123d 0.15
+  dropped OCP (`cadquery-ocp`), so openswx now calls the OpenCASCADE kernel through `nanocct`, and a Python
+  environment cannot hold both: reinstall openswx in a fresh environment. Plugins whose readers return a raw OCP
+  `TopoDS_Shape` must return a build123d `Shape` or a `nanocct` `TopoDS_Shape` instead.
 - The disk cache (SOLIDWORKS parts read and their rebuilt feature history) now keys on SHA-256, so it fills again
   once after you update; old entries are removed by the usual 1 GB limit.
 - Home's "Partly on this computer" label no longer checks thousands of files for each assembly row, so drive
