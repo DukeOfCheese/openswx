@@ -8,6 +8,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- openswx installs again: build123d is held below 0.15, which replaced the OCP kernel openswx uses
+  (`No module named 'OCP'` on a fresh install).
 - Cloud documents named like Windows devices (`con`, `NUL`, `COM1`, `LPT9` and so on) are now copied out and kept
   on this computer under safe names starting with an underscore.
 - Home stays open when you reopen it while a file is opening, and New Assembly shows as disabled (not missing) in
