@@ -20,7 +20,7 @@ def test_a_copy_is_a_new_project_with_a_default_name(server):  # noqa: F811
     with_library(server)
     got = S.collab_copy_project(project="Arm")
     assert got["name"] == "Arm (copy)" and got["kind"] == "project" and got["role"] == "owner"
-    assert got["pins_to_source"] == 0
+    assert got["pins_to_source"] == 0 and got["from"] == "p2" and got["org_visible"] is True and got["id"]
     assert server.copies == [("p2", {"name": "Arm (copy)", "kind": "project"})]
 
 
@@ -46,11 +46,26 @@ def test_refusals_raise_with_the_servers_words(server, status):  # noqa: F811
         S.collab_copy_project(project="Arm")
 
 
-@pytest.mark.parametrize("answer", [[], "x", {"name": "no id"}, {"id": 7}])
+@pytest.mark.parametrize("answer", [[], "x", {"name": "no id"}, {"id": "p7", "name": "flat"}, {"project": {"id": 7}}, {"project": "x"}])
 def test_a_hostile_answer_raises(server, answer):  # noqa: F811
     with_library(server)
     server.project_copy = (201, answer)
     with pytest.raises(FAILS, match="not a project"):
+        S.collab_copy_project(project="Arm")
+
+
+def test_counts_are_plain_numbers(server):  # noqa: F811
+    with_library(server)
+    server.project_copy = (201, {"project": {"id": "p7", "name": "c", "org_id": "o1", "role": "owner", "kind": "project"},
+                                 "from": "p2", "documents": "3", "folders": True, "pins_to_source": -1})
+    got = S.collab_copy_project(project="Arm")
+    assert (got["documents"], got["folders"], got["pins_to_source"]) == (0, 0, 0) and got["id"] == "p7"
+
+
+def test_a_server_without_the_copy_route_says_so(server):  # noqa: F811
+    with_library(server)
+    server.project_copy = (405, "Method Not Allowed")  # (a string body: no JSON object, no detail)
+    with pytest.raises(FAILS, match="does not know copies"):
         S.collab_copy_project(project="Arm")
 
 

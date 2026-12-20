@@ -713,8 +713,8 @@ class Cloud:
         elif kind == "libs":
             tree, extra = self._orgs(True)
             o = next((o for o in tree if o.get("id") == ident), None)
-            if o is None or not self._libraries(o):
-                raise FileNotFoundError(f"no libraries in organisation {ident} that you can open")
+            if o is None:  # (an organisation without libraries lists none: the last one may just have become a project)
+                raise FileNotFoundError(f"no organisation {ident} that you are in")
             out = Listing(sorted((self._project_entry(o, p, extra) for p in self._libraries(o)),
                                  key=lambda e: e.name.lower()))
             parent = self._libs_entry(o, extra)
@@ -739,9 +739,9 @@ class Cloud:
         if kind == "libs":
             for fresh in (False, True):
                 o = next((o for o in self._orgs(fresh)[0] if o.get("id") == ident), None)
-                if o is not None and self._libraries(o):
+                if o is not None:
                     return self._libs_entry(o, self._tree_extra)
-            raise FileNotFoundError(f"no libraries in organisation {ident} that you can open")
+            raise FileNotFoundError(f"no organisation {ident} that you are in")
         if kind == "project":
             o, p = self._project(ident)
             return self._project_entry(o, p, self._tree_extra)

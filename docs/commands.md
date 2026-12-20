@@ -220,7 +220,7 @@ The roots of the file tree, in the order the browser shows them: the Local ones 
 files_list(root: str, key: str | None = None)
 ```
 
-List a folder of a root (key: its address, from an entry's `key`; none lists the root itself; the Cloud goes organisation, project, folder). Returns {parent, entries, unreadable}: each entry has root, key, name, kind (folder, part, assembly, file), path, size, modified, doc_id and role and online and sync (Cloud) and `can`, which of open, rename, move, delete, mkdir, create apply to it. Folders come first. The Cloud shows the listing saved on this computer when the server cannot be reached (parent.sync.offline).
+List a folder of a root (key: its address, from an entry's `key`; none lists the root itself; the Cloud goes organisation, project, folder; an organisation's library projects are under its "Libraries" entry, key libs:<org>, and `library` is true on them). Returns {parent, entries, unreadable}: each entry has root, key, name, kind (folder, part, assembly, file), path, size, modified, doc_id and role and online and sync (Cloud) and `can`, which of open, rename, move, delete, mkdir, create apply to it. Folders come first. The Cloud shows the listing saved on this computer when the server cannot be reached (parent.sync.offline).
 
 ### `files_mkdir`
 
@@ -3848,7 +3848,7 @@ Turn a project into a library (library=True) or a library back into a project (l
 collab_copy_project(project: str, name: str | None = None, library: bool = False)
 ```
 
-Copy a project (id or name) into a new project in the same organisation; you become the new project's owner. Its folders and documents are copied as they are now (each document's latest state, without history, versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library: make the copy a library. This is how a library that other projects use becomes a project: the library stays as it is. Returns {id, name, org_id, role, kind, documents, folders, pins_to_source}; pins_to_source counts components that still use the source's older states. Needs the server to be reachable.
+Copy a project (id or name) into a new project in the same organisation; you become the new project's owner. Its folders and documents are copied as they are now (each document's latest state, without history, versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library: make the copy a library. This is how a library that other projects use becomes a project: the library stays as it is. Returns the new project {id, name, org_id, role, kind, org_visible} with {from (the source's id), documents, folders, pins_to_source}; pins_to_source counts components that still use the source's older states. Needs the server to be reachable (and to know copies: a server before 4b does not).
 
 ### `collab_used_in` *(read-only)*
 

@@ -201,6 +201,10 @@ def test_owner_makes_a_project_a_library_from_the_file_browser(page):
     items = menu_for(page, PROJECT)
     assert "Make a library" in items and "Make a project" not in items
     page.evaluate("T.pick('Make a library')")
+    page.wait_for_function("T.open() && T.title() === 'Make a library'")
+    assert "Every member of the organisation will be able to view" in page.evaluate("T.text()")
+    assert page.evaluate("T.calls('collab_set_library').length") == 0  # (asked first)
+    page.click("#modal-box .mb-foot .primary")
     page.wait_for_function("T.calls('collab_set_library').length === 1")
     assert page.evaluate("T.calls('collab_set_library')[0].args") == {"project": "p1", "library": True}
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('is now a library')")
@@ -211,6 +215,16 @@ def test_owner_makes_a_project_a_library_from_the_file_browser(page):
     page.evaluate("T.pick('Make a project')")
     page.wait_for_function("T.calls('collab_set_library').length === 2")
     assert page.evaluate("T.calls('collab_set_library')[1].args") == {"project": "p2", "library": False}
+
+
+def test_cancelling_the_make_library_question_changes_nothing(page):
+    page.evaluate("() => { window.STUB.collab_set_library = {id: 'p1', kind: 'library', converted: true}; }")
+    menu_for(page, PROJECT)
+    page.evaluate("T.pick('Make a library')")
+    page.wait_for_function("T.open() && T.title() === 'Make a library'")
+    page.click("#modal-box .mb-foot .btn:not(.primary)")
+    page.wait_for_function("!T.open()")
+    assert page.evaluate("T.calls('collab_set_library').length") == 0
 
 
 @pytest.mark.parametrize("role", ["editor", "viewer", None])
@@ -231,7 +245,7 @@ def test_make_a_project_of_a_used_library_offers_a_copy(page):
     lib = {**PROJECT, "key": "project:p2", "name": "Fasteners", "library": True}
     page.evaluate("""() => {
         window.STUB.collab_set_library = {converted: false, copy_instead: true, message: 'Used in: Rig (Rover)'};
-        window.STUB.collab_copy_project = (a) => ({id: 'p7', name: a.name, org_id: 'o1', role: 'owner', kind: 'project', documents: 3, folders: 1, pins_to_source: 2});
+        window.STUB.collab_copy_project = (a) => ({id: 'p7', from: a.project, name: a.name, org_id: 'o1', role: 'owner', kind: 'project', org_visible: true, documents: 3, folders: 1, pins_to_source: 2});
     }""")
     menu_for(page, lib)
     page.evaluate("T.pick('Make a project')")

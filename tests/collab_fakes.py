@@ -226,7 +226,8 @@ class FakeServer:
             self.copies.append((parts[1], body))
             self.projects[pid] = {"id": pid, "name": body["name"], "org_id": src["org_id"], "role": "owner",
                                   "kind": body.get("kind") or "project"}
-            return httpx.Response(201, json={**self.projects[pid], "documents": 0, "folders": 0, "pins_to_source": 0})
+            return httpx.Response(201, json={"project": {**self.projects[pid], "org_visible": True}, "from": parts[1],
+                                             "documents": 0, "folders": 0, "pins_to_source": 0})
         if len(parts) == 3 and parts[0] == "orgs" and parts[2] == "projects":
             return httpx.Response(200, json=[p for p in self.projects.values() if p["org_id"] == parts[1]])
         if len(parts) == 3 and parts[0] == "projects":

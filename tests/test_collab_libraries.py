@@ -98,11 +98,20 @@ def test_stat_of_libs(server, cloud):
                                                          True, "libs:o1")
     assert cloud.stat("project:p2").library is True and cloud.stat("project:p1").library is False
     with pytest.raises(FileNotFoundError):
-        cloud.stat("libs:o2")  # (no library there)
-    with pytest.raises(FileNotFoundError):
         cloud.stat("libs:nowhere")
     with pytest.raises(FileNotFoundError):
-        cloud.list("libs:o2")
+        cloud.list("libs:nowhere")
+
+
+def test_libs_of_an_organisation_without_libraries_lists_nothing(server, cloud):
+    """The last library became a project while the user looked at the Libraries place: an empty listing, not an error page."""
+    with_library(server)
+    assert names(cloud.list("libs:o1")) == ["Arm"]
+    S.collab_set_library(project="Arm", library=False)
+    got = cloud.list("libs:o1")
+    assert list(got) == [] and got.parent.key == "libs:o1"
+    assert cloud.stat("libs:o1").key == "libs:o1"
+    assert "Libraries" not in names(cloud.list("org:o1"))  # (the org no longer shows the place)
 
 
 def test_libs_is_read_only_like_an_org(server, cloud):
@@ -136,8 +145,7 @@ def test_a_server_without_kinds_shows_no_libraries(server, cloud):
     assert "kind" not in server.projects["p1"]  # (the fake is an older server by default)
     assert names(cloud.list("org:o1")) == ["Arm", "Rover"]
     assert all(not e.library for e in cloud.list("org:o1"))
-    with pytest.raises(FileNotFoundError):
-        cloud.stat("libs:o1")
+    assert list(cloud.list("libs:o1")) == []
     assert S.collab_libraries(org="Robotics")["libraries"] == []  # (empty, not an error)
     assert {p["kind"] for o in S.collab_projects()["orgs"] for p in o["projects"]} == {"project"}
 

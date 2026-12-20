@@ -485,6 +485,11 @@ const MIXIN = {
   // the server says so, and a copy of it as a project is offered.
   async fbSetLibrary(x, library) {
     const id = (x.key || "").slice("project:".length);
+    if (library) { // (it opens the project to the whole organisation: ask first; making it a project again narrows access)
+      const yes = await this.fbChoice("Make a library", `<p>Every member of the organisation will be able to view <b>${esc(x.name)}</b>, and once other projects use its parts it can only be copied, not changed back.</p>`,
+        [["Make a library", true, true]], "library");
+      if (!yes) return;
+    }
     const r = await this.api("/api/command", { name: "collab_set_library", args: { project: id, library } }).catch((e) => ({ ok: false, error: String(e) }));
     if (!r.ok) return this.toast(r.error, "err");
     if (r.result?.copy_instead) return this.fbCopyInstead(x, r.result.message);
@@ -497,7 +502,7 @@ const MIXIN = {
     const id = (x.key || "").slice("project:".length);
     const name = await this.fbChoice("Make a copy", `<p>${esc(message || `${x.name} is used by assemblies in other projects.`)}</p>
       <p>It stays a library for them. A copy of it can be a project of its own.</p>
-      <div class="field"><label>Name of the copy</label><input id="fb-copyname" value="${esc(`${x.name} (copy)`)}" maxlength="200" spellcheck="false"></div>`,
+      <div class="field"><label>Name of the copy</label><input id="fb-copyname" value="${esc(`${x.name.slice(0, 190)} (copy)`)}" maxlength="200" spellcheck="false"></div>`,
     [["Make a copy", () => { const v = $("#fb-copyname").value.trim(); if (v) return v; this.toast("Give the copy a name", "err"); }, true]], "library");
     if (!name) return;
     const r = await this.api("/api/command", { name: "collab_copy_project", args: { project: id, name } }).catch((e) => ({ ok: false, error: String(e) }));

@@ -1447,16 +1447,34 @@ def collab_copy_project(project: str, name: str | None = None, library: bool = F
     owner. Its folders and documents are copied as they are now (each document's latest state, without history,
     versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library:
     make the copy a library. This is how a library that other projects use becomes a project: the library stays
-    as it is. Returns {id, name, org_id, role, kind, documents, folders, pins_to_source}; pins_to_source counts
-    components that still use the source's older states. Needs the server to be reachable."""
+    as it is. Returns the new project {id, name, org_id, role, kind, org_visible} with {from (the source's id),
+    documents, folders, pins_to_source}; pins_to_source counts components that still use the source's older
+    states. Needs the server to be reachable (and to know copies: a server before 4b does not)."""
     with _server() as s:
         p = _project(s, project)
-        body = {"name": name if name is not None else f"{p['name'][:190]} (copy)", "kind": "library" if library else "project"}
+        body = {"name": name if name is not None else f"{p['name'][:190]} (copy)",
+                "kind": "library" if library else "project"}
         r = s.post(f"/api/projects/{_id(p['id'], 'project')}/copy", json=body)
+    if r.status_code in (404, 405) and "detail" not in _json_or_none(r, {}):
+        raise DocumentError("copying the project: this server does not know copies; update openswx-collab")
     made = _ok(r, "copying the project")
-    if not isinstance(made, dict) or not isinstance(made.get("id"), str):
+    proj = made.get("project") if isinstance(made, dict) else None
+    if not isinstance(proj, dict) or not isinstance(proj.get("id"), str):
         raise DocumentError("copying the project: the server's answer is not a project")
-    return made
+
+    def count(key):
+        v = made.get(key)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+    return {**proj, "from": made.get("from") if isinstance(made.get("from"), str) else p["id"],
+            "documents": count("documents"), "folders": count("folders"), "pins_to_source": count("pins_to_source")}
+
+
+def _json_or_none(r, default):
+    try:
+        v = r.json()
+    except (ValueError, RecursionError):
+        return default
+    return v if isinstance(v, dict) else default
 
 
 def _copy_instead(r) -> bool:
