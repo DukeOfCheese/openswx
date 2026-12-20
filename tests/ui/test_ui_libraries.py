@@ -132,6 +132,65 @@ def test_new_project_dialog_makes_a_library(page):
     assert page.evaluate("T.calls('collab_create_project')[1].args") == {"name": "Rover", "org": "o1"}
 
 
+OLD = "creating the project: this server does not know libraries; update openswx-collab (project p9 was made as a plain project)"
+
+
+def test_new_project_dialog_closes_when_an_older_server_made_a_plain_project(page):
+    page.evaluate("""() => {
+        const real = window.app.api;
+        window.app.api = async (path, body) => body.name === 'collab_create_project'
+            ? (window.CALLS.push({name: body.name, args: body.args}), {ok: false, error: %r}) : real(path, body);
+        window.RESTORE_API = () => { window.app.api = real; };
+    }""" % OLD)
+    page.evaluate("window.app.collabNewProjectDialog({id: 'o1', name: 'Robotics'})")
+    page.fill("#cl-pname2", "Fasteners")
+    page.check("#cl-plib2")
+    page.evaluate("T.ok()")
+    page.wait_for_function("!T.open()")  # (closed: a second OK cannot make a second plain project)
+    assert len(page.evaluate("T.calls('collab_create_project')")) == 1
+    assert "does not know libraries" in page.evaluate("document.querySelector('#toasts').innerText")
+    page.evaluate("window.RESTORE_API()")
+
+
+def test_new_project_dialog_stays_open_on_another_error(page):
+    page.evaluate("""() => {
+        const real = window.app.api;
+        window.app.api = async (path, body) => body.name === 'collab_create_project'
+            ? {ok: false, error: 'a project called that exists'} : real(path, body);
+        window.RESTORE_API = () => { window.app.api = real; };
+    }""")
+    page.evaluate("window.app.collabNewProjectDialog({id: 'o1', name: 'Robotics'})")
+    page.fill("#cl-pname2", "Fasteners")
+    page.evaluate("T.ok()")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('exists')")
+    assert page.evaluate("T.open()")
+    page.evaluate("T.close(); window.RESTORE_API()")
+
+
+def test_share_dialog_lists_only_projects_you_can_put_a_part_into(page):
+    page.evaluate("""() => {
+        window.STUB.collab_status = {available: true, server: 'http://x', signed_in: true};
+        window.STUB.collab_projects = {orgs: [{id: 'o1', name: 'Robotics', projects: [
+          {id: 'p1', name: 'Rover', role: 'owner', kind: 'project'},
+          {id: 'p2', name: 'Fasteners', role: 'editor', kind: 'library'},
+          {id: 'p3', name: 'Seals', role: 'viewer', kind: 'library'},
+          {id: 'p4', name: 'Notes', role: 'viewer', kind: 'project'},
+          {id: 'p5', name: 'Gaskets', role: null, kind: 'library'}]}, {id: 'o2', name: 'Elsewhere', projects: [
+          {id: 'p6', name: 'Look only', role: 'viewer', kind: 'project'}]}]};
+    }""")
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_selector("#cl-proj")
+    assert page.evaluate("[...document.querySelectorAll('#cl-proj option')].map((o) => o.textContent)") == [
+        "Rover (owner)", "Fasteners (library) (editor)", "New project..."]
+    assert page.evaluate("[...document.querySelectorAll('#cl-proj optgroup')].map((o) => o.label)") == ["Robotics"]
+    page.evaluate("T.close()")
+
+
+def test_the_options_for_opening_still_list_view_only_projects(page):
+    html = page.evaluate("window.app.collabProjectOptions([{id: 'o1', name: 'Robotics', projects: [{id: 'p3', name: 'Seals', role: 'viewer', kind: 'library'}]}])")
+    assert "Seals (library) (viewer)" in html
+
+
 def test_share_dialog_new_project_can_be_a_library(page):
     page.evaluate("""() => {
         window.STUB.collab_status = {available: true, server: 'http://x', signed_in: true};
@@ -261,6 +320,41 @@ def test_make_a_project_of_a_used_library_offers_a_copy(page):
     assert page.evaluate("T.calls('collab_copy_project')[0].args") == {"project": "p2", "name": "Fasteners work"}
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('2 components still use the library')")
     assert page.evaluate("window.app.fbState().sel") == "project:p7"
+
+
+def copy_toast(page, answer):
+    lib = {**PROJECT, "key": "project:p2", "name": "Fasteners", "library": True}
+    page.evaluate("""(a) => {
+        window.STUB.collab_set_library = {converted: false, copy_instead: true, message: 'Used in: Rig'};
+        window.STUB.collab_copy_project = () => a;
+    }""", answer)
+    menu_for(page, lib)
+    page.evaluate("T.pick('Make a project')")
+    page.wait_for_function("T.open() && T.title() === 'Make a copy'")
+    page.click("#modal-box .mb-foot .primary")
+    page.wait_for_function("T.calls('collab_copy_project').length === 1")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('is a project now')")
+    return page.evaluate("document.querySelector('#toasts').lastElementChild.innerText")
+
+
+COPY = {"id": "p7", "from": "p2", "name": "Fasteners (copy)", "org_id": "o1", "role": "owner", "kind": "project", "org_visible": True,
+        "documents": 3, "folders": 1, "pins_to_source": 0}
+
+
+@pytest.mark.parametrize("extra, said", [
+    ({"pins_dropped": 0}, None),
+    ({}, None),  # (an older server does not say)
+    ({"pins_dropped": 1}, "1 component lost its part because it is in a project you cannot open"),
+    ({"pins_dropped": 4}, "4 components lost their part because it is in a project you cannot open"),
+    ({"pins_dropped": 2, "pins_to_source": 1}, "1 component still uses the library's older states; 2 components lost their part"),
+])
+def test_the_copy_says_how_many_components_lost_their_part(page, extra, said):
+    toast = copy_toast(page, {**COPY, **extra})
+    assert toast.startswith("Fasteners (copy) is a project now")
+    if said is None:
+        assert "lost" not in toast and toast.strip() == "Fasteners (copy) is a project now"
+    else:
+        assert said in toast
 
 
 def test_the_copy_dialog_cancels_and_needs_a_name(page):
