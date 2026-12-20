@@ -40,6 +40,9 @@ def write_toy(shape, path):
 @pytest.fixture
 def toy(monkeypatch, tmp_path):
     """The toy plugin, installed and loaded the way an entry point is; returns a .toyx file to open."""
+    # Import the application first: importing openswx.session (here, through the web server) runs plugins.load_all()
+    # once, which would load the fake entry point below a second time when the module is first imported inside a test.
+    import openswx.server.web_server  # noqa: F401
     monkeypatch.setattr(plugins, "loaded", [])
     monkeypatch.setattr(formats, "_plugin_formats", [])
     monkeypatch.delenv("OPENSWX_PLUGINS", raising=False)
