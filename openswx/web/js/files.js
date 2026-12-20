@@ -24,6 +24,7 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => escapeHtml(String(s ?? ""));
 const REFRESH_MS = 10000; // a cloud folder on screen: listed again this often (who is in each part, new parts)
 const KIND_ICON = { folder: "folder", part: "part", assembly: "assembly", file: "drawing" };
+const entryIcon = (x) => (x.library ? "library" : KIND_ICON[x.kind] || "part");
 const ISSUE_KIND = { refused: "Change refused", held: "Changes held", kept_copy: "Kept copy", move_failed: "Move failed" };
 const MAX_COUNT_LISTS = 400; // a cloud folder's delete confirmation, Move to…: at most this many folders listed
 const LIST_AT_ONCE = 4; // those listings: this many at a time
@@ -135,7 +136,7 @@ const MIXIN = {
       const canOpen = !(isCloud(e) && !e.key && e.sync?.signed_in === false);
       fb.info.set(id, fb.info.get(id) || e);
       return `<div class="fb-node${open ? " open" : ""}${fb.view === id ? " active" : ""}" data-id="${esc(id)}" role="treeitem" aria-expanded="${open}">
-        <span class="fb-label" style="--d:${depth}">${canOpen ? '<span class="fb-caret" aria-hidden="true"></span>' : '<span class="fb-caret none"></span>'}${icon(isCloud(e) && !e.key ? "cloud" : "folder")}<span class="fb-text">${esc(e.name)}</span></span>
+        <span class="fb-label" style="--d:${depth}">${canOpen ? '<span class="fb-caret" aria-hidden="true"></span>' : '<span class="fb-caret none"></span>'}${icon(isCloud(e) && !e.key ? "cloud" : e.library ? "library" : "folder")}<span class="fb-text">${esc(e.name)}</span></span>
         ${open && kids ? `<div class="fb-kids" role="group">${kids.map((k) => node(k, depth + 1)).join("")}</div>` : ""}</div>`;
     };
     const special = (id, label, ic, extra = "") => `<div class="fb-node${fb.view === id ? " active" : ""}" data-id="${id}" role="treeitem">
@@ -321,7 +322,7 @@ const MIXIN = {
       + ((x.online || []).length > 8 ? `<span class="muted">+${x.online.length - 8}</span>` : "");
     const rowHtml = (x) => {
       const st = stateOf(x.sync), docAttr = x.doc_id ? ` data-doc="${esc(x.doc_id)}"` : "";
-      const name = `<span class="hm-name">${icon(KIND_ICON[x.kind] || "part")}<span class="fb-name">${esc(x.name)}</span></span>`;
+      const name = `<span class="hm-name">${icon(entryIcon(x))}<span class="fb-name">${esc(x.name)}</span></span>`;
       const cells = cloud
         ? `<td>${name}</td><td class="fb-sync"${st ? ` data-s="${st.s}"` : ""}>${st ? `<span class="fb-state"><span class="fb-dot"></span>${esc(st.words)}</span>` : ""}</td><td><div class="cl-here">${people(x)}</div></td><td class="hm-when">${esc(when(x.modified))}</td>`
         : `<td>${name}</td><td class="hm-when">${esc(when(x.modified))}</td><td class="hm-when">${esc(size(x.size))}</td>`;
@@ -453,6 +454,10 @@ const MIXIN = {
       if (!isCloud(x) && cloud && can(x, "move") && (x.kind === "folder" || /\.osw(prt|asm)$/i.test(x.name))) items.push("-", ["cloud", "Move to Cloud…", () => this.fbPickTarget(x)]);
       if (isCloud(x) && local && /^(doc|folder):/.test(x.key)) items.push("-", ["save", "Copy to This Computer", () => this.fbTransfer(x, local, "copy")]);
       if (x.kind === "folder" && can(x, "mkdir")) items.push(["folder", "New Folder Inside…", () => this.fbNewFolder(x)]);
+      if (isCloud(x) && x.doc_id && /^doc:/.test(x.key)) items.push("-", ["assembly", "Used in…", () => this.fbUsedIn(x)]);
+      if (isCloud(x) && x.role === "owner" && /^project:/.test(x.key)) {
+        items.push("-", x.library ? ["folder", "Make a project", () => this.fbSetLibrary(x, false)] : ["library", "Make a library", () => this.fbSetLibrary(x, true)]);
+      }
       if (!isCloud(x)) items.push("-", ["open", `Show in ${fileManager()}`, () => this.fbShowInFolder(x)]);
     } else if (cur) {
       if (can(cur, "mkdir") || !isCloud(cur)) items.push(["folder", "New Folder…", () => this.fbNewFolder(cur)]);
@@ -460,6 +465,52 @@ const MIXIN = {
       items.push(["rebuild", "Refresh", () => this.fbDrawView()]);
     }
     if (items.length) this.ctxMenu(e, items);
+  },
+
+  // Used in…: the assemblies (in projects you can open) that use this cloud part or subassembly
+  async fbUsedIn(x) {
+    const r = await this.api("/api/command", { name: "collab_used_in", args: { document_id: x.doc_id } }).catch((e) => ({ ok: false, error: String(e) }));
+    if (!r.ok) return this.toast(r.error, "err");
+    const asms = r.result.assemblies || [];
+    const rows = asms.map((a) => {
+      const comps = (a.components || []).map((c) => esc(c.component)).join(", ");
+      return `<li class="ui-row"><b>${esc(a.name)}</b>${comps ? `<span class="ui-comps">as ${comps}</span>` : ""}</li>`;
+    }).join("");
+    this.modal(`${x.name} is used in`, asms.length ? `<ul class="ui-list">${rows}</ul>
+      <p class="muted">Assemblies in projects you cannot open are not listed.</p>`
+      : `<p>No assembly you can open uses <b>${esc(x.name)}</b>.</p><p class="muted">Assemblies in projects you cannot open are not listed.</p>`, null, "assembly");
+  },
+
+  // Make a library / Make a project (an owner's project). A library that assemblies elsewhere use is not converted:
+  // the server says so, and a copy of it as a project is offered.
+  async fbSetLibrary(x, library) {
+    const id = (x.key || "").slice("project:".length);
+    if (library) { // (it opens the project to the whole organisation: ask first; making it a project again narrows access)
+      const yes = await this.fbChoice("Make a library", `<p>Every member of the organisation will be able to view <b>${esc(x.name)}</b>, and once other projects use its parts it can only be copied, not changed back.</p>`,
+        [["Make a library", true, true]], "library");
+      if (!yes) return;
+    }
+    const r = await this.api("/api/command", { name: "collab_set_library", args: { project: id, library } }).catch((e) => ({ ok: false, error: String(e) }));
+    if (!r.ok) return this.toast(r.error, "err");
+    if (r.result?.copy_instead) return this.fbCopyInstead(x, r.result.message);
+    this.toast(library ? `<b>${esc(x.name)}</b> is now a library: every member of the organisation can open its parts` : `<b>${esc(x.name)}</b> is now a project: only its members can open it`);
+    this.fbCloudChanged(false);
+  },
+
+  // the answer to "Make a project" on a used library: it stays a library for its users; a copy becomes the project
+  async fbCopyInstead(x, message) {
+    const id = (x.key || "").slice("project:".length);
+    const name = await this.fbChoice("Make a copy", `<p>${esc(message || `${x.name} is used by assemblies in other projects.`)}</p>
+      <p>It stays a library for them. A copy of it can be a project of its own.</p>
+      <div class="field"><label>Name of the copy</label><input id="fb-copyname" value="${esc(`${x.name.slice(0, 190)} (copy)`)}" maxlength="200" spellcheck="false"></div>`,
+    [["Make a copy", () => { const v = $("#fb-copyname").value.trim(); if (v) return v; this.toast("Give the copy a name", "err"); }, true]], "library");
+    if (!name) return;
+    const r = await this.api("/api/command", { name: "collab_copy_project", args: { project: id, name } }).catch((e) => ({ ok: false, error: String(e) }));
+    if (!r.ok) return this.toast(r.error, "err");
+    const n = r.result.pins_to_source || 0;
+    this.toast(`<b>${esc(r.result.name)}</b> is a project now${n > 0 ? `: ${n} component${n === 1 ? "" : "s"} still use${n === 1 ? "s" : ""} the library's older states` : ""}`);
+    this.fbState().sel = `project:${r.result.id}`;
+    this.fbCloudChanged(false);
   },
 
   async fbShowInFolder(x) {
@@ -739,10 +790,20 @@ const MIXIN = {
     const places = [];
     for (const o of orgs) {
       const p = await this.api("/api/command", { name: "files_list", args: { root: "cloud", key: o.key } }).catch(() => null);
-      for (const proj of p?.ok ? p.result.entries : []) {
+      for (const proj of (p?.ok ? p.result.entries : []).filter((e) => !/^libs:/.test(e.key))) {
         fb.info.set(idOf(proj), proj); fb.parent.set(idOf(proj), idOf(o)); fb.info.set(idOf(o), o);
         if (can(proj, "create")) places.push([proj, `${o.name} › ${proj.name}`]);
         for (const f of fb.kids.get(idOf(proj)) || []) if (can(f, "create")) places.push([f, `${o.name} › ${proj.name} › ${f.name}`]);
+      }
+      // the organisation's libraries (Org › Libraries › Name): the "Libraries" place itself is never a target
+      for (const libs of (p?.ok ? p.result.entries : []).filter((e) => e.library && /^libs:/.test(e.key))) {
+        const l = await this.api("/api/command", { name: "files_list", args: { root: "cloud", key: libs.key } }).catch(() => null);
+        fb.info.set(idOf(libs), libs); fb.parent.set(idOf(libs), idOf(o));
+        for (const proj of l?.ok ? l.result.entries : []) {
+          fb.info.set(idOf(proj), proj); fb.parent.set(idOf(proj), idOf(libs));
+          if (can(proj, "create")) places.push([proj, `${o.name} › Libraries › ${proj.name}`]);
+          for (const f of fb.kids.get(idOf(proj)) || []) if (can(f, "create")) places.push([f, `${o.name} › Libraries › ${proj.name} › ${f.name}`]);
+        }
       }
     }
     if (!places.length) return this.toast("There is no project here that you can add parts to", "err");

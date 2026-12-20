@@ -1,6 +1,9 @@
 """The Cloud provider: the openswx-collab server the user is signed in to, as one root of the file tree.
 
-Keys: "" or None is the root; `org:<id>` an organisation, `project:<id>` a project, `folder:<id>` a folder,
+Keys: "" or None is the root; `org:<id>` an organisation, `libs:<org id>` the "Libraries" of an organisation (its
+projects whose `kind` is "library": the organisation's own list leaves them out and has this entry instead, only
+when there is one; a server that says no `kind` has none), `project:<id>` a project (a library too, with
+`Entry.library` true), `folder:<id>` a folder,
 `doc:<id>` a cloud document (ids as the server gives them). The tree is organisations › projects › folders ›
 documents; inside a project or a folder, folders come first, then documents, each by name.
 
@@ -64,7 +67,7 @@ from openswx.core.document import DocumentError
 from openswx.files import Entry, Listing
 
 ROOT = "cloud"
-_KEY = re.compile(r"(org|project|folder|doc):([A-Za-z0-9_-]{1,100})")
+_KEY = re.compile(r"(org|libs|project|folder|doc):([A-Za-z0-9_-]{1,100})")
 _EDIT = ("owner", "editor")
 SEP = " › "
 _MAX_NAME = 200
@@ -371,6 +374,17 @@ class Cloud:
                         return o, p
         raise FileNotFoundError(f"no project {pid} that you can use")
 
+    @staticmethod
+    def _is_library(p) -> bool:
+        return isinstance(p, dict) and p.get("kind") == "library"
+
+    def _libraries(self, o: dict) -> list[dict]:
+        return [p for p in o.get("projects") or [] if self._is_library(p) and isinstance(p.get("id"), str)]
+
+    def _libs_entry(self, o: dict, extra: dict) -> Entry:
+        return Entry(ROOT, key_of("libs", o["id"]), "Libraries", "folder", (str(o.get("name") or o.get("id")), "Libraries"),
+                     None, None, role=o.get("role"), sync=self._offline(extra), can=frozenset({"open"}), library=True)
+
     def _org_entry(self, o: dict, extra: dict) -> Entry:
         name = str(o.get("name") or o.get("id"))
         return Entry(ROOT, key_of("org", o["id"]), name, "folder", (name,), None, None, role=o.get("role"),
@@ -380,7 +394,8 @@ class Cloud:
         name = str(p.get("name") or p.get("id"))
         can = frozenset({"open"}) if extra else _can_project(p.get("role"))
         return Entry(ROOT, key_of("project", p["id"]), name, "folder", (str(o.get("name") or o.get("id")), name),
-                     None, None, role=p.get("role"), sync=self._offline(extra), can=can)
+                     None, None, role=p.get("role"), sync=self._offline(extra), can=can,
+                     library=self._is_library(p))
 
     @staticmethod
     def _offline(extra: dict) -> dict | None:
@@ -690,8 +705,19 @@ class Cloud:
             if o is None:
                 raise FileNotFoundError(f"no organisation {ident} that you are in")
             out = Listing(sorted((self._project_entry(o, p, extra) for p in o.get("projects") or []
-                                  if isinstance(p, dict) and "id" in p), key=lambda e: e.name.lower()))
+                                  if isinstance(p, dict) and "id" in p and not self._is_library(p)),
+                                 key=lambda e: e.name.lower()))
+            if self._libraries(o):
+                out.insert(0, self._libs_entry(o, extra))
             parent = self._org_entry(o, extra)
+        elif kind == "libs":
+            tree, extra = self._orgs(True)
+            o = next((o for o in tree if o.get("id") == ident), None)
+            if o is None:  # (an organisation without libraries lists none: the last one may just have become a project)
+                raise FileNotFoundError(f"no organisation {ident} that you are in")
+            out = Listing(sorted((self._project_entry(o, p, extra) for p in self._libraries(o)),
+                                 key=lambda e: e.name.lower()))
+            parent = self._libs_entry(o, extra)
         elif kind in ("project", "folder"):
             out, parent = self._contents(kind, ident)
         else:
@@ -709,6 +735,12 @@ class Cloud:
                 o = next((o for o in self._orgs(fresh)[0] if o.get("id") == ident), None)
                 if o is not None:
                     return self._org_entry(o, self._tree_extra)
+            raise FileNotFoundError(f"no organisation {ident} that you are in")
+        if kind == "libs":
+            for fresh in (False, True):
+                o = next((o for o in self._orgs(fresh)[0] if o.get("id") == ident), None)
+                if o is not None:
+                    return self._libs_entry(o, self._tree_extra)
             raise FileNotFoundError(f"no organisation {ident} that you are in")
         if kind == "project":
             o, p = self._project(ident)
@@ -749,7 +781,7 @@ class Cloud:
     def rename(self, key: str, name: str) -> Entry:
         kind, ident = _parse(key)
         if kind not in ("folder", "doc"):
-            raise ValueError("organisations and projects are not renamed from here; folders and documents are")
+            raise ValueError("organisations, libraries and projects are not renamed from here; folders and documents are")
         name = _name(name)
         self._need()
         if kind == "folder":
@@ -797,7 +829,7 @@ class Cloud:
     def delete(self, key: str) -> None:
         kind, ident = _parse(key)
         if kind not in ("folder", "doc"):
-            raise ValueError("organisations and projects are not deleted from here; folders and documents are")
+            raise ValueError("organisations, libraries and projects are not deleted from here; folders and documents are")
         self._need()
         if kind == "doc":
             self._answer(self._request("DELETE", f"/api/documents/{ident}", "deleting the document"),

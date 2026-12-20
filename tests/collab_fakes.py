@@ -157,6 +157,11 @@ class FakeServer:
                          "p2": {"id": "p2", "name": "Arm", "org_id": "o1", "role": "editor"},
                          "p3": {"id": "p3", "name": "Notes", "org_id": "o2", "role": "viewer"}}
         self.delete_409 = None
+        self.knows_kinds = False  # (an older server: no `kind` on a project, and a `kind` sent is ignored)
+        self.project_copy = None  # (the (status, body) every POST /api/projects/{id}/copy gets)
+        self.copies: list = []  # (source id, body) of the copies made
+        self.project_patch = None  # (the (status, body) every PATCH /api/projects/{id} gets)
+        self.used_in: dict[str, list] = {}  # (document -> the rows GET /api/documents/{id}/used-in answers)
         self.folders: dict[str, dict] = {}
         self.docs: dict[str, dict] = {}
         self.states: dict[tuple[str, int], dict] = {}
@@ -194,6 +199,35 @@ class FakeServer:
         no = httpx.Response(404, json={"detail": "not found"})
         if parts == ["orgs"] and m == "GET":
             return httpx.Response(200, json=list(self.orgs.values()))
+        if len(parts) == 3 and parts[0] == "orgs" and parts[2] == "projects" and m == "POST":
+            if parts[1] not in self.orgs:
+                return no
+            pid = next(self._ids)
+            kind = body.get("kind", "project") if self.knows_kinds else None
+            self.projects[pid] = {"id": pid, "name": body["name"], "org_id": parts[1], "role": "owner",
+                                  **({"kind": kind} if kind else {})}
+            return httpx.Response(201, json=self.projects[pid])
+        if len(parts) == 2 and parts[0] == "projects" and m == "PATCH":
+            if parts[1] not in self.projects:
+                return no
+            if self.project_patch is not None:
+                return httpx.Response(self.project_patch[0], json=self.project_patch[1])
+            if not self.knows_kinds:
+                return httpx.Response(422, json={"detail": "name is required"})
+            self.projects[parts[1]]["kind"] = body["kind"]
+            return httpx.Response(200, json=self.projects[parts[1]])
+        if len(parts) == 3 and parts[0] == "projects" and parts[2] == "copy" and m == "POST":
+            if parts[1] not in self.projects:
+                return no
+            if self.project_copy is not None:
+                return httpx.Response(self.project_copy[0], json=self.project_copy[1])
+            src = self.projects[parts[1]]
+            pid = next(self._ids)
+            self.copies.append((parts[1], body))
+            self.projects[pid] = {"id": pid, "name": body["name"], "org_id": src["org_id"], "role": "owner",
+                                  "kind": body.get("kind") or "project"}
+            return httpx.Response(201, json={"project": {**self.projects[pid], "org_visible": True}, "from": parts[1],
+                                             "documents": 0, "folders": 0, "pins_to_source": 0})
         if len(parts) == 3 and parts[0] == "orgs" and parts[2] == "projects":
             return httpx.Response(200, json=[p for p in self.projects.values() if p["org_id"] == parts[1]])
         if len(parts) == 3 and parts[0] == "projects":
@@ -302,6 +336,8 @@ class FakeServer:
                 return httpx.Response(404, json={"detail": "no such state"})
             return httpx.Response(200, json={"document": {**d, "role": self.projects[d["project_id"]]["role"]},
                                              "seq": seq, "content": content})
+        if what == "used-in" and m == "GET" and len(parts) == 3:
+            return httpx.Response(200, json=self.used_in.get(did, []))
         if what == "references" and m == "GET" and len(parts) == 3:
             if d["kind"] != "assembly":
                 return httpx.Response(422, json={"detail": "only assemblies have references"})

@@ -27,7 +27,8 @@ __all__ = ["collab_sign_in", "collab_server_info", "collab_sign_out", "collab_st
            "collab_remove_member", "collab_accept_invite", "collab_project_members", "collab_set_project_role",
            "collab_remove_project_member", "collab_discard_held", "collab_revert", "collab_issues", "collab_issue_open",
            "collab_issue_apply", "collab_issue_dismiss", "collab_new_assembly", "collab_fetch_state",
-           "collab_insertable", "collab_updates", "collab_update", "collab_apply_repins"]
+           "collab_insertable", "collab_updates", "collab_update", "collab_apply_repins", "collab_libraries",
+           "collab_set_library", "collab_copy_project", "collab_used_in"]
 
 
 def _need():
@@ -217,7 +218,8 @@ def collab_status() -> dict:
 @command(mutates=False, category="collab")
 def collab_projects() -> dict:
     """The organisations and projects you can use on the collaboration server: [{id, name, role, projects:
-    [{id, name, role}]}]. A project is where collab_enable puts a shared document. When the server cannot be
+    [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or
+    "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be
     reached, the list last seen here is given, with offline: true and saved_at (the time it was seen)."""
     def fetch():
         with _server() as s:
@@ -227,11 +229,14 @@ def collab_projects() -> dict:
 
 
 def _fetch_orgs(s) -> list:
-    """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role}]}]), as the
+    """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role, kind}]}]), as the
     collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them."""
     orgs = _ok(s.get("/api/orgs"), "listing organisations")
     for o in orgs:
         o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
+        for p in o["projects"]:  # (a server that does not know libraries says no kind: a plain project)
+            if isinstance(p, dict) and p.get("kind") not in ("project", "library"):
+                p["kind"] = "project"
     return orgs
 
 
@@ -310,17 +315,27 @@ def _kept_here(documents) -> None:
             d["kept"] = d.get("id") in here
 
 
+_OLD_SERVER = "this server does not know libraries; update openswx-collab"
+
+
 @command(mutates=False, category="collab")
-def collab_create_project(name: str, org: str | None = None) -> dict:
+def collab_create_project(name: str, org: str | None = None, library: bool = False) -> dict:
     """Create a project on the collaboration server (you become its owner). org: organisation id or name; default:
-    your only organisation. Returns the project {id, name, org_id, role}."""
+    your only organisation. library: make it a library instead, a project that holds the organisation's shared
+    parts: every member of the organisation can open them and insert them into assemblies, and the project
+    roles decide who changes them. Returns the project {id, name, org_id, role, kind}."""
     with _server() as s:
         orgs = _ok(s.get("/api/orgs"), "listing organisations")
         pick = [o for o in orgs if org is None or org in (o["id"], o["name"])]
         if len(pick) != 1:
             raise DocumentError(f"name the organisation (org=) among: {[o['name'] for o in orgs]}" if pick or org is None
                                 else f"no organisation {org!r}; yours: {[o['name'] for o in orgs]}")
-        return _ok(s.post(f"/api/orgs/{pick[0]['id']}/projects", json={"name": name}), "creating the project")
+        made = _ok(s.post(f"/api/orgs/{pick[0]['id']}/projects",
+                          json={"name": name, "kind": "library" if library else "project"}), "creating the project")
+    if library and (not isinstance(made, dict) or made.get("kind") != "library"):
+        pid = made.get("id") if isinstance(made, dict) else None
+        raise DocumentError(f"{_OLD_SERVER} (the project {name!r} was made, as a plain project: id {pid})")
+    return made
 
 
 def _project(s, project: str) -> dict:
@@ -1197,8 +1212,9 @@ def collab_apply_repins(document: str | None = None) -> dict:
 def collab_insertable() -> dict:
     """What can go into the active cloud assembly (Insert Component from the Cloud): the parts and assemblies of
     its organisation, from every project of it you can open, without the assembly itself and without assemblies
-    whose latest state (as kept on this computer) uses it (the server has the last word). Each: {id, name, kind
-    ('part' or 'assembly'), project_id, project, path (where it is: 'Project › Folder'), seq (its latest state,
+    whose latest state (as kept on this computer) uses it (the server has the last word). Parts of the
+    organisation's libraries come first. Each: {id, name, kind ('part' or 'assembly'), library (it is in a library
+    project), project_id, project, path (where it is: 'Project › Folder'), seq (its latest state,
     which insert_component(document_id=id) pins to), kept (kept on this computer: usable offline)}. A project
     whose listing is refused is left out and named in failed ([{project_id, project, error}]). Offline, or inside
     a batch (which cannot wait for the server), only the documents kept on this computer, at their last confirmed
@@ -1229,6 +1245,7 @@ def collab_insertable() -> dict:
             if uses and c.doc_id in uses:
                 continue
         docs.append({**d, "kept": d["id"] in here})
+    docs.sort(key=lambda d: not d["library"])  # (stable: libraries first, the rest as listed)
     return {"documents": docs, "offline": offline, "here_only": note is not None, "failed": failed,
             **({"note": note} if note is not None else {})}
 
@@ -1276,8 +1293,8 @@ def _row(d: dict, p: dict, folders: dict) -> dict | None:
     if not isinstance(d, dict) or not isinstance(d.get("id"), str) or d.get("kind", "part") not in KINDS:
         return None
     seq = d.get("seq")
-    return {"id": d["id"], "name": str(d.get("name") or ""), "kind": d.get("kind", "part"), "project_id": p["id"],
-            "project": str(p.get("name") or p["id"]), "path": cloud.place(p, d.get("folder_id"), folders),
+    return {"id": d["id"], "name": str(d.get("name") or ""), "kind": d.get("kind", "part"),
+            "library": p.get("kind") == "library", "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": cloud.place(p, d.get("folder_id"), folders),
             "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else None}
 
 
@@ -1340,13 +1357,12 @@ def _insertable_here(c, project_id) -> list[dict]:
             continue
         p = projects[meta["project_id"]]
         out.append({"id": doc_id, "name": str(meta.get("name") or ""), "kind": meta.get("kind") or "part",
-                    "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": cloud.place(p, None, {}),
+                    "library": p.get("kind") == "library", "project_id": p["id"], "project": str(p.get("name") or p["id"]), "path": cloud.place(p, None, {}),
                     "seq": got[0]})
     return out
 
 
-def _org(s, org: str | None) -> dict:
-    orgs = _ok(s.get("/api/orgs"), "listing organisations")
+def _pick_org(orgs: list, org: str | None) -> dict:
     pick = [o for o in orgs if org is None or org == o["id"] or org.lower() == o["name"].lower()]
     if len(pick) == 1:
         return pick[0]
@@ -1354,6 +1370,10 @@ def _org(s, org: str | None) -> dict:
         raise DocumentError(f"no organisation {org!r} that you are in; yours: {[o['name'] for o in orgs]}")
     raise DocumentError(f"name the organisation (org=) among: {[o['name'] for o in orgs]}" if orgs
                         else "you are not in any organisation on this server yet")
+
+
+def _org(s, org: str | None) -> dict:
+    return _pick_org(_ok(s.get("/api/orgs"), "listing organisations"), org)
 
 
 def _id(v: str, what: str) -> str:
@@ -1372,6 +1392,130 @@ def collab_create_org(name: str) -> dict:
         raise DocumentError("give the organisation a name")
     with _server() as s:
         return _ok(s.post("/api/orgs", json={"name": name[:200]}), "creating the organisation")
+
+
+@command(mutates=False, category="collab")
+def collab_libraries(org: str | None = None) -> dict:
+    """The libraries of an organisation that you can open: projects that hold its shared parts, which every member
+    can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default:
+    your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty
+    when there are none, or when the server does not know libraries. When the server cannot be reached, the list
+    last seen here is given, with offline: true and saved_at. Make one with collab_create_project(library=True)."""
+    def fetch():
+        with _server() as s:
+            return _fetch_orgs(s)
+    orgs, offline = _listing("orgs", "", fetch)
+    orgs = [o for o in orgs if isinstance(o, dict) and isinstance(o.get("id"), str) and isinstance(o.get("name"), str)]
+    o = _pick_org(orgs, org)
+    libs = [{"id": p["id"], "name": p.get("name"), "org_id": o["id"], "role": p.get("role")}
+            for p in o.get("projects") or [] if isinstance(p, dict) and p.get("kind") == "library"
+            and isinstance(p.get("id"), str)]
+    return {"libraries": libs, **offline}
+
+
+@command(mutates=False, category="collab")
+def collab_set_library(project: str, library: bool) -> dict:
+    """Turn a project into a library (library=True) or a library back into a project (library=False); you must
+    own it. A library's parts can be opened and inserted by every member of the organisation; a project's only by
+    its own members, so a library that becomes a project is no longer open to those who had no role in it. A
+    library whose parts assemblies in other projects use cannot become a project: the answer is {converted: false,
+    copy_instead: true, message (who uses it)} and nothing changed; the library stays for its users, and
+    collab_copy_project makes a project of a copy of it. Otherwise returns the project {id, name, org_id, role,
+    kind, converted: true}."""
+    from openswx.collab import auth
+    from openswx.files import cloud
+    with _server() as s:
+        p = _project(s, project)
+        r = s.patch(f"/api/projects/{_id(p['id'], 'project')}", json={"kind": "library" if library else "project"})
+    what = "turning the project into a library" if library else "turning the library into a project"
+    if r.status_code == 409:
+        message = cloud._used_in(r) or f"{what}: {auth.error_text(r)}"
+        if not library and _copy_instead(r):
+            return {"converted": False, "copy_instead": True, "message": message}
+        raise DocumentError(f"{what}: {message}")
+    if r.status_code == 422 and "kind must be" not in auth.error_text(r):
+        raise DocumentError(_OLD_SERVER)
+    made = _ok(r, what)
+    if not isinstance(made, dict) or made.get("kind") != ("library" if library else "project"):
+        raise DocumentError(_OLD_SERVER)
+    return {**made, "converted": True}
+
+
+@command(mutates=False, category="collab")
+def collab_copy_project(project: str, name: str | None = None, library: bool = False) -> dict:
+    """Copy a project (id or name) into a new project in the same organisation; you become the new project's
+    owner. Its folders and documents are copied as they are now (each document's latest state, without history,
+    versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library:
+    make the copy a library. This is how a library that other projects use becomes a project: the library stays
+    as it is. Returns the new project {id, name, org_id, role, kind, org_visible} with {from (the source's id),
+    documents, folders, pins_to_source}; pins_to_source counts components that still use the source's older
+    states. Needs the server to be reachable (and to know copies: a server before 4b does not)."""
+    with _server() as s:
+        p = _project(s, project)
+        body = {"name": name if name is not None else f"{p['name'][:190]} (copy)",
+                "kind": "library" if library else "project"}
+        r = s.post(f"/api/projects/{_id(p['id'], 'project')}/copy", json=body)
+    if r.status_code in (404, 405) and "detail" not in _json_or_none(r, {}):
+        raise DocumentError("copying the project: this server does not know copies; update openswx-collab")
+    made = _ok(r, "copying the project")
+    proj = made.get("project") if isinstance(made, dict) else None
+    if not isinstance(proj, dict) or not isinstance(proj.get("id"), str):
+        raise DocumentError("copying the project: the server's answer is not a project")
+
+    def count(key):
+        v = made.get(key)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+    return {**proj, "from": made.get("from") if isinstance(made.get("from"), str) else p["id"],
+            "documents": count("documents"), "folders": count("folders"), "pins_to_source": count("pins_to_source")}
+
+
+def _json_or_none(r, default):
+    try:
+        v = r.json()
+    except (ValueError, RecursionError):
+        return default
+    return v if isinstance(v, dict) else default
+
+
+def _copy_instead(r) -> bool:
+    """Does a 409 say `copy_instead: true` (bare or inside `detail`)? The body is hostile input."""
+    try:
+        body = r.json()
+    except (ValueError, RecursionError):
+        return False
+    if isinstance(body, dict) and isinstance(body.get("detail"), dict):
+        body = body["detail"]
+    return isinstance(body, dict) and body.get("copy_instead") is True
+
+
+_MAX_USED_ROWS = 500
+_MAX_USED_NAME = 200
+
+
+@command(mutates=False, category="collab")
+def collab_used_in(document_id: str) -> dict:
+    """The assemblies that use a cloud part or subassembly directly (the ones in projects you can open): {assemblies:
+    [{id, name, project_id, components: [{component, seq}]}], hidden: false}; components are the assembly's
+    components that use it and the state (seq) each is pinned to. Assemblies in projects you cannot open are not
+    listed or counted (the server does not say whether there are any). Use it before changing or deleting a part,
+    for instance one in a library."""
+    document_id = _id(document_id, "document")
+    with _server() as s:
+        got = _ok(s.get(f"/api/documents/{document_id}/used-in"), "listing where it is used")
+    if not isinstance(got, list):
+        raise DocumentError("listing where it is used: the server's answer is not a list")
+    out = []
+    for row in got[:_MAX_USED_ROWS]:
+        d = row.get("document") if isinstance(row, dict) else None
+        if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d[k] for k in ("id", "name", "project_id")):
+            continue
+        comps = row.get("components")
+        out.append({"id": d["id"], "name": d["name"][:_MAX_USED_NAME], "project_id": d["project_id"],
+                    "components": [{"component": c["component"], "seq": c["seq"]} for c in comps
+                                   if isinstance(c, dict) and isinstance(c.get("component"), str)
+                                   and isinstance(c.get("seq"), int) and not isinstance(c.get("seq"), bool)]
+                    if isinstance(comps, list) else []})
+    return {"assemblies": out, "hidden": False}
 
 
 @command(mutates=False, category="collab")

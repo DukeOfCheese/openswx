@@ -385,7 +385,7 @@ def test_insertable_leaves_out_the_assembly_and_those_that_use_it(world):
     by_id = {d["id"]: d for d in got["documents"]}
     assert set(by_id) == {BASE, BRACKET, SPARE, UNSEEN}  # (not the Rig, not Outer, not the other organisation's)
     assert by_id[BRACKET] == {"id": BRACKET, "name": "Bracket", "kind": "part", "project_id": "p2", "project": "Arm",
-                              "path": "Arm › Mounts", "seq": 5, "kept": False}
+                              "path": "Arm › Mounts", "seq": 5, "kept": False, "library": False}
     assert by_id[SPARE]["kind"] == "assembly" and by_id[BASE]["path"] == "Rover"
     S.new_assembly("Local")
     with pytest.raises(FAILS, match="not a cloud assembly"):
@@ -402,7 +402,7 @@ def test_insertable_offline_lists_only_kept_documents(world):
     got = S.collab_insertable()
     assert got["offline"] is True
     assert got["documents"] == [{"id": BASE, "name": "Base", "kind": "part", "project_id": "p1", "project": "Rover",
-                                 "path": "Rover", "seq": 3, "kept": True}]
+                                 "path": "Rover", "seq": 3, "kept": True, "library": False}]
 
 
 # -------------------------------------------------------------------------------------------- history

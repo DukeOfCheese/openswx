@@ -170,7 +170,8 @@ def files_roots() -> dict:
 @command(mutates=False, category="document")
 def files_list(root: str, key: str | None = None) -> dict:
     """List a folder of a root (key: its address, from an entry's `key`; none lists the root itself; the Cloud
-    goes organisation, project, folder). Returns {parent, entries, unreadable}: each entry has root, key, name,
+    goes organisation, project, folder; an organisation's library projects are under its "Libraries" entry,
+    key libs:<org>, and `library` is true on them). Returns {parent, entries, unreadable}: each entry has root, key, name,
     kind (folder, part, assembly, file), path, size, modified, doc_id and role and online and sync (Cloud) and
     `can`, which of open, rename, move, delete, mkdir, create apply to it. Folders come first. The Cloud shows
     the listing saved on this computer when the server cannot be reached (parent.sync.offline)."""
