@@ -260,7 +260,8 @@ def cached_place(server: str | None, project_id: str | None, folder_id: str | No
         for o in orgs.get("data") or []:
             for p in (o.get("projects") or []) if isinstance(o, dict) else []:
                 if isinstance(p, dict) and p.get("id") == project_id:
-                    names = (str(o.get("name") or ""), str(p.get("name") or ""))
+                    names = (str(o.get("name") or ""), *(("Libraries",) if p.get("kind") == "library" else ()),
+                             str(p.get("name") or ""))
     if folder_id:
         for kept in (saved.get("contents") or {}).values():
             data = kept.get("data") if isinstance(kept, dict) and kept.get("user") == me else None
@@ -382,8 +383,8 @@ class Cloud:
         return [p for p in o.get("projects") or [] if self._is_library(p) and isinstance(p.get("id"), str)]
 
     def _libs_entry(self, o: dict, extra: dict) -> Entry:
-        return Entry(ROOT, key_of("libs", o["id"]), "Libraries", "folder", (str(o.get("name") or o.get("id")), "Libraries"),
-                     None, None, role=o.get("role"), sync=self._offline(extra), can=frozenset({"open"}), library=True)
+        return Entry(ROOT, key_of("libs", o["id"]), "Libraries", "folder",
+                     (str(o.get("name") or o.get("id")), "Libraries"), None, None, role=o.get("role"), sync=self._offline(extra), can=frozenset({"open"}), library=True)
 
     def _org_entry(self, o: dict, extra: dict) -> Entry:
         name = str(o.get("name") or o.get("id"))
@@ -393,9 +394,14 @@ class Cloud:
     def _project_entry(self, o: dict, p: dict, extra: dict) -> Entry:
         name = str(p.get("name") or p.get("id"))
         can = frozenset({"open"}) if extra else _can_project(p.get("role"))
-        return Entry(ROOT, key_of("project", p["id"]), name, "folder", (str(o.get("name") or o.get("id")), name),
-                     None, None, role=p.get("role"), sync=self._offline(extra), can=can,
-                     library=self._is_library(p))
+        return Entry(ROOT, key_of("project", p["id"]), name, "folder", self._base(o, p), None, None,
+                     role=p.get("role"), sync=self._offline(extra), can=can, library=self._is_library(p))
+
+    @classmethod
+    def _base(cls, o: dict, p: dict) -> tuple[str, ...]:
+        """The names down to a project: organisation, (Libraries,) project."""
+        return (str(o.get("name") or o.get("id")), *(("Libraries",) if cls._is_library(p) else ()),
+                str(p.get("name") or p.get("id")))
 
     @staticmethod
     def _offline(extra: dict) -> dict | None:
@@ -478,7 +484,7 @@ class Cloud:
 
     def _folder_entry(self, f: dict, pid: str, folders: dict, extra: dict) -> Entry:
         o, p = self._project(pid)
-        base = (str(o.get("name") or o.get("id")), str(p.get("name") or p.get("id")))
+        base = self._base(o, p)
         can = frozenset({"open"}) if extra else _can_folder(p.get("role"))
         return Entry(ROOT, key_of("folder", f["id"]), str(f.get("name") or ""), "folder",
                      base + folder_path(f["id"], folders), None, _time(f.get("created_at")), role=p.get("role"),
@@ -486,7 +492,7 @@ class Cloud:
 
     def _doc_entry(self, d: dict, folders: dict, extra: dict) -> Entry:
         o, p = self._project(d.get("project_id"))
-        base = (str(o.get("name") or o.get("id")), str(p.get("name") or p.get("id")))
+        base = self._base(o, p)
         name = str(d.get("name") or "")
         online = tuple(str(x.get("name") or "") for x in d.get("online") or [] if isinstance(x, dict))
         can = frozenset({"open"}) if extra else _can_doc(p.get("role"))
@@ -736,10 +742,10 @@ class Cloud:
                 if o is not None:
                     return self._org_entry(o, self._tree_extra)
             raise FileNotFoundError(f"no organisation {ident} that you are in")
-        if kind == "libs":
+        if kind == "libs":  # (the cached tree can be stale: one without a library is looked up again)
             for fresh in (False, True):
                 o = next((o for o in self._orgs(fresh)[0] if o.get("id") == ident), None)
-                if o is not None:
+                if o is not None and (fresh or self._libraries(o)):
                     return self._libs_entry(o, self._tree_extra)
             raise FileNotFoundError(f"no organisation {ident} that you are in")
         if kind == "project":
