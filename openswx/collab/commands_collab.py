@@ -1453,13 +1453,14 @@ def collab_copy_project(project: str, name: str | None = None, library: bool = F
     as it is. Returns the new project {id, name, org_id, role, kind, org_visible} with {from (the source's id),
     documents, folders, pins_to_source, pins_dropped}; pins_to_source counts components that still use the
     source's older states; pins_dropped counts components of the copied assemblies that lost their part because
-    it lives in a project you cannot open (0 from a server that does not say). Needs the server to be reachable (and to know copies: a server before 4b does not)."""
+    it lives in a project you cannot open (0 from a server that does not say). Needs the server to be reachable
+    (and to know copies: a server before 4b does not)."""
     with _server() as s:
         p = _project(s, project)
         body = {"name": name if name is not None else f"{p['name'][:190]} (copy)",
                 "kind": "library" if library else "project"}
         r = s.post(f"/api/projects/{_id(p['id'], 'project')}/copy", json=body)
-    if r.status_code == 405 or (r.status_code == 404 and not _json_or_none(r, {})):  # (no such route, not "no such project")
+    if r.status_code == 405 or (r.status_code == 404 and not r.content):  # (no such route, not "no such project")
         raise DocumentError("copying the project: this server does not know copies; update openswx-collab")
     made = _ok(r, "copying the project")
     proj = made.get("project") if isinstance(made, dict) else None
@@ -1502,30 +1503,38 @@ _MAX_USED_ID = 100  # an id; a component's name is cut at _MAX_USED_NAME
 @command(mutates=False, category="collab")
 def collab_used_in(document_id: str) -> dict:
     """The assemblies that use a cloud part or subassembly directly (the ones in projects you can open): {assemblies:
-    [{id, name, project_id, components: [{component, seq}]}], hidden: false}; components are the assembly's
-    components that use it and the state (seq) each is pinned to. Assemblies in projects you cannot open are not
-    listed or counted (the server does not say whether there are any). Use it before changing or deleting a part,
-    for instance one in a library."""
+    [{id, name, project_id, components: [{component, seq}]}], hidden: false, truncated}; components are the
+    assembly's components that use it and the state (seq) each is pinned to. Assemblies in projects you cannot
+    open are not listed or counted (the server does not say whether there are any). At most 500 assemblies and
+    500 components of each are given, names cut to 200 characters: truncated is true when any of that cut
+    something off (the list is then partial). Use it before changing or deleting a part, for instance one in a
+    library."""
     document_id = _id(document_id, "document")
     with _server() as s:
         got = _ok(s.get(f"/api/documents/{document_id}/used-in"), "listing where it is used")
     if not isinstance(got, list):
         raise DocumentError("listing where it is used: the server's answer is not a list")
     out = []
+    truncated = len(got) > _MAX_USED_ROWS
     for row in got[:_MAX_USED_ROWS]:
         d = row.get("document") if isinstance(row, dict) else None
         if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d[k] for k in ("id", "name", "project_id")):
             continue
         if len(d["id"]) > _MAX_USED_ID or len(d["project_id"]) > _MAX_USED_ID:
+            truncated = True
             continue
         comps = row.get("components")
+        if len(d["name"]) > _MAX_USED_NAME or (isinstance(comps, list) and (
+                len(comps) > _MAX_USED_COMPONENTS
+                or any(isinstance(c, dict) and len(str(c.get("component"))) > _MAX_USED_NAME for c in comps))):
+            truncated = True
         out.append({"id": d["id"], "name": d["name"][:_MAX_USED_NAME], "project_id": d["project_id"],
                     "components": [{"component": c["component"][:_MAX_USED_NAME], "seq": c["seq"]}
                                    for c in comps[:_MAX_USED_COMPONENTS]
                                    if isinstance(c, dict) and isinstance(c.get("component"), str)
                                    and isinstance(c.get("seq"), int) and not isinstance(c.get("seq"), bool)]
                     if isinstance(comps, list) else []})
-    return {"assemblies": out, "hidden": False}
+    return {"assemblies": out, "hidden": False, "truncated": truncated}
 
 
 @command(mutates=False, category="collab")

@@ -3856,7 +3856,7 @@ Copy a project (id or name) into a new project in the same organisation; you bec
 collab_used_in(document_id: str)
 ```
 
-The assemblies that use a cloud part or subassembly directly (the ones in projects you can open): {assemblies: [{id, name, project_id, components: [{component, seq}]}], hidden: false}; components are the assembly's components that use it and the state (seq) each is pinned to. Assemblies in projects you cannot open are not listed or counted (the server does not say whether there are any). Use it before changing or deleting a part, for instance one in a library.
+The assemblies that use a cloud part or subassembly directly (the ones in projects you can open): {assemblies: [{id, name, project_id, components: [{component, seq}]}], hidden: false, truncated}; components are the assembly's components that use it and the state (seq) each is pinned to. Assemblies in projects you cannot open are not listed or counted (the server does not say whether there are any). At most 500 assemblies and 500 components of each are given, names cut to 200 characters: truncated is true when any of that cut something off (the list is then partial). Use it before changing or deleting a part, for instance one in a library.
 
 ### `collab_members` *(read-only)*
 

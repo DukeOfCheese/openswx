@@ -84,6 +84,14 @@ def test_a_bad_pins_dropped_is_zero(server, bad):  # noqa: F811
     assert S.collab_copy_project(project="Arm")["pins_dropped"] == 0
 
 
+@pytest.mark.parametrize("body", [[], "no route", 7])
+def test_a_404_with_a_json_body_that_is_not_an_object_is_still_not_a_missing_route(server, body):  # noqa: F811
+    with_library(server)
+    server.project_copy = (404, body)
+    with pytest.raises(FAILS, match="copying the project"):
+        S.collab_copy_project(project="Arm")
+
+
 def test_a_missing_project_with_a_plain_404_is_not_an_old_server(server):  # noqa: F811
     with_library(server)
     server.project_copy = (404, {"error": "no such project"})  # (a JSON body: the route exists)
@@ -93,7 +101,7 @@ def test_a_missing_project_with_a_plain_404_is_not_an_old_server(server):  # noq
 
 def test_a_server_without_the_copy_route_says_so_on_a_bare_404(server):  # noqa: F811
     with_library(server)
-    server.project_copy = (404, None)  # (no body: the router has no such route)
+    server.project_copy = (404, b"")  # (an empty body: the router has no such route)
     with pytest.raises(FAILS, match="does not know copies"):
         S.collab_copy_project(project="Arm")
 

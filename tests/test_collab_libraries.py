@@ -292,7 +292,7 @@ def test_used_in_flattens_the_servers_rows(server):
     assert got == {"assemblies": [
         {"id": "a1", "name": "Rig", "project_id": "p1",
          "components": [{"component": "u1.x.1", "seq": 5}, {"component": "u1.x.2", "seq": 3}]},
-        {"id": "a2", "name": "Spare", "project_id": "p2", "components": []}], "hidden": False}
+        {"id": "a2", "name": "Spare", "project_id": "p2", "components": []}], "hidden": False, "truncated": False}
 
 
 def test_used_in_drops_rows_that_are_not_that_shape(server):
@@ -328,10 +328,41 @@ def test_used_in_caps_components_and_strings(server):
         {"document": {"id": "a3", "name": "LongProject", "project_id": "p" * 101}, "components": []},
         {"document": {"id": "a4", "name": "Few", "project_id": "p1"}, "components": [{"component": "k" * 1000, "seq": 2}]},
     ]
-    got = S.collab_used_in(document_id=BRACKET)["assemblies"]
+    answer = S.collab_used_in(document_id=BRACKET)
+    got = answer["assemblies"]
+    assert answer["truncated"] is True and answer["hidden"] is False
     assert [a["id"] for a in got] == ["a1", "a4"]
     assert len(got[0]["components"]) == 500
     assert len(got[1]["components"][0]["component"]) == 200
+
+
+def test_used_in_says_when_nothing_was_cut(server):
+    server.doc("p2", "Bracket", doc_id=BRACKET)
+    server.used_in[BRACKET] = [{"document": {"id": "a1", "name": "Rig", "project_id": "p1"},
+                                "components": [{"component": "c", "seq": 1}]}, 7]  # (a bad row is dropped, not a cut)
+    assert S.collab_used_in(document_id=BRACKET)["truncated"] is False
+    server.used_in[BRACKET] = [{"document": {"id": f"a{n}", "name": "Rig", "project_id": "p1"}} for n in range(501)]
+    got = S.collab_used_in(document_id=BRACKET)
+    assert got["truncated"] is True and len(got["assemblies"]) == 500
+
+
+def test_a_library_documents_recent_place_keeps_libraries_across_a_listing(server, cloud):
+    from openswx.system import recent
+    with_library(server)
+    server.doc("p2", "Bracket", doc_id=BRACKET)
+    recent.add(doc_id=BRACKET, kind="part", name="Bracket", server=SERVER, folder="Robotics › Libraries › Arm")
+    cloud.list("project:p2")  # (follows the documents in Recent)
+    got = [e for e in recent.entries() if e.get("doc_id") == BRACKET]
+    assert got and got[0]["folder"] == "Robotics › Libraries › Arm"
+
+
+def test_stat_of_libs_without_libraries_asks_the_server_once(server, cloud):
+    asked = []
+    real = cloud._orgs
+    cloud._orgs = lambda fresh: (asked.append(fresh), real(fresh))[1]
+    assert cloud.stat("libs:o1").key == "libs:o1"  # (no library: the tree is read again, once)
+    assert cloud.stat("libs:o1").key == "libs:o1"
+    assert asked.count(True) == 1
 
 
 def test_the_library_place_is_in_the_paths(server, cloud):

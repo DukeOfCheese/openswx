@@ -1166,10 +1166,10 @@ const MIXIN = {
         const made = await this.api("/api/command", { name: "collab_create_project", args: { name, org: $("#cl-org")?.value || null, ...($("#cl-plib").checked ? { library: true } : {}) } });
         if (!made.ok) {
           this.toast(made.error, "err");
-          if (OLD_SERVER.test(made.error || "")) return; // (the plain project was made: the dialog closes, OK would make another)
-          throw new Error(made.error);
-        }
-        project = made.result.id;
+          const id = OLD_SERVER.test(made.error || "") && /\bid ([A-Za-z0-9_-]+)\)\s*$/.exec(made.error)?.[1];
+          if (!id) throw new Error(made.error); // (an older server named no project: the dialog stays)
+          project = id; // (it made the plain project: the part is shared into that one, so OK never makes a second)
+        } else project = made.result.id;
       }
       const args = { project, name: $("#cl-dname").value.trim() || null };
       let r = await this.run("collab_enable", args);

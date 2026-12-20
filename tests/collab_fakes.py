@@ -221,7 +221,8 @@ class FakeServer:
             if parts[1] not in self.projects:
                 return no
             if self.project_copy is not None:
-                return httpx.Response(self.project_copy[0], json=self.project_copy[1])
+                status, body = self.project_copy
+                return httpx.Response(status, content=body) if isinstance(body, bytes) else httpx.Response(status, json=body)
             src = self.projects[parts[1]]
             pid = next(self._ids)
             self.copies.append((parts[1], body))

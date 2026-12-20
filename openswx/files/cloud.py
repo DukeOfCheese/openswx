@@ -283,6 +283,7 @@ class Cloud:
         self.account = dict(account) if host and isinstance(account, dict) else None
         self._tree: list | None = None  # (organisations with their projects, as last fetched or saved)
         self._tree_extra: dict = {}
+        self._no_libs: set[str] = set()  # (organisations the tree, read fresh, shows without a library)
         self._folder_project: dict[str, str] = {}
 
     # --------------------------------------------------------------------------------- sign-in and server
@@ -363,6 +364,7 @@ class Cloud:
                 return _cc()._fetch_orgs(s)
         data, extra = self._saved("orgs", "", fetch)
         self._tree = [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
+        self._no_libs = set()
         self._tree_extra = extra
         return self._tree, extra
 
@@ -384,7 +386,8 @@ class Cloud:
 
     def _libs_entry(self, o: dict, extra: dict) -> Entry:
         return Entry(ROOT, key_of("libs", o["id"]), "Libraries", "folder",
-                     (str(o.get("name") or o.get("id")), "Libraries"), None, None, role=o.get("role"), sync=self._offline(extra), can=frozenset({"open"}), library=True)
+                     (str(o.get("name") or o.get("id")), "Libraries"), None, None, role=o.get("role"),
+                     sync=self._offline(extra), can=frozenset({"open"}), library=True)
 
     def _org_entry(self, o: dict, extra: dict) -> Entry:
         name = str(o.get("name") or o.get("id"))
@@ -641,8 +644,7 @@ class Cloud:
             return
         try:
             o, p = self._project(d.get("project_id"))
-            place = SEP.join([str(o.get("name") or ""), str(p.get("name") or ""),
-                               *folder_path(d.get("folder_id"), folders)])
+            place = SEP.join([*self._base(o, p), *folder_path(d.get("folder_id"), folders)])
         except (FileNotFoundError, DocumentError):
             place = None
         recent.follow(doc_id, name=name, folder=place, server=self.host)
@@ -742,10 +744,12 @@ class Cloud:
                 if o is not None:
                     return self._org_entry(o, self._tree_extra)
             raise FileNotFoundError(f"no organisation {ident} that you are in")
-        if kind == "libs":  # (the cached tree can be stale: one without a library is looked up again)
+        if kind == "libs":  # (the cached tree can be stale: one without a library is looked up again, once)
             for fresh in (False, True):
                 o = next((o for o in self._orgs(fresh)[0] if o.get("id") == ident), None)
-                if o is not None and (fresh or self._libraries(o)):
+                if o is not None and (fresh or self._libraries(o) or ident in self._no_libs):
+                    if not self._libraries(o):
+                        self._no_libs.add(ident)  # (known to have none: not asked again for this tree)
                     return self._libs_entry(o, self._tree_extra)
             raise FileNotFoundError(f"no organisation {ident} that you are in")
         if kind == "project":
