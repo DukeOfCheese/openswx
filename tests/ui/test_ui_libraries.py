@@ -7,6 +7,7 @@ The page is real and the collaboration server is faked on it: a command API that
 openswx-collab server program; it needs Playwright with Chromium.
 """
 
+import contextlib
 import os
 import socket
 import subprocess
@@ -132,16 +133,42 @@ def test_new_project_dialog_makes_a_library(page):
     assert page.evaluate("T.calls('collab_create_project')[1].args") == {"name": "Rover", "org": "o1"}
 
 
-OLD = "this server does not know libraries; update openswx-collab (the project 'id zz)' was made, as a plain project: id p9)"
+@pytest.fixture
+def refusal(monkeypatch):
+    """What collab_create_project really answers when an older server makes a plain project for library=True
+    (the command run against the fake older server of the Python tests), as the page's command result."""
+    pytest.importorskip("openswx_collab_core")
+    httpx = pytest.importorskip("httpx")
+    sys.path.insert(0, str(ROOT / "tests"))
+    try:
+        from collab_fakes import SERVER, FakeServer
+    finally:
+        sys.path.remove(str(ROOT / "tests"))
+    from openswx import session as S
+    from openswx.collab import auth
+    fake = FakeServer()
+    mock = httpx.MockTransport(fake.handler)
+    monkeypatch.setattr(auth, "server", lambda: SERVER)
+    monkeypatch.setattr(auth, "token", lambda: "tok")
+    monkeypatch.setattr(auth, "user", lambda: {"id": "u1", "name": "Ada"})
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    got = S.collab_create_project(name="Fasteners", org="Robotics", library=True)
+    assert got["library_refused"] is True
+    return got
 
 
-def test_new_project_dialog_closes_when_an_older_server_made_a_plain_project(page):
-    page.evaluate("""() => {
+def stub_create(page, result):
+    page.evaluate("""(r) => {
         const real = window.app.api;
         window.app.api = async (path, body) => body?.name === 'collab_create_project'
-            ? (window.CALLS.push({name: body.name, args: body.args}), {ok: false, error: %r}) : real(path, body);
+            ? (window.CALLS.push({name: body.name, args: body.args}), {ok: true, result: r}) : real(path, body);
         window.RESTORE_API = () => { window.app.api = real; };
-    }""" % OLD)
+    }""", result)
+
+
+def test_new_project_dialog_closes_when_an_older_server_made_a_plain_project(page, refusal):
+    stub_create(page, refusal)
     page.evaluate("window.app.collabNewProjectDialog({id: 'o1', name: 'Robotics'})")
     page.fill("#cl-pname2", "Fasteners")
     page.check("#cl-plib2")
@@ -152,16 +179,13 @@ def test_new_project_dialog_closes_when_an_older_server_made_a_plain_project(pag
     page.evaluate("window.RESTORE_API()")
 
 
-def test_share_dialog_shares_into_the_plain_project_an_older_server_made(page):
+def test_share_dialog_shares_into_the_plain_project_an_older_server_made(page, refusal):
     page.evaluate("""() => {
         window.STUB.collab_status = {available: true, server: 'http://x', signed_in: true};
         window.STUB.collab_projects = {orgs: [{id: 'o1', name: 'Robotics', projects: []}]};
         window.STUB.collab_enable = {shared: true, name: 'Part', project: 'Fasteners'};
-        const real = window.app.api;
-        window.app.api = async (path, body) => body?.name === 'collab_create_project'
-            ? (window.CALLS.push({name: body.name, args: body.args}), {ok: false, error: %r}) : real(path, body);
-        window.RESTORE_API = () => { window.app.api = real; };
-    }""" % OLD)
+    }""")
+    stub_create(page, refusal)
     page.evaluate("window.app.collabShareDialog()")
     page.wait_for_selector("#cl-plib")
     page.select_option("#cl-proj", "__new")
@@ -170,7 +194,8 @@ def test_share_dialog_shares_into_the_plain_project_an_older_server_made(page):
     page.evaluate("T.ok()")
     page.wait_for_function("!T.open()")
     assert len(page.evaluate("T.calls('collab_create_project')")) == 1  # (no second project)
-    assert page.evaluate("T.calls('collab_enable')[0].args.project") == "p9"  # (the id of the project it made: the last "id ...)")
+    assert page.evaluate("T.calls('collab_enable')[0].args.project") == refusal["id"]
+    assert "does not know libraries" in page.evaluate("document.querySelector('#toasts').innerText")
     page.evaluate("window.RESTORE_API()")
 
 

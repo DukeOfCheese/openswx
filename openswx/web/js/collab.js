@@ -23,7 +23,6 @@ import { SPECS, el, escapeHtml } from "./propman.js";
 import { icon } from "./icons.js";
 
 const $ = (s) => document.querySelector(s);
-const OLD_SERVER = /does not know libraries/; // (what collab_create_project says after making a plain project on an older server)
 const PRESENCE_MS = 50; // presence out: ~20 a second at most
 const IDLE_MS = 120000; // the People pane: someone whose pointer, view, tool and draft have not changed for this long is idle
 const GLIDE_MS = 90; // a pointer eases toward where its owner's pointer now is (time constant)
@@ -996,12 +995,8 @@ const MIXIN = {
       if (!name) { this.toast("Name the project", "err"); throw new Error("no name"); }
       const r = await this.api("/api/command", { name: "collab_create_project", args: { name, org: org.id, ...($("#cl-plib2").checked ? { library: true } : {}) } })
         .catch((e) => ({ ok: false, error: String(e) }));
-      if (!r.ok) {
-        this.toast(r.error, "err");
-        if (!OLD_SERVER.test(r.error || "")) throw new Error("refused");
-        this.fbCloudChanged(false); // (an older server made the plain project: the dialog closes, so OK cannot make another)
-        return;
-      }
+      if (!r.ok) { this.toast(r.error, "err"); throw new Error("refused"); }
+      if (r.result.library_refused) this.toast(r.result.message, "err"); // (an older server made a plain project: said, and the dialog closes)
       this.fbCloudChanged(false);
     }, "folder");
   },
@@ -1164,12 +1159,9 @@ const MIXIN = {
         const name = $("#cl-pname").value.trim();
         if (!name) { this.toast("Name the new project", "err"); throw new Error("no name"); }
         const made = await this.api("/api/command", { name: "collab_create_project", args: { name, org: $("#cl-org")?.value || null, ...($("#cl-plib").checked ? { library: true } : {}) } });
-        if (!made.ok) {
-          this.toast(made.error, "err");
-          const id = OLD_SERVER.test(made.error || "") && /\bid ([A-Za-z0-9_-]+)\)\s*$/.exec(made.error)?.[1];
-          if (!id) throw new Error(made.error); // (an older server named no project: the dialog stays)
-          project = id; // (it made the plain project: the part is shared into that one, so OK never makes a second)
-        } else project = made.result.id;
+        if (!made.ok) { this.toast(made.error, "err"); throw new Error(made.error); }
+        if (made.result.library_refused) this.toast(made.result.message, "err"); // (an older server made a plain project: the part goes into it)
+        project = made.result.id;
       }
       const args = { project, name: $("#cl-dname").value.trim() || null };
       let r = await this.run("collab_enable", args);

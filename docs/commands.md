@@ -3736,7 +3736,7 @@ The organisations and projects you can use on the collaboration server: [{id, na
 collab_create_project(name: str, org: str | None = None, library: bool = False)
 ```
 
-Create a project on the collaboration server (you become its owner). org: organisation id or name; default: your only organisation. library: make it a library instead, a project that holds the organisation's shared parts: every member of the organisation can open them and insert them into assemblies, and the project roles decide who changes them. Returns the project {id, name, org_id, role, kind}.
+Create a project on the collaboration server (you become its owner). org: organisation id or name; default: your only organisation. library: make it a library instead, a project that holds the organisation's shared parts: every member of the organisation can open them and insert them into assemblies, and the project roles decide who changes them. Returns the project {id, name, org_id, role, kind}. A server that does not know libraries makes a plain project instead: the answer is then that project with library_refused: true and a message saying so (it is not an error: the project exists; turn it into a library once the server is updated with collab_set_library).
 
 ### `collab_documents` *(read-only)*
 

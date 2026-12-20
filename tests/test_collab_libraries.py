@@ -204,12 +204,16 @@ def test_create_a_library(server):
 
 
 def test_creating_a_library_on_an_older_server_says_so_and_the_project_stays(server):
-    with pytest.raises(FAILS) as e:
-        S.collab_create_project(name="Fasteners", org="Robotics", library=True)
-    assert "this server does not know libraries; update openswx-collab" in str(e.value)
+    got = S.collab_create_project(name="Fasteners", org="Robotics", library=True)  # (a result, not an error)
     made = next(p for p in server.projects.values() if p["name"] == "Fasteners")
-    assert made["id"] in str(e.value) and "kind" not in made  # (the project stays made, and the error names it)
-    assert S.collab_create_project(name="Plain", org="Robotics")["name"] == "Plain"  # (no library asked: no error)
+    assert got["library_refused"] is True and got["kind"] == "project" and got["id"] == made["id"] and got["name"] == "Fasteners"
+    assert "this server does not know libraries; update openswx-collab" in got["message"] and made["id"] in got["message"]
+    assert "kind" not in made  # (the project stays made, plain)
+    plain = S.collab_create_project(name="Plain", org="Robotics")
+    assert plain["name"] == "Plain" and "library_refused" not in plain  # (no library asked: nothing refused)
+    server.knows_kinds = True
+    ok = S.collab_create_project(name="Real", org="Robotics", library=True)
+    assert ok["kind"] == "library" and "library_refused" not in ok
 
 
 def test_set_library_and_back(server):

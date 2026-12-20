@@ -323,7 +323,10 @@ def collab_create_project(name: str, org: str | None = None, library: bool = Fal
     """Create a project on the collaboration server (you become its owner). org: organisation id or name; default:
     your only organisation. library: make it a library instead, a project that holds the organisation's shared
     parts: every member of the organisation can open them and insert them into assemblies, and the project
-    roles decide who changes them. Returns the project {id, name, org_id, role, kind}."""
+    roles decide who changes them. Returns the project {id, name, org_id, role, kind}. A server that does not know
+    libraries makes a plain project instead: the answer is then that project with library_refused: true and a
+    message saying so (it is not an error: the project exists; turn it into a library once the server is
+    updated with collab_set_library)."""
     with _server() as s:
         orgs = _ok(s.get("/api/orgs"), "listing organisations")
         pick = [o for o in orgs if org is None or org in (o["id"], o["name"])]
@@ -334,7 +337,11 @@ def collab_create_project(name: str, org: str | None = None, library: bool = Fal
                           json={"name": name, "kind": "library" if library else "project"}), "creating the project")
     if library and (not isinstance(made, dict) or made.get("kind") != "library"):
         pid = made.get("id") if isinstance(made, dict) else None
-        raise DocumentError(f"{_OLD_SERVER} (the project {name!r} was made, as a plain project: id {pid})")
+        if not isinstance(pid, str):
+            raise DocumentError("creating the project: the server's answer is not a project")
+        pid = _id(pid, "project")
+        return {**made, "id": pid, "name": str(made.get("name") or name), "kind": "project", "library_refused": True,
+                "message": f"{_OLD_SERVER} (the project {name!r} was made, as a plain project: id {pid})"}
     return made
 
 
