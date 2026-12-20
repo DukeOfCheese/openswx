@@ -31,6 +31,7 @@ class Entry:
     online: tuple = ()  # Cloud: who has it open
     sync: dict | None = None  # Cloud: sync state
     can: frozenset[str] = field(default_factory=frozenset)
+    library: bool = False  # Cloud: a library project, or the "Libraries" place of an organisation
 
 
 class Listing(list):
