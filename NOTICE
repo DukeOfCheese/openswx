@@ -23,7 +23,7 @@ Used as dependencies (installed separately; included in the desktop builds)
 ---------------------------------------------------------------------------
 OpenCASCADE Technology, through the nanocct bindings (nanocct)
   GNU LGPL 2.1 with the Open CASCADE exception; the bindings are Apache-2.0. The nanocct wheel also bundles
-  third-party libraries under their own licences (FreeImage FIPL/GPL, FreeType FTL, libjpeg IJG, libpng, libtiff,
+  third-party libraries under their own licences (FreeImage FIPL, FreeType FTL, libjpeg IJG, libpng, libtiff,
   OpenJPEG BSD-2-Clause, zlib, bzip2, fontconfig, RapidJSON, nanobind and robin-map BSD/MIT, the Microsoft VC
   runtime on Windows and others); their texts are in nanocct-*.dist-info/licenses, which the desktop builds keep.
 build123d            Apache-2.0
