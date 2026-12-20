@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_delvewheel_libs_directory, collect_submodules
 
 ROOT = Path(SPECPATH).parent
 IS_MAC = sys.platform == "darwin"
@@ -22,6 +22,13 @@ for pkg in ("build123d", "nanocct", "webview", "uvicorn", "mcp", "ezdxf", "ocpsv
     datas += d
     binaries += b
     hidden += h
+# nanocct (the OpenCASCADE bindings) keeps its toolkit DLLs in nanocct.libs, beside the package (a delvewheel Windows
+# wheel); collect_all only looks inside the package. (macOS wheels keep them inside it, Linux ones are found by the
+# binary analysis through the extension modules' rpath.)
+try:
+    datas, binaries = collect_delvewheel_libs_directory("nanocct", datas=datas, binaries=binaries)
+except Exception:
+    pass
 # Netgen, the optional tetrahedral mesher (fea_tet.py), when installed. Windows: its packages, the libraries
 # its wheel keeps beside them (netgen_mesher.libs, found by its own __init__) and its OpenCASCADE build, which the
 # netgen-occt wheel installs into <env>/bin. Those keep their plain names (TKBRep.dll ...), while nanocct's are
