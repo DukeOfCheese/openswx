@@ -53,7 +53,7 @@ def _filleted_path(points, bend_radius: float):
 
 
 def _sweep_circle(path, outer_d: float, inner_d: float = 0.0):
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipe
+    from nanocct.BRepOffsetAPI import BRepOffsetAPI_MakePipe
     from build123d import Face as _F, Plane as _P, Shape as _S, Wire as _W
     pl = _P(path.position_at(0), z_dir=path.tangent_at(0))
     prof = _F(_W.make_circle(outer_d / 2, pl), [_W.make_circle(inner_d / 2, pl)] if inner_d > 0 else [])
@@ -179,8 +179,8 @@ def route_cable(points: list[Vec3], diameter: float) -> dict:
 def weld_bead(face1: str, face2: str, size: float) -> dict:
     """Weld Bead: a fillet weld of leg `size` along where two faces meet (a tee or corner joint): in an assembly
     ('Comp/FaceN', added as a virtual part "Weld Bead<n>"), or in the active part (a feature)."""
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipe
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Section
+    from nanocct.BRepOffsetAPI import BRepOffsetAPI_MakePipe
     from build123d import Compound as _C, Face as _F, Shape as _S, Wire as _W
     from openswx.core.geom import face_normal
     from openswx.commands.support import _measure_item

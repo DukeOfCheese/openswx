@@ -8,8 +8,8 @@ import math
 
 from build123d import Axis, Compound, Plane, Shape, Solid, Vector, import_brep
 from build123d import export_brep
-from OCP.BRepGProp import BRepGProp
-from OCP.GProp import GProp_GProps
+from nanocct.BRepGProp import BRepGProp
+from nanocct.GProp import GProp_GProps
 
 from openswx.core.geom import STD_AXES, STD_PLANES, plane_for_normal, resolve_edge, resolve_face, vec
 
@@ -210,7 +210,7 @@ def _valid(shape: Shape) -> Shape:
     later booleans on an invalid body come out inside out or empty."""
     if shape.is_valid:
         return shape
-    from OCP.ShapeFix import ShapeFix_Shape
+    from nanocct.ShapeFix import ShapeFix_Shape
     fix = ShapeFix_Shape(shape.wrapped)
     fix.Perform()
     fixed = Shape.cast(fix.Shape())
@@ -302,10 +302,10 @@ def same_body(a, b) -> bool:
 def body_key(body) -> list[float]:
     """A body's volume, face / edge counts and bounding box: tells whether a body is still the same one (not
     the area: OCC's default surface integration on B-spline faces changes when a shape is written and read)."""
-    from OCP.Bnd import Bnd_Box
-    from OCP.BRepBndLib import BRepBndLib
-    from OCP.BRepGProp import BRepGProp
-    from OCP.GProp import GProp_GProps
+    from nanocct.Bnd import Bnd_Box
+    from nanocct.BRepBndLib import BRepBndLib
+    from nanocct.BRepGProp import BRepGProp
+    from nanocct.GProp import GProp_GProps
     g = GProp_GProps()
     BRepGProp.VolumeProperties_s(body.wrapped, g)
     box = Bnd_Box()

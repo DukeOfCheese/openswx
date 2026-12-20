@@ -8,7 +8,7 @@ of them at once.
 A built-in format is read and written by code elsewhere in openswx; this list only says that it exists and what
 it can do. A plugin format carries its own `reader` and/or `writer`:
 
-    reader(path: str) -> shape | (shape, notes)      a build123d / OCP shape with at least one solid; notes is a
+    reader(path: str) -> shape | (shape, notes)      a build123d / nanocct shape with at least one solid; notes is a
                                                      list of strings shown with the Imported feature
     writer(shape, path: str) -> None                 shape is the active document's body (a build123d Shape)
 

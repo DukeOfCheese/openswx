@@ -75,8 +75,8 @@ def voxelize(body, h: float, sub: int = 4):
     """Voxel grid over the part for the finite-cell method. Each column is ray-cast sub x sub times through
     the B-rep. Returns (inside fraction (nx, ny, nz), inside flags at sub^3 midpoints per cell
     (nx, ny, nz, sub^3) ordered x-major, grid origin, n)."""
-    from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
-    from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+    from nanocct.gp import gp_Dir, gp_Lin, gp_Pnt
+    from nanocct.IntCurvesFace import IntCurvesFace_ShapeIntersector
     bb = body.bounding_box()
     lo = np.array([bb.min.X, bb.min.Y, bb.min.Z]) - 1e-6
     size = np.array([bb.max.X, bb.max.Y, bb.max.Z]) + 1e-6 - lo
@@ -184,9 +184,9 @@ def _build_structural(body, E: float, nu: float, element_size, target_elements, 
     scale = np.ones(len(I))  # per-element modulus factor (multi-material assemblies, bonded)
     rho_scale = np.ones(len(I))
     if regions:
-        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-        from OCP.TopAbs import TopAbs_IN, TopAbs_ON
-        from OCP.gp import gp_Pnt
+        from nanocct.BRepClass3d import BRepClass3d_SolidClassifier
+        from nanocct.TopAbs import TopAbs_IN, TopAbs_ON
+        from nanocct.gp import gp_Pnt
         cen = origin + (np.stack([I, J, K], 1) + 0.5) * h
         for reg in regions:
             solid, factor = reg[0], reg[1]

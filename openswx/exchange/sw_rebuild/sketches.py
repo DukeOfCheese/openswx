@@ -294,9 +294,9 @@ def _edges_sketch(edges, R, t, closing: list | None = None) -> dict | None:
     (R, t); `closing`: extra segments [(p, q)] in sketch coordinates. None when a curve cannot be converted."""
     import numpy as np
     from build123d import Shape, Vector
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert
-    from OCP.Geom import Geom_BSplineCurve
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert
+    from nanocct.Geom import Geom_BSplineCurve
     pts, ents, ids = {}, {}, {}
 
     def loc(v):
@@ -325,9 +325,8 @@ def _edges_sketch(edges, R, t, closing: list | None = None) -> dict | None:
                 ents[f"Arc{k}"] = {"type": "arc", "c": pid(c), "s": pid(s_), "e": pid(e_), "construction": False}
         else:  # any other curve, exactly, as a (rational) B-spline
             nurbs = Shape.cast(BRepBuilderAPI_NurbsConvert(e.wrapped, True).Shape()).edges()[0]
-            u0, u1 = BRep_Tool.Range_s(nurbs.wrapped)
-            curve = BRep_Tool.Curve_s(nurbs.wrapped, u0, u1)
-            bs = curve.Copy() if isinstance(curve, Geom_BSplineCurve) else None  # (OCP returns the concrete type)
+            curve, u0, u1 = BRep_Tool.Curve_s(nurbs.wrapped)
+            bs = curve.Copy() if isinstance(curve, Geom_BSplineCurve) else None  # (nanocct returns the concrete type)
             if not isinstance(bs, Geom_BSplineCurve):
                 return None
             if not bs.IsPeriodic():
@@ -352,8 +351,8 @@ def _section_sketches(oracle: "_Oracle", sk: dict) -> list[dict]:
     (_REVOLVE_AXES set: standard axes through the origin) also the half-sections: the body cut by the half of
     the sketch plane on either side of an axis lying in it, closed along the axis - a revolved profile."""
     from build123d import Shape
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
-    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Section
+    from nanocct.gp import gp_Dir, gp_Pln, gp_Pnt
     R, t = sk["R"], sk["t"]
     n = R[:, 2]
     out = []
@@ -381,7 +380,7 @@ def _half_sections(oracle: "_Oracle", R, t, axes: list) -> list[dict]:
     it) and the section turned back into the sketch plane."""
     import numpy as np
     from build123d import Axis, Face, Shape, Wire
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Section
     n = R[:, 2]
     bb = oracle.shape.bounding_box()
     L = 2.0 * float(bb.diagonal) + 1.0

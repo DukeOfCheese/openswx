@@ -191,8 +191,8 @@ def _rotation_to_x(d):
 
 
 def _rotated(body, R):
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
-    from OCP.gp import gp_Trsf
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from nanocct.gp import gp_Trsf
     from build123d import Shape
     t = gp_Trsf()
     t.SetValues(R[0, 0], R[0, 1], R[0, 2], 0, R[1, 0], R[1, 1], R[1, 2], 0, R[2, 0], R[2, 1], R[2, 2], 0)

@@ -18,7 +18,7 @@ def test_save_open_and_step_roundtrip(tmp_path):
 
 def test_iges_3mf_gltf(tmp_path):
     """IGES out and back in (solids exact; surface-only IGES is sewn into a solid), 3MF and glTF exports."""
-    from OCP.IGESControl import IGESControl_Writer
+    from nanocct.IGESControl import IGESControl_Writer
     S.new_part()
     sk = S.create_sketch("Top")["sketch"]
     S.sketch_rectangle(sk, [0, 0], [100, 60])
@@ -155,13 +155,14 @@ def test_parasolid_extent_counts_edge_circles():
 def test_parasolid_band_of_ring_loops_on_closed_bspline():
     # an XT face between two vertex-less loops on a closed (not periodic) B-spline surface needs no seam in
     # Parasolid; OCC does, and ShapeFix only adds one on a periodic surface (foot_board.sldprt's 0.38 mm wall)
-    from OCP.BRep import BRep_Builder
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-    from OCP.GeomConvert import GeomConvert
-    from OCP.Geom import Geom_Circle
-    from OCP.ShapeFix import ShapeFix_Face
-    from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Wire
-    from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt, gp_Vec
+    from nanocct.BRep import BRep_Builder
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from nanocct.GeomConvert import GeomConvert
+    from nanocct.Geom import Geom_Circle
+    from nanocct.ShapeFix import ShapeFix_Face
+    from nanocct import TopoDS
+    from nanocct.TopoDS import TopoDS_Face, TopoDS_Wire
+    from nanocct.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt, gp_Vec
     from build123d import Shape
     from openswx.exchange.parasolid import _Builder
     circ = GeomConvert.CurveToBSplineCurve_s(Geom_Circle(gp_Circ(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 10.0)))

@@ -163,11 +163,11 @@ def _bsurface(out: _Out, s) -> int:
 
 
 def _surface(out: _Out, face) -> int:
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepTools import BRepTools
-    from OCP.Geom import (Geom_BSplineSurface, Geom_ConicalSurface, Geom_CylindricalSurface, Geom_Plane,
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepTools import BRepTools
+    from nanocct.Geom import (Geom_BSplineSurface, Geom_ConicalSurface, Geom_CylindricalSurface, Geom_Plane,
                           Geom_RectangularTrimmedSurface, Geom_SphericalSurface, Geom_ToroidalSurface)
-    from OCP.GeomConvert import GeomConvert
+    from nanocct.GeomConvert import GeomConvert
     s = BRep_Tool.Surface_s(face)
     while isinstance(s, Geom_RectangularTrimmedSurface):
         s = s.BasisSurface()
@@ -200,13 +200,13 @@ def _surface(out: _Out, face) -> int:
 
 
 def _curve(out: _Out, edge) -> int:
-    from OCP.BRep import BRep_Tool
-    from OCP.Geom import Geom_BSplineCurve, Geom_Circle, Geom_Ellipse, Geom_Line, Geom_TrimmedCurve
-    from OCP.GeomConvert import GeomConvert
-    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from nanocct.BRep import BRep_Tool
+    from nanocct.Geom import Geom_BSplineCurve, Geom_Circle, Geom_Ellipse, Geom_Line, Geom_TrimmedCurve
+    from nanocct.GeomConvert import GeomConvert
+    from nanocct.BRepAdaptor import BRepAdaptor_Curve
     ad = BRepAdaptor_Curve(edge)
     f, l = ad.FirstParameter(), ad.LastParameter()
-    c = BRep_Tool.Curve_s(edge, f, l)
+    c = BRep_Tool.Curve_s(edge)[0]
     while isinstance(c, Geom_TrimmedCurve):
         c = c.BasisCurve()
     if isinstance(c, Geom_Line):
@@ -227,11 +227,11 @@ def _loops(face):
     """Loops of a face as lists of oriented edges in XT order (face on the left seen from its normal), with
     OCC seam and degenerate edges removed: periodic XT faces need no seams, so a seamed loop falls apart into
     the closed runs that remain (a cylinder's [circle, seam, circle', seam'] -> [circle], [circle'])."""
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepTools import BRepTools_WireExplorer
-    from OCP.TopAbs import TopAbs_WIRE
-    from OCP.TopExp import TopExp, TopExp_Explorer
-    from OCP.TopoDS import TopoDS
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepTools import BRepTools_WireExplorer
+    from nanocct.TopAbs import TopAbs_WIRE
+    from nanocct.TopExp import TopExp, TopExp_Explorer
+    from nanocct import TopoDS
     loops = []
     wexp = TopExp_Explorer(face, TopAbs_WIRE)
     while wexp.More():
@@ -276,14 +276,14 @@ def _loops(face):
 
 def shape_to_model(shape) -> Model:
     """XT node graph {index: (type, record)} for the solids of an OCC / build123d shape given in mm."""
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
-    from OCP.BRepClass3d import BRepClass3d
-    from OCP.gp import gp_Pnt, gp_Trsf
-    from OCP.ShapeCustom import ShapeCustom
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_FORWARD, TopAbs_SHELL, TopAbs_SOLID
-    from OCP.TopExp import TopExp, TopExp_Explorer
-    from OCP.TopoDS import TopoDS
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from nanocct.BRepClass3d import BRepClass3d
+    from nanocct.gp import gp_Pnt, gp_Trsf
+    from nanocct.ShapeCustom import ShapeCustom
+    from nanocct.TopAbs import TopAbs_FACE, TopAbs_FORWARD, TopAbs_SHELL, TopAbs_SOLID
+    from nanocct.TopExp import TopExp, TopExp_Explorer
+    from nanocct import TopoDS
     wrapped = getattr(shape, "wrapped", shape)
     tr = gp_Trsf()
     tr.SetScale(gp_Pnt(0, 0, 0), 1.0 / SCALE)  # mm -> m
@@ -435,11 +435,11 @@ def shape_to_model(shape) -> Model:
 def _set_face_senses(out: _Out) -> None:
     """face.sense '+' when the XT natural normal (evaluated through the reader's verified geometry mapping)
     agrees with the OCC face normal, which points out of the material."""
-    from OCP.BRepGProp import BRepGProp_Face
-    from OCP.BRepTools import BRepTools
-    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
-    from OCP.GeomLProp import GeomLProp_SLProps
-    from OCP.gp import gp_Pnt, gp_Vec
+    from nanocct.BRepGProp import BRepGProp_Face
+    from nanocct.BRepTools import BRepTools
+    from nanocct.GeomAPI import GeomAPI_ProjectPointOnSurf
+    from nanocct.GeomLProp import GeomLProp_SLProps
+    from nanocct.gp import gp_Pnt, gp_Vec
     faces = {k: r.pop("_occ") for k, (t, r) in out.nodes.items() if t == 14}
     b = _Builder(Model(nodes=out.nodes))
     for idx, face in faces.items():

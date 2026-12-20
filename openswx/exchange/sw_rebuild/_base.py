@@ -62,11 +62,11 @@ def _tessellate(shape, tol: float, angular: float):
     Shape.tessellate gives (the same mesher call and winding), without a Vector object per vertex, which
     took about half the time of scoring a candidate by sampling."""
     import numpy as np
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepMesh import BRepMesh_IncrementalMesh
-    from OCP.BRepTools import BRepTools
-    from OCP.TopAbs import TopAbs_REVERSED
-    from OCP.TopLoc import TopLoc_Location
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepMesh import BRepMesh_IncrementalMesh
+    from nanocct.BRepTools import BRepTools
+    from nanocct.TopAbs import TopAbs_REVERSED
+    from nanocct.TopLoc import TopLoc_Location
     from build123d.topology.shape_core import _topods_entities, downcast
     if not BRepTools.Triangulation_s(shape.wrapped, tol):
         BRepMesh_IncrementalMesh(shape.wrapped, tol, True, angular, True)
@@ -136,11 +136,11 @@ def _stl_triangles(shape, tol: float, angular: float):
     import os
     import tempfile
     import numpy as np
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepMesh import BRepMesh_IncrementalMesh
-    from OCP.BRepTools import BRepTools
-    from OCP.StlAPI import StlAPI_Writer
-    from OCP.TopLoc import TopLoc_Location
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepMesh import BRepMesh_IncrementalMesh
+    from nanocct.BRepTools import BRepTools
+    from nanocct.StlAPI import StlAPI_Writer
+    from nanocct.TopLoc import TopLoc_Location
     from build123d.topology.shape_core import _topods_entities, downcast
     if not BRepTools.Triangulation_s(shape.wrapped, tol):
         BRepMesh_IncrementalMesh(shape.wrapped, tol, True, angular, True)
@@ -148,7 +148,7 @@ def _stl_triangles(shape, tol: float, angular: float):
         if BRep_Tool.Triangulation_s(downcast(f), TopLoc_Location()) is None:
             raise ValueError("a face has no triangulation")
     w = StlAPI_Writer()
-    w.ASCIIMode = False
+    w.SetASCIIMode(False)
     fd, path = tempfile.mkstemp(suffix=".stl", prefix="openswx-")
     os.close(fd)
     try:
@@ -301,7 +301,7 @@ class _Oracle:
         return s
 
     def _common(self, body, vol: float) -> float:
-        from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+        from nanocct.BRepAlgoAPI import BRepAlgoAPI_Common
         from build123d import Shape
         analytic = ("PLANE", "CYLINDER", "CONE", "SPHERE", "TORUS")
         freeform = any(f.geom_type.name not in analytic for f in body.faces()) or self.freeform

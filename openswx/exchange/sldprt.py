@@ -279,7 +279,7 @@ def face_geometry(entry: dict) -> dict | None:
     if "center" in entry:
         return entry
     from build123d import Face, Shape
-    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+    from nanocct.GeomAPI import GeomAPI_ProjectPointOnSurf
     ctx, idx = entry["_ctx"], entry["_idx"]
     model, b = ctx["model"], ctx["builder"]
     if "fixed" not in ctx:

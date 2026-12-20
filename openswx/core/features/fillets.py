@@ -46,7 +46,7 @@ def build_fillet(ctx: Ctx, p: dict, name: str) -> None:
 
 def build_variable_fillet(ctx: Ctx, p: dict, name: str) -> None:
     """Variable Size Fillet: radius varies linearly from `r_start` to `r_end` along each selected edge."""
-    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+    from nanocct.BRepFilletAPI import BRepFilletAPI_MakeFillet
     from build123d import Shape as _Shape
     r1, r2 = float(p.get("r_start", 2.0)), float(p.get("r_end", 5.0))
     if r1 <= 0 or r2 <= 0:

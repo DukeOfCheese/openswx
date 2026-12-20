@@ -466,12 +466,12 @@ def _import_dimensions(view: str, texts: list[str]) -> dict:
 def _read_iges(path: str):
     """IGES: the solids in the file, or - for surface-only IGES (the usual case) - its faces sewn into a solid."""
     from build123d import Compound, Shape, Solid
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
-    from OCP.IFSelect import IFSelect_RetDone
-    from OCP.IGESControl import IGESControl_Reader
-    from OCP.TopAbs import TopAbs_SHELL
-    from OCP.TopExp import TopExp_Explorer
-    from OCP.TopoDS import TopoDS
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
+    from nanocct.IFSelect import IFSelect_RetDone
+    from nanocct.IGESControl import IGESControl_Reader
+    from nanocct.TopAbs import TopAbs_SHELL
+    from nanocct.TopExp import TopExp_Explorer
+    from nanocct import TopoDS
     r = IGESControl_Reader()
     if r.ReadFile(path) != IFSelect_RetDone:
         raise DocumentError(f"cannot read IGES file {path}")
@@ -591,7 +591,7 @@ def _read_plugin(fmt, path: str):
     except Exception as exc:  # noqa: BLE001 - a plugin's own error, reported with its name
         raise DocumentError(f"{fmt.name} reader (plugin {fmt.plugin}) failed: {type(exc).__name__}: {exc}") from exc
     shape, notes = got if isinstance(got, tuple) else (got, [])
-    if shape is not None and not isinstance(shape, Shape):  # an OCP TopoDS_Shape
+    if shape is not None and not isinstance(shape, Shape):  # a nanocct TopoDS_Shape
         shape = Shape.cast(shape)
     if shape is None:
         raise DocumentError(f"{fmt.name} reader (plugin {fmt.plugin}) returned nothing")
@@ -737,7 +737,7 @@ def _measure_item(item):
         if info["type"] == "plane":
             info["normal"] = list(shape.normal_at())
         if info["type"] == "cylinder":
-            from OCP.BRepAdaptor import BRepAdaptor_Surface
+            from nanocct.BRepAdaptor import BRepAdaptor_Surface
             cyl = BRepAdaptor_Surface(shape.wrapped).Cylinder()
             ax = cyl.Axis()
             info["radius"] = cyl.Radius(); info["diameter"] = 2 * cyl.Radius()

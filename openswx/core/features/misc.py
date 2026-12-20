@@ -159,11 +159,11 @@ def build_projected_curve(ctx: Ctx, p: dict, name: str) -> None:
 def build_split_line(ctx: Ctx, p: dict, name: str) -> None:
     """Split Line (projection): imprint a sketch projected onto faces, splitting them into separate faces
     (e.g. to draft or colour part of a face). The solid itself is unchanged."""
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Splitter
-    from OCP.collections import List_TopoDS_Shape
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Splitter
+    from nanocct.NCollection import NCollection_List__TopoDS_Shape
     edges = _project_sketch(ctx, p)
     before = len(ctx.body.faces())
-    args, tools = List_TopoDS_Shape(), List_TopoDS_Shape()
+    args, tools = NCollection_List__TopoDS_Shape(), NCollection_List__TopoDS_Shape()
     for s in ctx.body.solids():
         args.Append(s.wrapped)
     for e in edges:
@@ -185,8 +185,8 @@ def _project_sketch(ctx: Ctx, p: dict) -> list:
     """Edges of p["sketch"] projected along its plane's normal (p["reverse"]: the other way) onto p["faces"]
     (default: the nearest faces of the body met)."""
     from build123d import Wire
-    from OCP.BRepProj import BRepProj_Projection
-    from OCP.gp import gp_Dir
+    from nanocct.BRepProj import BRepProj_Projection
+    from nanocct.gp import gp_Dir
     if ctx.body is None:
         raise FeatureError("the part has no body to project onto")
     sk, plane = _sketch(ctx, p["sketch"])

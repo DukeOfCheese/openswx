@@ -4,9 +4,9 @@ from __future__ import annotations
 import math
 
 from build123d import Axis, Edge, Face, Plane, Shape, Vector
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
-from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-from OCP.gp import gp_Pnt
+from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+from nanocct.BRepExtrema import BRepExtrema_DistShapeShape
+from nanocct.gp import gp_Pnt
 
 X, Y, Z = Vector(1, 0, 0), Vector(0, 1, 0), Vector(0, 0, 1)
 
@@ -225,12 +225,12 @@ def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict
 
 def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
     import numpy as np
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Curve
-    from OCP.BRepMesh import BRepMesh_IncrementalMesh
-    from OCP.GCPnts import GCPnts_TangentialDeflection
-    from OCP.TopAbs import TopAbs_REVERSED
-    from OCP.TopLoc import TopLoc_Location
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepAdaptor import BRepAdaptor_Curve
+    from nanocct.BRepMesh import BRepMesh_IncrementalMesh
+    from nanocct.GCPnts import GCPnts_TangentialDeflection
+    from nanocct.TopAbs import TopAbs_REVERSED
+    from nanocct.TopLoc import TopLoc_Location
     out = {"faces": [], "edges": []}
     bb = shape.bounding_box()
     diag = bb.diagonal
@@ -288,8 +288,8 @@ def angle_deg(a, b) -> float:
 def interior_point(face: Face) -> Vector:
     """A point strictly inside a face (the centroid can fall in a hole): first uv grid sample the face
     classifier accepts, else the centroid."""
-    from OCP.BRepClass import BRepClass_FaceClassifier
-    from OCP.TopAbs import TopAbs_IN
+    from nanocct.BRepClass import BRepClass_FaceClassifier
+    from nanocct.TopAbs import TopAbs_IN
     for k in (2, 4, 8, 16):
         for i in range(1, k):
             for j in range(1, k):
@@ -302,8 +302,8 @@ def interior_point(face: Face) -> Vector:
 def defeature_shape(body, max_hole: float | None = None, max_fillet: float | None = None):
     """Remove holes up to max_hole diameter and fillets / rounds up to max_fillet radius (defaults: 10% and 3%
     of the part's size) with OCC's defeaturing; if that fails the body is returned unchanged."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Defeaturing
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Defeaturing
     size = body.bounding_box().diagonal
     max_hole = size * 0.10 if max_hole is None else max_hole
     max_fillet = size * 0.03 if max_fillet is None else max_fillet

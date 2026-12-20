@@ -231,13 +231,13 @@ def _any_perp(n: Vector) -> Vector:
 
 def _curve_of(wire):
     """A wire (edges in order, orientation respected) as one B-spline curve."""
-    from OCP.BRep import BRep_Tool
-    from OCP.Geom import Geom_TrimmedCurve
-    from OCP.GeomConvert import GeomConvert, GeomConvert_CompCurveToBSplineCurve
-    from OCP.TopAbs import TopAbs_REVERSED
+    from nanocct.BRep import BRep_Tool
+    from nanocct.Geom import Geom_TrimmedCurve
+    from nanocct.GeomConvert import GeomConvert, GeomConvert_CompCurveToBSplineCurve
+    from nanocct.TopAbs import TopAbs_REVERSED
     joined = None
     for e in wire.order_edges():
-        b = GeomConvert.CurveToBSplineCurve_s(Geom_TrimmedCurve(BRep_Tool.Curve_s(e.wrapped, 0, 1), *BRep_Tool.Range_s(e.wrapped)))
+        b = GeomConvert.CurveToBSplineCurve_s(Geom_TrimmedCurve(BRep_Tool.Curve_s(e.wrapped)[0], *BRep_Tool.Range_s(e.wrapped)))
         if e.wrapped.Orientation() == TopAbs_REVERSED:
             b.Reverse()
         if joined is None:
@@ -253,8 +253,8 @@ def _guided_loft(sections, guides) -> Shape:
     profiles are sewn into a solid."""
     from build123d import Face, Vertex, Wire
     from ocp_gordon import interpolate_curve_network
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
-    from OCP.TopoDS import TopoDS
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
+    from nanocct import TopoDS
     if len(guides) < 2:
         raise FeatureError("a loft needs two or more guide curves (with one, sweep the profile along it with a guide)")
     wires = [f.outer_wire() for f in sections]
@@ -301,7 +301,7 @@ def _guided_loft(sections, guides) -> Shape:
 def _pipe(path, wires) -> Shape:
     """A solid swept along `path` through one or more section wires (in order along the path): OCC's pipe
     shell (Loft with a centerline)."""
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
+    from nanocct.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
     ps = BRepOffsetAPI_MakePipeShell(path.wrapped)
     for w in wires:
         ps.Add(w.wrapped, False, False)
@@ -719,14 +719,14 @@ def build_wrap(ctx: Ctx, p: dict, name: str) -> None:
     """Wrap: wrap a sketch's closed profiles around a cylindrical face (sketch x -> arc length around the
     axis, sketch y -> along the axis) and emboss (raise) or deboss (cut) them by `depth`, or scribe (split only
     is approximated by a 0.01 mm deboss)."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
-    from OCP.BRepLib import BRepLib
-    from OCP.Geom import Geom_CylindricalSurface
-    from OCP.Geom2d import Geom2d_Line, Geom2d_TrimmedCurve
-    from OCP.Geom2dAPI import Geom2dAPI_Interpolate
-    from OCP.gp import gp_Dir2d
-    from OCP.collections import HArray1_gp_Pnt2d as TColgp_HArray1OfPnt2d
-    from OCP.gp import gp_Ax3, gp_Dir, gp_Pnt, gp_Pnt2d
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
+    from nanocct.BRepLib import BRepLib
+    from nanocct.Geom import Geom_CylindricalSurface
+    from nanocct.Geom2d import Geom2d_Line, Geom2d_TrimmedCurve
+    from nanocct.Geom2dAPI import Geom2dAPI_Interpolate
+    from nanocct.gp import gp_Dir2d
+    from nanocct.NCollection import NCollection_HArray1__gp_Pnt2d as TColgp_HArray1OfPnt2d
+    from nanocct.gp import gp_Ax3, gp_Dir, gp_Pnt, gp_Pnt2d
     from build123d import Face as _F
     if ctx.body is None:
         raise FeatureError("the part has no body")

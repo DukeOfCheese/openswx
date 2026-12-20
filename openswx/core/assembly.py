@@ -1563,8 +1563,8 @@ class AssemblyDocument:
             mp = cached[1]
         else:  # volume and body count do not depend on where components sit: sum the (cached) part values
             # a fast (fixed-order) volume for the summary; get_mass_properties integrates to full accuracy
-            from OCP.BRepGProp import BRepGProp
-            from OCP.GProp import GProp_GProps
+            from nanocct.BRepGProp import BRepGProp
+            from nanocct.GProp import GProp_GProps
             vol, nb = 0.0, 0
             for c in self.components:
                 body = self._local_body(c)

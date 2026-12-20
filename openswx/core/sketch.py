@@ -13,8 +13,8 @@ import re
 
 import numpy as np
 from build123d import Axis, Edge, Face, Plane, Vector, Wire
-from OCP.BRepClass import BRepClass_FaceClassifier
-from OCP.TopAbs import TopAbs_IN
+from nanocct.BRepClass import BRepClass_FaceClassifier
+from nanocct.TopAbs import TopAbs_IN
 from scipy.optimize import least_squares
 
 from openswx.collab.ids import new_id
@@ -1335,8 +1335,8 @@ class Sketch:
 
     def _split_regions(self, plane: Plane, edges) -> list[Face]:
         from build123d import Compound, Shape
-        from OCP.BRepAlgoAPI import BRepAlgoAPI_Splitter
-        from OCP.collections import List_TopoDS_Shape
+        from nanocct.BRepAlgoAPI import BRepAlgoAPI_Splitter
+        from nanocct.NCollection import NCollection_List__TopoDS_Shape
         import numpy as np
         uniq, seen = [], []
         for e in edges:  # coincident duplicates (e.g. two rectangles sharing a side) would break the parity count
@@ -1350,7 +1350,7 @@ class Sketch:
         c = bb.center()
         o = plane.origin + plane.x_dir * (c - plane.origin).dot(plane.x_dir) + plane.y_dir * (c - plane.origin).dot(plane.y_dir)
         big = Face.make_rect(size, size, Plane(origin=o, x_dir=plane.x_dir, z_dir=plane.z_dir))
-        args, tools = List_TopoDS_Shape(), List_TopoDS_Shape()
+        args, tools = NCollection_List__TopoDS_Shape(), NCollection_List__TopoDS_Shape()
         args.Append(big.wrapped)
         for e in uniq:
             tools.Append(e.wrapped)
@@ -1772,10 +1772,10 @@ def _entity_edge(sk: Sketch, e: dict, plane: Plane) -> Edge:
 
 
 def _bspline_edge(b: dict, plane: Plane) -> Edge:
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-    from OCP.Geom import Geom_BSplineCurve
-    from OCP.collections import Array1_double as TColStd_Array1OfReal, Array1_gp_Pnt as TColgp_Array1OfPnt
-    from OCP.collections import Array1_int as TColStd_Array1OfInteger
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from nanocct.Geom import Geom_BSplineCurve
+    from nanocct.NCollection import NCollection_Array1__double as TColStd_Array1OfReal, NCollection_Array1__gp_Pnt as TColgp_Array1OfPnt
+    from nanocct.NCollection import NCollection_Array1__int as TColStd_Array1OfInteger
     poles = TColgp_Array1OfPnt(1, len(b["poles"]))
     for i, q in enumerate(b["poles"], 1):
         poles.SetValue(i, plane.from_local_coords(Vector(float(q[0]), float(q[1]), 0)).to_pnt())
@@ -1878,6 +1878,6 @@ def _on_arc(sk: Sketch, arc: dict, ang: float) -> bool:
 
 
 def _face_contains(face: Face, point: Vector) -> bool:
-    from OCP.gp import gp_Pnt
+    from nanocct.gp import gp_Pnt
     c = BRepClass_FaceClassifier(face.wrapped, gp_Pnt(point.X, point.Y, point.Z), 1e-7)
     return c.State() == TopAbs_IN

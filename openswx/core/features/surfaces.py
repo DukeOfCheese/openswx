@@ -152,7 +152,7 @@ def build_filled_surface(ctx: Ctx, p: dict, name: str) -> None:
 
 def build_offset_surface(ctx: Ctx, p: dict, name: str) -> None:
     """Surfaces > Offset Surface: a copy of a surface body (or of model faces) offset along its normals."""
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
+    from nanocct.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
     from build123d import Shell
     if p.get("surface"):
         src = ctx.surfaces.get(p["surface"])
@@ -178,7 +178,7 @@ def build_offset_surface(ctx: Ctx, p: dict, name: str) -> None:
 
 def build_knit_surface(ctx: Ctx, p: dict, name: str) -> None:
     """Surfaces > Knit Surface: sew surface bodies along shared edges; form_solid makes a closed knit a solid."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
     names = p.get("surfaces", [])
     if len(names) < 1:
         raise FeatureError("select surface bodies to knit")

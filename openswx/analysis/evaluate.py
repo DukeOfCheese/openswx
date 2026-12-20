@@ -46,11 +46,11 @@ def draft_analysis(body: Shape, direction: Vector, angle: float = 1.0) -> dict:
 
 def curvature_analysis(body: Shape) -> dict:
     """Maximum principal curvature (1/mm) at every tessellation vertex of every face."""
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.BRepLProp import BRepLProp_SLProps
-    from OCP.gp import gp_Pnt
-    from OCP.ShapeAnalysis import ShapeAnalysis_Surface
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepLProp import BRepLProp_SLProps
+    from nanocct.gp import gp_Pnt
+    from nanocct.ShapeAnalysis import ShapeAnalysis_Surface
     mesh = tessellate(body)
     out, kmax = {}, 0.0
     for i, f in enumerate(body.faces()):
@@ -88,7 +88,7 @@ def section_view(body: Shape, plane: Plane, flip: bool = False) -> dict:
 
 def check_geometry(body: Shape) -> dict:
     """Tools > Check: B-rep validity plus small-feature statistics."""
-    from OCP.BRepCheck import BRepCheck_Analyzer
+    from nanocct.BRepCheck import BRepCheck_Analyzer
     valid = BRepCheck_Analyzer(body.wrapped).IsValid()
     edges, faces = body.edges(), body.faces()
     lengths = sorted(e.length for e in edges)
@@ -100,7 +100,7 @@ def check_geometry(body: Shape) -> dict:
     short = [x for x in lengths if x < 1e-3]
     if short:
         issues.append(f"{len(short)} edge(s) shorter than 0.001 mm")
-    from OCP.BRep import BRep_Tool
+    from nanocct.BRep import BRep_Tool
     open_shells = sum(1 for s in body.shells() if not BRep_Tool.IsClosed_s(s.wrapped))
     if open_shells:
         issues.append(f"{open_shells} open shell(s)")
