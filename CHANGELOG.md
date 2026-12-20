@@ -29,8 +29,8 @@ formats or commands; files are migrated automatically and the change is listed h
 ### Changed
 
 - **Breaking: openswx now needs build123d 0.15 (OCCT bindings `nanocct`) and Python 3.12 or newer.** build123d 0.15
-  dropped OCP (`cadquery-ocp`), so openswx now calls the OpenCASCADE kernel through `nanocct`, and a Python
-  environment cannot hold both: reinstall openswx in a fresh environment. Plugins whose readers return a raw OCP
+  dropped OCP (`cadquery-ocp`), so openswx now calls the OpenCASCADE kernel through `nanocct` (a shape from
+  one cannot be passed to the other): reinstall openswx in a fresh environment. Plugins whose readers return a raw OCP
   `TopoDS_Shape` must return a build123d `Shape` or a `nanocct` `TopoDS_Shape` instead.
 - The disk cache (SOLIDWORKS parts read and their rebuilt feature history) now keys on SHA-256, so it fills again
   once after you update; old entries are removed by the usual 1 GB limit.

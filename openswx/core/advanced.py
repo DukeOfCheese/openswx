@@ -553,7 +553,7 @@ def build_extend_surface(ctx: Ctx, p: dict, name: str) -> None:
             bs = GeomConvert.SurfaceToBSplineSurface_s(Geom_RectangularTrimmedSurface(surf, u0, u1, v0, v1))
             for in_u in (True, False):
                 for after in (True, False):
-                    GeomLib.ExtendSurfByLength_s(bs, dist, 1, in_u, after)
+                    bs = GeomLib.ExtendSurfByLength_s(bs, dist, 1, in_u, after)  # (nanocct returns the extended surface)
             ub0, ub1, vb0, vb1 = bs.Bounds()
             out.append(_make_face(bs, ub0, ub1, vb0, vb1))
     _add_surface(ctx, name, out[0] if len(out) == 1 else Compound(out))

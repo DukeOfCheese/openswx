@@ -548,3 +548,19 @@ def test_bend_wraps_existing_cuts_and_jog_unfold():
     assert vol() == pytest.approx(v0, rel=1e-9)
     bb1 = S.get_mass_properties()["bounding_box"]
     assert bb1["min"] + bb1["max"] == pytest.approx(bb["min"] + bb["max"], abs=1e-6)
+
+
+def test_extend_surface_grows_a_freeform_face():
+    # A lofted surface between two curved sketch lines is a B-spline face (not plane/cylinder/cone), which takes the
+    # GeomLib branch: nanocct returns the extended surface, and the face must really get bigger.
+    S.new_part()
+    a = S.create_sketch("Front")["sketch"]
+    S.sketch_spline(a, [[0, 0], [10, 6], [20, 0]])
+    S.reference_plane("Front", offset=30)
+    b = S.create_sketch("Plane1")["sketch"]
+    S.sketch_spline(b, [[0, 0], [10, 6], [20, 0]])
+    lo = S.lofted_surface([a, b])
+    area0 = lo["info"]["surface_area"]
+    assert area0 > 0
+    r = S.extend_surface(5, surface="Surface-Loft1")
+    assert r["info"]["surface_area"] > area0 * 1.1

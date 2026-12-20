@@ -24,7 +24,8 @@ authors = [{ name = "The openswx authors" }]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
-  "build123d>=0.15",
+  "build123d>=0.15,<0.16",  # pre-1.0: a minor release can break openswx (0.15 dropped OCP); raise after a test run
+  "nanocct>=8.0.2.1,<8.1",  # the OpenCASCADE bindings (imported directly; build123d 0.15 depends on it too)
   "numpy",
   "scipy",
   "fastapi",

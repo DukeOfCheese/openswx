@@ -592,7 +592,14 @@ def _read_plugin(fmt, path: str):
         raise DocumentError(f"{fmt.name} reader (plugin {fmt.plugin}) failed: {type(exc).__name__}: {exc}") from exc
     shape, notes = got if isinstance(got, tuple) else (got, [])
     if shape is not None and not isinstance(shape, Shape):  # a nanocct TopoDS_Shape
-        shape = Shape.cast(shape)
+        if type(shape).__module__.split(".")[0] == "OCP":
+            raise DocumentError(f"{fmt.name} reader (plugin {fmt.plugin}) returned an OCP shape; openswx now uses nanocct: "
+                                "return a build123d Shape or a nanocct TopoDS_Shape")
+        try:
+            shape = Shape.cast(shape)
+        except Exception as exc:  # noqa: BLE001 - not a shape the kernel knows
+            raise DocumentError(f"{fmt.name} reader (plugin {fmt.plugin}) returned {type(shape).__name__}, not a shape: "
+                                f"{exc}") from exc
     if shape is None:
         raise DocumentError(f"{fmt.name} reader (plugin {fmt.plugin}) returned nothing")
     if not isinstance(shape, Compound) and not hasattr(shape, "solids"):
