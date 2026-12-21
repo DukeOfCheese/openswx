@@ -233,8 +233,9 @@ scripted agent that does exactly that. Every command and its arguments: [`docs/c
 Several people can edit the same part at the same time. It is built into the desktop app (from source:
 `pip install openswx[collab]`) and is off until you sign in to a server.
 
-1. Run an [openswx-collab](https://github.com/DukeOfCheese/openswx-collab) server 0.2 or later (the Rust
-   server: one program, `openswx-collab-server`), or use one your team runs. This openswx speaks collaboration
+1. Run an [openswx-collab](https://github.com/DukeOfCheese/openswx-collab) server 0.3 or later (the Rust
+   server: one program, `openswx-collab-server`; a 0.2 server works without libraries and project copies), or use
+   one your team runs. This openswx speaks collaboration
    protocol 2 and names an older (0.1.x) server as too old. The server is small (it never runs a geometry
    kernel: each person's openswx applies the edits locally) and stores everything in SQLite or PostgreSQL, with
    files in a folder or an S3 bucket. The first account on a server is its admin; others join by invitation.
