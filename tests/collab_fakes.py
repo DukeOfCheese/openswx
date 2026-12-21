@@ -159,6 +159,7 @@ class FakeServer:
         self.delete_409 = None
         self.knows_kinds = False  # (an older server: no `kind` on a project, and a `kind` sent is ignored)
         self.project_copy = None  # (the (status, body) every POST /api/projects/{id}/copy gets)
+        self.pins_dropped = 0  # (what a copy answers for pins_dropped: components that lost a part the caller cannot open)
         self.copies: list = []  # (source id, body) of the copies made
         self.project_patch = None  # (the (status, body) every PATCH /api/projects/{id} gets)
         self.used_in: dict[str, list] = {}  # (document -> the rows GET /api/documents/{id}/used-in answers)
@@ -220,14 +221,16 @@ class FakeServer:
             if parts[1] not in self.projects:
                 return no
             if self.project_copy is not None:
-                return httpx.Response(self.project_copy[0], json=self.project_copy[1])
+                status, body = self.project_copy
+                return httpx.Response(status, content=body) if isinstance(body, bytes) else httpx.Response(status, json=body)
             src = self.projects[parts[1]]
             pid = next(self._ids)
             self.copies.append((parts[1], body))
             self.projects[pid] = {"id": pid, "name": body["name"], "org_id": src["org_id"], "role": "owner",
                                   "kind": body.get("kind") or "project"}
             return httpx.Response(201, json={"project": {**self.projects[pid], "org_visible": True}, "from": parts[1],
-                                             "documents": 0, "folders": 0, "pins_to_source": 0})
+                                             "documents": 0, "folders": 0, "pins_to_source": 0,
+                                             "pins_dropped": self.pins_dropped})
         if len(parts) == 3 and parts[0] == "orgs" and parts[2] == "projects":
             return httpx.Response(200, json=[p for p in self.projects.values() if p["org_id"] == parts[1]])
         if len(parts) == 3 and parts[0] == "projects":

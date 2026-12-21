@@ -20,7 +20,7 @@ def test_a_copy_is_a_new_project_with_a_default_name(server):  # noqa: F811
     with_library(server)
     got = S.collab_copy_project(project="Arm")
     assert got["name"] == "Arm (copy)" and got["kind"] == "project" and got["role"] == "owner"
-    assert got["pins_to_source"] == 0 and got["from"] == "p2" and got["org_visible"] is True and got["id"]
+    assert got["pins_to_source"] == 0 and got["pins_dropped"] == 0 and got["from"] == "p2" and got["org_visible"] is True and got["id"]
     assert server.copies == [("p2", {"name": "Arm (copy)", "kind": "project"})]
 
 
@@ -60,6 +60,50 @@ def test_counts_are_plain_numbers(server):  # noqa: F811
                                  "from": "p2", "documents": "3", "folders": True, "pins_to_source": -1})
     got = S.collab_copy_project(project="Arm")
     assert (got["documents"], got["folders"], got["pins_to_source"]) == (0, 0, 0) and got["id"] == "p7"
+
+
+def test_pins_dropped_is_returned(server):  # noqa: F811
+    with_library(server)
+    server.pins_dropped = 3
+    assert S.collab_copy_project(project="Arm")["pins_dropped"] == 3
+
+
+def test_an_older_server_without_pins_dropped_says_zero(server):  # noqa: F811
+    with_library(server)
+    server.project_copy = (201, {"project": {"id": "p7", "name": "c", "org_id": "o1", "role": "owner", "kind": "project"},
+                                 "from": "p2", "documents": 2, "folders": 1, "pins_to_source": 1})
+    got = S.collab_copy_project(project="Arm")
+    assert got["pins_dropped"] == 0 and got["pins_to_source"] == 1
+
+
+@pytest.mark.parametrize("bad", [-1, True, "2", 1.5, None, [2]])
+def test_a_bad_pins_dropped_is_zero(server, bad):  # noqa: F811
+    with_library(server)
+    server.project_copy = (201, {"project": {"id": "p7", "name": "c", "org_id": "o1", "role": "owner", "kind": "project"},
+                                 "from": "p2", "pins_dropped": bad})
+    assert S.collab_copy_project(project="Arm")["pins_dropped"] == 0
+
+
+@pytest.mark.parametrize("body", [[], "no route", 7])
+def test_a_404_with_a_json_body_that_is_not_an_object_is_still_not_a_missing_route(server, body):  # noqa: F811
+    with_library(server)
+    server.project_copy = (404, body)
+    with pytest.raises(FAILS, match="copying the project"):
+        S.collab_copy_project(project="Arm")
+
+
+def test_a_missing_project_with_a_plain_404_is_not_an_old_server(server):  # noqa: F811
+    with_library(server)
+    server.project_copy = (404, {"error": "no such project"})  # (a JSON body: the route exists)
+    with pytest.raises(FAILS, match="copying the project"):
+        S.collab_copy_project(project="Arm")
+
+
+def test_a_server_without_the_copy_route_says_so_on_a_bare_404(server):  # noqa: F811
+    with_library(server)
+    server.project_copy = (404, b"")  # (an empty body: the router has no such route)
+    with pytest.raises(FAILS, match="does not know copies"):
+        S.collab_copy_project(project="Arm")
 
 
 def test_a_server_without_the_copy_route_says_so(server):  # noqa: F811

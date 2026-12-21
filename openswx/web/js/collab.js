@@ -993,8 +993,10 @@ const MIXIN = {
       <p class="muted">In ${esc(org.name)}. You become its owner; add people to it on the Team list.</p>`, async () => {
       const name = $("#cl-pname2").value.trim();
       if (!name) { this.toast("Name the project", "err"); throw new Error("no name"); }
-      const p = await this.collabCmd("collab_create_project", { name, org: org.id, ...($("#cl-plib2").checked ? { library: true } : {}) });
-      if (!p) throw new Error("refused");
+      const r = await this.api("/api/command", { name: "collab_create_project", args: { name, org: org.id, ...($("#cl-plib2").checked ? { library: true } : {}) } })
+        .catch((e) => ({ ok: false, error: String(e) }));
+      if (!r.ok) { this.toast(r.error, "err"); throw new Error("refused"); }
+      if (r.result.library_refused) this.toast(r.result.message, "err"); // (an older server made a plain project: said, and the dialog closes)
       this.fbCloudChanged(false);
     }, "folder");
   },
@@ -1130,8 +1132,12 @@ const MIXIN = {
     return null;
   },
 
-  collabProjectOptions(orgs, extra = "") {
-    return orgs.map((o) => `<optgroup label="${esc(o.name)}">${(o.projects || []).map((p) => `<option value="${esc(p.id)}">${esc(p.name)}${p.role ? ` (${esc(p.role)})` : ""}</option>`).join("")}</optgroup>`).join("") + extra;
+  // writable: only the projects you can put a part into (owner or editor), as the Share dialog needs; a library is marked
+  collabProjectOptions(orgs, extra = "", writable = false) {
+    const ok = (p) => !writable || ["owner", "editor"].includes(p.role);
+    const label = (p) => `${esc(p.name)}${p.kind === "library" ? " (library)" : ""}${p.role ? ` (${esc(p.role)})` : ""}`;
+    return orgs.map((o) => ({ o, ps: (o.projects || []).filter(ok) })).filter((g) => !writable || g.ps.length)
+      .map(({ o, ps }) => `<optgroup label="${esc(o.name)}">${ps.map((p) => `<option value="${esc(p.id)}">${label(p)}</option>`).join("")}</optgroup>`).join("") + extra;
   },
 
   async collabShareDialog() {
@@ -1142,7 +1148,7 @@ const MIXIN = {
     if (!orgs.length) return this.modal(`Share This ${what}`, "<p>Your account is not in any organisation on this server yet: ask its owner for an invitation.</p>", null, "help");
     const orgSel = orgs.length > 1 ? `<div class="field"><label>Organisation</label><select id="cl-org">${orgs.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></div>` : "";
     this.modal(`Share This ${what}`, `
-      <div class="field"><label>Project</label><select id="cl-proj">${this.collabProjectOptions(orgs, '<option value="__new">New project...</option>')}</select></div>
+      <div class="field"><label>Project</label><select id="cl-proj">${this.collabProjectOptions(orgs, '<option value="__new">New project...</option>', true)}</select></div>
       <div id="cl-newp" class="hidden"><div class="field"><label>New project name</label><input id="cl-pname"></div>${orgSel}
         <label class="pm-check"><input id="cl-plib" type="checkbox"> Library (its parts are shared with the whole organisation)</label></div>
       <div class="field"><label>Name in the cloud</label><input id="cl-dname" value="${esc(this.model.name)}"></div>
@@ -1154,6 +1160,7 @@ const MIXIN = {
         if (!name) { this.toast("Name the new project", "err"); throw new Error("no name"); }
         const made = await this.api("/api/command", { name: "collab_create_project", args: { name, org: $("#cl-org")?.value || null, ...($("#cl-plib").checked ? { library: true } : {}) } });
         if (!made.ok) { this.toast(made.error, "err"); throw new Error(made.error); }
+        if (made.result.library_refused) this.toast(made.result.message, "err"); // (an older server made a plain project: the part goes into it)
         project = made.result.id;
       }
       const args = { project, name: $("#cl-dname").value.trim() || null };

@@ -7,6 +7,7 @@ The page is real and the collaboration server is faked on it: a command API that
 openswx-collab server program; it needs Playwright with Chromium.
 """
 
+import contextlib
 import os
 import socket
 import subprocess
@@ -130,6 +131,111 @@ def test_new_project_dialog_makes_a_library(page):
     page.evaluate("T.ok()")
     page.wait_for_function("!T.open()")
     assert page.evaluate("T.calls('collab_create_project')[1].args") == {"name": "Rover", "org": "o1"}
+
+
+@pytest.fixture
+def refusal(monkeypatch):
+    """What collab_create_project really answers when an older server makes a plain project for library=True
+    (the command run against the fake older server of the Python tests), as the page's command result."""
+    pytest.importorskip("openswx_collab_core")
+    httpx = pytest.importorskip("httpx")
+    sys.path.insert(0, str(ROOT / "tests"))
+    try:
+        from collab_fakes import SERVER, FakeServer
+    finally:
+        sys.path.remove(str(ROOT / "tests"))
+    from openswx import session as S
+    from openswx.collab import auth
+    fake = FakeServer()
+    mock = httpx.MockTransport(fake.handler)
+    monkeypatch.setattr(auth, "server", lambda: SERVER)
+    monkeypatch.setattr(auth, "token", lambda: "tok")
+    monkeypatch.setattr(auth, "user", lambda: {"id": "u1", "name": "Ada"})
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
+        httpx.Client(base_url=u or SERVER, transport=mock)))
+    got = S.collab_create_project(name="Fasteners", org="Robotics", library=True)
+    assert got["library_refused"] is True
+    return got
+
+
+def stub_create(page, result):
+    page.evaluate("""(r) => {
+        const real = window.app.api;
+        window.app.api = async (path, body) => body?.name === 'collab_create_project'
+            ? (window.CALLS.push({name: body.name, args: body.args}), {ok: true, result: r}) : real(path, body);
+        window.RESTORE_API = () => { window.app.api = real; };
+    }""", result)
+
+
+def test_new_project_dialog_closes_when_an_older_server_made_a_plain_project(page, refusal):
+    stub_create(page, refusal)
+    page.evaluate("window.app.collabNewProjectDialog({id: 'o1', name: 'Robotics'})")
+    page.fill("#cl-pname2", "Fasteners")
+    page.check("#cl-plib2")
+    page.evaluate("T.ok()")
+    page.wait_for_function("!T.open()")  # (closed: a second OK cannot make a second plain project)
+    assert len(page.evaluate("T.calls('collab_create_project')")) == 1
+    assert "does not know libraries" in page.evaluate("document.querySelector('#toasts').innerText")
+    page.evaluate("window.RESTORE_API()")
+
+
+def test_share_dialog_shares_into_the_plain_project_an_older_server_made(page, refusal):
+    page.evaluate("""() => {
+        window.STUB.collab_status = {available: true, server: 'http://x', signed_in: true};
+        window.STUB.collab_projects = {orgs: [{id: 'o1', name: 'Robotics', projects: []}]};
+        window.STUB.collab_enable = {shared: true, name: 'Part', project: 'Fasteners'};
+    }""")
+    stub_create(page, refusal)
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_selector("#cl-plib")
+    page.select_option("#cl-proj", "__new")
+    page.fill("#cl-pname", "Fasteners")
+    page.check("#cl-plib")
+    page.evaluate("T.ok()")
+    page.wait_for_function("!T.open()")
+    assert len(page.evaluate("T.calls('collab_create_project')")) == 1  # (no second project)
+    assert page.evaluate("T.calls('collab_enable')[0].args.project") == refusal["id"]
+    assert "does not know libraries" in page.evaluate("document.querySelector('#toasts').innerText")
+    page.evaluate("window.RESTORE_API()")
+
+
+def test_new_project_dialog_stays_open_on_another_error(page):
+    page.evaluate("""() => {
+        const real = window.app.api;
+        window.app.api = async (path, body) => body?.name === 'collab_create_project'
+            ? {ok: false, error: 'a project called that exists'} : real(path, body);
+        window.RESTORE_API = () => { window.app.api = real; };
+    }""")
+    page.evaluate("window.app.collabNewProjectDialog({id: 'o1', name: 'Robotics'})")
+    page.fill("#cl-pname2", "Fasteners")
+    page.evaluate("T.ok()")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('exists')")
+    assert page.evaluate("T.open()")
+    page.evaluate("T.close(); window.RESTORE_API()")
+
+
+def test_share_dialog_lists_only_projects_you_can_put_a_part_into(page):
+    page.evaluate("""() => {
+        window.STUB.collab_status = {available: true, server: 'http://x', signed_in: true};
+        window.STUB.collab_projects = {orgs: [{id: 'o1', name: 'Robotics', projects: [
+          {id: 'p1', name: 'Rover', role: 'owner', kind: 'project'},
+          {id: 'p2', name: 'Fasteners', role: 'editor', kind: 'library'},
+          {id: 'p3', name: 'Seals', role: 'viewer', kind: 'library'},
+          {id: 'p4', name: 'Notes', role: 'viewer', kind: 'project'},
+          {id: 'p5', name: 'Gaskets', role: null, kind: 'library'}]}, {id: 'o2', name: 'Elsewhere', projects: [
+          {id: 'p6', name: 'Look only', role: 'viewer', kind: 'project'}]}]};
+    }""")
+    page.evaluate("window.app.collabShareDialog()")
+    page.wait_for_selector("#cl-proj")
+    assert page.evaluate("[...document.querySelectorAll('#cl-proj option')].map((o) => o.textContent)") == [
+        "Rover (owner)", "Fasteners (library) (editor)", "New project..."]
+    assert page.evaluate("[...document.querySelectorAll('#cl-proj optgroup')].map((o) => o.label)") == ["Robotics"]
+    page.evaluate("T.close()")
+
+
+def test_the_options_for_opening_still_list_view_only_projects(page):
+    html = page.evaluate("window.app.collabProjectOptions([{id: 'o1', name: 'Robotics', projects: [{id: 'p3', name: 'Seals', role: 'viewer', kind: 'library'}]}])")
+    assert "Seals (library) (viewer)" in html
 
 
 def test_share_dialog_new_project_can_be_a_library(page):
@@ -261,6 +367,48 @@ def test_make_a_project_of_a_used_library_offers_a_copy(page):
     assert page.evaluate("T.calls('collab_copy_project')[0].args") == {"project": "p2", "name": "Fasteners work"}
     page.wait_for_function("document.querySelector('#toasts').innerText.includes('2 components still use the library')")
     assert page.evaluate("window.app.fbState().sel") == "project:p7"
+
+
+def copy_toast(page, answer):
+    lib = {**PROJECT, "key": "project:p2", "name": "Fasteners", "library": True}
+    page.evaluate("""(a) => {
+        window.STUB.collab_set_library = {converted: false, copy_instead: true, message: 'Used in: Rig'};
+        window.STUB.collab_copy_project = () => a;
+    }""", answer)
+    menu_for(page, lib)
+    page.evaluate("T.pick('Make a project')")
+    page.wait_for_function("T.open() && T.title() === 'Make a copy'")
+    page.click("#modal-box .mb-foot .primary")
+    page.wait_for_function("T.calls('collab_copy_project').length === 1")
+    page.wait_for_function("document.querySelector('#toasts').innerText.includes('is a project now')")
+    return page.evaluate("document.querySelector('#toasts').lastElementChild.innerText")
+
+
+COPY = {"id": "p7", "from": "p2", "name": "Fasteners (copy)", "org_id": "o1", "role": "owner", "kind": "project", "org_visible": True,
+        "documents": 3, "folders": 1, "pins_to_source": 0}
+
+
+@pytest.mark.parametrize("extra, said", [
+    ({"pins_dropped": 0}, None),
+    ({}, None),  # (an older server does not say)
+    ({"pins_dropped": 1}, "1 component lost its part because it is in a project you cannot open"),
+    ({"pins_dropped": 4}, "4 components lost their part because it is in a project you cannot open"),
+    ({"pins_dropped": 2, "pins_to_source": 1}, "1 component still uses the library's older states; 2 components lost their part"),
+])
+def test_the_copy_says_how_many_components_lost_their_part(page, extra, said):
+    toast = copy_toast(page, {**COPY, **extra})
+    assert toast.startswith("Fasteners (copy) is a project now")
+    if said is None:
+        assert "lost" not in toast and toast.strip() == "Fasteners (copy) is a project now"
+    else:
+        assert said in toast
+
+
+def test_a_project_name_with_html_is_shown_as_text_in_the_copy_toast(page):
+    evil = "<img src=x onerror=window.PWNED=1>"
+    toast = copy_toast(page, {**COPY, "name": evil, "pins_dropped": 1})
+    assert evil in toast  # (as text)
+    assert page.evaluate("document.querySelector('#toasts img') === null && window.PWNED === undefined")
 
 
 def test_the_copy_dialog_cancels_and_needs_a_name(page):

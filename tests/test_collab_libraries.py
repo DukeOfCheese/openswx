@@ -22,7 +22,7 @@ from openswx import session as S  # noqa: E402
 from openswx.collab import auth  # noqa: E402
 from openswx.files.cloud import Cloud, OfflineError  # noqa: E402
 from collab_fakes import SERVER, FakeServer  # noqa: E402
-from test_collab_asm_commands import BASE, BRACKET, FAILS, _more_documents, open_rig, world  # noqa: E402, F401
+from test_collab_asm_commands import BASE, BRACKET, FAILS, _more_documents, keep_store, open_rig, part_states, world  # noqa: E402, F401
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and sign-in for every test here too)
 
 # --------------------------------------------------------------------------------------------- the fake
@@ -74,15 +74,14 @@ def test_an_org_with_a_library_lists_libraries_and_leaves_the_library_out_of_its
 
 def test_listing_libs_gives_the_library_projects_as_ordinary_project_entries(server, cloud):
     with_library(server)
-    server.projects["p3"] = {"id": "p3x", "name": "Bearings", "org_id": "o1", "role": "viewer", "kind": "library"}
-    server.projects["p3x"] = server.projects.pop("p3")
+    server.projects["p3x"] = {"id": "p3x", "name": "Bearings", "org_id": "o1", "role": "viewer", "kind": "library"}
     server.projects["p3"] = {"id": "p3", "name": "Notes", "org_id": "o2", "role": "viewer", "kind": "project"}
     got = cloud.list("libs:o1")
     assert names(got) == ["Arm", "Bearings"] and [e.key for e in got] == ["project:p2", "project:p3x"]
     assert all(e.library and e.kind == "folder" for e in got)
     assert got[0].role == "editor" and got[0].can == frozenset({"open", "mkdir", "create"})  # (as any project)
     assert got[1].can == frozenset({"open"})  # (a viewer)
-    assert got[0].path == ("Robotics", "Arm")
+    assert got[0].path == ("Robotics", "Libraries", "Arm")
     assert got.parent.key == "libs:o1" and got.parent.name == "Libraries" and got.parent.library is True
     # a library opens like a project
     server.folder("p2", "Mounts")
@@ -205,12 +204,16 @@ def test_create_a_library(server):
 
 
 def test_creating_a_library_on_an_older_server_says_so_and_the_project_stays(server):
-    with pytest.raises(FAILS) as e:
-        S.collab_create_project(name="Fasteners", org="Robotics", library=True)
-    assert "this server does not know libraries; update openswx-collab" in str(e.value)
+    got = S.collab_create_project(name="Fasteners", org="Robotics", library=True)  # (a result, not an error)
     made = next(p for p in server.projects.values() if p["name"] == "Fasteners")
-    assert made["id"] in str(e.value) and "kind" not in made  # (the project stays made, and the error names it)
-    assert S.collab_create_project(name="Plain", org="Robotics")["name"] == "Plain"  # (no library asked: no error)
+    assert got["library_refused"] is True and got["kind"] == "project" and got["id"] == made["id"] and got["name"] == "Fasteners"
+    assert "this server does not know libraries; update openswx-collab" in got["message"] and made["id"] in got["message"]
+    assert "kind" not in made  # (the project stays made, plain)
+    plain = S.collab_create_project(name="Plain", org="Robotics")
+    assert plain["name"] == "Plain" and "library_refused" not in plain  # (no library asked: nothing refused)
+    server.knows_kinds = True
+    ok = S.collab_create_project(name="Real", org="Robotics", library=True)
+    assert ok["kind"] == "library" and "library_refused" not in ok
 
 
 def test_set_library_and_back(server):
@@ -221,6 +224,17 @@ def test_set_library_and_back(server):
     back = S.collab_set_library(project="Arm", library=False)
     assert back["converted"] is True and back["kind"] == "project"
     assert S.collab_libraries(org="Robotics")["libraries"] == []
+
+
+def test_set_library_to_what_it_already_is_changes_nothing(server):
+    server.knows_kinds = True
+    for p in server.projects.values():
+        p["kind"] = "project"
+    again = S.collab_set_library(project="Arm", library=False)  # (a project made a project)
+    assert again["converted"] is False and again["kind"] == "project"
+    S.collab_set_library(project="Arm", library=True)
+    twice = S.collab_set_library(project="Arm", library=True)  # (a library made a library)
+    assert twice["converted"] is False and twice["kind"] == "library"
 
 
 def test_set_library_on_an_older_server_says_so(server):
@@ -282,7 +296,7 @@ def test_used_in_flattens_the_servers_rows(server):
     assert got == {"assemblies": [
         {"id": "a1", "name": "Rig", "project_id": "p1",
          "components": [{"component": "u1.x.1", "seq": 5}, {"component": "u1.x.2", "seq": 3}]},
-        {"id": "a2", "name": "Spare", "project_id": "p2", "components": []}], "hidden": False}
+        {"id": "a2", "name": "Spare", "project_id": "p2", "components": []}], "hidden": False, "truncated": False}
 
 
 def test_used_in_drops_rows_that_are_not_that_shape(server):
@@ -309,6 +323,79 @@ def test_used_in_drops_rows_that_are_not_that_shape(server):
         S.collab_used_in(document_id=BRACKET)
 
 
+def test_used_in_caps_components_and_strings(server):
+    server.doc("p2", "Bracket", doc_id=BRACKET)
+    many = [{"component": f"c{n}", "seq": 1} for n in range(5000)]
+    server.used_in[BRACKET] = [
+        {"document": {"id": "a1", "name": "Rig", "project_id": "p1"}, "components": many + [{"component": "z" * 1000, "seq": 1}]},
+        {"document": {"id": "a2" * 100, "name": "LongId", "project_id": "p1"}, "components": []},
+        {"document": {"id": "a3", "name": "LongProject", "project_id": "p" * 101}, "components": []},
+        {"document": {"id": "a4", "name": "Few", "project_id": "p1"}, "components": [{"component": "k" * 1000, "seq": 2}]},
+    ]
+    answer = S.collab_used_in(document_id=BRACKET)
+    got = answer["assemblies"]
+    assert answer["truncated"] is True and answer["hidden"] is False
+    assert [a["id"] for a in got] == ["a1", "a4"]
+    assert len(got[0]["components"]) == 500
+    assert len(got[1]["components"][0]["component"]) == 200
+
+
+def test_used_in_says_when_nothing_was_cut(server):
+    server.doc("p2", "Bracket", doc_id=BRACKET)
+    server.used_in[BRACKET] = [{"document": {"id": "a1", "name": "Rig", "project_id": "p1"},
+                                "components": [{"component": "c", "seq": 1}]}, 7]  # (a bad row is dropped, not a cut)
+    assert S.collab_used_in(document_id=BRACKET)["truncated"] is False
+    server.used_in[BRACKET] = [{"document": {"id": f"a{n}", "name": "Rig", "project_id": "p1"}} for n in range(501)]
+    got = S.collab_used_in(document_id=BRACKET)
+    assert got["truncated"] is True and len(got["assemblies"]) == 500
+
+
+def test_a_library_documents_recent_place_keeps_libraries_across_a_listing(server, cloud):
+    from openswx.system import recent
+    with_library(server)
+    server.doc("p2", "Bracket", doc_id=BRACKET)
+    recent.add(doc_id=BRACKET, kind="part", name="Bracket", server=SERVER, folder="Robotics › Libraries › Arm")
+    cloud.list("project:p2")  # (follows the documents in Recent)
+    got = [e for e in recent.entries() if e.get("doc_id") == BRACKET]
+    assert got and got[0]["folder"] == "Robotics › Libraries › Arm"
+
+
+def test_stat_of_libs_without_libraries_asks_the_server_once(server, cloud):
+    asked = []
+    real = cloud._orgs
+    cloud._orgs = lambda fresh: (asked.append(fresh), real(fresh))[1]
+    assert cloud.stat("libs:o1").key == "libs:o1"  # (no library: the tree is read again, once)
+    assert cloud.stat("libs:o1").key == "libs:o1"
+    assert asked.count(True) == 1
+
+
+def test_the_library_place_is_in_the_paths(server, cloud):
+    with_library(server)
+    assert cloud.stat("project:p2").path == ("Robotics", "Libraries", "Arm")
+    assert cloud.stat("project:p1").path == ("Robotics", "Rover")
+    assert [e.path for e in cloud.list("libs:o1")] == [("Robotics", "Libraries", "Arm")]
+    inside = cloud.list("project:p2")
+    assert all(e.path[:3] == ("Robotics", "Libraries", "Arm") for e in inside)
+    assert cloud.list("org:o1").parent.path == ("Robotics",)
+
+
+def test_recent_places_name_the_libraries(server, cloud):
+    from openswx.files import cloud as cloud_mod
+    with_library(server)
+    cloud.list(None)
+    cloud.list("org:o1")  # (the organisations are saved here now)
+    assert cloud_mod.cached_place(SERVER, "p2") == "Robotics › Libraries › Arm"
+    assert cloud_mod.cached_place(SERVER, "p1") == "Robotics › Rover"
+
+
+def test_a_stale_tree_without_the_library_place_is_looked_up_again(server, cloud):
+    """stat("libs:") on a tree held in this process from before the first library was made."""
+    assert "Libraries" not in names(cloud.list("org:o1"))  # (the tree is read once: no library yet)
+    with_library(server)
+    assert cloud.stat("libs:o1").key == "libs:o1" and cloud.stat("libs:o1").library is True
+    assert any(p.get("kind") == "library" for o in cloud._tree for p in o["projects"])  # (the tree was read again)
+
+
 def test_insertable_lists_library_documents_first(world):  # noqa: F811
     _more_documents(world)
     world.fake.knows_kinds = True
@@ -321,8 +408,12 @@ def test_insertable_lists_library_documents_first(world):  # noqa: F811
     assert [d["library"] for d in got] == [True] + [False] * (len(got) - 1)
     assert {d["id"] for d in got} >= {BASE, BRACKET}
     # offline: from what is kept here, library flag from the saved organisations
+    keep_store(BRACKET, part_states()[(BASE, 3)], 3, name="Bracket", project_id="p2")
+    keep_store(BASE, part_states()[(BASE, 3)], 3, name="Base", project_id="p1")
     world.fake.down = True
-    assert all(d["library"] in (True, False) for d in S.collab_insertable()["documents"])
+    got = S.collab_insertable()
+    assert got["offline"] is True
+    assert [(d["id"], d["library"]) for d in got["documents"]] == [(BRACKET, True), (BASE, False)]
 
 
 def test_insertable_on_an_older_server_has_no_library_documents(world):  # noqa: F811
