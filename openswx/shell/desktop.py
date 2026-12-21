@@ -53,9 +53,9 @@ function progress(p, msg, detail, error) {
 
 # Startup progress: the boot imports about this many modules (counted from a source checkout; a frozen build
 # loads a similar set), so the share loaded so far is the bar's position up to IMPORT_SHARE percent.
-BOOT_MODULES = 1950
+BOOT_MODULES = 2250
 IMPORT_SHARE = 90
-_STAGES = {"OCP": "Loading the OpenCascade geometry kernel", "build123d": "Loading the modelling library",
+_STAGES = {"nanocct": "Loading the OpenCascade geometry kernel", "build123d": "Loading the modelling library",
            "numpy": "Loading numerical libraries", "scipy": "Loading numerical libraries",
            "ezdxf": "Loading drawing export", "openswx": "Loading openswx"}
 _SERVER_PKGS = ("mcp", "mcp_types", "pydantic", "pydantic_core", "starlette", "fastapi", "uvicorn", "anyio", "httpx", "sse_starlette")

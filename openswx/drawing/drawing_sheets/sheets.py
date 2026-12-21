@@ -135,8 +135,8 @@ def _center_marks(st, v, g, t) -> list[str]:
 
 def _centerlines(doc, st, v, g, t) -> list[str]:
     """Centerlines along the axes of cylindrical faces seen side-on, a little past the faces."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_Cylinder
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.GeomAbs import GeomAbs_Cylinder
     body = doc.body
     if body is None:
         return []

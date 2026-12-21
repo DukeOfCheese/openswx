@@ -452,14 +452,15 @@ def _fix_negative_faces(shape):
     turned half a revolution away, so the pcurves are worked out consistently."""
     import math
     from build123d import Face, Shape
-    from OCP.BRep import BRep_Builder, BRep_Tool
-    from OCP.BRepTools import BRepTools_ReShape
-    from OCP.Geom import Geom_ElementarySurface
-    from OCP.gp import gp_Ax1
-    from OCP.ShapeFix import ShapeFix_Face, ShapeFix_Shape
-    from OCP.TopAbs import TopAbs_FORWARD, TopAbs_WIRE
-    from OCP.TopExp import TopExp_Explorer
-    from OCP.TopoDS import TopoDS, TopoDS_Face
+    from nanocct.BRep import BRep_Builder, BRep_Tool
+    from nanocct.BRepTools import BRepTools_ReShape
+    from nanocct.Geom import Geom_ElementarySurface
+    from nanocct.gp import gp_Ax1
+    from nanocct.ShapeFix import ShapeFix_Face, ShapeFix_Shape
+    from nanocct.TopAbs import TopAbs_FORWARD, TopAbs_WIRE
+    from nanocct.TopExp import TopExp_Explorer
+    from nanocct import TopoDS
+    from nanocct.TopoDS import TopoDS_Face
     re, changed = BRepTools_ReShape(), False
     for f in Shape.cast(shape).faces():
         try:
@@ -498,7 +499,7 @@ def _fix_negative_faces(shape):
 def _param_on(curve, pnt) -> float:
     """Parameter of the point of `curve` nearest to `pnt`. An orthogonal projection can find no solution when
     the point lies just past an end of a bounded curve: then the nearer end (or nearest sample) is used."""
-    from OCP.GeomAPI import GeomAPI_ProjectPointOnCurve
+    from nanocct.GeomAPI import GeomAPI_ProjectPointOnCurve
     pr = GeomAPI_ProjectPointOnCurve(pnt, curve)
     if pr.NbPoints():
         return pr.LowerDistanceParameter()
@@ -518,8 +519,8 @@ def _along(c, pts):
     """The curve, reversed if needed so that it runs the way the ordered chart points do (an XT intersection
     curve runs in its chart order); judged by the tangent at the first point, which also works on closed
     curves. A closed B-spline is made periodic so that edges on it can wrap past its start."""
-    from OCP.Geom import Geom_BSplineCurve
-    from OCP.gp import gp_Pnt, gp_Vec
+    from nanocct.Geom import Geom_BSplineCurve
+    from nanocct.gp import gp_Pnt, gp_Vec
     if len(pts) >= 2:
         k = 1
         while k < len(pts) - 1 and pts[k].Distance(pts[0]) < 1e-6:
@@ -544,7 +545,7 @@ def _extend_natural(s, frac: float):
     multiplicity) and re-expressed over the longer interval by de Casteljau at lambda > 1, in homogeneous
     coordinates."""
     import numpy as np
-    from OCP.gp import gp_Pnt
+    from nanocct.gp import gp_Pnt
     if s.IsURational() or s.IsVRational():
         return s  # extrapolated weights can turn negative; rational surfaces are left as they are
     s = s.Copy()
@@ -602,20 +603,20 @@ class _Builder:
 
     @staticmethod
     def _pnt(v):
-        from OCP.gp import gp_Pnt
+        from nanocct.gp import gp_Pnt
         return gp_Pnt(v[0] * SCALE, v[1] * SCALE, v[2] * SCALE)
 
     @staticmethod
     def _dir(v):
-        from OCP.gp import gp_Dir
+        from nanocct.gp import gp_Dir
         return gp_Dir(v[0], v[1], v[2])
 
     def _ax3(self, p, z, x):
-        from OCP.gp import gp_Ax3
+        from nanocct.gp import gp_Ax3
         return gp_Ax3(self._pnt(p), self._dir(z), self._dir(x))
 
     def _knots(self, set_idx, mult_idx):
-        from OCP.collections import Array1_double as TColStd_Array1OfReal, Array1_int as TColStd_Array1OfInteger
+        from nanocct.NCollection import NCollection_Array1__double as TColStd_Array1OfReal, NCollection_Array1__int as TColStd_Array1OfInteger
         ks = list(self.node(set_idx)[1]["knots"])
         ms = self.node(mult_idx)[1]["mult"]
         if any(v is None for v in ks):  # null knot entries are padding: drop them with their multiplicities
@@ -644,10 +645,10 @@ class _Builder:
         """3D Geom_Curve for a curve node (None for an SP-curve, which is built on its surface)."""
         if idx in self.curves:
             return self.curves[idx]
-        from OCP.Geom import Geom_BSplineCurve, Geom_Circle, Geom_Ellipse, Geom_Line
-        from OCP.gp import gp_Ax2, gp_Circ, gp_Elips, gp_Lin
-        from OCP.collections import Array1_gp_Pnt as TColgp_Array1OfPnt
-        from OCP.collections import Array1_double as TColStd_Array1OfReal
+        from nanocct.Geom import Geom_BSplineCurve, Geom_Circle, Geom_Ellipse, Geom_Line
+        from nanocct.gp import gp_Ax2, gp_Circ, gp_Elips, gp_Lin
+        from nanocct.NCollection import NCollection_Array1__gp_Pnt as TColgp_Array1OfPnt
+        from nanocct.NCollection import NCollection_Array1__double as TColStd_Array1OfReal
         t, r = self.node(idx)
         c = None
         if t == 30:
@@ -679,8 +680,8 @@ class _Builder:
     def _intersection(self, r):
         """INTERSECTION curve: intersect its two surfaces exactly and keep the branch through the chart points
         (the chart is only a polyline); interpolate the chart when that fails."""
-        from OCP.GeomAPI import GeomAPI_IntSS, GeomAPI_Interpolate, GeomAPI_ProjectPointOnCurve
-        from OCP.collections import HArray1_gp_Pnt
+        from nanocct.GeomAPI import GeomAPI_IntSS, GeomAPI_Interpolate, GeomAPI_ProjectPointOnCurve
+        from nanocct.NCollection import NCollection_HArray1__gp_Pnt
         pts = [self._pnt(h) for h in self.node(r["chart"])[1]["hvec"] if h]
         # an 'L' limit is an artificial end of an otherwise unbounded branch, far out on the (extended)
         # surfaces: it says nothing about the part, so it is left out of the branch test
@@ -708,7 +709,7 @@ class _Builder:
         contact = self._contact_curve(r, check, pts)
         if contact is not None:
             return contact
-        arr = HArray1_gp_Pnt(1, len(pts))
+        arr = NCollection_HArray1__gp_Pnt(1, len(pts))
         for i, p in enumerate(pts, 1):
             arr.SetValue(i, p)
         it = GeomAPI_Interpolate(arr, False, 1e-9)
@@ -720,8 +721,8 @@ class _Builder:
         """Blend boundary (an intersection with a BLEND_BOUND): the rolling ball touches the supporting surface
         at the foot of its centre, so the curve is the projection of the spine onto that surface, sampled
         densely and interpolated."""
-        from OCP.GeomAPI import GeomAPI_Interpolate, GeomAPI_ProjectPointOnSurf
-        from OCP.collections import HArray1_gp_Pnt
+        from nanocct.GeomAPI import GeomAPI_Interpolate, GeomAPI_ProjectPointOnSurf
+        from nanocct.NCollection import NCollection_HArray1__gp_Pnt
         bb = next((si for si in r["surface"] if self.node(si)[0] == 59), None)
         if bb is None:
             return None
@@ -743,7 +744,7 @@ class _Builder:
                 feet.append(pr.NearestPoint())
         if len(feet) < 4:
             return None
-        arr = HArray1_gp_Pnt(1, len(feet))
+        arr = NCollection_HArray1__gp_Pnt(1, len(feet))
         for i, p in enumerate(feet, 1):
             arr.SetValue(i, p)
         it = GeomAPI_Interpolate(arr, False, 1e-9)
@@ -759,7 +760,7 @@ class _Builder:
         """Move the u-seam of a periodic blend tube into the widest gap between the blend's boundary points
         (chart points of the intersection curves that lie on it), so the blend face does not straddle it."""
         import math
-        from OCP.ShapeAnalysis import ShapeAnalysis_Surface
+        from nanocct.ShapeAnalysis import ShapeAnalysis_Surface
         if not s.IsUPeriodic():
             return s
         sas = ShapeAnalysis_Surface(s)  # (GeomAPI_ProjectPointOnSurf can take minutes on these fine pipe surfaces)
@@ -793,7 +794,7 @@ class _Builder:
     def _extended(self, idx):
         """The surface, with B-splines (also under an offset) extended on all four sides by the part size:
         used only for intersections, never as face geometry (extension may re-parametrise)."""
-        from OCP.Geom import Geom_BSplineSurface, Geom_OffsetSurface
+        from nanocct.Geom import Geom_BSplineSurface, Geom_OffsetSurface
         t, r = self.node(idx)
         s = self.surface(idx)
         if t == 60 and s is not None:
@@ -810,10 +811,10 @@ class _Builder:
         if idx in self.surfaces:
             return self.surfaces[idx]
         import math
-        from OCP.Geom import (Geom_ConicalSurface, Geom_CylindricalSurface, Geom_OffsetSurface, Geom_Plane,
+        from nanocct.Geom import (Geom_ConicalSurface, Geom_CylindricalSurface, Geom_OffsetSurface, Geom_Plane,
                               Geom_SphericalSurface, Geom_SurfaceOfLinearExtrusion, Geom_SurfaceOfRevolution,
                               Geom_ToroidalSurface)
-        from OCP.gp import gp_Ax1
+        from nanocct.gp import gp_Ax1
         t, r = self.node(idx)
         s = None
         if t == 50:
@@ -852,8 +853,8 @@ class _Builder:
             spine = self.curve(r["spine"])
             rad = max(abs(x) for x in r["range"] if x is not None) * SCALE if r.get("range") else 0.0
             if spine is not None and rad > 0:
-                from OCP.GeomFill import GeomFill_Pipe
-                from OCP.GeomAbs import GeomAbs_C2
+                from nanocct.GeomFill import GeomFill_Pipe
+                from nanocct.GeomAbs import GeomAbs_C2
                 pipe = GeomFill_Pipe(spine, rad)
                 try:
                     pipe.Perform(1e-7, False, GeomAbs_C2, 11, 1000)  # many segments: the default 30 misses by ~0.2 mm
@@ -876,25 +877,25 @@ class _Builder:
         """C(u) + v*D for a B-spline section, as an exact degree-1-in-v B-spline surface over v in
         [-reach, reach] mm, reach covering the whole part (OCC integrates mass properties of these far more accurately than of
         Geom_SurfaceOfLinearExtrusion)."""
-        from OCP.collections import Array1_double, Array1_int, Array2_double, Array2_gp_Pnt
-        from OCP.Geom import Geom_BSplineCurve, Geom_BSplineSurface
-        from OCP.gp import gp_Vec
+        from nanocct.NCollection import NCollection_Array1__double, NCollection_Array1__int, NCollection_Array2__double, NCollection_Array2__gp_Pnt
+        from nanocct.Geom import Geom_BSplineCurve, Geom_BSplineSurface
+        from nanocct.gp import gp_Vec
         if not isinstance(base, Geom_BSplineCurve):
             return None
         d = gp_Vec(*sweep).Normalized()
         n = base.NbPoles()
-        poles, wts = Array2_gp_Pnt(1, n, 1, 2), Array2_double(1, n, 1, 2)
+        poles, wts = NCollection_Array2__gp_Pnt(1, n, 1, 2), NCollection_Array2__double(1, n, 1, 2)
         for i in range(1, n + 1):
             p = base.Pole(i)
             poles.SetValue(i, 1, p.Translated(d * -reach))
             poles.SetValue(i, 2, p.Translated(d * reach))
             wts.SetValue(i, 1, base.Weight(i))
             wts.SetValue(i, 2, base.Weight(i))
-        uk, um = Array1_double(1, base.NbKnots()), Array1_int(1, base.NbKnots())
+        uk, um = NCollection_Array1__double(1, base.NbKnots()), NCollection_Array1__int(1, base.NbKnots())
         for i in range(1, base.NbKnots() + 1):
             uk.SetValue(i, base.Knot(i))
             um.SetValue(i, base.Multiplicity(i))
-        vk, vm = Array1_double(1, 2), Array1_int(1, 2)
+        vk, vm = NCollection_Array1__double(1, 2), NCollection_Array1__int(1, 2)
         vk.SetValue(1, -reach)
         vk.SetValue(2, reach)
         vm.SetValue(1, 2)
@@ -922,9 +923,9 @@ class _Builder:
         return self._extent
 
     def _bsurface(self, r):
-        from OCP.Geom import Geom_BSplineSurface
-        from OCP.collections import Array2_gp_Pnt as TColgp_Array2OfPnt
-        from OCP.collections import Array2_double as TColStd_Array2OfReal
+        from nanocct.Geom import Geom_BSplineSurface
+        from nanocct.NCollection import NCollection_Array2__gp_Pnt as TColgp_Array2OfPnt
+        from nanocct.NCollection import NCollection_Array2__double as TColStd_Array2OfReal
         nb = self.node(r["nurbs"])[1]
         nu, nv, dim = nb["n_u_vertices"], nb["n_v_vertices"], nb["vertex_dim"]
         vs = self.node(nb["bspline_vertices"])[1]["vertices"]
@@ -957,7 +958,7 @@ class _Builder:
 
     def vertex(self, idx):
         if idx not in self.vertices:
-            from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+            from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
             r = self.node(idx)[1]
             self.vertices[idx] = BRepBuilderAPI_MakeVertex(self._pnt(self.node(r["point"])[1]["pvec"])).Vertex()
         return self.vertices[idx]
@@ -973,8 +974,8 @@ class _Builder:
     def edge(self, idx):
         if idx in self.edges:
             return self.edges[idx]
-        from OCP.BRep import BRep_Tool
-        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from nanocct.BRep import BRep_Tool
+        from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
         er = self.node(idx)[1]
         cidx = er["curve"]
         if not cidx:  # tolerant edge: use the curve of one of its fins
@@ -1017,7 +1018,7 @@ class _Builder:
             for v in (vs, ve):  # a rebuilt (approximated) curve may pass a hair off a vertex: widen its tolerance
                 d = _dist_on(curve, BRep_Tool.Pnt_s(v))
                 if d > BRep_Tool.Tolerance_s(v):
-                    from OCP.BRep import BRep_Builder
+                    from nanocct.BRep import BRep_Builder
                     BRep_Builder().UpdateVertex(v, 1.5 * d)
             mk = BRepBuilderAPI_MakeEdge(curve, vs, ve, u1, u2)
             if not mk.IsDone():
@@ -1033,12 +1034,12 @@ class _Builder:
         """Edge on the 2D curve between vertices va and vb: parameters from the TRIMMED_CURVE when there is one,
         else from projecting the vertices onto the curve; each end takes the vertex nearest to it (tolerance
         widened to reach), falling back to the edge's own end vertices (sewn by the solid repair)."""
-        from OCP.BRep import BRep_Builder, BRep_Tool
-        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-        from OCP.BRepLib import BRepLib
+        from nanocct.BRep import BRep_Builder, BRep_Tool
+        from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from nanocct.BRepLib import BRepLib
         free = BRepBuilderAPI_MakeEdge(c2, surf).Edge()
         BRepLib.BuildCurves3d_s(free)
-        c3, f, l = BRep_Tool.Curve_s(free, 0.0, 0.0), c2.FirstParameter(), c2.LastParameter()
+        c3, f, l = BRep_Tool.Curve_s(free)[0], c2.FirstParameter(), c2.LastParameter()
         pa, pb = BRep_Tool.Pnt_s(va), BRep_Tool.Pnt_s(vb)
         if trim and None not in trim:
             lo, hi = sorted(float(x) for x in trim)
@@ -1063,12 +1064,12 @@ class _Builder:
 
     def _sp_edge(self, cr, s_idx, e_idx, sense, trim=None):
         """Edge from an SP-curve: a 2D B-curve in a surface's parameter space; OCC rebuilds the 3D curve."""
-        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-        from OCP.BRepLib import BRepLib
-        from OCP.Geom2d import Geom2d_BSplineCurve
-        from OCP.gp import gp_Pnt2d
-        from OCP.collections import Array1_gp_Pnt2d as TColgp_Array1OfPnt2d
-        from OCP.collections import Array1_double as TColStd_Array1OfReal
+        from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from nanocct.BRepLib import BRepLib
+        from nanocct.Geom2d import Geom2d_BSplineCurve
+        from nanocct.gp import gp_Pnt2d
+        from nanocct.NCollection import NCollection_Array1__gp_Pnt2d as TColgp_Array1OfPnt2d
+        from nanocct.NCollection import NCollection_Array1__double as TColStd_Array1OfReal
         surf = self.surface(cr["surface"])
         if surf is None:
             raise XTError("SP-curve on a surface that cannot be evaluated")
@@ -1092,8 +1093,9 @@ class _Builder:
         return e
 
     def face(self, idx):
-        from OCP.BRep import BRep_Builder
-        from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Wire
+        from nanocct.BRep import BRep_Builder
+        from nanocct import TopoDS
+        from nanocct.TopoDS import TopoDS_Face, TopoDS_Wire
         b = BRep_Builder()
         fr = self.node(idx)[1]
         wires = []
@@ -1136,10 +1138,10 @@ class _Builder:
     @staticmethod
     def _ring(wire) -> bool:
         """A loop of one closed edge with no vertex of its own (XT needs no seam on a closed surface)."""
-        from OCP.BRep import BRep_Tool
-        from OCP.TopAbs import TopAbs_EDGE
-        from OCP.TopExp import TopExp_Explorer
-        from OCP.TopoDS import TopoDS
+        from nanocct.BRep import BRep_Tool
+        from nanocct.TopAbs import TopAbs_EDGE
+        from nanocct.TopExp import TopExp_Explorer
+        from nanocct import TopoDS
         ex, edges = TopExp_Explorer(wire, TopAbs_EDGE), []
         while ex.More():
             edges.append(TopoDS.Edge(ex.Current()))
@@ -1150,7 +1152,7 @@ class _Builder:
     def _periodic(surf):
         """A B-spline surface closed but not periodic, made periodic: ShapeFix only adds the seam a band of
         ring loops needs on a periodic surface (else it drops a loop and leaves a zero-area face)."""
-        from OCP.Geom import Geom_BSplineSurface
+        from nanocct.Geom import Geom_BSplineSurface
         if not isinstance(surf, Geom_BSplineSurface):
             return surf
         out = surf
@@ -1166,11 +1168,11 @@ class _Builder:
         return out
 
     def _filled_face(self, wires):
-        from OCP.BRepFill import BRepFill_Filling
-        from OCP.GeomAbs import GeomAbs_C0
-        from OCP.TopAbs import TopAbs_EDGE
-        from OCP.TopExp import TopExp_Explorer
-        from OCP.TopoDS import TopoDS
+        from nanocct.BRepFill import BRepFill_Filling
+        from nanocct.GeomAbs import GeomAbs_C0
+        from nanocct.TopAbs import TopAbs_EDGE
+        from nanocct.TopExp import TopExp_Explorer
+        from nanocct import TopoDS
         fill = BRepFill_Filling()
         exp = TopExp_Explorer(wires[0], TopAbs_EDGE)
         while exp.More():
@@ -1192,9 +1194,9 @@ class _Builder:
         """Every BODY in the file as an OCC shape: a solid (outer shell plus any void shells) for solid bodies,
         else a compound of faces. Pcurves, seams and orientation are completed by one ShapeFix pass per body,
         so edges shared between faces stay shared."""
-        from OCP.BRep import BRep_Builder
-        from OCP.ShapeFix import ShapeFix_Shape
-        from OCP.TopoDS import TopoDS_Compound, TopoDS_Shell, TopoDS_Solid
+        from nanocct.BRep import BRep_Builder
+        from nanocct.ShapeFix import ShapeFix_Shape
+        from nanocct.TopoDS import TopoDS_Compound, TopoDS_Shell, TopoDS_Solid
         shells: dict = {}  # body -> {shell -> [faces]}; a face is filed under the shell it bounds as a back face
         for i, (t, r) in self.nodes.items():
             if t == 14:
@@ -1224,10 +1226,10 @@ class _Builder:
             fix.Perform()
             fixed = _fix_negative_faces(fix.Shape())
             if r["body_type"] == 1:  # a closed solid inside out (negative volume) is turned the right way
-                from OCP.BRepGProp import BRepGProp
-                from OCP.GProp import GProp_GProps
-                from OCP.TopAbs import TopAbs_SOLID
-                from OCP.TopExp import TopExp_Explorer
+                from nanocct.BRepGProp import BRepGProp
+                from nanocct.GProp import GProp_GProps
+                from nanocct.TopAbs import TopAbs_SOLID
+                from nanocct.TopExp import TopExp_Explorer
                 sols, flipped = [], False
                 ex = TopExp_Explorer(fixed, TopAbs_SOLID)
                 while ex.More():
@@ -1249,8 +1251,8 @@ class _Builder:
                         fixed = comp
             # sanity: a rebuilt body far outside the part's own points means geometry went wrong (e.g. an
             # offset of a C0 surface running away); fail rather than hand back nonsense
-            from OCP.Bnd import Bnd_Box
-            from OCP.BRepBndLib import BRepBndLib
+            from nanocct.Bnd import Bnd_Box
+            from nanocct.BRepBndLib import BRepBndLib
             box = Bnd_Box()
             BRepBndLib.AddOptimal_s(fixed, box, False, False)  # surfaces too, not just edges
             if not box.IsVoid():

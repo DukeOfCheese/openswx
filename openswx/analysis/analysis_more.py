@@ -243,7 +243,7 @@ def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: fl
     largest planar faces at right angles to it and to each other), the overall sizes with a general
     tolerance, hole patterns (count x diameter, H7) with a position tolerance to the datums."""
     from build123d import Vector
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
     from openswx.core.geom import face_normal, geom_name, interior_point
     planes = sorted((f for f in body.faces() if geom_name(f) == "plane"), key=lambda f: -f.area)
     if not planes:

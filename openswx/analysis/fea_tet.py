@@ -4,7 +4,7 @@ The voxel mesh of fea.py stair-steps curved boundaries, so peak stresses there (
 approximate. Here the part is meshed with Netgen (LGPL; the optional `netgen-mesher` package): elements are
 graded to the curvature of the faces and their mid-side nodes lie on the true surfaces, which is what
 stress concentrations need. Meshing runs in a child process (Netgen carries its own OpenCASCADE build, which
-must not share a process with OCP's); everything else here is numpy / scipy.
+must not share a process with nanocct's); everything else here is numpy / scipy.
 
 Studies: linear static (with bonded multi-body assemblies, spring and bolt connectors), frequency
 (consistent mass), linear buckling (geometric stiffness from the static stresses) and steady-state thermal
@@ -300,9 +300,9 @@ class Model:
 
     def _regions(self, regions):
         """Each mesh domain (body) takes the factors of the region solid its elements lie in."""
-        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-        from OCP.TopAbs import TopAbs_IN, TopAbs_ON
-        from OCP.gp import gp_Pnt
+        from nanocct.BRepClass3d import BRepClass3d_SolidClassifier
+        from nanocct.TopAbs import TopAbs_IN, TopAbs_ON
+        from nanocct.gp import gp_Pnt
         cen = self.X[:, :4].mean(axis=1)
         for d in np.unique(self.dom):
             e = int(np.nonzero(self.dom == d)[0][0])

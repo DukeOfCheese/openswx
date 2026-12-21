@@ -307,8 +307,8 @@ def sketch_intersection_curve(sketch: str) -> dict:
     if sketch not in doc.ctx.sketches:
         raise DocumentError(f"unknown sketch {sketch!r}")
     plane = doc.ctx.sketches[sketch][1]
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
-    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Section
+    from nanocct.gp import gp_Dir, gp_Pln, gp_Pnt
     from build123d import Compound as _C
     o, n = plane.origin, plane.z_dir
     sec = BRepAlgoAPI_Section(doc.body.wrapped, gp_Pln(gp_Pnt(o.X, o.Y, o.Z), gp_Dir(n.X, n.Y, n.Z)))

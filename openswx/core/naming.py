@@ -25,9 +25,9 @@ def _key(v: float, q: float) -> float:
 
 def surface_key(face) -> tuple | None:
     """A face's underlying surface (with the face's side) as a hashable value; None for freeform surfaces."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
-    from OCP.TopAbs import TopAbs_REVERSED
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
+    from nanocct.TopAbs import TopAbs_REVERSED
     s = BRepAdaptor_Surface(face.wrapped)
     rev = face.wrapped.Orientation() == TopAbs_REVERSED
     t = s.GetType()
@@ -68,9 +68,9 @@ def surface_key(face) -> tuple | None:
 
 def _on_surface(face, pts, tol: float = 1e-5) -> bool:
     """All points lie on the face's (untrimmed) surface."""
-    from OCP.BRep import BRep_Tool
-    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
-    from OCP.gp import gp_Pnt
+    from nanocct.BRep import BRep_Tool
+    from nanocct.GeomAPI import GeomAPI_ProjectPointOnSurf
+    from nanocct.gp import gp_Pnt
     surf = BRep_Tool.Surface_s(face.wrapped)
     for p in pts:
         pr = GeomAPI_ProjectPointOnSurf(gp_Pnt(*p), surf)

@@ -495,7 +495,7 @@ def export_file(path: str, format: str | None = None) -> dict:
     elif fmt == "step":
         export_step(body, path)
     elif fmt == "iges":
-        from OCP.IGESControl import IGESControl_Writer
+        from nanocct.IGESControl import IGESControl_Writer
         w = IGESControl_Writer("MM", 1)  # 1: BRep solids (faces, shells and solids kept)
         w.AddShape(body.wrapped)
         w.ComputeModel()

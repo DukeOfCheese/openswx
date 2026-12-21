@@ -57,8 +57,8 @@ def _draft_variants(doc: PartDocument, oracle: "_Oracle", angles: list) -> list:
 def _fillet_radii(faces: list) -> list[float]:
     """Radii of the round faces a fillet made (cylinders; tori: the tube radius), most common first."""
     from collections import Counter
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Torus
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.GeomAbs import GeomAbs_Cylinder, GeomAbs_Torus
     radii: Counter = Counter()
     for fc in faces:
         srf = BRepAdaptor_Surface(fc.wrapped)
@@ -108,8 +108,8 @@ def _hole_variants(tagged: list) -> list[list[dict]]:
     coaxial cylinders (and a cone for a countersink, or a drill point) per hole; each hole is placed by a plane
     at one end of its faces, both ends offered (a drilled hole: the end away from its tip), blind or through."""
     import numpy as np
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder
     groups = []  # [axis point, axis direction, [(kind, radius, half angle, t0, t1)]]
     for fc in tagged:
         srf = BRepAdaptor_Surface(fc.wrapped)

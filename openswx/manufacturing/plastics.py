@@ -62,8 +62,8 @@ def eta_effective(mat: dict, mean_speed: np.ndarray, t: np.ndarray) -> np.ndarra
 def chord_thickness(body, inside: np.ndarray, origin, h: float) -> np.ndarray:
     """Per cell wall thickness from the exact chords of the B-rep along the three axes through the cell centre
     (one ray per line of cells): 1/t^2 = sum 1/chord^2, exact for a flat wall at any angle."""
-    from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
-    from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+    from nanocct.gp import gp_Dir, gp_Lin, gp_Pnt
+    from nanocct.IntCurvesFace import IntCurvesFace_ShapeIntersector
     inter = IntCurvesFace_ShapeIntersector()
     inter.Load(body.wrapped, 1e-7)
     n = inside.shape

@@ -19,7 +19,7 @@ INSTALL = """
 | Windows 10/11 (x64) | `openswx-setup-{v}.exe` | `openswx-{v}-win64.zip`, then run `openswx.exe` |
 | macOS, Apple silicon | `openswx-{v}-macos-arm64.pkg` | `openswx-{v}-macos-arm64.zip` |
 | macOS, Intel | `openswx-{v}-macos-x86_64.pkg` | `openswx-{v}-macos-x86_64.zip` |
-| Any platform, Python 3.11+ | from source: [README](https://github.com/DukeOfCheese/openswx#from-source-any-platform-browser-ui) | |
+| Any platform, Python 3.12+ | from source: [README](https://github.com/DukeOfCheese/openswx#from-source-any-platform-browser-ui) | |
 
 The builds are not code-signed. On Windows, SmartScreen asks once: *More info > Run anyway*. On macOS,
 right-click `openswx.app` > *Open*, or run `xattr -dr com.apple.quarantine /Applications/openswx.app`.

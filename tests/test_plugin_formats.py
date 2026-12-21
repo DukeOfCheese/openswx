@@ -40,6 +40,9 @@ def write_toy(shape, path):
 @pytest.fixture
 def toy(monkeypatch, tmp_path):
     """The toy plugin, installed and loaded the way an entry point is; returns a .toyx file to open."""
+    # Import the application first: importing openswx.session (here, through the web server) runs plugins.load_all()
+    # once, which would load the fake entry point below a second time when the module is first imported inside a test.
+    import openswx.server.web_server  # noqa: F401
     monkeypatch.setattr(plugins, "loaded", [])
     monkeypatch.setattr(formats, "_plugin_formats", [])
     monkeypatch.delenv("OPENSWX_PLUGINS", raising=False)
@@ -218,3 +221,16 @@ console.log(JSON.stringify({ accept: input.accept, exports: app.pluginExports().
     assert got["exports"] == ["toyx"] and got["saveAs"] == "toyx" and got["native"] is None
     ui = (web / "mixins" / "ui.js").read_text(encoding="utf-8")
     assert "this.pluginExports().map((f) => [`Export > ${" in ui  # (the File menu lists the plugin's exports)
+
+
+def test_a_reader_returning_a_foreign_ocp_shape_gets_a_plugin_error():
+    from openswx.commands.support import _read_plugin
+    from openswx.core.document import DocumentError
+
+    OCPShape = type("TopoDS_Shape", (), {"__module__": "OCP.TopoDS"})
+    fmt = type("Fmt", (), {"name": "Toy", "plugin": "toyplugin", "reader": staticmethod(lambda p: OCPShape())})()
+    with pytest.raises(DocumentError, match=r"toyplugin.*OCP shape.*nanocct"):
+        _read_plugin(fmt, "x.toyx")
+    junk = type("Fmt", (), {"name": "Toy", "plugin": "toyplugin", "reader": staticmethod(lambda p: object())})()
+    with pytest.raises(DocumentError, match="toyplugin"):
+        _read_plugin(junk, "x.toyx")

@@ -6,13 +6,13 @@ import re
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_delvewheel_libs_directory, collect_submodules
 
 ROOT = Path(SPECPATH).parent
 IS_MAC = sys.platform == "darwin"
 
 datas, binaries, hidden = [(str(ROOT / "openswx" / "web"), "openswx/web")], [], []
-for pkg in ("build123d", "OCP", "webview", "uvicorn", "mcp", "ezdxf", "ocpsvg", "anytree", "lib3mf", "bd_materials",
+for pkg in ("build123d", "nanocct", "webview", "uvicorn", "mcp", "ezdxf", "ocpsvg", "anytree", "lib3mf", "bd_materials",
             "ocp_gordon", "svgpathtools", "trianglesolver", "threejs_materials", "webcolors", "fontTools",
             "openswx_collab_core", "websockets", "pystray"):  # (the collab extra and the tray icon, when installed)
     try:
@@ -22,9 +22,15 @@ for pkg in ("build123d", "OCP", "webview", "uvicorn", "mcp", "ezdxf", "ocpsvg", 
     datas += d
     binaries += b
     hidden += h
+# nanocct (the OpenCASCADE bindings) keeps its toolkit DLLs in nanocct.libs, beside the package (a delvewheel Windows
+# wheel); collect_all only looks inside the package. (macOS wheels keep them inside it, Linux ones are found by the
+# binary analysis through the extension modules' rpath.)
+datas, binaries = collect_delvewheel_libs_directory("nanocct", datas=datas, binaries=binaries)
+if sys.platform == "win32" and not any(dest == "nanocct.libs" for _src, dest in binaries):
+    raise SystemExit("nanocct.libs (the OpenCASCADE DLLs) was not found: install nanocct from its Windows wheel")
 # Netgen, the optional tetrahedral mesher (fea_tet.py), when installed. Windows: its packages, the libraries
 # its wheel keeps beside them (netgen_mesher.libs, found by its own __init__) and its OpenCASCADE build, which the
-# netgen-occt wheel installs into <env>/bin. Those keep their plain names (TKBRep.dll ...), while OCP's are
+# netgen-occt wheel installs into <env>/bin. Those keep their plain names (TKBRep.dll ...), while nanocct's are
 # renamed with a hash, so they cannot collide; they go to their own folder, netgen_occt, which the meshing child
 # adds to its library path before it imports netgen (fea_tet._mesh_worker), where it also hides netgen-occt's
 # metadata from netgen (with it, netgen looks for the libraries at the wheel's own paths, outside the bundle).

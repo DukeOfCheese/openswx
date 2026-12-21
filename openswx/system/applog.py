@@ -52,7 +52,7 @@ def versions() -> dict:
     from openswx import __version__
     out = {"openswx": __version__, "python": sys.version.split()[0], "platform": platform.platform(),
            "frozen": bool(getattr(sys, "frozen", False))}
-    for pkg in ("build123d", "cadquery-ocp", "numpy", "scipy", "fastapi", "uvicorn", "mcp", "ezdxf", "pywebview"):
+    for pkg in ("build123d", "nanocct", "numpy", "scipy", "fastapi", "uvicorn", "mcp", "ezdxf", "pywebview"):
         try:
             out[pkg] = metadata.version(pkg)
         except Exception:  # noqa: BLE001 - not installed, or a frozen build without metadata

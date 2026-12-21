@@ -147,13 +147,13 @@ def _bend_zone_cuts(ctx: Ctx, body, a, u, n, m, phi, r, up, BA, C, u0, u1) -> li
         return []
     if missing is None or not missing.solids() or missing.volume < 1e-9 * max(zone.volume, 1e-9):
         return []
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
-    from OCP.BRepLib import BRepLib
-    from OCP.Geom import Geom_CylindricalSurface
-    from OCP.Geom2d import Geom2d_Line, Geom2d_TrimmedCurve
-    from OCP.Geom2dAPI import Geom2dAPI_Interpolate
-    from OCP.collections import HArray1_gp_Pnt2d
-    from OCP.gp import gp_Ax3, gp_Dir, gp_Dir2d, gp_Pnt, gp_Pnt2d
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
+    from nanocct.BRepLib import BRepLib
+    from nanocct.Geom import Geom_CylindricalSurface
+    from nanocct.Geom2d import Geom2d_Line, Geom2d_TrimmedCurve
+    from nanocct.Geom2dAPI import Geom2dAPI_Interpolate
+    from nanocct.NCollection import NCollection_HArray1__gp_Pnt2d
+    from nanocct.gp import gp_Ax3, gp_Dir, gp_Dir2d, gp_Pnt, gp_Pnt2d
     from build123d import Face as _F
     inner_level = top if up > 0 else top - t  # the inside face of the bend
     eps = 0.05 * t
@@ -183,7 +183,7 @@ def _bend_zone_cuts(ctx: Ctx, body, a, u, n, m, phi, r, up, BA, C, u0, u1) -> li
                 else:
                     pts = [uv(e.position_at(i / 96)) for i in range(97)]
                     closed = (e.position_at(0) - e.position_at(1)).length < 1e-9
-                    arr = HArray1_gp_Pnt2d(1, len(pts) - (1 if closed else 0))
+                    arr = NCollection_HArray1__gp_Pnt2d(1, len(pts) - (1 if closed else 0))
                     for i, q in enumerate(pts[: arr.Length()], 1):
                         arr.SetValue(i, q)
                     it = Geom2dAPI_Interpolate(arr, closed, 1e-9)
@@ -622,7 +622,7 @@ def build_auto_corner_relief(ctx: Ctx, p: dict, name: str) -> None:
     """Sheet metal Corner Relief (collect all corners): wherever two flange features meet at a corner
     (touching or overlapping), cut a square relief of `size` (default 2 x thickness), centred on the corner,
     through the full flange height."""
-    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from nanocct.BRepExtrema import BRepExtrema_DistShapeShape
     if ctx.sheet is None or ctx.body is None:
         raise FeatureError("insert a Base Flange first")
     t = ctx.sheet["thickness"]

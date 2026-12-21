@@ -41,8 +41,8 @@ def build_intersect(ctx: Ctx, p: dict, name: str) -> None:
     - including volumes closed only by surfaces - become solids; `exclude` drops regions by index (in the
     order reported: by centroid) and `merge` fuses what is left into one body."""
     from build123d import Face
-    from OCP.BOPAlgo import BOPAlgo_MakerVolume
-    from OCP.collections import List_TopoDS_Shape
+    from nanocct.BOPAlgo import BOPAlgo_MakerVolume
+    from nanocct.NCollection import NCollection_List__TopoDS_Shape
     shapes = list(ctx.body.solids()) if ctx.body is not None else []
     extent = max([ctx.body.bounding_box().diagonal] if ctx.body is not None else [0.0] +
                  [s.bounding_box().diagonal for s in ctx.surfaces.values()]) or 100.0
@@ -54,7 +54,7 @@ def build_intersect(ctx: Ctx, p: dict, name: str) -> None:
             shapes.append(Face.make_rect(4 * extent, 4 * extent, pl))
     if len(shapes) < 2:
         raise FeatureError("intersect needs a body and a tool, or two or more tools")
-    args = List_TopoDS_Shape()
+    args = NCollection_List__TopoDS_Shape()
     for s in shapes:
         args.Append(s.wrapped)
     mv = BOPAlgo_MakerVolume()
@@ -83,7 +83,7 @@ def build_delete_face(ctx: Ctx, p: dict, name: str) -> None:
     """Delete Face. mode 'patch' (default): remove the faces and heal the solid by extending the faces round
     them (a hole, fillet or boss disappears); 'delete': the solid becomes a surface body without them."""
     from build123d import Shell
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Defeaturing
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Defeaturing
     if ctx.body is None:
         raise FeatureError("the part has no body")
     faces = [resolve_face(ctx.body, f) for f in p["faces"]]
@@ -122,10 +122,10 @@ def build_move_face(ctx: Ctx, p: dict, name: str) -> None:
 
 def _offset_faces(solid, faces, dist: float) -> Shape:
     """The solid with `faces` moved `dist` along their normals and the neighbouring faces extended to them."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
-    from OCP.BRepOffset import BRepOffset_MakeOffset, BRepOffset_Skin
-    from OCP.GeomAbs import GeomAbs_Intersection
-    from OCP.TopoDS import TopoDS
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
+    from nanocct.BRepOffset import BRepOffset_MakeOffset, BRepOffset_Skin
+    from nanocct.GeomAbs import GeomAbs_Intersection
+    from nanocct import TopoDS
     m = BRepOffset_MakeOffset()
     m.Initialize(solid.wrapped, 0.0, 1e-6, BRepOffset_Skin, False, False, GeomAbs_Intersection, False)
     for f in faces:
@@ -142,11 +142,11 @@ def _offset_faces(solid, faces, dist: float) -> Shape:
 
 def _solid_offset(solid, d: float) -> Shape:
     """The solid grown by d all round (edges rounded); the simple algorithm when the joined one fails (spheres)."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
-    from OCP.BRepOffset import BRepOffset_Skin
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
-    from OCP.GeomAbs import GeomAbs_Arc
-    from OCP.TopoDS import TopoDS
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
+    from nanocct.BRepOffset import BRepOffset_Skin
+    from nanocct.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape
+    from nanocct.GeomAbs import GeomAbs_Arc
+    from nanocct import TopoDS
     if abs(d) < 1e-12:
         return solid
     for simple in (False, True):

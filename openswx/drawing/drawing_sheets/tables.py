@@ -91,10 +91,10 @@ def _bom_table(doc, tb, W, H, margin, title_h=44) -> list[str]:
 def view_holes(doc, st: dict, view: dict, cache: dict | None = None) -> list[dict]:
     """The holes seen end-on in a view, tagged as a SOLIDWORKS hole table does (a letter per size, smallest
     first, numbered left to right): {"tag", "c" (view coordinates), "d" (diameter), "depth" (None: through)}."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.BRepGProp import BRepGProp_Face
-    from OCP.GeomAbs import GeomAbs_Cylinder
-    from OCP.gp import gp_Pnt, gp_Vec
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepGProp import BRepGProp_Face
+    from nanocct.GeomAbs import GeomAbs_Cylinder
+    from nanocct.gp import gp_Pnt, gp_Vec
     body = doc.body
     if body is None:
         raise DrawingError("the part has no body")

@@ -177,9 +177,9 @@ def simplify(P: np.ndarray, tol: float, closed: bool = True) -> np.ndarray:
 def find_holes(body, R: np.ndarray, max_diameter: float) -> list[dict]:
     """Cylindrical holes along the machine Z axis: [{x, y, diameter, top, bottom}] (machine coordinates,
     before the origin shift). Faces of one hole (split cylinders) are grouped by axis and radius."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.BRepTools import BRepTools
-    from OCP.GeomAbs import GeomAbs_Cylinder
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepTools import BRepTools
+    from nanocct.GeomAbs import GeomAbs_Cylinder
     groups = {}
     for f in body.faces():
         ad = BRepAdaptor_Surface(f.wrapped)
@@ -386,8 +386,8 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
     safe_z = top_z + safe_height
     warnings = []
 
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_Plane
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.GeomAbs import GeomAbs_Plane
     floors = []
     for f in body.faces():  # flat floors: upward planar faces
         if BRepAdaptor_Surface(f.wrapped).GetType() != GeomAbs_Plane:

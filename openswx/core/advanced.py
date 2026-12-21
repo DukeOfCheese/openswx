@@ -35,13 +35,13 @@ def map_shape(shape: Shape, fn, n: int = 20) -> Shape:
     The geometry is converted to NURBS, refined (degree >= 3, at least n poles per direction) so a nonlinear
     map is followed closely, then edited in place: the parameter curves of the edges stay attached to their
     faces (a copied surface would detach them). Affine maps are exact; others converge with n."""
-    from OCP.BRep import BRep_Builder, BRep_Tool
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert
-    from OCP.BRepLib import BRepLib
-    from OCP.gp import gp_Pnt
-    from OCP.ShapeFix import ShapeFix_Shape
-    from OCP.TopLoc import TopLoc_Location
-    from OCP.TopoDS import TopoDS
+    from nanocct.BRep import BRep_Builder, BRep_Tool
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert
+    from nanocct.BRepLib import BRepLib
+    from nanocct.gp import gp_Pnt
+    from nanocct.ShapeFix import ShapeFix_Shape
+    from nanocct.TopLoc import TopLoc_Location
+    from nanocct import TopoDS
 
     whole = Shape.cast(BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape())
 
@@ -68,7 +68,7 @@ def map_shape(shape: Shape, fn, n: int = 20) -> Shape:
                 s.SetPole(i, j, moved(s.Pole(i, j), tr))
     for e in whole.edges():
         loc = TopLoc_Location()
-        c = BRep_Tool.Curve_s(TopoDS.Edge(e.wrapped), loc, 0.0, 0.0)
+        c, _f, _l = BRep_Tool.Curve_s(TopoDS.Edge(e.wrapped), loc)
         if c is None or not hasattr(c, "SetPole"):
             continue
         if c.Degree() < 3:
@@ -424,7 +424,7 @@ def build_cosmetic_thread(ctx: Ctx, p: dict, name: str) -> None:
     face = resolve_face(ctx.body, p["face"])
     if geom_name(face) != "cylinder":
         raise FeatureError("a cosmetic thread goes on a cylindrical face")
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
     cyl = BRepAdaptor_Surface(face.wrapped).Cylinder()
     ax = cyl.Axis()
     o = Vector(ax.Location().X(), ax.Location().Y(), ax.Location().Z())
@@ -446,7 +446,7 @@ def build_cosmetic_thread(ctx: Ctx, p: dict, name: str) -> None:
 
 
 def _ruled_from(edges, dir_fn, distance):
-    from OCP.BRepFill import BRepFill
+    from nanocct.BRepFill import BRepFill
     faces = []
     for e in edges:
         n = 2 if geom_name(e) == "line" else 24
@@ -516,12 +516,12 @@ def _surface_source(ctx: Ctx, p: dict):
 
 
 def _uv_bounds(face):
-    from OCP.BRepTools import BRepTools
+    from nanocct.BRepTools import BRepTools
     return BRepTools.UVBounds_s(face.wrapped)
 
 
 def _make_face(surf, u0, u1, v0, v1):
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeFace
     mk = BRepBuilderAPI_MakeFace(surf, u0, u1, v0, v1, 1e-6)
     if not mk.IsDone():
         raise FeatureError("the face could not be rebuilt on its surface")
@@ -531,9 +531,9 @@ def _make_face(surf, u0, u1, v0, v1):
 def build_extend_surface(ctx: Ctx, p: dict, name: str) -> None:
     """Surfaces > Extend Surface: grow faces by `distance` mm past their edges on the same underlying surface
     (B-spline surfaces are extended smoothly). The result is a new surface body."""
-    from OCP.BRep import BRep_Tool
-    from OCP.GeomConvert import GeomConvert
-    from OCP.GeomLib import GeomLib
+    from nanocct.BRep import BRep_Tool
+    from nanocct.GeomConvert import GeomConvert
+    from nanocct.GeomLib import GeomLib
     dist = float(p.get("distance", 10.0))
     out = []
     for f in _surface_source(ctx, p):
@@ -549,11 +549,11 @@ def build_extend_surface(ctx: Ctx, p: dict, name: str) -> None:
                 du = 0.0 if u1 - u0 > 2 * math.pi - 1e-6 else min(du, (2 * math.pi - (u1 - u0)) / 2)
             out.append(_make_face(surf, u0 - du, u1 + du, v0 - dv, v1 + dv))
         else:
-            from OCP.Geom import Geom_RectangularTrimmedSurface
+            from nanocct.Geom import Geom_RectangularTrimmedSurface
             bs = GeomConvert.SurfaceToBSplineSurface_s(Geom_RectangularTrimmedSurface(surf, u0, u1, v0, v1))
             for in_u in (True, False):
                 for after in (True, False):
-                    GeomLib.ExtendSurfByLength_s(bs, dist, 1, in_u, after)
+                    bs = GeomLib.ExtendSurfByLength_s(bs, dist, 1, in_u, after)  # (nanocct returns the extended surface)
             ub0, ub1, vb0, vb1 = bs.Bounds()
             out.append(_make_face(bs, ub0, ub1, vb0, vb1))
     _add_surface(ctx, name, out[0] if len(out) == 1 else Compound(out))
@@ -562,7 +562,7 @@ def build_extend_surface(ctx: Ctx, p: dict, name: str) -> None:
 def build_untrim_surface(ctx: Ctx, p: dict, name: str) -> None:
     """Surfaces > Untrim Surface: `mode` internal fills the holes of each face; natural returns the face to the
     natural bounds of its surface (its parameter range; infinite surfaces keep the face's own range)."""
-    from OCP.BRep import BRep_Tool
+    from nanocct.BRep import BRep_Tool
     mode = p.get("mode", "internal")
     out = []
     for f in _surface_source(ctx, p):
@@ -581,7 +581,7 @@ def build_untrim_surface(ctx: Ctx, p: dict, name: str) -> None:
 def build_flatten_surface(ctx: Ctx, p: dict, name: str) -> None:
     """Surfaces > Flatten: unroll developable faces (planar, cylindrical, conical) into the plane `plane`
     (default Top) at true size: the flat face keeps the face's area."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
     pl = resolve_plane(ctx, p.get("plane", "Top"))
     out = []
     for f in _surface_source(ctx, p):
@@ -613,9 +613,9 @@ def build_flatten_surface(ctx: Ctx, p: dict, name: str) -> None:
 def _wire_uv(face, wire, k: int = 32):
     """The wire's points in the face's (u, v) parameters, in order, from the edges' own parameter curves (so
     seams of closed surfaces come out right, which projecting points cannot do)."""
-    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
-    from OCP.BRepTools import BRepTools_WireExplorer
-    from OCP.TopAbs import TopAbs_REVERSED
+    from nanocct.BRepAdaptor import BRepAdaptor_Curve2d
+    from nanocct.BRepTools import BRepTools_WireExplorer
+    from nanocct.TopAbs import TopAbs_REVERSED
     out = []
     ex = BRepTools_WireExplorer(wire.wrapped, face.wrapped)
     while ex.More():
@@ -646,9 +646,9 @@ def _dedupe(pts):
 def build_filled_surface_edges(ctx: Ctx, p: dict, name: str) -> None:
     """Filled Surface from model edges (a hole or gap in the body): `continuity` contact or tangent (G1 to
     the faces next to each edge), optionally pulled through constraint points."""
-    from OCP.BRepFill import BRepFill_Filling
-    from OCP.GeomAbs import GeomAbs_C0, GeomAbs_G1
-    from OCP.gp import gp_Pnt
+    from nanocct.BRepFill import BRepFill_Filling
+    from nanocct.GeomAbs import GeomAbs_C0, GeomAbs_G1
+    from nanocct.gp import gp_Pnt
     es = _model_edges(ctx, p.get("edges"))
     tangent = p.get("continuity", "tangent") == "tangent"
     fill = BRepFill_Filling()

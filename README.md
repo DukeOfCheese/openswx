@@ -98,7 +98,7 @@ history keeps every change with its author. See [Work together live](#work-toget
   origin checks on the local server, and an optional folder that agents are confined to.
 
 Geometry kernel: [OpenCASCADE](https://dev.opencascade.org/) through
-[build123d](https://github.com/gumyr/build123d) and OCP.
+[build123d](https://github.com/gumyr/build123d) and its nanocct bindings.
 
 ## Install
 
@@ -124,7 +124,7 @@ default program. Uninstalling removes every association openswx added. With the 
 
 ### From source (any platform, browser UI)
 
-Python 3.11 or newer:
+Python 3.12 or newer:
 
 ```bash
 git clone https://github.com/DukeOfCheese/openswx.git

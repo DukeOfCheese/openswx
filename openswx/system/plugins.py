@@ -45,7 +45,7 @@ def register_format(extension: str | list[str] | tuple[str, ...], name: str, *, 
 
     extension: '.ncx', or several ('.ncx', '.ncxz'); the first is used for new files.
     name: what dialogs and menus call it, e.g. 'Neutral CAD eXchange'.
-    reader(path) -> shape or (shape, notes): read the file into a build123d (or OCP) shape with at least one solid.
+    reader(path) -> shape or (shape, notes): read the file into a build123d (or nanocct) shape with at least one solid.
         With a reader the extension opens as a new part and imports into the active part as an Imported feature.
     writer(shape, path) -> None: write the active document's body (a build123d Shape) to path. With a writer the
         extension is an export.
