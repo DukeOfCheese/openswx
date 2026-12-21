@@ -3736,7 +3736,7 @@ The organisations and projects you can use on the collaboration server: [{id, na
 collab_create_project(name: str, org: str | None = None, library: bool = False)
 ```
 
-Create a project on the collaboration server (you become its owner). org: organisation id or name; default: your only organisation. library: make it a library instead, a project that holds the organisation's shared parts: every member of the organisation can open them and insert them into assemblies, and the project roles decide who changes them. Returns the project {id, name, org_id, role, kind}.
+Create a project on the collaboration server (you become its owner). org: organisation id or name; default: your only organisation. library: make it a library instead, a project that holds the organisation's shared parts: every member of the organisation can open them and insert them into assemblies, and the project roles decide who changes them. Returns the project {id, name, org_id, role, kind}. A server that does not know libraries makes a plain project instead: the answer is then that project with library_refused: true and a message saying so (it is not an error: the project exists; turn it into a library once the server is updated with collab_set_library).
 
 ### `collab_documents` *(read-only)*
 
@@ -3840,7 +3840,7 @@ The libraries of an organisation that you can open: projects that hold its share
 collab_set_library(project: str, library: bool)
 ```
 
-Turn a project into a library (library=True) or a library back into a project (library=False); you must own it. A library's parts can be opened and inserted by every member of the organisation; a project's only by its own members, so a library that becomes a project is no longer open to those who had no role in it. A library whose parts assemblies in other projects use cannot become a project: the answer is {converted: false, copy_instead: true, message (who uses it)} and nothing changed; the library stays for its users, and collab_copy_project makes a project of a copy of it. Otherwise returns the project {id, name, org_id, role, kind, converted: true}.
+Turn a project into a library (library=True) or a library back into a project (library=False); you must own it. A library's parts can be opened and inserted by every member of the organisation; a project's only by its own members, so a library that becomes a project is no longer open to those who had no role in it. A library whose parts assemblies in other projects use cannot become a project: the answer is {converted: false, copy_instead: true, message (who uses it)} and nothing changed; the library stays for its users, and collab_copy_project makes a project of a copy of it. Otherwise returns the project {id, name, org_id, role, kind, converted}; converted is false when it already was what you asked for (nothing changed).
 
 ### `collab_copy_project` *(read-only)*
 
@@ -3848,7 +3848,7 @@ Turn a project into a library (library=True) or a library back into a project (l
 collab_copy_project(project: str, name: str | None = None, library: bool = False)
 ```
 
-Copy a project (id or name) into a new project in the same organisation; you become the new project's owner. Its folders and documents are copied as they are now (each document's latest state, without history, versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library: make the copy a library. This is how a library that other projects use becomes a project: the library stays as it is. Returns the new project {id, name, org_id, role, kind, org_visible} with {from (the source's id), documents, folders, pins_to_source}; pins_to_source counts components that still use the source's older states. Needs the server to be reachable (and to know copies: a server before 4b does not).
+Copy a project (id or name) into a new project in the same organisation; you become the new project's owner. Its folders and documents are copied as they are now (each document's latest state, without history, versions or members); assemblies in the copy use the copied parts. name: default "<name> (copy)". library: make the copy a library. This is how a library that other projects use becomes a project: the library stays as it is. Returns the new project {id, name, org_id, role, kind, org_visible} with {from (the source's id), documents, folders, pins_to_source, pins_dropped}; pins_to_source counts components that still use the source's older states; pins_dropped counts components of the copied assemblies that lost their part because it lives in a project you cannot open (0 from a server that does not say). Needs the server to be reachable (and to know copies: a server before 4b does not).
 
 ### `collab_used_in` *(read-only)*
 
@@ -3856,7 +3856,7 @@ Copy a project (id or name) into a new project in the same organisation; you bec
 collab_used_in(document_id: str)
 ```
 
-The assemblies that use a cloud part or subassembly directly (the ones in projects you can open): {assemblies: [{id, name, project_id, components: [{component, seq}]}], hidden: false}; components are the assembly's components that use it and the state (seq) each is pinned to. Assemblies in projects you cannot open are not listed or counted (the server does not say whether there are any). Use it before changing or deleting a part, for instance one in a library.
+The assemblies that use a cloud part or subassembly directly (the ones in projects you can open): {assemblies: [{id, name, project_id, components: [{component, seq}]}], hidden: false, truncated}; components are the assembly's components that use it and the state (seq) each is pinned to. Assemblies in projects you cannot open are not listed or counted (the server does not say whether there are any). At most 500 assemblies and 500 components of each are given, names cut to 200 characters: truncated is true when any of that cut something off (the list is then partial). Use it before changing or deleting a part, for instance one in a library.
 
 ### `collab_members` *(read-only)*
 

@@ -507,8 +507,11 @@ const MIXIN = {
     if (!name) return;
     const r = await this.api("/api/command", { name: "collab_copy_project", args: { project: id, name } }).catch((e) => ({ ok: false, error: String(e) }));
     if (!r.ok) return this.toast(r.error, "err");
-    const n = r.result.pins_to_source || 0;
-    this.toast(`<b>${esc(r.result.name)}</b> is a project now${n > 0 ? `: ${n} component${n === 1 ? "" : "s"} still use${n === 1 ? "s" : ""} the library's older states` : ""}`);
+    const n = r.result.pins_to_source || 0, lost = r.result.pins_dropped || 0;
+    const notes = [];
+    if (n > 0) notes.push(`${n} component${n === 1 ? "" : "s"} still use${n === 1 ? "s" : ""} the library's older states`);
+    if (lost > 0) notes.push(`${lost} component${lost === 1 ? "" : "s"} lost ${lost === 1 ? "its" : "their"} part because it is in a project you cannot open`);
+    this.toast(`<b>${esc(r.result.name)}</b> is a project now${notes.length ? `: ${notes.join("; ")}` : ""}`, "", { html: true });
     this.fbState().sel = `project:${r.result.id}`;
     this.fbCloudChanged(false);
   },
