@@ -6,6 +6,23 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+## 0.7.0 (2026-12-22)
+
+Cloud libraries shared across an organisation and copying a cloud project, partial open of SOLIDWORKS parts whose
+history cannot be fully rebuilt, and a move to build123d 0.15. **Breaking:** openswx needs Python 3.12 or newer and
+build123d 0.15 (reinstall in a fresh environment); libraries and project copies need openswx-collab server 0.3.
+
+### Added
+
+- Cloud libraries: a cloud project can be a library, which every member of its organisation can open and view.
+  Each organisation has a Libraries place in Home's file browser; the new-project dialog can make a library, Make a
+  library asks first (everyone in the organisation will see it), and Insert can pick parts from libraries. A
+  library that other projects' assemblies use cannot become a plain project; openswx offers Make a copy instead.
+- Make a copy of a cloud project: its folders and parts as they are now, in a new project you own. Components whose
+  part is in a project you cannot open lose that part, and the copy says how many.
+- Commands for agents and scripts: `collab_libraries`, `collab_set_library`, `collab_used_in` and
+  `collab_copy_project`; `collab_create_project` takes `library`. An older server answers that it does not know them.
+
 ### Fixed
 
 - openswx installs and starts again on a fresh install (`No module named 'OCP'`): build123d 0.15 replaced the OCP
@@ -30,7 +47,6 @@ formats or commands; files are migrated automatically and the change is listed h
 
 - The collab extra now installs `openswx-collab-core` 0.3 (`>=0.3,<0.4`), released with openswx-collab server
   0.3.0. Libraries and copying a project need a 0.3 server; a 0.2 server still serves everything else.
-
 - **Breaking: openswx now needs build123d 0.15 (OCCT bindings `nanocct`) and Python 3.12 or newer.** build123d 0.15
   dropped OCP (`cadquery-ocp`), so openswx now calls the OpenCASCADE kernel through `nanocct` (a shape from
   one cannot be passed to the other): reinstall openswx in a fresh environment. Plugins whose readers return a raw OCP
