@@ -28,6 +28,9 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- The collab extra now installs `openswx-collab-core` 0.3 (`>=0.3,<0.4`), released with openswx-collab server
+  0.3.0. Libraries and copying a project need a 0.3 server; a 0.2 server still serves everything else.
+
 - **Breaking: openswx now needs build123d 0.15 (OCCT bindings `nanocct`) and Python 3.12 or newer.** build123d 0.15
   dropped OCP (`cadquery-ocp`), so openswx now calls the OpenCASCADE kernel through `nanocct` (a shape from
   one cannot be passed to the other): reinstall openswx in a fresh environment. Plugins whose readers return a raw OCP

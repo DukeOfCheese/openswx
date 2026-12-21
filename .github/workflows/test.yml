@@ -94,7 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      COLLAB_SERVER: "0.2.0"
+      COLLAB_SERVER: "0.3.0"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
