@@ -4,6 +4,8 @@ import math
 import os
 import shutil
 
+import pytest
+
 from openswx.system import recovery
 from openswx import session as S
 
@@ -80,3 +82,23 @@ def test_a_running_session_is_not_offered(tmp_path, monkeypatch):
     old = other.stat().st_mtime - 10 * recovery.STALE
     os.utime(other / recovery.HEARTBEAT, (old, old))  # heartbeat long stale: the process id was reused
     assert [e["name"] for e in recovery.recovered()] == ["P"]
+
+
+def test_failed_recovery_preserves_autosave_and_active_tab(tmp_path, monkeypatch):
+    _fresh(tmp_path, monkeypatch)
+    S.new_part("Active")
+    dead = recovery.root() / "999999999-1"
+    dead.mkdir(parents=True)
+    (dead / "P.json").write_text(json.dumps({"name": "P", "kind": "part"}))
+    (dead / "P.oswprt").write_text(json.dumps(S.APP.doc.to_dict()))
+    entry, = S.call("list_recovered")["recovered"]
+
+    def fail(doc):
+        raise S.DocumentError("summary failed")
+
+    monkeypatch.setattr(S, "_fingerprint", lambda doc: pytest.fail("recovery serialized the active tab"))
+    monkeypatch.setattr(S.PartDocument, "summary", fail)
+    with pytest.raises(S.CommandError, match="summary failed"):
+        S.call("recover_document", {"id": entry["id"]})
+    assert S.APP.active == "Active" and "P" not in S.APP.documents
+    assert S.call("list_recovered")["recovered"] == [entry]

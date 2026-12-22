@@ -1,12 +1,14 @@
 """The Home page in a real browser (show_home on): shown at start, hidden by every way out, back from
 File > Home, and opening a recent file leaves no stray empty part. Needs Playwright, like test_ui_smoke.py."""
 
+import json
 import os
 import socket
 import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -19,10 +21,16 @@ TOKEN = "ui-home-token-0123456789abcdefghijklmnopqrstuvwx"
 
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
+    with running_server(tmp_path_factory.mktemp("home"), tmp_path_factory.mktemp("trash")) as base:
+        yield base
+
+
+@contextmanager
+def running_server(home, trash):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    env = dict(os.environ, OPENSWX_HOME=str(tmp_path_factory.mktemp("home")), OPENSWX_TEST_TRASH=str(tmp_path_factory.mktemp("trash")), OPENSWX_TOKEN=TOKEN,
+    env = dict(os.environ, OPENSWX_HOME=str(home), OPENSWX_TEST_TRASH=str(trash), OPENSWX_TOKEN=TOKEN,
                OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_SHOW_HOME="1", OPENSWX_UI_EVAL="1")
     proc = subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(port)], cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -200,6 +208,30 @@ def test_an_agent_at_work_hides_home(page):
     page.wait_for_function(SHOWN)
     page.evaluate("window.app.onAgent({command: 'extrude', ok: true})")
     page.wait_for_function(HIDDEN)
+
+
+def test_home_hides_when_the_recovered_part_is_in_view(page, tmp_path):
+    from build123d import Box
+    from openswx.core.document import PartDocument
+    from openswx.core.features import encode_shape
+
+    home = tmp_path / "home"
+    copies = home / "recovery" / "999999999-1"
+    copies.mkdir(parents=True)
+    part = PartDocument("Plate")
+    part.add_feature("import", {"brep": encode_shape(Box(20, 10, 5))})
+    (copies / "Plate.json").write_text(json.dumps({"name": "Plate", "kind": "part", "saved": 1}))
+    (copies / "Plate.oswprt").write_text(json.dumps(part.to_dict()))
+
+    with running_server(home, tmp_path / "trash") as base:
+        page.goto(f"{base}/?token={TOKEN}")
+        page.locator("#modal .rcv").wait_for()
+        assert page.evaluate(SHOWN)
+        page.evaluate(WATCH_HIDE)
+        page.locator("#modal").get_by_role("button", name="OK").click()
+        page.wait_for_function("app.model?.name === 'Plate' && app.vp.faces.size === 6")
+        assert page.evaluate(HIDDEN)
+        assert page.evaluate("window.__hiddenWith.name === 'Plate' && !window.__hiddenWith.empty")
 
 
 def test_no_script_errors(page):

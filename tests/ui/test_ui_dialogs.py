@@ -138,3 +138,44 @@ def test_dialog_reopens_where_it_was_left_and_double_click_recentres(page):
     centred = box(page)
     assert abs(centred["x"] + centred["width"] / 2 - W / 2) < 2 and abs(centred["y"] + centred["height"] / 2 - H / 2) < 2
     page.locator("#modal-box .mb-foot .btn", has_text="Cancel").click()
+
+
+def test_recovery_closes_while_busy_and_keeps_unchecked_copies_on_failure(page, server):
+    # Hold a restore request open so a slow disk or a large document is not needed.
+    calls, pending = [], []
+    copies = [{"id": name, "name": name, "kind": "part", "saved": 1} for name in ("Spare", "Plate")]
+
+    def command(route):
+        data = route.request.post_data_json
+        if data["name"] == "list_recovered":
+            route.fulfill(json={"ok": True, "result": {"recovered": copies}})
+        elif data["name"] == "recover_document":
+            calls.append(data["args"]["id"])
+            pending.append(route)
+        elif data["name"] == "discard_recovered":
+            calls.append(data["args"]["id"])
+            route.fulfill(json={"ok": True})
+        else:
+            route.continue_()
+
+    tab = page.context.browser.new_page()
+    try:
+        tab.route("**/api/command", command)
+        tab.goto(f"{server}/?token={TOKEN}")
+        dialog = tab.locator("#modal")
+        dialog.locator(".rcv").first.uncheck()
+        dialog.get_by_role("button", name="OK").click()
+        dialog.wait_for(state="hidden", timeout=3000)
+        tab.get_by_text("Recovering Plate", exact=False).wait_for(timeout=3000)
+        assert calls == ["Plate"]
+        pending.pop().fulfill(json={"ok": False, "error": "Damaged copy"})
+        tab.locator("#toasts .err", has_text="Damaged copy").wait_for()
+        tab.wait_for_function("app.version >= 0")
+        assert calls == ["Plate"]
+
+        tab.reload()
+        dialog.locator(".rcv").first.press("Escape")
+        tab.wait_for_function("app.version >= 0")
+        assert dialog.is_hidden() and calls == ["Plate"]
+    finally:
+        tab.close()

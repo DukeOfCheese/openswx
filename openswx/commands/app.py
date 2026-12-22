@@ -40,10 +40,11 @@ def recover_document(id: str) -> dict:
     doc.load_dict(data)
     doc.path, doc.dirty = entry["path"], True
     doc._undo.clear()
+    model = doc.summary()
     APP.documents[name] = doc
     APP.active = name
     recovery.discard(id)
-    return {"recovered": name, "path": entry["path"], "model": doc.summary()}
+    return {"recovered": name, "path": entry["path"], "model": model}
 
 
 @command(category="document")

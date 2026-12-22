@@ -29,6 +29,8 @@ formats or commands; files are migrated automatically and the change is listed h
   of ending with an error. Its tray icon, where the desktop shows one, opens the page again and quits openswx.
 - The packed Linux build no longer passes its own library path to the browser and file manager it starts.
 - Home stays open when you go back to it while a recent file is still opening.
+- Document Recovery closes on OK and shows progress while opening autosaves. If a restore fails, the failed
+  copy and any unchecked copies are kept for another attempt.
 - Inserting a cloud part right after editing it no longer inserts it without your last edits: the insert waits for them
   to reach the server. When they cannot be sent (offline, say), it tells you instead of using the older state.
 - Saving an assembly through a directory symlink keeps references to parts beside it relative to the
