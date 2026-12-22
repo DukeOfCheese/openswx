@@ -668,9 +668,11 @@ class AssemblyDocument:
                 c.file = files[c.link]
             c.part = c.doc(self.live_docs).to_dict()
         data = self.to_dict()
+        # Component paths are resolved. Use the same base even when the save folder is a symlink.
+        base = p.parent.resolve()
         for cd in data["components"]:
             if cd.get("file"):
-                cd["file"] = _relative(cd["file"], p.parent)
+                cd["file"] = _relative(cd["file"], base)
         p.write_text(json.dumps(data, indent=1), encoding="utf-8")
         _note_saved(p)
         self.path, self.name, self.dirty = str(p), p.stem, False

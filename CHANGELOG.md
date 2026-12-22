@@ -31,6 +31,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - Home stays open when you go back to it while a recent file is still opening.
 - Inserting a cloud part right after editing it no longer inserts it without your last edits: the insert waits for them
   to reach the server. When they cannot be sent (offline, say), it tells you instead of using the older state.
+- Saving an assembly through a directory symlink keeps references to parts beside it relative to the
+  assembly's actual folder, so they still resolve when the folder is moved.
 
 ## 0.7.0 (2026-12-22)
 
