@@ -30,7 +30,7 @@ from openswx.core.assembly import FORMAT as ASM_FORMAT  # noqa: E402
 from openswx.core.assembly import AssemblyDocument  # noqa: E402
 from openswx.core.document import DocumentError  # noqa: E402
 from openswx.system import recent  # noqa: E402
-from collab_fakes import HOST, SERVER, FakeNet, FakeServer, welcome, wire  # noqa: E402
+from collab_fakes import HOST, SERVER, FakeNet, FakeServer, accepted, welcome, wire  # noqa: E402
 from test_collab_asm_doc import ASM, BASE, BRACKET, _box, content, part_states  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and sign-in for every test here too)
 
@@ -334,6 +334,75 @@ def test_fetch_state_and_insert_offline_come_from_the_store(world):
     world.fake.down = True
     out = S.insert_component(document_id=BASE)
     assert ref_of(asm, out["component"]) == {"document": BASE, "seq": 7}
+
+
+def edited_base(world):
+    """Base open here with an edit the server has not answered, and the Rig active: (the assembly, Base's client)."""
+    S.collab_open(document_id=BASE)
+    S.create_sketch(plane="Front")
+    c = D.CLIENTS[BASE]
+    assert c.engine.has_pending and c.seq == 3
+    _, asm, _ = open_rig(world)
+    return asm, c
+
+
+def accept_base(world, c, seq=4):
+    """The server accepts Base's waiting change as `seq`."""
+    change = world.net.changes(BASE)[-1]
+    world.fake.docs[BASE]["seq"] = seq
+    world.fake.states[(BASE, seq)] = world.fake.states[(BASE, 3)]
+    c.on_frame(accepted(change["change_id"], seq))
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_the_latest_state_waits_for_edits_on_their_way(world, replace):
+    """An edit made just before is in what goes in: the server's answer is waited for, with the command lock free."""
+    asm, c = edited_base(world)
+    took_lock = []
+
+    def answer():
+        with S.APP.lock:  # (free while the insert waits)
+            took_lock.append(True)
+        accept_base(world, c)
+    t = threading.Timer(0.3, answer)
+    t.start()
+    if replace:
+        out = S.replace_component("Base-1", document_id=BASE)
+        name = "Base-1"
+    else:
+        out = S.insert_component(document_id=BASE)
+        name = out["component"]
+    t.join()
+    assert took_lock and out["seq"] == 4
+    assert ref_of(asm, name) == {"document": BASE, "seq": 4}
+
+
+def test_unsent_edits_that_cannot_be_sent_refuse_the_latest_state(world, monkeypatch):
+    """Never an older state without a word: offline, unanswered, held or in a batch, the insert says so and changes
+    nothing; the state the server has goes in when it is asked for by its seq."""
+    asm, c = edited_base(world)
+    names = [x.name for x in asm.components]
+    monkeypatch.setattr(cc, "UNSENT_WAIT", 0.2)
+    monkeypatch.setattr(cc, "UNSENT_OFFLINE_WAIT", 0.1)
+    with pytest.raises(FAILS, match="Base has 1 change the server does not have yet .*seq=3"):
+        S.insert_component(document_id=BASE)
+    with pytest.raises(FAILS, match="inside a batch"):
+        S.batch([{"name": "insert_component", "args": {"document_id": BASE}}])
+    world.net.drop(BASE)
+    with pytest.raises(FAILS, match="offline"):
+        S.collab_fetch_state(document_id=BASE)
+    assert [x.name for x in asm.components] == names
+    out = S.insert_component(document_id=BASE, seq=3)
+    assert ref_of(asm, out["component"]) == {"document": BASE, "seq": 3}
+
+
+def test_unsent_edits_of_a_closed_part_refuse_the_latest_state(world):
+    asm, c = edited_base(world)
+    world.net.drop(BASE)
+    S.close_document(next(n for n, d in S.APP.documents.items() if d is c.doc))
+    assert store.peek(HOST, BASE).pending == 1
+    with pytest.raises(FAILS, match="it is closed: open it"):
+        S.insert_component(document_id=BASE)
 
 
 def test_replace_with_a_cloud_part_all_instances(world):

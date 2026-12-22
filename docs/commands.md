@@ -3841,7 +3841,7 @@ Create a new, empty assembly straight in the Cloud, in a project (id or name; se
 collab_fetch_state(document_id: str, seq: int | None = None, version: str | None = None)
 ```
 
-Fetch a state of a cloud part or assembly into this computer's state cache (with what a subassembly's state uses), so insert_component / replace_component with that document_id can use it even inside a batch (a command inside a batch cannot wait for the server). document_id: from collab_insertable. seq: that state (a change number); version: a named version's name (e.g. 'Rev A'); neither: the latest (the open document's confirmed seq, else the server's). Offline: the state kept on this computer for a document opened here. Returns {document_id, seq, version, kind ('part' or 'assembly'), name}.
+Fetch a state of a cloud part or assembly into this computer's state cache (with what a subassembly's state uses), so insert_component / replace_component with that document_id can use it even inside a batch (a command inside a batch cannot wait for the server). document_id: from collab_insertable. seq: that state (a change number); version: a named version's name (e.g. 'Rev A'); neither: the latest (the open document's confirmed seq, else the server's); your own edits of it still on their way to the server are waited for, and when they cannot be sent it is refused (seq takes the state the server has). Offline: the state kept on this computer for a document opened here. Returns {document_id, seq, version, kind ('part' or 'assembly'), name}.
 
 ### `collab_apply_repins`
 

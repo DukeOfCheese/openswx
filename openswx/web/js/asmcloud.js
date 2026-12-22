@@ -210,7 +210,7 @@ const MIXIN = {
         const pos = replace ? "" : $("#comppos").value;
         const all = replace ? $("#rca").checked : false;
         let got;
-        try { got = await this.asmCommand("collab_fetch_state", { document_id: d.id, ...(d.seq != null ? { seq: d.seq } : {}) }); }
+        try { got = await this.asmCommand("collab_fetch_state", { document_id: d.id }); } // (the latest now, not as listed: it waits for edits still being sent)
         catch { return; }
         $("#modal").classList.add("hidden");
         const seq = got.seq ?? d.seq;
