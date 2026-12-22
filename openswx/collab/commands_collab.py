@@ -983,10 +983,14 @@ def _wait_unsent(url: str, doc: str, hooked: bool) -> None:
         with c.mu:
             return not c.closed and c.engine is not None and c.engine.has_pending
 
+    def done() -> None:
+        if c.closed:  # (closed meanwhile: what it had not sent waits in its store)
+            _wait_unsent(url, doc, hooked)
+
     def stuck() -> bool:
         return c.held_reason is not None or c.read_only
     if not waiting():
-        return
+        return done()
     with _receiving(c, hooked), unlocked():
         nested = lock_held()
         start = time.monotonic()
@@ -997,7 +1001,7 @@ def _wait_unsent(url: str, doc: str, hooked: bool) -> None:
                 break
             time.sleep(0.02)
     if not waiting():
-        return
+        return done()
     why = ("inside a batch they cannot be waited for" if nested else "they are held on this computer" if stuck()
            else "it is offline" if not c.online else "no answer yet")
     with c.mu:

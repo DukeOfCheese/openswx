@@ -400,9 +400,22 @@ def test_unsent_edits_of_a_closed_part_refuse_the_latest_state(world):
     asm, c = edited_base(world)
     world.net.drop(BASE)
     S.close_document(next(n for n, d in S.APP.documents.items() if d is c.doc))
+    c.close()  # (now, as the applier does a moment later)
     assert store.peek(HOST, BASE).pending == 1
     with pytest.raises(FAILS, match="it is closed: open it"):
         S.insert_component(document_id=BASE)
+
+
+def test_a_part_closed_while_its_edits_are_waited_for_refuses_the_latest_state(world):
+    """Closing the part ends the wait, but its edits are still not on the server."""
+    asm, c = edited_base(world)
+    names = [x.name for x in asm.components]
+    t = threading.Timer(0.3, c.close)
+    t.start()
+    with pytest.raises(FAILS, match="it is closed: open it"):
+        S.insert_component(document_id=BASE)
+    t.join()
+    assert [x.name for x in asm.components] == names
 
 
 def test_replace_with_a_cloud_part_all_instances(world):
