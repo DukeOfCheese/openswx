@@ -1,6 +1,7 @@
 // 3D graphics area: orthographic camera, SOLIDWORKS-style navigation, picking, highlighting, previews.
 
 import * as THREE from "three";
+import { componentOf, selectionComponent } from "./lib/component.js";
 
 // Decode /api/mesh.bin: magic "OSWXMESH", version, header length, compact JSON header in which {"$buf": i}
 // marks the little-endian typed arrays that follow, back to back. Builds the same object setMesh() expects.
@@ -80,7 +81,7 @@ export class Viewport {
     }
     this.faces = new Map(); this.edges = new Map(); this.sketchEnts = []; this.planeObjs = new Map(); this.refObjs = new Map();
     this.style = "shaded_edges";
-    this.hover = null; this.selection = [];
+    this.hover = null; this.selection = []; this.selectedParts = new Set();
     this.shownPlanes = new Set(); this.planesOff = false; this.activeSketch = null; this.hiddenSketches = new Set();
     this.hiddenComponents = new Set(); this.viewHistory = [];
     this.mouse = { preset: "solidworks", zoomReverse: false };
@@ -345,7 +346,7 @@ export class Viewport {
     const delta = {};
     for (const [n, x] of Object.entries(poses || {})) if (current[n]) delta[n] = M(x).multiply(M(current[n]).invert());
     for (const obj of [...this.faces.values(), ...this.edges.values()]) {
-      const comp = obj.userData.id.split("/")[0], d = delta[comp];
+      const comp = componentOf(obj.userData.id), d = delta[comp];
       obj.matrixAutoUpdate = !d; if (d) obj.matrix.copy(d); else obj.matrix.identity();
       obj.matrixWorldNeedsUpdate = true;
     }
@@ -449,7 +450,7 @@ export class Viewport {
   }
 
   // assembly Hide/Show Components: ids are "Component/Face3"
-  componentShown(id) { return !this.hiddenComponents.size || !this.hiddenComponents.has(String(id).split("/")[0]); }
+  componentShown(id) { return !this.hiddenComponents.size || !this.hiddenComponents.has(componentOf(id)); }
   setHiddenComponents(names) { this.hiddenComponents = new Set(names); this.applyStyle(); }
 
   setFeatureFaces(hover, sel) { // FeatureManager cross-highlighting
@@ -459,18 +460,32 @@ export class Viewport {
   }
 
   setHover(h) { if (JSON.stringify(h) !== JSON.stringify(this.hover)) { this.hover = h; this._applyHighlights(); } }
-  setSelection(list) { this.selection = list.slice(); this._applyHighlights(); }
+  setSelection(list) {
+    this.selection = list.slice();
+    this.selectedParts = new Set(list.map(selectionComponent).filter(Boolean));
+    this._applyHighlights();
+  }
 
   _applyHighlights() {
     const isSel = (k, id, sk) => this.selection.some((s) => s.kind === k && s.id === id && (!sk || s.sketch === sk));
     const isHov = (k, id, sk) => this.hover && this.hover.kind === k && this.hover.id === id && (!sk || this.hover.sketch === sk);
+    const inPart = (id) => this.selectedParts.size && this.selectedParts.has(componentOf(id));
+    const partColor = tint(COL.sel), partEdge = new THREE.Color(COL.sel).multiplyScalar(0.35).getHex();
     for (const [id, m] of this.faces) {
       const a = m.userData.analysis; // analysis colouring wins over the appearance colour
       const base = this.style === "hlr" ? 0xffffff : Array.isArray(a) ? 0xffffff : a ?? m.userData.base ?? COL.body;
       if (!m.material.color) continue; // matcap (zebra) material
-      m.material.color.setHex(isSel("face", id) || this.selFaces.has(id) ? tint(COL.sel) : isHov("face", id) || this.hoverFaces.has(id) ? tint(COL.hover) : base);
+      // Keep an individual face pick distinct from the rest of its occurrence.
+      const selected = inPart(id);
+      let color = selected ? partColor : base;
+      if (isSel("face", id) || this.selFaces.has(id)) color = selected ? COL.sel : partColor;
+      else if (isHov("face", id) || this.hoverFaces.has(id)) color = tint(COL.hover);
+      m.material.color.setHex(color);
     }
-    for (const [id, l] of this.edges) l.material.color.setHex(isSel("edge", id) ? COL.sel : isHov("edge", id) ? COL.hover : COL.edge);
+    for (const [id, l] of this.edges) {
+      const base = inPart(id) ? partEdge : COL.edge;
+      l.material.color.setHex(isSel("edge", id) ? COL.sel : isHov("edge", id) ? COL.hover : base);
+    }
     for (const o of this.sketchEnts) {
       const { id, sketch, baseColor } = o.userData;
       o.material.color.setHex(isSel("sketch", id, sketch) ? COL.sel : isHov("sketch", id, sketch) ? COL.hover : baseColor);
