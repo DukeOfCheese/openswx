@@ -3,6 +3,7 @@
 import { icon } from "../icons.js";
 import { el, escapeHtml, SPECS } from "../propman.js";
 import { $ } from "../lib/dom.js";
+import { selectionComponent } from "../lib/component.js";
 import { TYPE_ICON, CURVE_TYPES } from "../lib/constants.js";
 
 const MIXIN = {
@@ -108,7 +109,6 @@ const MIXIN = {
       if (opts.error) { const b = el("span", "badge", "!"); b.title = opts.error; r.append(b); }
       if (opts.marks) r.append(...opts.marks);
       if (opts.component) r.dataset.component = opts.component;
-      if (opts.selected) r.classList.add("selected");
       r.onclick = (e) => opts.click?.(e); r.ondblclick = (e) => opts.dbl?.(e); r.oncontextmenu = (e) => { e.preventDefault(); opts.ctx?.(e); };
       tree.append(r);
     };
@@ -123,9 +123,11 @@ const MIXIN = {
         cls: (this.hiddenComps.has(c.name) ? "suppressed" : "") + (c.cloud?.placeholder ? " asm-placeholder" : ""),
         component: c.name, marks: [...this.asmMarks(c), ...(c.cloud?.pending_repin // (edited in context: re-pinned once the edits reach the server)
           ? [Object.assign(el("span", "asm-pend", "◷"), { title: "Your edits will be used once sent" })] : [])],
-        selected: this.selection.some((s) => s.kind === "component" && s.id === c.name),
-        click: (e) => this.setSelection(e.ctrlKey ? (this.selection.some((s) => s.kind === "component" && s.id === c.name)
-          ? this.selection.filter((s) => !(s.kind === "component" && s.id === c.name)) : [...this.selection, it]) : [it]),
+        click: (e) => {
+          if (!e.ctrlKey && !e.metaKey) return this.setSelection([it]);
+          const rest = this.selection.filter((s) => selectionComponent(s) !== c.name);
+          this.setSelection(rest.length === this.selection.length ? [...rest, it] : rest);
+        },
         ctx: (e) => this.ctxMenu(e, [
           ...(!c.subassembly && !c.derived ? [["edit", "Edit Part (in context)", () => this.run("edit_in_context", { component: c.name }).then(() => this.vp.zoomFit())]] : []),
           ...(c.subassembly && c.cloud?.document ? [["assembly", "Open Subassembly", () => this.run("collab_open", { document_id: c.cloud.document }).then(() => { this.vp.zoomFit(); this.refreshCollab(); })]] : []),
@@ -164,6 +166,16 @@ const MIXIN = {
         ctx: (e) => this.ctxMenu(e, [["explode", m.explode.active ? "Collapse" : "Explode", () => this.run("set_exploded", { exploded: !m.explode.active })],
           ["trash", "Delete Exploded View", () => this.run("set_exploded", { exploded: false, clear: true })]]) });
       for (const st of m.explode.steps) row("explode", `${st.name}: ${st.components.join(", ")} ${st.distance} mm`, 1.4);
+    }
+    this.syncComponentRows();
+  },
+
+  syncComponentRows(reveal) {
+    const selected = new Set(this.selectedComponentsAny());
+    for (const row of document.querySelectorAll("#tree [data-component]")) {
+      const name = row.dataset.component;
+      row.classList.toggle("selected", selected.has(name));
+      if (name === reveal) row.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   },
 
@@ -610,7 +622,11 @@ const MIXIN = {
   async hoverFeature(name) { this.vp.setFeatureFaces(name ? await this.featureFaces(name) : []); },
 
   async syncFeatureHighlight() {
-    if (this.model.kind === "assembly" || this.sk.active) { this.vp.setFeatureFaces(undefined, []); this.relatedFeatures = null; return; }
+    if (this.model.kind === "assembly" || this.sk.active) {
+      if (this.vp.selFaces.size) this.vp.setFeatureFaces(undefined, []);
+      this.relatedFeatures = null;
+      return;
+    }
     const feats = this.selection.filter((s) => s.kind === "feature").map((s) => s.id);
     const faces = this.selection.filter((s) => s.kind === "face").map((s) => s.id);
     const owners = feats.length || faces.length ? await this.faceOwners() : {};
