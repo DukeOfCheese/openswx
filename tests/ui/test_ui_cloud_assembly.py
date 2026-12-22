@@ -374,7 +374,7 @@ def test_insert_component_lists_the_cloud_and_refuses_a_local_file(page, show):
     # an empty assembly places the first component at the origin: fetched, then inserted pinned to its latest state
     page.click(".ai-doc[data-id='p1']")
     page.wait_for_function("window.CALLS.some((c) => c.name === 'insert_component')")
-    assert calls(page, "collab_fetch_state") == [{"document_id": "p1", "seq": 4}]
+    assert calls(page, "collab_fetch_state") == [{"document_id": "p1"}]  # (the latest now, not as listed)
     assert calls(page, "insert_component") == [{"document_id": "p1", "seq": 4, "position": [0, 0, 0]}]
 
 
@@ -390,7 +390,7 @@ def test_replace_component_offers_the_cloud_list(page, show):
     page.check("#rca")
     page.click(".ai-doc[data-id='p1']")
     page.wait_for_function("window.CALLS.some((c) => c.name === 'replace_component')")
-    assert calls(page, "collab_fetch_state") == [{"document_id": "p1", "seq": 4}]
+    assert calls(page, "collab_fetch_state") == [{"document_id": "p1"}]  # (the latest now, not as listed)
     assert calls(page, "replace_component") == [{"name": "A&B-1", "document_id": "p1", "seq": 4, "all_instances": True}]
 
 

@@ -749,6 +749,8 @@ MAX_PINS = 1024
 _NAMES: dict[tuple[str, str], str] = {}
 _MEMO_MU = threading.Lock()  # (_PINS and _NAMES: written with the command lock let go too)
 _NO_CACHE = "this part is not on this computer yet: collab_fetch_state first"
+UNSENT_WAIT = 15.0  # seconds the latest state waits for this user's edits of it to be answered by the server
+UNSENT_OFFLINE_WAIT = 2.0  # of them, while the document is offline (a dropped connection may be back at once)
 _NESTED = "inside another command (a batch): from what is on this computer only"
 
 
@@ -944,17 +946,91 @@ def _fetch_here(url: str, cache, doc: str, seq: int | None, version: str | None,
             "contains": _contains(cache, doc, seq) if kind == "assembly" else set()}
 
 
-def fetch_state(document_id: str, seq: int | None = None, version: str | None = None, cache=None) -> dict:
+@contextlib.contextmanager
+def _receiving(c, hooked: bool):
+    """Let the client `c` apply what arrives for the block, inside a command the collab hook made it `busy` for
+    (doc.Hook: hooked; nothing is applied to any open document while such a command runs). Call with the command lock
+    held; the block lets go of it. What the hook noted of the document is noted again after it."""
+    ours = hooked and c.busy > 0 and c._shown_here()
+    if ours:
+        c.busy -= 1
+    try:
+        yield
+    finally:
+        if ours:
+            c.busy += 1
+            if not c.closed and c.doc is not None:
+                c._catch_up()
+                c._prime()
+
+
+def _wait_unsent(url: str, doc: str, hooked: bool) -> None:
+    """Before the latest state of `doc` is taken: this user's edits of it still waiting for the server are waited for
+    (the command lock let go, at most UNSENT_WAIT s), so the state has them. DocumentError when they stay unsent
+    (offline, held, a viewer's, inside a batch, or waiting in the store of a closed document): an older state never
+    stands for the latest without a word. hooked: the command is one the collab hook runs around."""
+    from openswx.collab import ids, store
+    _, client = _need()
+    c = client.CLIENTS.get(doc)
+    if c is None or c.closed:
+        peeked = store.peek(ids.host_of(url), doc)
+        if peeked is not None and peeked.pending:
+            meta = _stored_meta(url, doc) or {}
+            _refuse_unsent(meta.get("name"), peeked.pending, "it is closed: open it so that they are sent", None)
+        return
+
+    def waiting() -> bool:
+        with c.mu:
+            return not c.closed and c.engine is not None and c.engine.has_pending
+
+    def done() -> None:
+        if c.closed:  # (closed meanwhile: what it had not sent waits in its store)
+            _wait_unsent(url, doc, hooked)
+
+    def stuck() -> bool:
+        return c.held_reason is not None or c.read_only
+    if not waiting():
+        return done()
+    with _receiving(c, hooked), unlocked():
+        nested = lock_held()
+        start = time.monotonic()
+        offline_since = None
+        while not nested and waiting() and not stuck() and (now := time.monotonic()) - start < UNSENT_WAIT:
+            offline_since = None if c.online else offline_since if offline_since is not None else now
+            if offline_since is not None and now - offline_since >= UNSENT_OFFLINE_WAIT:
+                break
+            time.sleep(0.02)
+    if not waiting():
+        return done()
+    why = ("inside a batch they cannot be waited for" if nested else "they are held on this computer" if stuck()
+           else "it is offline" if not c.online else "no answer yet")
+    with c.mu:
+        n, seq = c.engine.pending_count, c.engine.seq
+    _refuse_unsent(c.cloud_name, n, why, seq)
+
+
+def _refuse_unsent(name, n: int, why: str, seq: int | None) -> None:
+    the = f" (seq={seq} takes the state the server has)" if seq is not None else ""
+    raise DocumentError(f"{name or 'that document'} has {n} change{'' if n == 1 else 's'} the server does not have yet "
+                        f"({why}), and its latest state would leave {'it' if n == 1 else 'them'} out: try again once "
+                        f"sent{the}")
+
+
+def fetch_state(document_id: str, seq: int | None = None, version: str | None = None, cache=None,
+                hooked: bool = False) -> dict:
     """A state of a cloud document, fetched into the state cache with the command lock let go (call with it held,
     as a command): {document_id, seq, version, kind, name, content (blobs in), contains (the documents its tree
     uses; None: not known)}. Inside a command that cannot let go of the lock, or offline, from this computer only
-    (`_fetch_here`). DocumentError for a hostile pin (`check_pin`) before anything is fetched."""
+    (`_fetch_here`). The latest state has this user's edits made so far, or is refused (`_wait_unsent`, which takes
+    `hooked`). DocumentError for a hostile pin (`check_pin`) before anything is fetched."""
     check_pin(document_id, seq, version)
     auth, _ = _need()
     from openswx.collab import ids
     url = auth.server()
     if not url or not auth.token():
         raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+    if seq is None and version is None:
+        _wait_unsent(url, document_id, hooked)
     cache = cache if cache is not None else _cache_for(url)
     got, free = None, False
     with unlocked():
@@ -974,7 +1050,9 @@ def collab_fetch_state(document_id: str, seq: int | None = None, version: str | 
     state uses), so insert_component / replace_component with that document_id can use it even inside a batch
     (a command inside a batch cannot wait for the server). document_id: from collab_insertable. seq: that state
     (a change number); version: a named version's name (e.g. 'Rev A'); neither: the latest (the open document's
-    confirmed seq, else the server's). Offline: the state kept on this computer for a document opened here.
+    confirmed seq, else the server's); your own edits of it still on their way to the server are waited for, and
+    when they cannot be sent it is refused (seq takes the state the server has). Offline: the state kept on this
+    computer for a document opened here.
     Returns {document_id, seq, version, kind ('part' or 'assembly'), name}."""
     got = fetch_state(document_id, seq, version)
     return {k: got[k] for k in ("document_id", "seq", "version", "kind", "name")}
@@ -1003,7 +1081,7 @@ def _cloud_target(asm, document_id: str, seq, version) -> tuple[dict, dict, Any]
         raise DocumentError("an assembly cannot contain itself")
     if (auth.server() or "").rstrip("/") != c.server:
         raise DocumentError("signed in to another collaboration server than this assembly's")
-    got = fetch_state(document_id, seq, version, cache=c.cache)
+    got = fetch_state(document_id, seq, version, cache=c.cache, hooked=True)
     if not any(d is asm for d in APP.documents.values()) or not asm.cloud:
         raise DocumentError(f"{asm.name} was closed meanwhile: nothing was changed")
     if got.get("contains") and c.doc_id in got["contains"]:
