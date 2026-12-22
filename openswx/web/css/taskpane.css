@@ -168,3 +168,45 @@
 #modal-box code {
   overflow-wrap: anywhere;
 }
+
+/* marks for the agent */
+.mark-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+.mark-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--chrome-2);
+  overflow-wrap: anywhere;
+}
+.mark-row b {
+  color: var(--mark);
+}
+.mark-row.done,
+.mark-row.done b {
+  color: var(--muted);
+}
+.mark-row .reply {
+  color: var(--text-2);
+  margin-top: 3px;
+}
+.mark-x {
+  align-self: start;
+  border: 0;
+  background: none;
+  padding: 2px;
+  color: var(--icon-ink);
+  cursor: pointer;
+}
+.mark-x svg {
+  width: 16px;
+  height: 16px;
+}
+#tp-agent .mark-row:last-of-type {
+  margin-bottom: 14px;
+}

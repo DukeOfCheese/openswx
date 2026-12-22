@@ -11,6 +11,7 @@ import { installHome } from "./home.js";
 import { installBrowser } from "./files.js";
 import { installCollab } from "./collab.js";
 import { installAsmCloud } from "./asmcloud.js";
+import { installMarks } from "./marks.js";
 import { installUi } from "./mixins/ui.js";
 import { installTree } from "./mixins/tree.js";
 import { installSketchPm } from "./mixins/sketch-pm.js";
@@ -215,6 +216,7 @@ class App {
     if (this.sk.showDims) await this.showFeatureDims(this.sk.showDims.feature, true);
     if (this.measureOpen) this.updateMeasure();
     if (this.lastKind !== (this.model.kind || "part")) { this.lastKind = this.model.kind || "part"; this.renderCommandManager(); }
+    await this.loadMarks();
     this.renderTree(); this.renderTitle(); this.renderStatus(); this.renderQuickAccessState(); this.renderTaskPane(); this.renderConfirm();
     this.homeCheck();
     this.syncNativeMenu(); // (the Window menu lists the open documents)
@@ -265,4 +267,5 @@ installHome(App);
 installBrowser(App);
 installCollab(App);
 installAsmCloud(App);
+installMarks(App);
 window.app = new App();

@@ -10,6 +10,7 @@ const MIXIN = {
     const vp = this.vp;
     vp.on("move", (e) => {
       this.lastMouse = { x: e.x, y: e.y };
+      if (this.marking) return this.markMove(e);
       if (this.placing) return this.placingMove(e);
       if (this.box) return this.moveBox(e);
       if (this.gesture) return this.moveGesture(e);
@@ -22,6 +23,7 @@ const MIXIN = {
     });
     vp.on("leave", () => vp.setHover(null));
     vp.on("down", (e) => {
+      if (this.marking) return this.markDown(e);
       if (this.placing) return;
       if (this.sk.active && this.sk.down(e)) return;
       if (e.button === 2 && !e.event.ctrlKey) { this.gesture = { x: e.x, y: e.y }; return; }
@@ -34,12 +36,14 @@ const MIXIN = {
       if (!this.awaitPlane && (!this.sk.active || this.sk.tool === "select")) this.box = { x0: e.x, y0: e.y, x1: e.x, y1: e.y };
     });
     vp.on("up", async (e) => {
+      if (this.marking) return this.markUp(e);
       if (this.box) return this.endBox(e);
       if (this.gesture) return this.endGesture(e);
       if (this.compDrag) return this.endCompDrag(e);
       if (this.sk.active) await this.sk.up(e);
     });
     vp.on("click", async (e) => {
+      if (this.marking) return; // (its up did the work)
       $("#minitb").classList.add("hidden"); this.hideFeatureDims();
       if (this.placing) return this.placingClick(e);
       if (this.sk.active && await this.sk.click(e)) return;
@@ -60,7 +64,7 @@ const MIXIN = {
       if (pick) this.enterSketch(pick.sketch);
     });
     vp.on("rightclick", (e) => {
-      if (this.suppressContext) return;
+      if (this.suppressContext || this.marking) return;
       if (this.sk.active) {
         const ents = this.selection.filter((s) => s.kind === "sketch");
         this.ctxMenu(e.event, [["select", "Select", () => this.setSketchTool("select")], ["line", "Line", () => this.setSketchTool("line")], ["rectangle", "Corner Rectangle", () => this.setSketchTool("rectangle")],
@@ -72,7 +76,7 @@ const MIXIN = {
         return;
       }
       const pick = vp.pick(e.x, e.y, { kinds: this.filterKinds() });
-      const items = [["select", "Select Other", () => this.selectOther(e)], ["zoom_fit", "Zoom to Fit", () => vp.zoomFit()]];
+      const items = [["select", "Select Other", () => this.selectOther(e)], ["zoom_fit", "Zoom to Fit", () => vp.zoomFit()], ["mark", "Mark for Agent", () => this.markStart()]];
       if (this.pm.active) items.unshift(["ok", "OK", () => this.pmOK()], ["cancel", "Cancel", () => this.pmCancel()], "-");
       if (pick?.kind === "face" && this.model.kind === "assembly") {
         const comp = pick.id.split("/")[0];

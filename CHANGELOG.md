@@ -6,6 +6,14 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Added
+
+- **Mark for Agent.** Circle a spot on the model (M, the toolbar over the model, or Tools > Mark for Agent) and
+  write what to change there. Marks show as numbered pins and in the Agent activity pane. An agent reads them with
+  `list_marks` (your note, the faces and edges in the loop by persistent name, so they stay right after other edits,
+  and a picture of the view with your loop on it) and answers with `resolve_mark`, which ticks the mark off with its
+  reply. Marks are kept while the document is open and are not saved in the file.
+
 ## 0.7.0 (2026-12-22)
 
 Cloud libraries shared across an organisation and copying a cloud project, partial open of SOLIDWORKS parts whose

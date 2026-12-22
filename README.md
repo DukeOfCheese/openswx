@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->489 commands, 469 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->494 commands, 471 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
@@ -212,6 +212,8 @@ What an agent sees and can do:
   to how it was; if all succeed, the batch is a single Undo step.
 - **Stable references.** `get_topology` gives every face and edge an id and a persistent name that survives
   later edits, so an agent can select geometry reliably.
+- **Pointing at things.** Circle a spot on the model (M) and write what to change there; `list_marks` gives the
+  agent your note, the faces and edges in the loop and a picture of it, and `resolve_mark` ticks it off.
 - **Seeing the model.** `get_view_image` returns a picture; `get_mass_properties` and the `openswx://model`
   and `openswx://feature/{name}` resources return numbers and the feature tree.
 - **Tool hints.** Each tool carries MCP annotations (read-only, destructive) so clients can ask before
