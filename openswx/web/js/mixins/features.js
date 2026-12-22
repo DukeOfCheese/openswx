@@ -81,11 +81,12 @@ const MIXIN = {
     this.previewTimer = setTimeout(async () => {
       if (!this.pm.active) return;
       const spec = this.pm.spec;
+      const session = this.pm.session, n = this.previewSeq = (this.previewSeq || 0) + 1;
       if (spec.noPreview) return; // commands that are not model features (or add several) have no preview
       const cmd = spec.commandFor ? spec.commandFor(this.pm.values) : spec.command;
       const req =this.editing ? { name: "redefine_feature", args: { name: this.editing, command_name: cmd, args } } : { name: cmd, args };
       const res = await this.api("/api/preview", req);
-      if (!this.pm.active) return;
+      if (!this.pm.active || this.pm.session !== session || this.previewSeq !== n) return; // (another panel, or newer values)
       // like SOLIDWORKS: until something is picked the PropertyManager shows its prompt, not an error
       const selFields = (spec.groups || []).flatMap((g) => (g.fields || []).filter((f) => f.type === "selection"));
       const nothingPicked = selFields.length > 0 && selFields.every((f) => !(this.pm.values[f.key] || []).length);
@@ -96,13 +97,21 @@ const MIXIN = {
   },
 
   async pmOK(args = this.pm.args()) {
-    const spec = this.pm.spec;
+    const spec = this.pm.spec, session = this.pm.session;
+    if (this.pmBusy === session) return; // (a double-click on OK, or Enter twice: one feature, not two)
+    const bad = this.pm.badNumber();
+    if (bad) return this.pm.setMessage(`${bad}: enter a number.`, true);
+    this.pmBusy = session;
     try {
       const cmd = spec.commandFor ? spec.commandFor(this.pm.values) : spec.command;
       if (this.editing) await this.run("redefine_feature", { name: this.editing, command_name: cmd, args }, { quiet: true });
       else await this.run(cmd, args, { quiet: true });
-    } catch (err) { this.pm.setMessage(String(err.message || err), true); return; }
-    this.closePM();
+    } catch (err) {
+      if (this.pm.session === session && this.pm.active) this.pm.setMessage(String(err.message || err), true);
+      else this.toast(String(err.message || err), "err"); // (its panel was closed meanwhile)
+      return;
+    } finally { if (this.pmBusy === session) this.pmBusy = null; }
+    if (this.pm.session === session && this.pm.active) this.closePM(); // (not a panel opened since)
   },
 
   pmCancel() { this.closePM(); },
@@ -121,7 +130,7 @@ const MIXIN = {
     if (!key) return this.toast(`${f.type} features cannot be edited in the UI yet`, "err");
     if (!(await this.collabLock(name, "pm"))) return; // (a cloud document: the panel is yours alone while open)
     const res = await this.api("/api/command", { name: "get_feature", args: { name } });
-    if (!res.ok) { this.collabRelease("pm"); return; }
+    if (!res.ok) { this.collabRelease("pm"); return this.toast(res.error, "err"); }
     const spec = SPECS[key];
     this.openPM(spec, { initial: spec.fromParams(res.result.params), edit: name });
   },

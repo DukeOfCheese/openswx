@@ -1059,6 +1059,9 @@ class Sketch:
         for r in refs:
             if r != ORIGIN and r not in self.points and r not in self.entities:
                 raise SketchError(f"unknown reference {r!r}")
+        need = {"fix": 1, "horizontal": 1, "vertical": 1, "symmetric": 3}.get(kind, 2)
+        if len(refs) < need:
+            raise SketchError(f"a {kind} relation needs {need} sketch item{'s' if need > 1 else ''}, not {len(refs)}")
         rid = self._id("R")
         rel = {"id": rid, "label": self._take(rid), "type": kind, "refs": list(refs)}
         if kind == "fix":

@@ -25,6 +25,8 @@ def flow_study(body, direction, speed: float, fluid: str = "air", cells_across: 
     if props is None:
         raise ValueError(f"unknown fluid {fluid!r}: air or water")
     d = np.asarray(direction, float)
+    if not np.linalg.norm(d) > 0:
+        raise ValueError("the flow direction must not be zero")
     d = d / np.linalg.norm(d)
     bb = body.bounding_box()
     L = max(bb.size.X, bb.size.Y, bb.size.Z)

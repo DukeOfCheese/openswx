@@ -26,6 +26,7 @@ from openswx.session import (
     Vec2,
     command,
 )  # noqa: F401
+from openswx.system import safefile
 
 __all__ = ["create_drawing", "drawing_settings", "drawing_move_view", "drawing_add_note", "drawing_add_datum",
            "drawing_add_gdt", "drawing_edit_annotation", "drawing_delete_annotation", "drawing_new",
@@ -50,7 +51,7 @@ def create_drawing(path: str | None = None, sheet: SheetSize = "A3",
     if path:
         p = Path(path)
         if p.suffix.lower() != ".svg":
-            p = p.with_suffix(".svg")
+            p = safefile.with_ext(p, ".svg")
         p.write_text(d["svg"], encoding="utf-8")
         d["path"] = str(p.resolve())
     return {k: v for k, v in d.items() if k != "svg"} | ({"svg_length": len(d["svg"])} if path else {"svg": d["svg"]})
@@ -914,7 +915,7 @@ def export_drawing(path: str, format: Literal["pdf", "dxf", "dwg", "svg"] | None
     p = Path(path)
     fmt = (format or p.suffix.lstrip(".") or "pdf").lower()
     if p.suffix.lower() != "." + fmt:
-        p = p.with_suffix("." + fmt)
+        p = safefile.with_ext(p, "." + fmt)
     st = _drawing_state(APP.active_doc)
     if st.get("sheets"):  # every sheet: one PDF page each; DXF / SVG: one file per sheet (name-Sheet2, ...)
         from openswx.drawing.drawing_export import svgs_to_pdf

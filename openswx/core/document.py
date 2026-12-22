@@ -338,19 +338,17 @@ class PartDocument:
         path = path or self.path
         if not path:
             raise DocumentError("no file path given")
-        p = Path(path)
-        if p.suffix.lower() != ".oswprt":
-            p = p.with_suffix(".oswprt")
-        p.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        from openswx.system import safefile
+        p = safefile.with_ext(path, ".oswprt")
+        safefile.write_text(p, json.dumps(self.to_dict(), indent=1))
         self.path, self.name, self.dirty = str(p), p.stem, False
         return str(p)
 
     def save_copy(self, path: str) -> str:
         """Write the part to `path` (.oswprt) as a copy: the open document keeps its name, file and state."""
-        p = Path(path)
-        if p.suffix.lower() != ".oswprt":
-            p = p.with_suffix(".oswprt")
-        p.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        from openswx.system import safefile
+        p = safefile.with_ext(path, ".oswprt")
+        safefile.write_text(p, json.dumps(self.to_dict(), indent=1))
         return str(p)
 
     @classmethod

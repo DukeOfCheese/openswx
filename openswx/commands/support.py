@@ -535,10 +535,9 @@ def _read_foreign(path: str, config: int | None = None):
     """(shape, notes) of a SOLIDWORKS part, Parasolid or IGES file. Read in a child process with a time limit
     (isolated.py), so a file the kernel hangs or crashes on costs that file and not the application; a body
     already in the disk cache is used directly."""
-    import multiprocessing
 
     from openswx.system import isolated
-    if not isolated.enabled() or multiprocessing.current_process().name != "MainProcess":
+    if not isolated.available():
         return isolated.read_geometry_here(path, config)
     if path.lower().endswith(".sldprt"):
         from openswx.system import cache
@@ -621,6 +620,8 @@ def _direction(direction) -> tuple:
             from openswx.core.features import resolve_plane
             d = tuple(resolve_plane(APP.doc.ctx, direction).z_dir)
         return d
+    if not any(direction):
+        raise DocumentError("the direction must not be zero")
     return tuple(direction)
 
 
@@ -722,7 +723,7 @@ def _measure_item(item):
         return _Vx(*p), {"kind": "vertex", "id": "Vertex", "point": p}
     doc = APP.active_doc
     if getattr(doc, "kind", "part") == "assembly" or "/" in item:
-        comp, _, sub = item.partition("/")
+        comp, sub = APP.asm.split_id(item)
         shapes = dict((c.name, sh) for c, sh in APP.asm.world_shapes())
         if comp not in shapes:
             raise DocumentError(f"no component {comp!r}")

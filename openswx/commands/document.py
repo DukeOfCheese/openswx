@@ -292,12 +292,12 @@ def _save_original(d, target: Path, content: dict | None) -> str:
     opened; failing both, the file it was opened from, copied byte for byte."""
     import shutil
     ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
-    if target.suffix.lower() != ext:
-        target = target.with_suffix(ext)
+    from openswx.system import safefile
+    target = safefile.with_ext(target, ext)
     if isinstance(content, bytes):
-        target.write_bytes(content)
+        safefile.write_bytes(target, content)
     elif content is not None:
-        target.write_text(json.dumps(content, indent=1), encoding="utf-8")
+        safefile.write_text(target, json.dumps(content, indent=1))
     elif getattr(d, "path", None) and Path(d.path).is_file():
         shutil.copyfile(d.path, target)
     else:
@@ -343,10 +343,9 @@ def save_part(path: str | None = None) -> dict:
     c = getattr(d, "_collab", None)
     vo = getattr(d, "view_only", None) if c is None or getattr(c, "closed", True) else None
     if vo is not None:
-        target = Path(path) if path else None
+        from openswx.system import safefile
         ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
-        if target is not None and target.suffix.lower() != ext:
-            target = target.with_suffix(ext)
+        target = safefile.with_ext(path, ext) if path else None
         if target is None or _same_file(target, getattr(d, "path", None)):
             raise DocumentError(f"{d.name} is view only: {vo['message']} It is never saved over; give a path to "
                                 f"save a copy (Save As)")
@@ -419,8 +418,8 @@ def save_drawing_document(path: str | None = None) -> dict:
         ref = os.path.relpath(model, dp.parent)
     except ValueError:  # another drive: keep the full path
         ref = str(model)
-    dp.write_text(json.dumps({"format": "openswx-drawing", "version": 1, "model": ref, "drawing": d.drawing}, indent=1),
-                  encoding="utf-8")
+    from openswx.system import safefile
+    safefile.write_text(dp, json.dumps({"format": "openswx-drawing", "version": 1, "model": ref, "drawing": d.drawing}, indent=1))
     d.drawing_path = str(dp)
     return {"saved": str(dp), "model": str(model)}
 
@@ -485,6 +484,9 @@ def export_file(path: str, format: str | None = None) -> dict:
     if spec is None or not spec.export:
         raise DocumentError(f"unsupported export format {key!r}; exports: {', '.join(f.id for f in formats.all_formats() if f.export)}")
     fmt = spec.id
+    from openswx.system import safefile
+    safefile.check_writable(path)  # (several writers below only return False, or nothing, when they cannot write)
+    ok = True
     if spec.plugin:
         try:
             spec.writer(body, str(path))
@@ -493,7 +495,7 @@ def export_file(path: str, format: str | None = None) -> dict:
         except Exception as exc:  # noqa: BLE001 - a plugin's own error, reported with its name
             raise DocumentError(f"{spec.name} writer (plugin {spec.plugin}) failed: {type(exc).__name__}: {exc}") from exc
     elif fmt == "step":
-        export_step(body, path)
+        ok = export_step(body, path)
     elif fmt == "iges":
         from nanocct.IGESControl import IGESControl_Writer
         w = IGESControl_Writer("MM", 1)  # 1: BRep solids (faces, shells and solids kept)
@@ -507,11 +509,11 @@ def export_file(path: str, format: str | None = None) -> dict:
         m.add_shape(body, linear_deflection=0.01, angular_deflection=0.1)
         m.write(str(path))
     elif fmt in ("gltf", "glb"):
-        export_gltf(body, str(path), binary=fmt == "glb", linear_deflection=0.01, angular_deflection=0.1)
+        ok = export_gltf(body, str(path), binary=fmt == "glb", linear_deflection=0.01, angular_deflection=0.1)
     elif fmt == "stl":
-        export_stl(body, path, tolerance=0.01, angular_tolerance=0.1)
+        ok = export_stl(body, path, tolerance=0.01, angular_tolerance=0.1)
     elif fmt == "brep":
-        export_brep(body, path)
+        ok = export_brep(body, path)
     elif fmt == "x_t":
         from openswx.exchange.parasolid_write import XTWriteError, write_xt
         try:
@@ -520,6 +522,8 @@ def export_file(path: str, format: str | None = None) -> dict:
             raise DocumentError(f"Parasolid export: {exc}") from exc
     else:
         raise DocumentError(f"unsupported export format {fmt!r}")
+    if ok is False or not Path(path).is_file():
+        raise DocumentError(f"the {spec.name} file could not be written: '{Path(path)}'")
     return {"exported": str(Path(path).resolve()), "format": fmt}
 
 
