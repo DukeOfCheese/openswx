@@ -397,8 +397,14 @@ def confirm_close(window, message: str) -> bool:
     return bool(window.create_confirmation_dialog("openswx", message))
 
 
+class NoWebView(RuntimeError):
+    """This computer has nothing to show the window with (on Linux: neither GTK nor Qt for Python)."""
+
+
 def run(port: int = 8765, file: str | None = None) -> int:
+    """Run the app in its own window until it closes. NoWebView when no window can be made here."""
     import webview
+    from webview.errors import WebViewException
 
     api = DesktopApi()
     mac = sys.platform == "darwin"  # (there the content goes under a transparent title bar; see integrate_title_bar)
@@ -472,7 +478,10 @@ def run(port: int = 8765, file: str | None = None) -> int:
         except Exception:  # noqa: BLE001 - the splash may not be ready yet, or already replaced
             pass
 
+    booted = threading.Event()
+
     def boot():  # (on pywebview's worker thread, once the window is up)
+        booted.set()
         watch, base, done = _ImportWatch(), len(sys.modules), threading.Event()
         sys.meta_path.insert(0, watch)
 
@@ -523,7 +532,12 @@ def run(port: int = 8765, file: str | None = None) -> int:
         print(f"openswx: agents can connect over MCP at http://127.0.0.1:{p}/mcp "
               "(header Authorization: Bearer <token>; the token: `openswx-cli token`)", file=sys.stderr)
 
-    webview.start(boot, private_mode=False)
+    try:
+        webview.start(boot, private_mode=False)
+    except WebViewException as exc:
+        if booted.is_set():
+            raise
+        raise NoWebView(str(exc)) from exc
     for server in servers:
         server.should_exit = True
     from openswx import collab
