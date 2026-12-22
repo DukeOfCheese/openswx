@@ -48,8 +48,9 @@ class App {
     this.initCollab();
     this.loadUserSettings();
     this.homeStart();
-    // Let the event stream load the final document once, after recovery or cancellation.
-    this.checkRecovery().finally(() => this.connect());
+    // (not held back until recovery is answered: Home hides once the document it opened over is replaced)
+    this.connect();
+    this.checkRecovery();
     // leaving with unsaved changes asks first (the desktop window has its own check on close)
     window.addEventListener("beforeunload", (e) => { if (!this.desk && (this.docs?.documents || []).some((d) => d.dirty)) { e.preventDefault(); e.returnValue = ""; } });
   }

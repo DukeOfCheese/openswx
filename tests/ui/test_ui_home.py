@@ -1,6 +1,7 @@
 """The Home page in a real browser (show_home on): shown at start, hidden by every way out, back from
 File > Home, and opening a recent file leaves no stray empty part. Needs Playwright, like test_ui_smoke.py."""
 
+import json
 import os
 import socket
 import subprocess
@@ -18,11 +19,16 @@ TOKEN = "ui-home-token-0123456789abcdefghijklmnopqrstuvwx"
 
 
 @pytest.fixture(scope="module")
-def server(tmp_path_factory):
+def home_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("home")
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory, home_dir):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    env = dict(os.environ, OPENSWX_HOME=str(tmp_path_factory.mktemp("home")), OPENSWX_TEST_TRASH=str(tmp_path_factory.mktemp("trash")), OPENSWX_TOKEN=TOKEN,
+    env = dict(os.environ, OPENSWX_HOME=str(home_dir), OPENSWX_TEST_TRASH=str(tmp_path_factory.mktemp("trash")), OPENSWX_TOKEN=TOKEN,
                OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_SHOW_HOME="1", OPENSWX_UI_EVAL="1")
     proc = subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(port)], cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -200,6 +206,35 @@ def test_an_agent_at_work_hides_home(page):
     page.wait_for_function(SHOWN)
     page.evaluate("window.app.onAgent({command: 'extrude', ok: true})")
     page.wait_for_function(HIDDEN)
+
+
+def leave_autosave(home_dir, name, doc):
+    """An autosaved copy as an openswx that is no longer running leaves it."""
+    dead = home_dir / "recovery" / "999999999-1"
+    dead.mkdir(parents=True, exist_ok=True)
+    (dead / f"{name}.json").write_text(json.dumps({"name": name, "kind": "part"}))
+    (dead / f"{name}.oswprt").write_text(json.dumps(doc.to_dict()))
+
+
+@pytest.mark.parametrize("solid", [True, False], ids=["a part", "an empty part"])
+def test_a_recovered_document_is_not_left_behind_home(server, home_dir, page, solid):
+    from openswx.core.document import PartDocument
+
+    load(page, server + f"/?token={TOKEN}")
+    page.evaluate("""async () => {  // back to the start: only the untouched part, so that Home shows
+        for (const d of (await T.docs())) await T.run('close_document', {name: d});
+    }""")
+    doc = PartDocument("Rescued")
+    if solid:
+        doc.add_feature("sketch", {"plane": "Top"}, name="Sketch1")
+    leave_autosave(home_dir, "Rescued", doc)
+    page.goto(server + f"/?token={TOKEN}")
+    page.wait_for_selector("#modal .rcv")
+    assert page.evaluate(SHOWN)  # (behind the dialog, over the untouched part)
+    page.click("#modal-box .btn.primary")
+    page.wait_for_function("app.model?.name === 'Rescued'", timeout=10000)
+    page.wait_for_function(HIDDEN, timeout=5000)
+    assert not (home_dir / "recovery" / "999999999-1" / "Rescued.oswprt").exists()
 
 
 def test_no_script_errors(page):
