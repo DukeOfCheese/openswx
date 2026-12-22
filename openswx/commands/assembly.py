@@ -9,6 +9,7 @@ from typing import Literal
 from openswx import session as _S
 from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
+from openswx.system import safefile
 
 __all__ = ["new_assembly", "insert_component", "add_mate", "redefine_mate", "edit_mate", "delete_mate",
            "move_component", "rotate_component", "fix_component", "delete_component", "component_pattern",
@@ -135,7 +136,7 @@ def add_mate(type: Literal["coincident", "parallel", "perpendicular", "distance"
     linear_coupler: entity1/entity2 = a planar face (its normal) or linear edge of each component giving its
     direction; B travels value (ratio, default 1; negative: opposite) times A's travel."""
     asm = APP.asm
-    comp = lambda sel: sel["component"] if isinstance(sel, dict) else sel.split("/")[0]  # noqa: E731
+    comp = lambda sel: sel["component"] if isinstance(sel, dict) else asm.split_id(sel)[0]  # noqa: E731
     if type == "lock":
         a, b = {"component": comp(entity1)}, {"component": comp(entity2)}
         mate = asm.add_mate(type, a, b)
@@ -333,7 +334,7 @@ def motion_export(mate: str, start: float, end: float, path: str, frames: int = 
             jpegs.append(buf.getvalue())
         write_mjpeg_avi(str(out), jpegs, images[0].width, images[0].height, max(int(fps), 1))
     else:
-        out = out.with_suffix(".gif")
+        out = safefile.with_ext(out, ".gif")
         pal = [im.convert("P", palette=Image.ADAPTIVE) for im in images]
         pal[0].save(out, save_all=True, append_images=pal[1:], duration=int(1000 / max(fps, 1)), loop=0)
     return {"path": str(out.resolve()), "frames": len(images), "bytes": out.stat().st_size}

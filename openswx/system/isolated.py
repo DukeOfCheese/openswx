@@ -1,4 +1,4 @@
-"""Read foreign geometry in a child process, with a time limit.
+"""Read foreign geometry, or do anything else the geometry kernel may crash on, in a child process with a time limit.
 
 The readers for SOLIDWORKS and Parasolid files work on data openswx does not control, and the geometry
 kernel can hang or crash on what they build (a ShapeFix that never returns, a boolean that segfaults); its
@@ -40,32 +40,34 @@ def read_geometry_here(path: str, config: int | None = None):
     return read_xt_shape(path)
 
 
-def _worker(path: str, config, conn, fn=None) -> None:
+def available() -> bool:
+    """Whether to use a child process here: not when it is switched off, nor inside a child already."""
+    import multiprocessing
+    return enabled() and multiprocessing.current_process().name == "MainProcess"
+
+
+def _worker(fn, args, conn) -> None:
     try:
-        from openswx.core.features import encode_shape
-        shape, notes = (fn or read_geometry_here)(path, config)
-        conn.send(("ok", encode_shape(shape), list(notes or [])))
+        conn.send(("ok", fn(*args)))
     except BaseException as exc:  # noqa: BLE001 - whatever went wrong is the answer
         try:
-            conn.send(("error", f"{type(exc).__name__}: {exc}", []))
+            conn.send(("error", f"{type(exc).__name__}: {exc}"))
         except Exception:  # noqa: BLE001
             pass
     finally:
         conn.close()
 
 
-def read_geometry(path: str, config: int | None = None, timeout: float | None = None, _fn=None):
-    """(shape, notes) read in a child process; IsolationError if it runs past `timeout` seconds or the child
-    dies, an ordinary ValueError if the reader itself refuses the file."""
+def compute(fn, *args, doing: str, timeout: float | None = None):
+    """fn(*args) in a child process (fn: a module's top-level function; arguments and result are pickled).
+    IsolationError if it runs past `timeout` seconds or the child dies while `doing` that, ValueError if fn raises."""
     import multiprocessing as mp
     import time
     from multiprocessing.connection import wait
-
-    from openswx.core.features import decode_shape
     timeout = float(timeout if timeout is not None else os.environ.get("OPENSWX_ISOLATE_TIMEOUT", DEFAULT_TIMEOUT))
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe(duplex=False)
-    proc = ctx.Process(target=_worker, args=(path, config, child, _fn), daemon=True)
+    proc = ctx.Process(target=_worker, args=(fn, args, child), daemon=True)
     proc.start()
     result = None
     deadline = time.monotonic() + timeout
@@ -75,7 +77,7 @@ def read_geometry(path: str, config: int | None = None, timeout: float | None = 
             left = deadline - time.monotonic()
             ready = wait([parent, proc.sentinel], max(left, 0)) if left > 0 else []
             if not ready:
-                raise IsolationError(f"reading {os.path.basename(path)} took longer than {timeout:g} s and was stopped")
+                raise IsolationError(f"{doing} took longer than {timeout:g} s and was stopped")
             if parent in ready or parent.poll():
                 result = parent.recv()
             elif not proc.is_alive():
@@ -87,10 +89,24 @@ def read_geometry(path: str, config: int | None = None, timeout: float | None = 
         child.close()
         parent.close()
     if result is None:
-        raise IsolationError(f"the geometry kernel crashed while reading {os.path.basename(path)}")
-    status, data, notes = result
+        raise IsolationError(f"the geometry kernel crashed while {doing}")
+    status, data = result
     if status != "ok":
         raise ValueError(data)
+    return data
+
+
+def _read_encoded(path: str, config, fn=None):
+    from openswx.core.features import encode_shape
+    shape, notes = (fn or read_geometry_here)(path, config)
+    return encode_shape(shape), list(notes or [])
+
+
+def read_geometry(path: str, config: int | None = None, timeout: float | None = None, _fn=None):
+    """(shape, notes) read in a child process; IsolationError if it runs past `timeout` seconds or the child
+    dies, an ordinary ValueError if the reader itself refuses the file."""
+    from openswx.core.features import decode_shape
+    data, notes = compute(_read_encoded, path, config, _fn, doing=f"reading {os.path.basename(path)}", timeout=timeout)
     return decode_shape(data), notes
 
 

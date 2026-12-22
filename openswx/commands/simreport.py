@@ -10,6 +10,7 @@ from pathlib import Path
 from openswx.core.document import DocumentError
 from openswx.commands.support import _sim_doc
 from openswx.session import APP, Vec3, command
+from openswx.system import safefile
 
 __all__ = ["simulation_probe", "simulation_report", "simulation_convergence"]
 
@@ -120,7 +121,7 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
               ".muted{color:#666}</style><body>" + "".join(parts) + "</body></html>")
     p = Path(path)
     if p.suffix.lower() not in (".html", ".htm"):
-        p = p.with_suffix(".html")
+        p = safefile.with_ext(p, ".html")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(page, encoding="utf-8")
     return {"saved": str(p.resolve()), "factor_of_safety": fos, "force_balance_pct": round(100 * balance / size, 4), "probes": probed}

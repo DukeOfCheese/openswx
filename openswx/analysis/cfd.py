@@ -269,6 +269,8 @@ def external_flow(body, direction, speed: float, fluid: str = "air", cells_acros
     if props is None:
         raise ValueError(f"unknown fluid {fluid!r}: air or water")
     d = np.asarray(direction, float)
+    if not np.linalg.norm(d) > 0:
+        raise ValueError("the flow direction must not be zero")
     d = d / np.linalg.norm(d)
     R = _rotation_to_x(d)
     rb = _rotated(body, R)  # the flow runs along +X in this frame

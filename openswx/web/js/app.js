@@ -51,8 +51,16 @@ class App {
     // (not held back until recovery is answered: Home hides once the document it opened over is replaced)
     this.connect();
     this.checkRecovery();
+    // a failure nothing else showed: run() has said its own by the time it throws, a fault in the page has not
+    window.addEventListener("unhandledrejection", (e) => { if (this.unseen(e.reason)) this.toast(this.unseen(e.reason), "err"); });
     // leaving with unsaved changes asks first (the desktop window has its own check on close)
     window.addEventListener("beforeunload", (e) => { if (!this.desk && (this.docs?.documents || []).some((d) => d.dirty)) { e.preventDefault(); e.returnValue = ""; } });
+  }
+
+  // the words for an error nobody has been shown yet, or null (one from run(): its toast is up already)
+  unseen(err) {
+    if (err?.unseen) return err.message;
+    return [TypeError, ReferenceError, RangeError, SyntaxError].some((k) => err instanceof k) ? `Something went wrong in openswx: ${err.message}` : null;
   }
 
   // Document Recovery: autosaved copies left by a session that crashed or was killed
@@ -94,9 +102,20 @@ class App {
     }
   }
 
+  // What was asked for by a command, a preview or an upload always comes back as { ok, ... }: with no answer, or one
+  // that cannot be read, ok is false and `error` says so, for whoever asked to show. Other requests throw.
   async api(path, body) {
-    const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
-    return r.json();
+    let error;
+    try {
+      const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+      error = `openswx could not answer that (error ${r.status}). Details are in the log.`;
+      return await r.json();
+    } catch (err) {
+      console.error(path, body?.name || "", err);
+      error ||= "openswx is not answering. Check that it is still running, then try again.";
+      if (["/api/command", "/api/preview", "/api/upload"].includes(path)) return { ok: false, error };
+      throw Object.assign(new Error(error), { unseen: true });
+    }
   }
 
   // The mesh travels as one binary document (/api/mesh.bin): the big number arrays are typed-array buffers, so
@@ -224,6 +243,10 @@ class App {
     const st = await this.api("/api/state");
     const meshFresh = this.mesh && st.version === this.meshVersion && this.model && this.model.name === st.model.name;
     const mesh = meshFresh ? this.mesh : await this.fetchMesh();
+    const was = this.model?.name, now = st.documents.documents, other = this.version >= 0 && was !== st.model.name // (not the same one, renamed)
+      && (now.length !== this.docs.documents.length || now.some((d) => d.name === was));
+    // a panel or sketch open on the document before belongs to that one (checked before this.model changes)
+    if (other) { if (this.pm.active) this.closePM(); if (this.sk.active) await this.exitSketch(true); }
     const first = this.version < 0 || (this.model && this.model.name !== st.model.name);
     this.version = st.version; this.model = st.model; this.docs = st.documents; this.mesh = mesh; this.meshVersion = st.version;
     if (UNITS.name !== (this.model.units || "mm")) { UNITS.set(this.model.units || "mm"); if (this.pm?.active) this.pm.render(); }

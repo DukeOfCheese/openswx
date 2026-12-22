@@ -68,7 +68,7 @@ const MIXIN = {
         e.preventDefault();
         if (e.shiftKey) return this.showAllComponents();
         const pk = this.vp.pick(this.lastMouse.x, this.lastMouse.y, { kinds: ["face"] });
-        if (pk) this.toggleComponents([pk.id.split("/")[0]]);
+        if (pk) this.toggleComponents([pk.id.slice(0, pk.id.lastIndexOf("/"))]);
         return;
       }
       const action = this.keyMap.get(comboOf(e));

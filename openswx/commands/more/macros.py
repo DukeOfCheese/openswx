@@ -5,6 +5,7 @@ from pathlib import Path
 
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
+from openswx.system import safefile
 
 from .common import openswx_home
 
@@ -33,7 +34,7 @@ def macro_stop(path: str | None = None) -> dict:
     entries, APP.macro = APP.macro, None
     p = Path(path) if path else openswx_home() / "macros" / f"macro-{datetime.datetime.now():%Y%m%d-%H%M%S}.py"
     if p.suffix != ".py":
-        p = p.with_suffix(".py")
+        p = safefile.with_ext(p, ".py")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(macro_source(entries), encoding="utf-8")
     return {"path": str(p.resolve()), "commands": len(entries)}

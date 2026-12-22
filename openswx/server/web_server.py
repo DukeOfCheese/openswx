@@ -124,11 +124,13 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             if meta is None or meta["mutates"] or meta["category"] != "query" or body.get("name") in S.FILE_ARGS:
                 return JSONResponse({"ok": False, "error": "this is a view-only link: the model cannot be changed from it"},
                                     status_code=403)
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str):
+            return JSONResponse({"ok": False, "error": "a command needs a name"}, status_code=400)
         try:
             result = await asyncio.to_thread(S.call, body["name"], body.get("args") or {}, "ui")
         except S.CommandError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        except TypeError:  # (arguments are checked before the call: this is a fault inside the command)
+        except Exception:  # noqa: BLE001 - a fault outside the command itself: the page still gets an answer it can show
             _log.exception("command %s failed", body.get("name"))
             return JSONResponse({"ok": False, "error": f"{body.get('name')} failed inside openswx (details in the log)"},
                                 status_code=500)
@@ -139,7 +141,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         body = await req.json()
         try:
             return await asyncio.to_thread(S.preview, body.get("name"), body.get("args") or {}, not body.get("if_idle"))
-        except TypeError:
+        except Exception:  # noqa: BLE001 - (as above)
             _log.exception("preview of %s failed", body.get("name"))
             return {"ok": False, "error": f"no preview for {body.get('name')}"}
 
@@ -259,8 +261,15 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         "stage"}. "stage" only stores it and returns {"path": ...}: the page then opens it as a job, so a long open
         (a SOLIDWORKS history rebuild) shows its progress."""
         body = await req.json()
-        tmp = _temp_path(str(body.get("filename") or ""), "upload")
-        tmp.write_bytes(base64.b64decode(body["data"]))
+        try:
+            content = base64.b64decode(body["data"])
+            tmp = _temp_path(str(body.get("filename") or ""), "upload")
+            tmp.write_bytes(content)
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "the file did not arrive whole; try again"}, status_code=400)
+        except OSError as exc:  # (a full disk, say)
+            from openswx.system import safefile
+            return JSONResponse({"ok": False, "error": safefile.why(exc)}, status_code=500)
         if body.get("mode") == "stage":
             return {"ok": True, "result": {"path": str(tmp)}}
         cmd = "import_file" if body.get("mode") == "import" else "open_part"

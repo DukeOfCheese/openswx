@@ -26,6 +26,7 @@ from openswx.session import (
     Vec3,
     command,
 )  # noqa: F401
+from openswx.system import safefile
 
 __all__ = ["create_sketch", "edit_sketch_plane", "sketch_line", "sketch_centerline", "sketch_rectangle",
            "sketch_circle", "sketch_arc", "sketch_three_point_arc", "sketch_polygon", "sketch_slot", "sketch_point",
@@ -342,7 +343,7 @@ def export_sketch_dxf(sketch: str, path: str, include_construction: bool = False
     if sketch not in doc.ctx.sketches:
         raise DocumentError(f"unknown sketch {sketch!r}")
     want_dwg = Path(path).suffix.lower() == ".dwg"
-    p = Path(path).with_suffix(".dxf")
+    p = safefile.with_ext(path, ".dxf")
     export_sketch(doc.ctx.sketches[sketch][0], str(p), include_construction)
     if want_dwg:
         dwg = dxf_to_dwg(str(p), str(p.with_suffix(".dwg")))

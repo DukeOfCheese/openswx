@@ -121,7 +121,78 @@ def build_move_face(ctx: Ctx, p: dict, name: str) -> None:
 
 
 def _offset_faces(solid, faces, dist: float) -> Shape:
-    """The solid with `faces` moved `dist` along their normals and the neighbouring faces extended to them."""
+    """The solid with `faces` moved `dist` along their normals and the neighbouring faces extended to them.
+
+    The kernel crashes (it does not raise) on many moves that take a face past another edge of the body: the far
+    side, a pocket's wall, a step. Others of those work, so a move that reaches an edge not on the moved faces is
+    done in a child process: a crash is then an error here. Shorter moves, most of them, are done directly."""
+    from openswx.system import isolated
+    for f in faces:
+        _check_radius(f, dist)
+    if isolated.available() and _reaches_an_edge(solid, faces, dist):
+        return _isolated_offset(solid, faces, dist)
+    return _offset_here(solid, faces, dist)
+
+
+def _check_radius(face, dist: float) -> None:
+    if face.geom_type.name != "CYLINDER":  # (the kernel mirrors it through its axis and calls that a result)
+        return
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    cyl = BRepAdaptor_Surface(face.wrapped).Cylinder()
+    o, d = cyl.Axis().Location(), cyl.Axis().Direction()
+    p = face.position_at(0.5, 0.5)
+    out = p - Vector(o.X(), o.Y(), o.Z())
+    axis = Vector(d.X(), d.Y(), d.Z())
+    away = (out - axis * out.dot(axis)).dot(face.normal_at(p)) > 0  # (a boss; a hole's normal points to the axis)
+    if cyl.Radius() + (dist if away else -dist) <= 1e-6:
+        raise FeatureError(f"the face cannot be moved that far: its radius is {cyl.Radius():g}")
+
+
+def _reaches_an_edge(solid, faces, dist: float) -> bool:
+    """Whether a move of `dist` could take the faces to an edge that does not touch them."""
+    from build123d import Compound
+    corners = [v for f in faces for v in f.vertices()]
+    mine = [e for f in faces for e in f.edges()]
+    others = [e for e in solid.edges() if not any(e.is_same(m) for m in mine)
+              and not any(v.is_same(c) for v in e.vertices() for c in corners)]
+    return bool(others) and min(f.distance_to(Compound(others)) for f in faces) <= abs(dist)
+
+
+_offsets: dict = {}  # (results of the child process: the same move is asked for at every rebuild)
+
+
+def _isolated_offset(solid, faces, dist: float) -> Shape:
+    import hashlib
+
+    from openswx.system import isolated
+
+    from . import decode_shape, encode_shape
+    data = encode_shape(solid)
+    which = [i for i, f in enumerate(solid.faces()) if any(f.is_same(g) for g in faces)]
+    key = (hashlib.sha256(data if isinstance(data, bytes) else data.encode()).digest(), tuple(which), dist)
+    if key not in _offsets:
+        try:
+            done = isolated.compute(_offset_encoded, data, which, dist, doing="moving the faces", timeout=60)
+        except isolated.IsolationError:
+            done = FeatureError("the faces cannot be moved that far (they would pass another part of the body)")
+        except ValueError as exc:
+            done = FeatureError(str(exc).partition(": ")[2] or str(exc))
+        while len(_offsets) >= 32:
+            _offsets.pop(next(iter(_offsets)))
+        _offsets[key] = done
+    done = _offsets[key]
+    if isinstance(done, FeatureError):
+        raise FeatureError(str(done))
+    return decode_shape(done)
+
+
+def _offset_encoded(data, which: list[int], dist: float):  # (runs in the child process)
+    from . import decode_shape, encode_shape
+    solid = decode_shape(data).solids()[0]
+    return encode_shape(_offset_here(solid, [solid.faces()[i] for i in which], dist))
+
+
+def _offset_here(solid, faces, dist: float) -> Shape:
     from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
     from nanocct.BRepOffset import BRepOffset_MakeOffset, BRepOffset_Skin
     from nanocct.GeomAbs import GeomAbs_Intersection
