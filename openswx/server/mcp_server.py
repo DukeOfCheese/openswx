@@ -75,6 +75,10 @@ The user can circle a spot on the model in the window and write what to change t
 or "what I marked", or get_model shows open_marks, call list_marks() for the notes and the faces and edges inside
 each loop, and list_marks(id) to see the picture they drew on; call resolve_mark(id, reply) when a mark is dealt with.
 
+To model something from a photo (the user gives you its path, or get_model shows reference_photos), enable the
+'document' toolset: add_reference_photo puts it on a plane, list_reference_photos(id) shows it to you, and
+edit_reference_photo sets its scale from one real length. Then sketch over it on the same plane.
+
 Send several commands at once with batch([{"name": ..., "args": {...}}, ...]): it is one Undo step and, if a
 command fails, nothing is changed.
 
@@ -206,11 +210,22 @@ def build_mcp(toolsets: str | list[str] | None = None) -> MCPServer:
     enabled: set[str] = set()
     listed: set[str] = set()
 
+    def list_reference_photos(id: str | None = None) -> list:
+        res = S.list_reference_photos(id=id)
+        jpeg = res.pop("jpeg_base64", None)
+        return [json.dumps(res), *([Image(data=base64.b64decode(jpeg), format="jpeg")] if jpeg else [])]
+
     def add(names) -> list[str]:
         new = []
         for name in names:
             meta = S.COMMANDS[name]
             if name in listed or not meta["mcp"] or name in PICTURES:
+                continue
+            if name == "list_reference_photos":  # (listed with its toolset; answers with the picture)
+                mcp.add_tool(_agent_errors(list_reference_photos), name=name, description=tool_description(name),
+                             annotations=_annotations(name, meta), structured_output=False)
+                listed.add(name)
+                new.append(name)
                 continue
             mcp.add_tool(_agent_errors(meta["fn"]), name=name, description=tool_description(name), annotations=_annotations(name, meta))
             listed.add(name)

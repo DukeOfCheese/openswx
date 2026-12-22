@@ -48,7 +48,7 @@ since 2026-11-23 the suite also runs green in CI on Linux and macOS; the desktop
 | E3 settings, i18n, a11y | partly | `system/settings.py` + Tools > User Settings (units, autosave, toolsets, close prompt, tolerance class, picture size, view colours, mouse preset and wheel direction, Home page at start-up); Tools > Customize Keyboard (32 actions, `web/js/keys.js`, saved as `shortcuts`); keyboard navigation of the FeatureManager tree (Alt+T) and the menu bar (F10); the Task Pane lists the keys in use. **Left:** translation, keyboard navigation of the CommandManager and the PropertyManager beyond Tab, screen-reader labels |
 | F SOLIDWORKS interop | partly | Custom properties from `.sldprt`; `import_sw_configurations`: every configuration with stored geometry becomes an openswx configuration (checked on sample parts: volumes match, the saved configuration keeps its editable history). The owner has allowed the development oracle and survey runs (2026-11-23). **Left:** feature-history coverage by feature class (sweep and loft as base features first), remaining mate types, large-assembly loading, `.slddrw` dimension positions - each needs SOLIDWORKS-made test files |
 | F neutral formats | partly | `.stl` / `.3mf` import as faceted solids. **Left:** STEP AP242 with colours and structure, OBJ, binary Parasolid writer |
-| G sketch | partly | Equation-driven curves; sketch blocks (make / insert / list / delete); dimension tolerances and fits. **Left:** sketch picture, style / fit splines, sketch dimension chains, spline relations |
+| G sketch | partly | Equation-driven curves; sketch blocks (make / insert / list / delete); dimension tolerances and fits; reference photos on a plane (`add_reference_photo`). **Left:** style / fit splines, sketch dimension chains, spline relations |
 | G part | partly | Derived configurations (a child follows its parent), display states (saved appearances), requirements in place of sensors, sheet-metal gauge tables. **Left:** Instant3D beyond the depth handle, freeze bar, and the sheet-metal (lofted bend, tab and slot, convert to sheet metal), weldment, surface and mesh items listed |
 | G assembly | partly | Assembly configurations (component suppression and mate values per configuration) and display states, with dialogs. **Left:** flexible subassemblies, lightweight components, belt / chain, collision and physics while dragging, physics-based motion, mate controller, layout sketches, exploded line sketch |
 | G drawings | partly | Ordinate / baseline / chain dimensions; tolerance display. **Left:** the rest of the list |
@@ -340,7 +340,7 @@ sketch_offset sketch_polygon sketch_slot sketch_trim swept_surface`
 Checked against the command registry; none of these has a command today.
 
 **Sketch**
-- Sketch blocks (make / insert / explode); sketch picture; equation-driven and parametric curves;
+- Sketch blocks (make / insert / explode); sketch picture (done: reference photos); equation-driven and parametric curves;
   style spline (control-polygon); fit spline; make path; rapid sketch dimension chains
   (baseline / chain / ordinate inside sketches); equal-curvature and torsion-continuity relations on
   splines; arc-length and path-length dimensions (the solver has 12 relation and 7 dimension types).

@@ -540,7 +540,8 @@ def get_model() -> dict:
     (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status.
     view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format"
     | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them.
-    open_marks: spots the user circled for you that are not dealt with yet (see list_marks)."""
+    open_marks: spots the user circled for you that are not dealt with yet (see list_marks).
+    reference_photos: ids of the photos to model from (list_reference_photos)."""
     out = APP.active_doc.summary()
     out["view_only"] = _S.view_only(APP.active_doc)
     c = getattr(APP.active_doc, "_collab", None)
@@ -556,6 +557,9 @@ def get_model() -> dict:
     waiting = [m["id"] for m in getattr(APP.active_doc, "marks", ()) if not m["done"]]
     if waiting:
         out["open_marks"] = waiting
+    if getattr(APP.active_doc, "photos", None):
+        from openswx.commands.photos import usable
+        out["reference_photos"] = [p["id"] for p in APP.active_doc.photos if usable(p)]
     ctx = _context_now()
     if ctx and ctx["part"] == APP.active:
         out["in_context"] = {"assembly": ctx["assembly"], "component": ctx["component"]}

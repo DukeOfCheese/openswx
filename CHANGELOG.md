@@ -18,6 +18,10 @@ formats or commands; files are migrated automatically and the change is listed h
   what goes on. The order comes from the exploded view, or from the mates when there is none. Save Build Files writes
   a .3mf turned ready for the bed and a .step for each part, a parts list and the steps. For agents: `build_guide`
   and `build_files`.
+- **Reference photos** (Insert > Reference Photos): put a photo or a scanned drawing on a plane, click two points on it
+  and type how far apart they really are, and sketch over it at real size. Agents see the picture too, so you can ask
+  for a part modelled from a photo: `add_reference_photo`, `edit_reference_photo`, `list_reference_photos` and
+  `delete_reference_photo`. Photos are saved in the part, without the camera's data such as where they were taken.
 
 ### Fixed
 

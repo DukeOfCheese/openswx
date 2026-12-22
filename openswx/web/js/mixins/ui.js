@@ -141,6 +141,7 @@ const MIXIN = {
     const asm = () => this.model?.kind === "assembly";
     const F = (k) => () => this.feature(k);
     const partInsert = [
+      ["Reference Photos...", "", () => this.photosDialog()], "-",
       ["Boss/Base > Extrude...", "", F("extrude")], ["Boss/Base > Revolve...", "", F("revolve")], ["Boss/Base > Sweep...", "", F("sweep")],
       ["Boss/Base > Loft...", "", F("loft")], ["Boss/Base > Thicken...", "", F("thicken")],
       ["Cut > Extrude...", "", F("cut_extrude")], ["Cut > Revolve...", "", F("cut_revolve")], ["Cut > Sweep...", "", F("cut_sweep")],
