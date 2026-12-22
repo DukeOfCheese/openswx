@@ -507,10 +507,13 @@ def test_save_on_a_never_saved_part_is_save_as(page, tmp_path):
     page.evaluate("T.ok()")
     page.wait_for_function("window.app.model.path !== null")
     assert page.evaluate("window.app.model.path") == str(target) and target.is_file()
+    saved = "[...document.querySelectorAll('#toasts .toast')].some(t => t.innerText.startsWith('Saved'))"
+    page.wait_for_function(saved)
+    page.evaluate("document.querySelector('#toasts').innerHTML = ''")  # (or the wait below could see this save's message)
     before = target.stat().st_mtime_ns
     os.utime(target, ns=(before - 10**9, before - 10**9))
     page.keyboard.press("Control+s")  # the file is known now: saved there, no dialog
-    page.wait_for_function("[...document.querySelectorAll('#toasts .toast')].some(t => t.innerText.startsWith('Saved'))")
+    page.wait_for_function(saved)
     assert not page.evaluate("T.open()") and target.stat().st_mtime_ns > before - 10**9
 
 
