@@ -372,8 +372,6 @@ everything else is its own. If you are coming from SOLIDWORKS, these are the dif
   and washers). The material library has about 100 common grades with typical handbook values; add your own
   as custom materials.
 - Icons are original, and some commands sit in slightly different places.
-- Live collaboration covers parts. Assemblies that pin each part to a version are ready on the server, but not
-  in openswx yet.
 
 ## Status and limitations
 
