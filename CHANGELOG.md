@@ -13,6 +13,11 @@ formats or commands; files are migrated automatically and the change is listed h
   `list_marks` (your note, the faces and edges in the loop by persistent name, so they stay right after other edits,
   and a picture of the view with your loop on it) and answers with `resolve_mark`, which ticks the mark off with its
   reply. Marks are kept while the document is open and are not saved in the file.
+- **Build it**, in the Task Pane (and Tools > Build it): the parts to make and to buy, which way up to 3D print each
+  one and whether it fits your printer and needs supports, and the assembly one step at a time with the model showing
+  what goes on. The order comes from the exploded view, or from the mates when there is none. Save Build Files writes
+  a .3mf turned ready for the bed and a .step for each part, a parts list and the steps. For agents: `build_guide`
+  and `build_files`.
 
 ### Fixed
 

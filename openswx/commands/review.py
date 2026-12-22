@@ -565,56 +565,10 @@ def print_orientation(overhang_angle: float = 45.0, bed: list[float] | None = No
     patch times its height above the bed: an upper bound, since supports that land on the part are shorter).
     The orientations are returned best first: least support, then lowest. bed: [x, y, z] printer volume in
     mm - orientations that do not fit are marked."""
-    import numpy as np
-
-    from openswx.core.geom import tessellate
-    doc = APP.doc
-    if doc.body is None:
+    from openswx.manufacturing.printing import orientations
+    if APP.doc.body is None:
         raise DocumentError("the part has no body")
-    if not 0 < overhang_angle < 90:
-        raise DocumentError("overhang_angle must be between 0 and 90 degrees")
-    mesh = tessellate(doc.body, tol=0.02)
-    tris = []
-    for f in mesh["faces"]:
-        v = np.asarray(f["v"], float).reshape(-1, 3)
-        t = np.asarray(f["t"], int).reshape(-1, 3)
-        if len(t):
-            tris.append(v[t])
-    if not tris:
-        raise DocumentError("the part has no faces to analyse")
-    T = np.concatenate(tris)  # (n, 3 corners, 3 coordinates)
-    cross = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
-    area = np.linalg.norm(cross, axis=1) / 2
-    keep = area > 1e-12
-    T, cross, area = T[keep], cross[keep], area[keep]
-    normal = cross / (2 * area[:, None])
-    centre = T.mean(axis=1)
-    # the mesh's facets may wind either way: point each normal away from the solid's inside using the volume sign
-    if float(np.einsum("ij,ij->i", centre, cross).sum()) < 0:
-        normal = -normal
-    limit = -math.cos(math.radians(overhang_angle))  # n . up below this: steeper than the angle allows
-    out = []
-    for label, up in (("+X", (1, 0, 0)), ("-X", (-1, 0, 0)), ("+Y", (0, 1, 0)), ("-Y", (0, -1, 0)), ("+Z", (0, 0, 1)), ("-Z", (0, 0, -1))):
-        d = np.asarray(up, float)
-        h = T @ d  # height of every corner
-        base, top = float(h.min()), float(h.max())
-        low = h.max(axis=1) - base  # how far the facet's highest corner is above the bed
-        nd = normal @ d
-        on_bed = (low < 1e-4 * max(top - base, 1.0) + 1e-6) & (nd < -0.999)
-        over = (nd < limit) & ~on_bed
-        proj = area * np.abs(nd)
-        support = float((proj[over] * (h[over].mean(axis=1) - base)).sum())
-        size = [float(np.ptp(T[:, :, i])) for i in range(3)]
-        axis = int(np.argmax(np.abs(d)))
-        footprint = sorted(size[i] for i in range(3) if i != axis)
-        row = {"up": label, "height": round(top - base, 4), "bed_contact_area": round(float(area[on_bed].sum()), 4),
-               "overhang_area": round(float(area[over].sum()), 4), "support_volume": round(support, 4),
-               "footprint": [round(footprint[0], 4), round(footprint[1], 4)]}
-        if bed:
-            b = sorted(float(x) for x in bed[:2])
-            row["fits"] = footprint[0] <= b[0] + 1e-9 and footprint[1] <= b[1] + 1e-9 and (top - base) <= float(bed[2]) + 1e-9
-        out.append(row)
-    out.sort(key=lambda r: (not r.get("fits", True), r["support_volume"], -r["bed_contact_area"], r["height"]))
+    out = orientations(APP.doc.body, overhang_angle, bed)
     return {"overhang_angle": overhang_angle, "orientations": out, "best": out[0]["up"],
             "note": "support volume is an upper bound (supports are taken down to the bed)"}
 
