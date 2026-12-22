@@ -139,8 +139,10 @@ const MIXIN = {
 
   async loadMarks() {
     const r = await this.api("/api/command", { name: "show_marks", args: {} }).catch(() => null);
+    const was = JSON.stringify(this.marks || []);
     this.marks = r?.ok ? r.result.marks : [];
     this.renderMarks();
+    if (JSON.stringify(this.marks) !== was) this.renderTaskPane();
   },
 
   // the loop being drawn and the open marks, over the model (every frame the view changes)

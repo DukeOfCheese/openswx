@@ -216,7 +216,6 @@ class App {
     if (this.sk.showDims) await this.showFeatureDims(this.sk.showDims.feature, true);
     if (this.measureOpen) this.updateMeasure();
     if (this.lastKind !== (this.model.kind || "part")) { this.lastKind = this.model.kind || "part"; this.renderCommandManager(); }
-    await this.loadMarks();
     this.renderTree(); this.renderTitle(); this.renderStatus(); this.renderQuickAccessState(); this.renderTaskPane(); this.renderConfirm();
     this.homeCheck();
     this.syncNativeMenu(); // (the Window menu lists the open documents)
@@ -226,6 +225,7 @@ class App {
     if (first) requestAnimationFrame(() => { this.vp.resize(); this.vp.zoomFit(false); });
     this.renderViewOnly();
     this.collabApply();
+    await this.loadMarks(); // (last: the page is up to date before this asks for more)
   }
 
   async loadSketch() {
