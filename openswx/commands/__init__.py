@@ -18,3 +18,4 @@ from .std import *  # noqa: F401,F403
 from .files import *  # noqa: F401,F403
 from .build import *  # noqa: F401,F403
 from .marks import *  # noqa: F401,F403
+from .photos import *  # noqa: F401,F403

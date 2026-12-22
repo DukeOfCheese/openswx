@@ -13,6 +13,7 @@ import { installCollab } from "./collab.js";
 import { installAsmCloud } from "./asmcloud.js";
 import { installBuild } from "./build.js";
 import { installMarks } from "./marks.js";
+import { installPhotos } from "./photos.js";
 import { installUi } from "./mixins/ui.js";
 import { installTree } from "./mixins/tree.js";
 import { installSketchPm } from "./mixins/sketch-pm.js";
@@ -226,6 +227,7 @@ class App {
     if (first) requestAnimationFrame(() => { this.vp.resize(); this.vp.zoomFit(false); });
     this.renderViewOnly();
     this.collabApply();
+    await this.loadPhotos();
     await this.loadMarks(); // (last: the page is up to date before this asks for more)
   }
 
@@ -270,4 +272,5 @@ installCollab(App);
 installAsmCloud(App);
 installMarks(App);
 installBuild(App);
+installPhotos(App);
 window.app = new App();

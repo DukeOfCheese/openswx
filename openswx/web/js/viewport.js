@@ -75,7 +75,7 @@ export class Viewport {
     this.target = new THREE.Vector3();
     this.viewHeight = 200;
     this.groups = {};
-    for (const g of ["body", "edges", "sketch", "planes", "refs", "preview", "temp", "origin", "overlay"]) {
+    for (const g of ["body", "edges", "sketch", "planes", "photos", "refs", "preview", "temp", "origin", "overlay"]) {
       this.groups[g] = new THREE.Group(); this.scene.add(this.groups[g]);
     }
     this.faces = new Map(); this.edges = new Map(); this.sketchEnts = []; this.planeObjs = new Map(); this.refObjs = new Map();
@@ -194,6 +194,20 @@ export class Viewport {
       grp.visible = this.planeVisible(p.name, grp);
       this.groups.planes.add(grp); this.planeObjs.set(p.name, grp);
     }
+  }
+
+  setPhotos(list) { // reference photos: {src, opacity, corners: four points from the lower left, anticlockwise}
+    this._clear(this.groups.photos);
+    for (const p of list) {
+      const geo = new THREE.BufferGeometry().setFromPoints(p.corners); geo.setIndex([0, 1, 2, 0, 2, 3]);
+      geo.setAttribute("uv", new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+      const map = new THREE.TextureLoader().load(p.src, () => { this.dirty = true; });
+      map.colorSpace = THREE.SRGBColorSpace;
+      const mat = new THREE.MeshBasicMaterial({ map, transparent: true, opacity: p.opacity, side: THREE.DoubleSide, depthWrite: false });
+      mat.addEventListener("dispose", () => map.dispose());
+      this.groups.photos.add(new THREE.Mesh(geo, mat));
+    }
+    this.dirty = true;
   }
 
   _buildRefs(refs) { // reference axes (dash-dot), points (stars) and coordinate systems (RGB triads)

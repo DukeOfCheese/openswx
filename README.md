@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->496 commands, 473 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->500 commands, 477 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
@@ -214,6 +214,9 @@ What an agent sees and can do:
   later edits, so an agent can select geometry reliably.
 - **Pointing at things.** Circle a spot on the model (M) and write what to change there; `list_marks` gives the
   agent your note, the faces and edges in the loop and a picture of it, and `resolve_mark` ticks it off.
+- **Starting from a photo.** Put a photo or a scanned drawing on a plane (Insert > Reference Photos), set its size from
+  one real length, and sketch over it. The agent sees it too (`list_reference_photos`), with how its pixels map to
+  the plane, so you can ask for a part modelled from a picture.
 - **Seeing the model.** `get_view_image` returns a picture; `get_mass_properties` and the `openswx://model`
   and `openswx://feature/{name}` resources return numbers and the feature tree.
 - **Tool hints.** Each tool carries MCP annotations (read-only, destructive) so clients can ask before
