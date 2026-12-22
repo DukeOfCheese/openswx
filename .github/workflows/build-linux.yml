@@ -22,18 +22,30 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgl1 libglu1-mesa libegl1 xvfb
+      - name: Install
+        run: python -m pip install -e ".[desktop,dev,collab]"  # (as build.yml: live collaboration ships in the app)
       - name: Test
-        run: |
-          python -m pip install -e ".[dev]"
-          python -m pytest -q
+        run: python -m pytest -q
       - name: Build
         run: bash packaging/build_linux.sh
+      - name: The app includes live collaboration
+        run: |
+          python -m PyInstaller.utils.cliutils.archive_viewer --list --recursive dist/openswx/openswx-cli > bundled.txt
+          for m in openswx_collab_core openswx.collab.doc openswx.collab.commands_collab websockets; do
+            grep -q "$m" bundled.txt || { echo "missing from the app: $m"; exit 1; }
+          done
       - name: The packed build opens a file and exports it
         run: |
           mkdir check && tar -C check -xzf dist/openswx-*-linux-*.tar.gz
           check/openswx/openswx-cli convert tests/data/native/v1_bracket.oswprt check/bracket.step
           test -s check/bracket.step
           check/openswx/openswx-cli massprops tests/data/native/v1_bracket.oswprt
+      - name: Smoke test (a study in the packed build; Linux builds leave out Netgen, so it meshes with voxels)
+        run: python packaging/smoke_study.py check/openswx/openswx-cli --voxel-ok
+      - name: The packed app starts from its own window program
+        run: |
+          (timeout 60 xvfb-run -a check/openswx/openswx > window.txt 2>&1; echo "exit $?" >> window.txt)
+          cat window.txt
       - uses: actions/upload-artifact@v7
         with:
           name: openswx-linux
