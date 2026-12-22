@@ -13,6 +13,7 @@ import numpy as np
 
 from openswx.core.document import DocumentError
 from openswx.session import APP, Vec3, command, unlocked
+from openswx.system import safefile
 
 __all__ = ["cam_generate", "cam_finish_3d", "cam_gcode", "cam_toolpaths", "plastics_materials", "plastics_fill", "plastics_gate_advisor", "plastics_results",
            "inspection_characteristics", "inspection_set", "inspection_settings", "inspection_report",
@@ -162,7 +163,7 @@ def cam_gcode(post: Literal["fanuc", "linuxcnc", "grbl"] = "fanuc", path: str | 
     if path:
         p = Path(path)
         if not p.suffix:
-            p = p.with_suffix(".nc")
+            p = safefile.with_ext(p, ".nc")
         p.write_text(text, encoding="ascii", errors="replace")
         out["path"] = str(p.resolve())
     out["gcode"] = text if len(text) <= 200_000 or not path else "\n".join(text.splitlines()[:200]) + "\n..."
@@ -315,7 +316,7 @@ def inspection_report(path: str, format: Literal["html", "csv"] = "html", includ
     chars = I.characteristics(doc, st, include_pmi)
     p = Path(path)
     if p.suffix.lower() != f".{format}":
-        p = p.with_suffix(f".{format}")
+        p = safefile.with_ext(p, f".{format}")
     p.write_text(I.to_html(doc, st, chars) if format == "html" else I.to_csv(chars), encoding="utf-8")
     return {"path": str(p.resolve()), **I.summary(chars)}
 
@@ -457,7 +458,7 @@ def electrical_formboard(path: str) -> dict:
         raise DocumentError("route the harness first (electrical_harness)")
     p = Path(path)
     if p.suffix.lower() != ".svg":
-        p = p.with_suffix(".svg")
+        p = safefile.with_ext(p, ".svg")
     p.write_text(formboard_svg(cached[1], APP.asm.name), encoding="utf-8")
     return {"path": str(p.resolve()), "segments": len(cached[1]["segments"]), "wires": len(cached[1]["wires"])}
 
@@ -532,6 +533,8 @@ def composer_add_step(name: str, explode_steps: int | None = None, offsets: dict
     components, a view (iso, front, top, right) and the instruction note."""
     asm, c = _comp()
     names = {x.name for x in asm.components}
+    if offsets is not None and not (isinstance(offsets, dict) and all(isinstance(v, (list, tuple)) and len(v) == 3 for v in offsets.values())):
+        raise DocumentError("offsets must be {component: [dx, dy, dz]}")
     for n in list(hidden or []) + list(transparent or []) + list((offsets or {}).keys()):
         if n not in names:
             raise DocumentError(f"no component {n!r}")

@@ -471,7 +471,7 @@ const SHEET_SPECS = {
 };
 
 // a mate entity can be a picked face or its component's standard plane: "Part1-1/Face3" -> "Part1-1/Front Plane"
-const asPlane = (face, plane) => (plane && face ? `${typeof face === "string" ? face.split("/")[0] : face.component}/${plane}` : face);
+const asPlane = (face, plane) => (plane && face ? `${typeof face === "string" ? face.slice(0, face.lastIndexOf("/")) : face.component}/${plane}` : face);
 
 const faceItems = (p) => (p || []).map((r, i) => ({ kind: "face", label: `Face<${i + 1}>`, value: r }));
 const EDIT_SPECS = { // body / face editing and curves
@@ -866,7 +866,7 @@ export class PropertyManager {
     }
     Object.assign(this.values, opts.initial || {});
     this.focusKey = null;
-    this.active = true;
+    this.active = true; this.session = {}; // (this opening of the panel, for answers that come back later)
     this.collapsed = new Set();
     this.render();
     const firstEmpty = this._selFields().find((f) => !(this.values[f.key] || []).length);
@@ -897,6 +897,14 @@ export class PropertyManager {
 
   addPoint(uv) { if (this.values.points) { this.values.points.push(uv.map((x) => Math.round(x * 1000) / 1000)); this.render(); this.changed(); } }
   setMessage(msg, err = false) { this.msg = msg; this.err = err; const el = this.root.querySelector(".pm-msg"); if (el) { el.textContent = msg; el.classList.toggle("err", err); } }
+  // the label of a number box left empty or with something that is not a number (focused), or null: OK would
+  // otherwise use the value from before, which is no longer what the panel shows
+  badNumber() {
+    const inp = [...this.root.querySelectorAll("input[data-number]")].find((i) => i.validity.badInput || (i.value === "" && typeof this.values[i.dataset.number] === "number"));
+    if (!inp) return null;
+    inp.focus();
+    return inp.dataset.label;
+  }
   changed() { this.opts.onChange?.(this.args()); }
   args() { return this.spec.args(this.values); }
 
@@ -935,9 +943,9 @@ export class PropertyManager {
       if (f.icon) row.append(el("span", "", icon(f.icon)));
       const L = isLengthField(f) && UNITS.f !== 1;
       row.append(el("label", "", L ? `${f.label} (${UNITS.name})` : f.label));
-      const inp = el("input"); inp.type = "number"; inp.step = L ? (f.step ?? 1) / UNITS.f : f.step ?? 1; if (f.min !== undefined) inp.min = f.min;
+      const inp = el("input"); inp.type = "number"; inp.dataset.number = f.key; inp.dataset.label = f.label; inp.step = L ? (f.step ?? 1) / UNITS.f : f.step ?? 1; if (f.min !== undefined) inp.min = f.min;
       inp.value = L ? +UNITS.len(+v[f.key]).toFixed(6) : v[f.key];
-      inp.onchange = () => { let x = parseFloat(inp.value); if (!isNaN(x)) { if (L) x = UNITS.toMM(x); v[f.key] = f.min === 1 ? Math.max(1, Math.round(x)) : x; this.changed(); } };
+      inp.onchange = () => { let x = parseFloat(inp.value); if (!isNaN(x)) { if (L) x = UNITS.toMM(x); v[f.key] = f.min === 1 ? Math.max(1, Math.round(x)) : x; if (v[f.key] !== x) inp.value = v[f.key]; this.changed(); } };
       inp.onkeydown = (e) => { if (e.key === "Enter") { inp.onchange(); this.opts.onOK?.(this.args()); } };
       row.append(inp);
     } else if (f.type === "select") {

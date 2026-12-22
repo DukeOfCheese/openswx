@@ -8,6 +8,7 @@ from typing import Literal
 from openswx.core.document import DocumentError
 from openswx.commands.support import _ext_params, _face
 from openswx.session import APP, Vec3, command
+from openswx.system import safefile
 
 
 @command(category="assembly")
@@ -22,6 +23,10 @@ def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
     from openswx.core.sketch import Sketch
     asm = APP.asm
     p0, d = np.array(position, float), np.array(direction, float)
+    if not np.linalg.norm(d) > 0:
+        raise DocumentError("the direction must not be zero")
+    if not diameters:
+        raise DocumentError("give at least one diameter")
     d = d / np.linalg.norm(d)
     hits = []
     for c, shape in asm.world_shapes():
@@ -106,7 +111,7 @@ def magnetic_mate(point1: str, point2: str) -> dict:
     asm = APP.asm
 
     def ref(sel):
-        cname, _, pname = sel.partition("/")
+        cname, pname = asm.split_id(sel)
         c = asm.component(cname)
         cp = dict(_component_infos(c, "connection_point")).get(pname)
         if cp is None:
@@ -289,7 +294,7 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
     else:
         save(doc)
     if zip_file:
-        base = str(Path(zip_file).with_suffix(""))
+        base = str(safefile.with_ext(zip_file, ".zip"))[:-4]
         shutil.make_archive(base, "zip", out)
         return {"files": written, "zip": base + ".zip"}
     return {"files": written}

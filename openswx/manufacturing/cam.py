@@ -326,6 +326,10 @@ def _segment_ok(F, grid):
     return ok
 
 
+MAX_PASSES = 2000
+MAX_CELLS = 40_000_000
+
+
 def _levels(top, bottom, step, floors):
     lv = list(np.arange(top - step, bottom - 1e-9, -step))
     if not lv or lv[-1] > bottom + 1e-6:
@@ -358,6 +362,12 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
         raise ValueError(f"material must be one of {', '.join(MATERIALS)}")
     if tool_diameter <= 0 or leave < 0:
         raise ValueError("the tool diameter must be positive and the stock to leave not negative")
+    if flutes < 1:
+        raise ValueError("the tool needs at least one flute")
+    if tolerance is not None and tolerance <= 0:
+        raise ValueError("the tolerance must be positive")
+    if (stepdown or 1) <= 0 or (stepover or 1) <= 0 or stock_margin < 0 or stock_top < 0:
+        raise ValueError("the stepdown and stepover must be positive and the stock allowances not negative")
     R = setup_rotation(setup)
     r = tool_diameter / 2
     stepdown = stepdown or tool_diameter * 0.5
@@ -369,6 +379,14 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
     V = np.array([(v.X, v.Y, v.Z) for v in verts]) @ R.T
     T = np.array(tris, dtype=int)
     plo, phi = V.min(axis=0), V.max(axis=0)
+    # (a unit slip, metres for millimetres say, would otherwise work for hours, with nothing to stop it)
+    passes = (phi[2] - plo[2] + stock_top) / stepdown
+    if passes > MAX_PASSES:
+        raise ValueError(f"that is {passes:,.0f} passes of {stepdown:g} mm from the top of the stock (at most "
+                         f"{MAX_PASSES:,}): check stock_top and stepdown")
+    cells = (phi[0] - plo[0] + 2 * stock_margin) * (phi[1] - plo[1] + 2 * stock_margin) / cell ** 2
+    if cells > MAX_CELLS:
+        raise ValueError(f"a raster of {cells:,.0f} cells is too fine for this part: set a larger tolerance (it is {cell:g} mm)")
     stock = np.array([plo[0] - stock_margin, plo[1] - stock_margin, phi[0] + stock_margin, phi[1] + stock_margin])
     shift = np.array([-stock[0], -stock[1], -(phi[2] + stock_top)])  # origin: stock top, front-left corner
     V = V + shift

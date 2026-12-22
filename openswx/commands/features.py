@@ -20,11 +20,11 @@ from openswx.commands.support import (
 from openswx.session import (
     APP,
     DocumentError,
-    Path,
     Vec2,
     Vec3,
     command,
 )  # noqa: F401
+from openswx.system import safefile
 
 __all__ = ["export_flat_pattern_dxf", "set_feature_visibility", "extrude", "cut_extrude", "revolve", "cut_revolve",
            "sweep", "cut_sweep", "loft", "cut_loft", "draft", "hole_wizard", "sketch_pattern", "curve_pattern",
@@ -64,7 +64,7 @@ def export_flat_pattern_dxf(path: str) -> dict:
         # the largest face; of the two sides of the sheet, the one facing the base flange's normal (so a
         # flange folded up towards it reads UP)
         face = max((f for f in faces if f.area > big * (1 - 1e-6)), key=lambda f: f.normal_at(f.center()).dot(up))
-        p = Path(path).with_suffix(".dxf")
+        p = safefile.with_ext(path, ".dxf")
         bends = [b for b in (doc.ctx.sheet or {}).get("bends", []) if b.get("flat_line")]
         notes = export_face_outline(face, str(p), bends=bends)
         bb = face.bounding_box()

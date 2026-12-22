@@ -3,6 +3,7 @@ tab, a file from which nothing opens shows an error and leaves the open document
 opens only in part (an assembly with components left out) shows a warning. Needs Playwright, like
 test_ui_smoke.py. The SOLIDWORKS containers are synthesised around a Parasolid partition (tests/data/xt)."""
 
+import json
 import os
 import socket
 import struct
@@ -130,3 +131,55 @@ def test_an_assembly_with_a_missing_component_shows_a_warning(page, files):
     r = page.evaluate("p => T.open(p)", str(files / "Rig.SLDASM"))
     assert r["ok"] and r["model"] == "Rig" and "Rig" in r["tabs"] and not r["err"]
     assert len(r["warn"]) == 1 and r["warn"][0].startswith("1 of 2 components could not be opened") and "Gone-1" in r["warn"][0]
+
+
+def test_component_selection_in_tree_and_view(page, tmp_path):
+    """A pick identifies one occurrence even when all the blocks share a part and a leaf name."""
+    from build123d import Box
+    from openswx.core.document import PartDocument
+    from openswx.core.features import encode_shape
+
+    count = 40  # The last occurrence starts below the visible part of the tree.
+    part = PartDocument("Block")
+    part.add_feature("import", {"brep": encode_shape(Box(10, 10, 10))})
+    components = [{"name": f"Row-{i}/Block-1", "part": part.to_dict(), "fixed": True,
+                   "x": [0, 0, 0, 20 * (i % 10), 20 * (i // 10), 0]} for i in range(count)]
+    path = tmp_path / "Blocks.oswasm"
+    path.write_text(json.dumps({"format": "openswx-assembly", "version": 1, "name": path.stem, "components": components}))
+    assert page.evaluate("p => T.open(p)", str(path))["ok"]
+    page.evaluate("""() => {
+        const v = app.vp;
+        v._setView("front", false);
+        v.zoomFit(false);
+        T.colors = name => [...v.faces.values()].filter(f => f.userData.id.startsWith(name + "/"))
+            .map(f => f.material.color.getHex());
+    }""")
+    first, last = components[0]["name"], components[-1]["name"]
+    base = page.evaluate("T.colors", first)
+    rows = page.locator("#tree [data-component]")
+    rows.first.click()
+    highlighted = page.evaluate("T.colors", first)
+    assert len(highlighted) == 6 and all(a != b for a, b in zip(base, highlighted))
+    assert page.evaluate("T.colors", last) == base
+
+    def click(x, y, z):
+        sx, sy, _ = page.evaluate("p => app.vp.toScreen(p)", [x, y, z])
+        page.locator("#view").click(position={"x": sx, "y": sy})
+
+    x, y, _ = components[-1]["x"][3:]
+    click(x, y, 5)
+    selected = page.locator("#tree [data-component].selected")
+    assert selected.get_attribute("data-component") == last
+    assert selected.evaluate("r => r.getBoundingClientRect().bottom <= r.parentElement.getBoundingClientRect().bottom + 1")
+    assert page.evaluate("app.selection[0].kind") == "face"
+    assert page.evaluate("T.colors", first) == base
+    assert len(set(page.evaluate("T.colors", last))) == 2  # picked face stands out from its siblings
+    rows.first.click(modifiers=["ControlOrMeta"])
+    assert selected.count() == 2
+    rows.first.click(modifiers=["ControlOrMeta"])
+    assert selected.get_attribute("data-component") == last
+    click(x + 5, y, 5)
+    assert page.evaluate("app.selection[0].kind") == "edge"
+    assert selected.get_attribute("data-component") == last
+    click(x - 10, y, 5)
+    assert selected.count() == 0 and page.evaluate("T.colors", last) == base

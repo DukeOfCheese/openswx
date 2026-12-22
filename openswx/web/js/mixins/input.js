@@ -4,6 +4,7 @@ import { icon } from "../icons.js";
 import { el, escapeHtml, SPECS } from "../propman.js";
 import { $ } from "../lib/dom.js";
 import { cap, segHitsRect, facePlaneUV } from "../lib/helpers.js";
+import { componentOf, selectionComponent } from "../lib/component.js";
 
 const MIXIN = {
   bindViewport() {
@@ -29,7 +30,7 @@ const MIXIN = {
       if (e.button === 2 && !e.event.ctrlKey) { this.gesture = { x: e.x, y: e.y }; return; }
       if (e.button !== 0) return;
       if (this.zoomArea) { this.box = { x0: e.x, y0: e.y, x1: e.x, y1: e.y, zoom: true }; return; }
-      if (this.model?.kind === "assembly" && !this.pm.active && !e.event.ctrlKey) {
+      if (this.model?.kind === "assembly" && !this.pm.active && !e.event.ctrlKey && !e.event.metaKey) {
         const pk = vp.pick(e.x, e.y, { kinds: ["face"] });
         if (pk) { this.startCompDrag(e, pk); return; }
       }
@@ -53,10 +54,12 @@ const MIXIN = {
       if (this.sk.active) return this.sketchSelect(e, pick);
       if (!pick) return this.setSelection([]);
       const item = pick.kind === "sketch" ? { kind: "sketch", id: pick.id, sketch: pick.sketch, type: pick.type } : { ...pick };
-      const same = (s) => s.kind === item.kind && s.id === item.id;
-      const list = e.event.ctrlKey ? (this.selection.some(same) ? this.selection.filter((s) => !same(s)) : [...this.selection, item]) : [item];
+      const same = (s) => (s.kind === item.kind && s.id === item.id)
+        || (s.kind === "component" && s.id === selectionComponent(item));
+      const add = e.event.ctrlKey || e.event.metaKey;
+      const list = add ? (this.selection.some(same) ? this.selection.filter((s) => !same(s)) : [...this.selection, item]) : [item];
       this.setSelection(list);
-      if (!e.event.ctrlKey && this.model.kind !== "assembly") this.showMiniToolbar(e.x, e.y, item);
+      if (!add && this.model.kind !== "assembly") this.showMiniToolbar(e.x, e.y, item);
     });
     vp.on("dblclick", (e) => {
       if (this.sk.active) { this.sk.dblclick(); return; }
@@ -79,7 +82,7 @@ const MIXIN = {
       const items = [["select", "Select Other", () => this.selectOther(e)], ["zoom_fit", "Zoom to Fit", () => vp.zoomFit()], ["mark", "Mark for Agent", () => this.markStart()]];
       if (this.pm.active) items.unshift(["ok", "OK", () => this.pmOK()], ["cancel", "Cancel", () => this.pmCancel()], "-");
       if (pick?.kind === "face" && this.model.kind === "assembly") {
-        const comp = pick.id.split("/")[0];
+        const comp = componentOf(pick.id);
         items.push("-", ["eye", "Hide Component", () => this.toggleComponents([comp])], ["eye", "Isolate", () => this.isolateComponents([comp])]);
         if (this.hiddenComps.size) items.push(["eye", "Show All Components", () => this.showAllComponents()]);
       }
@@ -130,7 +133,7 @@ const MIXIN = {
       }
       return;
     }
-    const base = e.event.ctrlKey ? this.selection : [];
+    const base = e.event.ctrlKey || e.event.metaKey ? this.selection : [];
     this.setSelection([...base, ...items.filter((it) => !base.some((x) => x.kind === it.kind && x.id === it.id))]);
     if (this.sk.active) this.vp.setTemp(this.selection.filter((x) => x.kind === "skpoint").map((x) => { const uv = this.sk.pts()[x.id]; return { pts: this.sk.w(uv[0], uv[1]), point: true, color: 0x2f7be0, size: 10 }; }));
   },
@@ -162,12 +165,12 @@ const MIXIN = {
     m.append(el("div", "cx-item cx-title", "<span>Select Other</span>"));
     for (const p of list) {
       const short = p.kind === "sketch" ? escapeHtml(p.label || this.skLabel(p.id, p.sketch)) : escapeHtml(String(p.id).replace(/^.*?(\d+)$/, "$1"));
-      const r = el("div", "cx-item", `${icon(p.kind)}<span>${cap(p.kind)}&lt;${short}&gt;${p.id.includes("/") ? ` (${escapeHtml(p.id.split("/")[0])})` : ""}</span>`);
+      const r = el("div", "cx-item", `${icon(p.kind)}<span>${cap(p.kind)}&lt;${short}&gt;${p.id.includes("/") ? ` (${escapeHtml(componentOf(p.id))})` : ""}</span>`);
       r.onmouseenter = () => this.vp.setHover(p);
       r.onclick = () => {
         m.classList.add("hidden");
         if (this.pm.active) return this.pm.accept({ kind: p.kind, label: p.kind === "sketch" ? (p.label || this.skLabel(p.id, p.sketch)) : `${cap(p.kind)}<${String(p.id).replace(/\D/g, "")}>`, value: p.id, point: p.point });
-        this.setSelection(e.event.ctrlKey ? [...this.selection, p] : [p]);
+        this.setSelection(e.event.ctrlKey || e.event.metaKey ? [...this.selection, p] : [p]);
       };
       m.append(r);
     }
@@ -225,7 +228,7 @@ const MIXIN = {
   remember(label, fn) { this.lastCommand = { label, fn }; },
 
   startCompDrag(e, pick) {
-    const name = pick.id.split("/")[0], c = (this.model.components || []).find((x) => x.name === name);
+    const name = componentOf(pick.id), c = (this.model.components || []).find((x) => x.name === name);
     if (!c) return;
     this.compDrag = { name, c, x0: e.x, y0: e.y, moved: false, fixed: c.fixed, cur: Object.fromEntries(this.model.components.map((k) => [k.name, k.pose])) };
   },
@@ -258,8 +261,7 @@ const MIXIN = {
   },
 
   selectedComponentsAny() {
-    const names = new Set([...this.selectedComponents(), ...this.selection.filter((s) => s.kind === "face" || s.kind === "edge").map((s) => String(s.id).split("/")[0])]);
-    return [...names];
+    return [...new Set(this.selection.map(selectionComponent).filter(Boolean))];
   },
 
   toggleComponents(names) {
@@ -348,12 +350,15 @@ const MIXIN = {
   },
 
   setSelection(list) {
+    const picked = list.at(-1);
+    const reveal = picked && picked.kind !== "component" && !this.selection.includes(picked);
     this.selection = list;
     // (a plane feature picked in the tree is a plane to the viewport: highlighted, and shown while selected if hidden)
     this.vp.setSelection(list.map((s) => s.kind === "feature" && s.type === "plane" ? { kind: "plane", id: s.id } : s)
-      .filter((s) => ["face", "edge", "sketch", "plane", "axis", "point", "csys", "curve"].includes(s.kind)));
+      .filter((s) => ["component", "face", "edge", "sketch", "plane", "axis", "point", "csys", "curve"].includes(s.kind)));
     if (!this.sk.active) this.vp.setTemp(list.filter((s) => s.kind === "vertex").map((s) => ({ pts: s.point, point: true, color: 0x2f7be0, size: 10 })));
-    this.renderTree();
+    if (this.model?.kind === "assembly") this.syncComponentRows(reveal ? selectionComponent(picked) : null);
+    else this.renderTree();
     this.syncFeatureHighlight();
     if (this.sk.active) this.renderSketchPM();
     if (!list.length) $("#minitb").classList.add("hidden");
