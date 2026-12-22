@@ -65,7 +65,7 @@ const MIXIN = {
   },
 
   buildTaskPane() {
-    const keys = { people: "people", agent: "agent", props: "mass", help: "keyboard" };
+    const keys = { people: "people", agent: "agent", build: "build", props: "mass", help: "keyboard" };
     document.querySelectorAll(".tp-tab").forEach((b) => { b.innerHTML = icon(keys[b.dataset.pane]); b.onclick = () => this.showTask(b.dataset.pane); });
     this.renderHelpPane();
   },
@@ -94,8 +94,8 @@ const MIXIN = {
     document.querySelectorAll(".tp-tab").forEach((b) => b.classList.toggle("active", !same && b.dataset.pane === p));
     document.querySelector(`.tp-tab[data-pane="${p}"] .dot`)?.remove();
     document.querySelectorAll(".tp-tab").forEach((b) => b.setAttribute("aria-pressed", String(!same && b.dataset.pane === p)));
-    for (const id of ["people", "agent", "props", "help"]) $(`#tp-${id}`).classList.toggle("hidden", id !== p);
-    requestAnimationFrame(() => this.vp.resize()); this.renderTaskPane();
+    for (const id of ["people", "agent", "build", "props", "help"]) $(`#tp-${id}`).classList.toggle("hidden", id !== p);
+    requestAnimationFrame(() => this.vp.resize()); this.renderTaskPane(); this.buildShow();
   },
 
   async renderTaskPane() {
@@ -111,6 +111,7 @@ const MIXIN = {
           <div class="args">${escapeHtml(JSON.stringify(a.args))}</div></div>`).join("");
       this.bindMarks($("#tp-agent"));
     }
+    if (!$("#tp-build").classList.contains("hidden")) await this.renderBuild();
     if (!$("#tp-props").classList.contains("hidden")) {
       const r = await this.api("/api/command", { name: "get_mass_properties", args: {} });
       $("#tp-props").innerHTML = `<div class="tp-h">${icon("mass")} Mass Properties</div>` + (r.ok ? massHtml(r.result) : "");

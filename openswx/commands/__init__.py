@@ -16,4 +16,5 @@ from .blocks import *  # noqa: F401,F403
 from .simreport import *  # noqa: F401,F403
 from .std import *  # noqa: F401,F403
 from .files import *  # noqa: F401,F403
+from .build import *  # noqa: F401,F403
 from .marks import *  # noqa: F401,F403
