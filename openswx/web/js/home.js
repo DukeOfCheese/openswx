@@ -136,7 +136,8 @@ const MIXIN = {
   },
 
   async homeOpenRecent(path) {
-    if (await this.openPath(path)) this.homeHide(); // (failed: the error is shown, Home stays)
+    const shown = this.homeShown; // (Home shown again while this opens stays: the user asked for it after the click)
+    if (await this.openPath(path) && this.homeShown === shown) this.homeHide(); // (failed: the error is shown, Home stays)
   },
 };
 
