@@ -238,7 +238,7 @@ ERRORS = {
 def _browser_round_trip(start_for, open_browser=None, timeout: float = 300.0, done_text: str = "Signed in"):
     """Open the system browser at `start_for(redirect_uri, code_challenge)` and wait (up to `timeout` s) for the
     server to send it back to a one-off listener on 127.0.0.1. Returns (what came back, the code_verifier)."""
-    import webbrowser
+    from openswx.system.browser import open_url
     verifier, challenge = pkce_pair()
     got: dict = {}
     done = threading.Event()
@@ -269,7 +269,7 @@ def _browser_round_trip(start_for, open_browser=None, timeout: float = 300.0, do
     t.start()
     try:
         redirect = f"http://127.0.0.1:{srv.server_address[1]}/callback"
-        (open_browser or webbrowser.open)(start_for(redirect, challenge))
+        (open_browser or open_url)(start_for(redirect, challenge))
         if not done.wait(timeout):
             raise AuthError(f"no answer from the browser within {int(timeout)} s; try again")
     finally:

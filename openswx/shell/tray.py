@@ -15,8 +15,9 @@ from __future__ import annotations
 import os
 import sys
 import threading
-import webbrowser
 from typing import Callable
+
+from openswx.system.browser import open_url
 
 LOCK_WAIT = 5.0  # seconds quitting waits for a running command before it leaves the recovery copies as they are
 
@@ -81,7 +82,7 @@ def start(title: str, on_quit: Callable[[], None] | None = None, url: str | None
 
     items = [pystray.MenuItem(title, None, enabled=False)]
     if url:
-        items.append(pystray.MenuItem("Open openswx", lambda icon=None, item=None: webbrowser.open(url), default=True))
+        items.append(pystray.MenuItem("Open openswx", lambda icon=None, item=None: open_url(url), default=True))
     items.append(pystray.MenuItem("Quit openswx", do_quit))
     try:
         icon = pystray.Icon("openswx", image, title, menu=pystray.Menu(*items))
