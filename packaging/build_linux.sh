@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Linux build: a self-contained folder made by PyInstaller, packed as openswx-<version>-linux-<arch>.tar.gz.
-# Unpack anywhere and run ./openswx/openswx (the window) or ./openswx/openswx-cli (mcp, serve, convert, ...).
+# Unpack anywhere and run ./openswx/openswx (the app) or ./openswx/openswx-cli (mcp, serve, convert, ...).
 #
 #   bash packaging/build_linux.sh            # from the repository root, in a virtual environment
 #
-# Needs the system libraries of the geometry kernel and of a WebKit or Qt web view, e.g. on Debian / Ubuntu:
-#   sudo apt-get install -y libgl1 libglu1-mesa libegl1 python3-gi gir1.2-webkit2-4.1
-# (or `pip install pywebview[qt]` instead of the GTK packages). Without a web view the window does not open;
-# `openswx-cli serve --open` still gives the full UI in a browser.
+# Needs the system libraries of the geometry kernel, e.g. on Debian / Ubuntu:
+#   sudo apt-get install -y libgl1 libglu1-mesa libegl1
+# The packed app has no web view (GTK or Qt), so it opens in the default browser instead of a window of its own.
 #
-# STATUS: written from the Windows and macOS builds; not yet run on a Linux machine (see docs/GAPS.md, I1).
+# The `build-linux` workflow runs this on Ubuntu 22.04 and checks the result (see docs/GAPS.md, I1).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

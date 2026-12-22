@@ -1,5 +1,5 @@
-# Linux build (a tarball of the PyInstaller folder). Run by hand from the Actions tab: it has not been run yet,
-# and it is kept out of the release workflow (build.yml) until it has been seen to work.
+# Linux build (a tarball of the PyInstaller folder). Run by hand from the Actions tab; the release workflow
+# (build.yml) does not build it yet.
 name: build-linux
 
 on:
@@ -42,10 +42,8 @@ jobs:
           check/openswx/openswx-cli massprops tests/data/native/v1_bracket.oswprt
       - name: Smoke test (a study in the packed build; Linux builds leave out Netgen, so it meshes with voxels)
         run: python packaging/smoke_study.py check/openswx/openswx-cli --voxel-ok
-      - name: The packed app starts from its own window program
-        run: |
-          code=0; timeout 60 xvfb-run -a check/openswx/openswx > window.txt 2>&1 || code=$?
-          cat window.txt; echo "exit $code"
+      - name: The packed app starts, opens a file and opens the browser on it
+        run: xvfb-run -a bash packaging/smoke_window.sh check/openswx/openswx tests/data/native/v1_bracket.oswprt
       - uses: actions/upload-artifact@v7
         with:
           name: openswx-linux

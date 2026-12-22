@@ -21,6 +21,7 @@ from typing import Literal
 
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
+from openswx.system.browser import child_env
 
 __all__ = ["files_roots", "files_list", "files_mkdir", "files_rename", "files_move", "files_copy", "files_delete",
            "files_open", "files_reveal"]
@@ -475,7 +476,7 @@ def _reveal_command(path: Path) -> str | list[str]:
 
 def _launch(cmd) -> None:
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     close_fds=True)
+                     close_fds=True, env=child_env())
 
 
 @command(mutates=False, category="document")
