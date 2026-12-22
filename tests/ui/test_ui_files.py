@@ -213,6 +213,53 @@ def test_f2_renames(local):
     assert page.evaluate("window.app.homeOpen")
 
 
+def test_an_unchanged_listing_leaves_the_rows_in_place(local):
+    """A row replaced just as it is pressed loses the drag: going back to a folder drew the remembered listing and
+    then, a moment later, the same one again."""
+    page, docs = local["page"], local["docs"]
+    (docs / "Still").mkdir()
+    page.evaluate("window.app.homeShow('local')")
+    page.wait_for_selector(row("Still"))
+    page.click(node("@recent"))
+    page.evaluate("""() => {  // the fresh listing waits until it is let go
+        const real = app.api; window.__held = new Promise((r) => { window.__letGo = r; }); window.__listed = 0;
+        app.api = async (p, b) => { const r = await real.call(app, p, b);
+            if (b?.name === 'files_list') { await window.__held; window.__listed++; } return r; };
+        window.__undo = () => { app.api = real; };
+    }""")
+    try:
+        page.click(node("local|"))
+        page.wait_for_selector(row("Still"))
+        page.evaluate("document.querySelectorAll('#home .fb-row').forEach((r) => { r.__first = true; })")
+        page.evaluate("window.__letGo()")
+        page.wait_for_function("window.__listed > 0")
+        assert page.evaluate("[...document.querySelectorAll('#home .fb-row')].every((r) => r.__first)")
+        # two fetches of one folder at once (after a copy or a move, and going there): the later answer is the same
+        kept = page.evaluate("""async () => {
+            const fb = app.fbState(), real = app.api, answers = [];
+            app.api = async (p, b) => { const r = await real.call(app, p, b);
+                if (b?.name === 'files_list') await new Promise((go) => answers.push(go)); return r; };
+            const until = async (n) => { while (answers.length < n) await new Promise((r) => setTimeout(r, 10)); };
+            fb.cache.delete(fb.view);
+            const one = app.fbLoad(true); await until(1);
+            const two = app.fbLoad(true); await until(2);
+            answers[0](); await one;
+            const rows = [...document.querySelectorAll('#home .fb-row')];
+            answers[1](); await two;
+            app.api = real;
+            return rows.length > 0 && rows.every((r) => r.isConnected);
+        }""")
+        assert kept
+        (docs / "Newer").mkdir()  # (a listing that did change is still drawn)
+        page.click(node("local|"))
+        page.wait_for_selector(row("Newer"))
+    finally:
+        page.evaluate("window.__undo()")
+        for name in ("Still", "Newer"):
+            if (docs / name).exists():
+                (docs / name).rmdir()
+
+
 def test_move_to_from_the_menu_moves_into_another_folder_of_the_root(local):
     page, docs = local["page"], local["docs"]
     (docs / "Moving").mkdir()
