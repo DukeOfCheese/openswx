@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import json
 import os
 
 from mcp.server.mcpserver import Context, Image, MCPServer
@@ -70,6 +71,10 @@ as separate parts) are an assembly, not one part with several bodies:
 4. save_part(path) on the assembly writes each part to its own .oswprt file beside the .oswasm.
 More assembly tools (patterns, BOM, interference, exploded views) are in the 'assembly' toolset.
 
+The user can circle a spot on the model in the window and write what to change there. When they say "here", "this"
+or "what I marked", or get_model shows open_marks, call list_marks() for the notes and the faces and edges inside
+each loop, and list_marks(id) to see the picture they drew on; call resolve_mark(id, reply) when a mark is dealt with.
+
 Send several commands at once with batch([{"name": ..., "args": {...}}, ...]): it is one Undo step and, if a
 command fails, nothing is changed.
 
@@ -105,6 +110,8 @@ CORE = [
     "linear_pattern", "circular_pattern", "mirror", "reference_plane", "set_global_variable", "set_equation",
     # several parts make an assembly: the basics are here, so agents need not find the assembly toolset first
     "activate_document", "new_assembly", "insert_component", "add_mate", "move_component",
+    # what the user circled in the window ("change this here")
+    "list_marks", "resolve_mark",
 ]
 # toolset -> (description, command categories it takes in)
 TOOLSETS = {
@@ -142,6 +149,8 @@ TOOLSETS = {
 # commands that remove or overwrite something the user may not get back
 DESTRUCTIVE = {"close_document", "delete_custom_material", "discard_recovered", "delete_library_item",
                "save_part", "export_file", "pack_and_go", "pdm_undo_check_out", "files_delete"}
+NOT_READ_ONLY = {"resolve_mark"}  # (not an edit of the model, yet it changes what the user sees)
+PICTURES = ("get_view_image", "list_marks")  # (tools of their own below: they can answer with an image)
 ALWAYS = ("batch",)  # (listed whatever the toolsets)
 
 # Some MCP clients show the model the tool list but not the server's instructions; the tools an agent meets first
@@ -187,7 +196,7 @@ def starting_toolsets(toolsets: str | list[str] | None = None) -> list[str]:
 
 
 def _annotations(name: str, meta: dict) -> ToolAnnotations:
-    return ToolAnnotations(read_only_hint=not meta["mutates"], open_world_hint=False,
+    return ToolAnnotations(read_only_hint=not meta["mutates"] and name not in NOT_READ_ONLY, open_world_hint=False,
                            destructive_hint=(name.startswith("delete_") or name in DESTRUCTIVE) if meta["mutates"] else False)
 
 
@@ -201,7 +210,7 @@ def build_mcp(toolsets: str | list[str] | None = None) -> MCPServer:
         new = []
         for name in names:
             meta = S.COMMANDS[name]
-            if name in listed or not meta["mcp"] or name == "get_view_image":
+            if name in listed or not meta["mcp"] or name in PICTURES:
                 continue
             mcp.add_tool(_agent_errors(meta["fn"]), name=name, description=tool_description(name), annotations=_annotations(name, meta))
             listed.add(name)
@@ -222,6 +231,16 @@ def build_mcp(toolsets: str | list[str] | None = None) -> MCPServer:
             raise ToolError(str(exc)) from exc
         return Image(data=base64.b64decode(res["png_base64"]), format="png")
 
+    @mcp.tool(name="list_marks", description=S.COMMANDS["list_marks"]["doc"], structured_output=False,
+              annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def list_marks(id: str | None = None, include_done: bool = False) -> list:
+        try:
+            res = S.list_marks(id=id, include_done=include_done)
+        except S.CommandError as exc:
+            raise ToolError(str(exc)) from exc
+        png = res.pop("png_base64", None)
+        return [json.dumps(res), *([Image(data=base64.b64decode(png), format="png")] if png else [])]
+
     @mcp.tool(name="list_toolsets", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     def list_toolsets() -> dict:
         """The areas of openswx whose tools can be added to this connection with enable_toolset, with what each
@@ -233,8 +252,8 @@ def build_mcp(toolsets: str | list[str] | None = None) -> MCPServer:
             sets["plugins"] = ("Commands added by installed plugins", ())
         for name, (desc, _cats) in sets.items():
             cmds = toolset_commands(name)
-            out[name] = {"description": desc, "tools": len(cmds), "enabled": all(c in listed or c == "get_view_image" for c in cmds)}
-        return {"toolsets": out, "listed_tools": len(listed) + 3}
+            out[name] = {"description": desc, "tools": len(cmds), "enabled": all(c in listed or c in PICTURES for c in cmds)}
+        return {"toolsets": out, "listed_tools": len(listed) + 4}
 
     @mcp.tool(name="enable_toolset", annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False))
     async def enable_toolset(name: str, ctx: Context) -> dict:
@@ -251,7 +270,7 @@ def build_mcp(toolsets: str | list[str] | None = None) -> MCPServer:
                 await ctx.notify_tools_changed()
             except Exception:  # noqa: BLE001 - a client without list-changed support re-lists on its own
                 pass
-        return {"toolset": name, "added": new, "listed_tools": len(listed) + 3}
+        return {"toolset": name, "added": new, "listed_tools": len(listed) + 4}
 
     @mcp.resource("openswx://model", description="Current document summary (feature tree, volume, state)",
                   mime_type="application/json")

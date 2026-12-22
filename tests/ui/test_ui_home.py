@@ -179,6 +179,23 @@ def test_remove_from_recent_list(page):
     assert page.evaluate("document.querySelector('#home .hm-file .hm-name').textContent") == "Block.oswprt"
 
 
+def test_home_shown_again_while_a_file_opens_stays(page):
+    page.wait_for_function(SHOWN)
+    page.evaluate("""() => {  // (the end of opening, held until the test lets it go)
+        const gate = new Promise((r) => { window.__letGo = r; }), open = app.openPath;
+        app.openPath = async (path) => { const ok = await open.call(app, path); window.__opened = true; await gate; return ok; };
+        const recent = app.homeOpenRecent;
+        app.homeOpenRecent = async (path) => { await recent.call(app, path); window.__finished = true; };
+    }""")
+    page.click("#home .hm-file:not(.missing)")
+    page.wait_for_function("window.__opened")
+    page.keyboard.press("Control+Shift+H")
+    page.evaluate("window.__letGo()")
+    page.wait_for_function("window.__finished")
+    assert page.evaluate(SHOWN)
+    page.evaluate("() => { delete app.openPath; delete app.homeOpenRecent; }")
+
+
 def test_an_agent_at_work_hides_home(page):
     page.wait_for_function(SHOWN)
     page.evaluate("window.app.onAgent({command: 'extrude', ok: true})")

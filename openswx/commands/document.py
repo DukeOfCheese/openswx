@@ -539,7 +539,8 @@ def get_model() -> dict:
     volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part
     (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status.
     view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format"
-    | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them."""
+    | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them.
+    open_marks: spots the user circled for you that are not dealt with yet (see list_marks)."""
     out = APP.active_doc.summary()
     out["view_only"] = _S.view_only(APP.active_doc)
     c = getattr(APP.active_doc, "_collab", None)
@@ -552,6 +553,9 @@ def get_model() -> dict:
     if getattr(APP.active_doc, "show_drawing", False):  # once, after a SOLIDWORKS drawing was opened
         out["show_drawing"] = True
         APP.active_doc.show_drawing = False
+    waiting = [m["id"] for m in getattr(APP.active_doc, "marks", ()) if not m["done"]]
+    if waiting:
+        out["open_marks"] = waiting
     ctx = _context_now()
     if ctx and ctx["part"] == APP.active:
         out["in_context"] = {"assembly": ctx["assembly"], "component": ctx["component"]}

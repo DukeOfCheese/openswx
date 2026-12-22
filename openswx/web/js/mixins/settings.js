@@ -23,7 +23,7 @@ const MIXIN = {
       view_orientation: () => this.orientationMenu(),
       rename: () => { const f = this.selection.find((x) => x.kind === "feature"); if (f) this.renameFeature(f.id); },
       command_search: () => { const i = $("#cmdsearch"); i?.focus(); i?.select(); },
-      focus_tree: () => this.focusTree(), open_menu: () => this.menuKeyOpen(0), home: () => this.homeShow(),
+      mark: () => this.markStart(), focus_tree: () => this.focusTree(), open_menu: () => this.menuKeyOpen(0), home: () => this.homeShow(),
     };
     this.bindTreeKeys();
     // Save works from a text box too, as in any program (the desktop app has no browser Save to fall back on, so
@@ -55,6 +55,7 @@ const MIXIN = {
       // keys with a fixed meaning that depends on what is going on: these come before the customisable ones
       if (e.key === "Escape") {
         $("#sbar")?.remove(); this.hideFeatureDims();
+        if (this.marking) return this.markCancel();
         if (this.placing) return this.cancelPlacing();
         if (this.zoomArea) { this.zoomArea = false; this.prompt(""); return; }
         if (this.sk.active && this.sk.key(e)) return; return this.cancelAll();

@@ -11,6 +11,7 @@ import { installHome } from "./home.js";
 import { installBrowser } from "./files.js";
 import { installCollab } from "./collab.js";
 import { installAsmCloud } from "./asmcloud.js";
+import { installMarks } from "./marks.js";
 import { installUi } from "./mixins/ui.js";
 import { installTree } from "./mixins/tree.js";
 import { installSketchPm } from "./mixins/sketch-pm.js";
@@ -224,6 +225,7 @@ class App {
     if (first) requestAnimationFrame(() => { this.vp.resize(); this.vp.zoomFit(false); });
     this.renderViewOnly();
     this.collabApply();
+    await this.loadMarks(); // (last: the page is up to date before this asks for more)
   }
 
   async loadSketch() {
@@ -265,4 +267,5 @@ installHome(App);
 installBrowser(App);
 installCollab(App);
 installAsmCloud(App);
+installMarks(App);
 window.app = new App();

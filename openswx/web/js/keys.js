@@ -17,6 +17,7 @@ export const SHORTCUTS = [
   ["filter_faces", "Selection filter: faces", "X", "Selection"], ["filter_edges", "Selection filter: edges", "E", "Selection"],
   ["filter_vertices", "Selection filter: vertices", "V", "Selection"], ["filter_toolbar", "Selection filter toolbar", "F5", "Selection"],
   ["shortcut_bar", "Shortcut bar", "S", "Tools"], ["command_search", "Search commands", "Ctrl+K", "Tools"],
+  ["mark", "Mark for agent", "M", "Tools"],
   ["focus_tree", "Go to the FeatureManager tree", "Alt+T", "Keyboard navigation"],
   ["open_menu", "Go to the menu bar", "F10", "Keyboard navigation"],
 ];

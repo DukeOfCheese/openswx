@@ -263,3 +263,72 @@
   width: 28px;
   height: 28px;
 }
+
+/* Mark for Agent: the loop, the pins and the note box */
+#graphics.marking #view {
+  cursor: crosshair;
+}
+svg.marks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+svg.marks path {
+  fill: none;
+  stroke: var(--mark);
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+}
+svg.marks g {
+  pointer-events: auto;
+  cursor: pointer;
+}
+svg.marks circle {
+  fill: var(--mark);
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+svg.marks text {
+  fill: #fff;
+  font: 600 11px var(--font);
+  text-anchor: middle;
+}
+.mark-form {
+  position: absolute;
+  z-index: 30;
+  width: 290px;
+  padding: 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--r-tray);
+  box-shadow: var(--pop-shadow);
+}
+.mark-form label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.mark-form textarea {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  padding: 6px 8px;
+  font: inherit;
+  color: inherit;
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: var(--r-field);
+}
+.mark-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.mark-foot span {
+  flex: 1;
+  font-size: 11px;
+}

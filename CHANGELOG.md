@@ -6,11 +6,20 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Added
+
+- **Mark for Agent.** Circle a spot on the model (M, the toolbar over the model, or Tools > Mark for Agent) and
+  write what to change there. Marks show as numbered pins and in the Agent activity pane. An agent reads them with
+  `list_marks` (your note, the faces and edges in the loop by persistent name, so they stay right after other edits,
+  and a picture of the view with your loop on it) and answers with `resolve_mark`, which ticks the mark off with its
+  reply. Marks are kept while the document is open and are not saved in the file.
+
 ### Fixed
 
 - On Linux without GTK or Qt for Python, as in the packed Linux build, `openswx` opens in the default browser instead
   of ending with an error. Its tray icon, where the desktop shows one, opens the page again and quits openswx.
 - The packed Linux build no longer passes its own library path to the browser and file manager it starts.
+- Home stays open when you go back to it while a recent file is still opening.
 
 ## 0.7.0 (2026-12-22)
 
