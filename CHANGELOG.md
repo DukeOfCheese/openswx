@@ -26,6 +26,9 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
 
 ### Added
 
+- Right-click a part in the assembly tree or a face or edge in the view to open it in its own tab. Open Part
+  reuses an open linked part or opens an independent copy of an embedded part. Use Edit Part in context to
+  change the embedded part in the assembly. Agents can use `open_component` with a local assembly.
 - **Mark for Agent.** Circle a spot on the model (M, the toolbar over the model, or Tools > Mark for Agent) and
   write what to change there. Marks show as numbered pins and in the Agent activity pane. An agent reads them with
   `list_marks` (your note, the faces and edges in the loop by persistent name, so they stay right after other edits,
