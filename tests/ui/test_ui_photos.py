@@ -41,3 +41,18 @@ def test_scale_a_photo_by_two_points(server, page, tmp_path):  # noqa: F811
     page.click("#modal [data-hide]")
     page.wait_for_function("app.vp.groups.photos.children.length === 0")
     assert not page.errors
+
+
+def test_what_a_file_says_is_not_read_as_html(page):  # noqa: F811
+    page.evaluate("""() => {  // (a photo's id and picture come from the part's file, which can be anyone's)
+        const bad = '"><i class="injected"></i>';
+        app.photos = [{id: bad, name: bad, plane: bad, size: [10, 5], pixels: [2, 1], center: [0, 0], rotation: 0, opacity: 0.6, visible: true, frame: null}];
+        app.photoData = new Map([[bad, bad]]);
+        app.photosDialog();
+    }""")
+    assert page.locator("#modal .ph-row").count() == 1 and page.locator(".injected").count() == 0
+    page.click("#modal [data-edit]")  # (the id still finds its photo)
+    page.wait_for_selector(".ph-pick img", state="attached")
+    assert page.locator(".injected").count() == 0
+    page.evaluate("app.refresh()")
+    assert not page.errors

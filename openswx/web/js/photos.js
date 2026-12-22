@@ -8,8 +8,8 @@ import { $ } from "./lib/dom.js";
 const MIXIN = {
   async photosDialog() {
     if (!this.photos?.length) return this.photoAdd();
-    this.modal("Reference Photos", `${this.photos.map((p) => `<div class="ph-row"><img src="${this.photoData.get(p.id) || ""}" alt=""><div><b>${escapeHtml(p.name)}</b><div class="muted">${escapeHtml(p.plane)}, ${p.size.map((v) => v.toFixed(1)).join(" x ")} mm${p.frame ? "" : ". Its plane is gone"}</div></div>
-      <button class="btn" data-edit="${p.id}">Edit...</button><button class="btn" data-hide="${p.id}">${p.visible ? "Hide" : "Show"}</button><button class="btn" data-del="${p.id}">Delete</button></div>`).join("")}
+    this.modal("Reference Photos", `${this.photos.map((p) => `<div class="ph-row"><img src="${escapeHtml(this.photoData.get(p.id))}" alt=""><div><b>${escapeHtml(p.name)}</b><div class="muted">${escapeHtml(p.plane)}, ${p.size.map((v) => v.toFixed(1)).join(" x ")} mm${p.frame ? "" : ". Its plane is gone"}</div></div>
+      <button class="btn" data-edit="${escapeHtml(p.id)}">Edit...</button><button class="btn" data-hide="${escapeHtml(p.id)}">${p.visible ? "Hide" : "Show"}</button><button class="btn" data-del="${escapeHtml(p.id)}">Delete</button></div>`).join("")}
       <button class="btn" id="ph-add">Add Photo...</button>`, null, "photo");
     const box = $("#modal-box"), again = () => (this.photos.length ? this.photosDialog() : $("#modal").classList.add("hidden"));
     const on = (what, fn) => box.querySelectorAll(`[data-${what}]`).forEach((b) => { b.onclick = () => fn(this.photos.find((p) => p.id === b.dataset[what])); });
@@ -48,7 +48,7 @@ const MIXIN = {
     const p = this.photos.find((q) => q.id === id); if (!p) return;
     const pts = [];
     this.modal(p.name || "Reference Photo", `<p>To set the size, click two points on the picture and type how far apart they really are. A third click starts again.</p>
-      <div class="ph-pick"><img src="${this.photoData.get(id) || ""}" alt="${escapeHtml(p.name)}" draggable="false"><svg viewBox="0 0 ${p.pixels[0]} ${p.pixels[1]}"></svg></div>
+      <div class="ph-pick"><img src="${escapeHtml(this.photoData.get(id))}" alt="${escapeHtml(p.name)}" draggable="false"><svg viewBox="0 0 ${p.pixels[0]} ${p.pixels[1]}"></svg></div>
       <div class="field"><label for="ph-len">Distance between the points (mm)</label><input id="ph-len" type="number" min="0" step="any" disabled></div>
       <div class="field"><label for="ph-w">Width of the whole picture (mm)</label><input id="ph-w" type="number" min="0" step="any" value="${+p.size[0].toFixed(4)}"></div>
       <div class="field"><label for="ph-x">Middle, across (mm)</label><input id="ph-x" type="number" step="any" value="${p.center[0]}"></div>
