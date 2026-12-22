@@ -33,6 +33,8 @@ formats or commands; files are migrated automatically and the change is listed h
   to reach the server. When they cannot be sent (offline, say), it tells you instead of using the older state.
 - Saving an assembly through a directory symlink keeps references to parts beside it relative to the
   assembly's actual folder, so they still resolve when the folder is moved.
+- Selecting a component in the assembly tree highlights it in the view. Picking a face or edge highlights
+  the same component and brings its tree row into view.
 - Saving no longer risks the file you already had: a part, assembly or drawing is written beside it and put in its
   place when complete, so a full disk or a crash halfway leaves the old file whole.
 - A name with a dot in it keeps it: "Bracket v1.5" and "Bracket v1.6" were both saved as `Bracket v1.oswprt`, the
