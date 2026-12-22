@@ -314,7 +314,7 @@ const MIXIN = {
     pl.busy = false;
     if (this.placing !== pl) return;
     if (res.ok) { // only the new component
-      const known = new Set((this.model.components || []).map((c) => c.name)), mine = (id) => !known.has(String(id).split("/")[0]);
+      const known = new Set((this.model.components || []).map((c) => c.name)), mine = (id) => !known.has(String(id).slice(0, String(id).lastIndexOf("/")));
       this.vp.setPreview({ ...res, faces: res.faces.filter((f) => mine(f.id)), edges: res.edges.filter((x) => mine(x.id)), refs: [] });
     }
     if (pl.next) { const n = pl.next; pl.next = null; this.placingMove(n); }

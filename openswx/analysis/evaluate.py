@@ -74,8 +74,8 @@ def section_view(body: Shape, plane: Plane, flip: bool = False) -> dict:
     n = -plane.z_dir if flip else plane.z_dir
     kept = body.split(Plane(origin=plane.origin, z_dir=n, x_dir=plane.x_dir), keep=Keep.BOTTOM)
     cap_faces = []
-    if kept is not None:
-        for f in kept.faces():
+    for piece in kept if isinstance(kept, (list, tuple)) else [kept] if kept is not None else []:  # (several bodies: a list)
+        for f in piece.faces():
             if f.geom_type.name.lower() != "plane":
                 continue
             c = f.center()

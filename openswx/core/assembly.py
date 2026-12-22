@@ -640,10 +640,9 @@ class AssemblyDocument:
     def save_copy(self, path: str) -> str:
         """Write the assembly to `path` (.oswasm) as a copy, as it was read (each component's stored copy and file
         reference), writing no part files: the open document keeps its name, file and state (view-only Save a copy)."""
-        p = Path(path)
-        if p.suffix.lower() != ".oswasm":
-            p = p.with_suffix(".oswasm")
-        p.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        from openswx.system import safefile
+        p = safefile.with_ext(path, ".oswasm")
+        safefile.write_text(p, json.dumps(self.to_dict(), indent=1))
         _note_saved(p)
         return str(p)
 
@@ -656,9 +655,8 @@ class AssemblyDocument:
         path = path or self.path
         if not path:
             raise DocumentError("no file path given")
-        p = Path(path)
-        if p.suffix.lower() != ".oswasm":
-            p = p.with_suffix(".oswasm")
+        from openswx.system import safefile
+        p = safefile.with_ext(path, ".oswasm")
         p.parent.mkdir(parents=True, exist_ok=True)
         files = self._save_parts(p.parent)
         for c in self._all_components():  # the current state of each part, kept as its copy
@@ -673,7 +671,7 @@ class AssemblyDocument:
         for cd in data["components"]:
             if cd.get("file"):
                 cd["file"] = _relative(cd["file"], base)
-        p.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        safefile.write_text(p, json.dumps(data, indent=1))
         _note_saved(p)
         self.path, self.name, self.dirty = str(p), p.stem, False
         return str(p)
@@ -1638,10 +1636,18 @@ class AssemblyDocument:
                 edges.append({**edge_info(i, e), "id": f"{c.name}/Edge{i}"})
         return {"faces": faces, "edges": edges}
 
+    def split_id(self, sel: str) -> tuple[str, str]:
+        """'Part1-1/Face3' -> ('Part1-1', 'Face3'), and a component's own name -> (name, ''). The component's name may
+        have slashes itself (a part of a subassembly in an imported assembly: 'Row-1/Block-1'), what follows never."""
+        if "/" not in sel or any(c.name == sel for c in self.components):
+            return sel, ""
+        name, item = sel.rsplit("/", 1)
+        return name, item
+
     def edge_ref_for(self, sel: str) -> dict:
         """'Part1-1/Edge3' -> component-local edge reference (path mates)."""
         from openswx.core.geom import edge_ref
-        cname, eid = sel.split("/", 1)
+        cname, eid = self.split_id(sel)
         comp = self.component(cname)
         body = self._local_body(comp)
         try:
@@ -1654,7 +1660,7 @@ class AssemblyDocument:
         """'Part1-1/Face3' (world topology id) -> component-local face reference for a mate."""
         if "/" not in sel:
             raise DocumentError("assembly faces are addressed as Component/Face#, see get_topology")
-        cname, fid = sel.split("/", 1)
+        cname, fid = self.split_id(sel)
         comp = self.component(cname)
         std = plane_ref(fid)
         if std is not None:  # 'Part1-1/Front Plane': the component's own reference plane

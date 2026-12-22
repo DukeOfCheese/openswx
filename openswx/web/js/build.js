@@ -65,7 +65,7 @@ const MIXIN = {
     if (!step) { this.vp.setHiddenComponents([...this.hiddenComps]); return this.vp.setFeatureFaces(undefined, []); }
     const later = this.guide.steps.slice(this.buildAt + 1).flatMap((s) => s.add), now = new Set(step.add);
     this.vp.setHiddenComponents([...this.hiddenComps, ...later]);
-    this.vp.setFeatureFaces(undefined, [...this.vp.faces.keys()].filter((id) => now.has(id.split("/")[0])));
+    this.vp.setFeatureFaces(undefined, [...this.vp.faces.keys()].filter((id) => now.has(id.slice(0, id.lastIndexOf("/")))));
   },
 
   async buildSave() {

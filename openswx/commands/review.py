@@ -11,6 +11,7 @@ from typing import Literal
 
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
+from openswx.system import safefile
 
 __all__ = ["export_script", "compare_documents", "add_requirement", "delete_requirement", "check_requirements",
            "review_model", "export_handoff_pack", "tolerance_stack", "design_study", "print_orientation", "sheet_metal_gauge"]
@@ -44,7 +45,7 @@ def export_script(path: str | None = None) -> dict:
     if path:
         p = Path(path)
         if p.suffix.lower() != ".py":
-            p = p.with_suffix(".py")
+            p = safefile.with_ext(p, ".py")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
         out["path"] = str(p.resolve())

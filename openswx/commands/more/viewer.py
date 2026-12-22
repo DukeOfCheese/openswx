@@ -5,6 +5,7 @@ from pathlib import Path
 
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
+from openswx.system import safefile
 
 
 def viewer_payload(doc) -> dict:
@@ -23,7 +24,7 @@ def viewer_payload(doc) -> dict:
         comp = f.get("component")
         faces.append({"v": f["v"], "t": f["t"], "color": f.get("color") or colors.get(comp), "component": comp,
                       "envelope": f.get("envelope", False)})
-    edges = [{"p": e["p"], "component": e["id"].split("/")[0] if asm else None} for e in mesh["edges"]]
+    edges = [{"p": e["p"], "component": e["id"].rsplit("/", 1)[0] if asm else None} for e in mesh["edges"]]
     mat = getattr(doc, "material", {}) or {}
     props = {"Name": doc.name, "Type": "Assembly" if asm else "Part"}
     if not asm:
@@ -41,7 +42,7 @@ def write_viewer(path: str, title: str, payload: dict) -> Path:
     three = (Path(__file__).parents[2] / "web" / "vendor" / "three.module.min.js").read_text(encoding="utf-8")
     p = Path(path)
     if p.suffix.lower() not in (".html", ".htm"):
-        p = p.with_suffix(".html")
+        p = safefile.with_ext(p, ".html")
     p.write_text(viewer_html(title, payload, three), encoding="utf-8")
     return p
 

@@ -278,7 +278,12 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
     fixtures, _loads, _con = _resolve_study(doc)
     material, regions = getattr(doc, "material", None), None
     if getattr(doc, "kind", "part") == "assembly":
-        mats = [(shape, c.doc(doc.live_docs).material) for c, shape in doc.world_shapes()]
+        mats = []
+        for c, shape in doc.world_shapes():
+            m = getattr(c.doc(doc.live_docs), "material", {}) or {}
+            if not (m.get("elastic_modulus") and m.get("density")):
+                raise DocumentError(f"assign a library material to {c.name}'s part first")
+            mats.append((shape, m))
         material = dict(mats[0][1])
         regions = [(sol, m["elastic_modulus"] / material["elastic_modulus"], m["density"] / material["density"])
                    for shape, m in mats for sol in shape.solids()]
@@ -398,7 +403,7 @@ def thermal_run(element_size: float | None = None, transient: bool = False, dura
         if transient:
             from openswx.core.materials import lookup
             mat = doc.material
-            cp = mat.get("specific_heat") or (lookup(mat.get("name", "")) or {}).get("specific_heat")
+            cp = mat.get("specific_heat") or (lookup(mat.get("name") or "") or {}).get("specific_heat")
             with unlocked():
                 solver = fea_tet.solve_thermal_transient if kind == "tetrahedral" else solve_thermal_transient
                 r = solver(doc.body, mat.get("thermal_conductivity"), mat.get("density"), cp, *loads,

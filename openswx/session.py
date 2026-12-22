@@ -10,6 +10,7 @@ import functools
 import hashlib
 import inspect
 import json
+import math
 import os
 import threading
 import time
@@ -123,7 +124,7 @@ def home_at_start() -> bool:
         return True
     return len(APP.documents) == 1 and APP.is_throwaway(APP.documents.get(APP.active))
 COMMANDS: dict[str, dict] = {}
-ERRORS = (DocumentError, FeatureError, SketchError, ValueError, KeyError, FileNotFoundError)
+ERRORS = (DocumentError, FeatureError, SketchError, ValueError, KeyError, OSError)
 _TL = threading.local()  # .origin = "ui" for web requests; MCP/tests default to "agent"
 
 
@@ -246,6 +247,56 @@ def view_only_refusal(name: str) -> str | None:
     return f"{doc.name} is view only: {vo['message']}{_VIEW_ONLY_HINTS.get(vo['reason'], '')}"
 
 
+def _reason(name: str, exc: BaseException) -> str:
+    """What went wrong in command `name`, in words for the person or agent who called it."""
+    if isinstance(exc, OSError):
+        from openswx.system import safefile
+        return safefile.why(exc)
+    if isinstance(exc, KeyError) and exc.args and " " not in str(exc.args[0]):  # (a bare key says nothing alone)
+        return f"{name}: {exc.args[0]!r} is missing or unknown"
+    if isinstance(exc, ERRORS):
+        return str(exc)
+    return f"{name} failed inside openswx ({type(exc).__name__}: {exc}). Details are in the log"
+
+
+class _Before:
+    """The active document's undo history as it was before a mutating command, to put back if the command fails: a
+    failed command must not change the document, use up Redo or leave an Undo step that undoes nothing. The commands
+    restore what they know they changed; this catches the rest, from the undo snapshot the command itself took."""
+
+    # these keep what was done before the failure, or put it back themselves
+    OWN = frozenset({"batch", "run_macro", "undo", "redo"})
+
+    def __init__(self, name: str):
+        doc = APP.documents.get(APP.active) if name not in self.OWN else None
+        if doc is not None and getattr(getattr(doc, "_collab", None), "closed", True) is False:
+            doc = None  # (a cloud document: its client puts it back, see collab/doc.py: _after_command)
+        self.doc, self.let_go = doc, getattr(_TL, "let_go", 0)
+        if doc is not None:
+            self.undo, self.redo, self.dirty = list(doc._undo), list(doc._redo), doc.dirty
+            self.counters = dict(doc.counters) if hasattr(doc, "counters") else None
+
+    def restore(self) -> None:
+        doc = self.doc
+        if doc is None or not any(d is doc for d in APP.documents.values()):
+            return
+        if getattr(_TL, "let_go", 0) != self.let_go:
+            return  # (it let other commands run meanwhile: what is new may be theirs)
+        from openswx.system import snapshots
+        known = {id(s) for s in self.undo}
+        taken = next((s for s in doc._undo if id(s) not in known), None)  # (the document just before the command)
+        if taken is not None:
+            was = snapshots.unpack(taken)
+            if json.dumps(doc.to_dict(), default=str) != json.dumps(was, default=str):
+                doc.load_dict(was)
+        if self.counters is not None:
+            doc.counters = self.counters
+        doc._undo[:], doc._redo[:] = self.undo, self.redo
+        if not self.dirty:  # (changed without an undo step after all: then it does have unsaved changes)
+            doc.dirty = False
+            _mark_dirty(doc)
+
+
 def command(mutates: bool = True, category: str = "general", mcp: bool = True, lock: bool = True):
     """Register a command. lock=False: it runs without the command lock, for queries that read nothing of the
     documents (job_status, cancel_job), so they answer while another command holds the lock."""
@@ -257,8 +308,12 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             def free(*args, **kwargs):
                 try:
                     return fn(*args, **kwargs)
-                except ERRORS as exc:
-                    raise CommandError(str(exc)) from exc
+                except CommandError:
+                    raise
+                except Exception as exc:
+                    if not isinstance(exc, ERRORS):
+                        _LOG.exception("%s crashed", fn.__name__)
+                    raise CommandError(_reason(fn.__name__, exc)) from exc
             COMMANDS[fn.__name__] = {"fn": free, "mutates": False, "category": category, "mcp": mcp,
                                      "doc": inspect.getdoc(fn) or ""}
             return free
@@ -285,6 +340,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 if watch is not None and not watch.dirty and getattr(watch, "_clean", None) is None:
                     watch._clean = _fingerprint(watch)
             t0 = time.perf_counter()
+            before = _Before(fn.__name__) if mutates and not getattr(_TL, "preview", False) else None
             _TL.depth = depth + 1
             hooked = None  # [(hook, token)] while the hooks wait for this command's outcome
             try:
@@ -305,24 +361,33 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 if hooked is not None:
                     done, hooked = hooked, None
                     _hooks_after(done, True)
+                before = None  # (it went through)
                 if outer is None and not getattr(_TL, "preview", False) and (mutates or time.perf_counter() - t0 > 1.0):
                     _LOG.info("%s (%s) %.3f s", fn.__name__, origin, time.perf_counter() - t0)
                     _LOG.debug("%s args %s", fn.__name__, _short(dict(bound.arguments)))
             except ERRORS as exc:
                 if mutates and not getattr(_TL, "preview", False):
-                    APP.bump(fn.__name__, dict(bound.arguments), False, str(exc), origin)
+                    APP.bump(fn.__name__, dict(bound.arguments), False, _reason(fn.__name__, exc), origin)
                 if outer is None and not getattr(_TL, "preview", False):
                     _LOG.warning("%s (%s) failed after %.3f s: %s", fn.__name__, origin, time.perf_counter() - t0, exc,
                                  exc_info=True)
-                raise CommandError(str(exc)) from exc
+                raise CommandError(_reason(fn.__name__, exc)) from exc
             except CommandError:
                 raise
             except jobs.Cancelled as exc:
                 raise CommandError("cancelled") from exc
-            except Exception:  # a defect, not a user error: the traceback is what a bug report needs
+            except Exception as exc:  # a defect, not a user error: the traceback is what a bug report needs
                 _LOG.exception("%s (%s) crashed after %.3f s", fn.__name__, origin, time.perf_counter() - t0)
-                raise
+                if mutates and not getattr(_TL, "preview", False):
+                    APP.bump(fn.__name__, dict(bound.arguments), False, _reason(fn.__name__, exc), origin)
+                raise CommandError(_reason(fn.__name__, exc)) from exc  # (never a raw error: the page and agents
+                # read CommandError only, and a batch puts the documents back on it)
             finally:
+                if before is not None:
+                    try:
+                        before.restore()
+                    except Exception:  # noqa: BLE001 - the command's own error is the one to report
+                        _LOG.exception("could not put the document back after %s failed", fn.__name__)
                 if hooked:  # (the command failed: hooks hear so, and nothing of it goes anywhere)
                     _hooks_after(hooked, False)
                 _TL.depth = depth
@@ -495,11 +560,47 @@ def unlocked():
     if not lock_held():
         yield  # (let go of already, by an outer `unlocked`: nothing more to let go)
         return
+    _TL.let_go = getattr(_TL, "let_go", 0) + 1  # (others may change the document now: see _Before)
     state = APP.lock._release_save()
     try:
         yield
     finally:
         APP.lock._acquire_restore(state)
+
+
+def _brief(v) -> str:
+    s = json.dumps(v, default=str)
+    return s if len(s) <= 60 else s[:57] + "..."
+
+
+def _is_number(v) -> bool:
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def _shape_problem(annotation: str, v) -> str | None:
+    """What `v` must be instead, when a point, a list of points or a number is annotated and `v` cannot be one
+    (None: it can, or nothing is known). A point may have more coordinates than are used."""
+    kind = annotation.replace("'", "").removesuffix(" | None")
+    if v is None:
+        return None
+    many = kind.startswith("list[")
+    size = next((k for t, k in (("Vec2", 2), ("Vec3", 3)) if t in kind), None)
+    if size is not None:
+        # (a name or a description of a point is the command's own business: only coordinates are checked)
+        point = lambda p: isinstance(p, (str, dict)) or (  # noqa: E731
+            isinstance(p, (list, tuple)) and len(p) >= size and all(_is_number(x) for x in p[:size]))
+        what = "[x, y]" if size == 2 else "[x, y, z]"
+        if many:
+            return None if isinstance(v, (list, tuple)) and all(point(p) for p in v) else f"a list of points {what}"
+        return None if point(v) else f"a point {what}"
+    if kind in ("list[float]", "list[int]") and not (isinstance(v, (list, tuple)) and all(_is_number(x) for x in v)):
+        return "a list of numbers"
+    if kind in ("float", "int") and isinstance(v, (list, tuple, dict)):
+        return "a number"
+    return None
 
 
 def argument_problem(name: str, args: dict) -> str | None:
@@ -517,6 +618,10 @@ def argument_problem(name: str, args: dict) -> str | None:
     missing = [p.name for p in params.values() if p.default is p.empty and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
                and p.name not in args]
     if not unknown and not missing:
+        for k, v in args.items():
+            wrong = _shape_problem(str(params[k].annotation), v)
+            if wrong:
+                return f"bad arguments for {name}: {k} must be {wrong}, not {_brief(v)}"
         return None
     parts = []
     if unknown:

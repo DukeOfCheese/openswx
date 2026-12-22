@@ -584,7 +584,17 @@ const MIXIN = {
     const foot = box.querySelector(".mb-foot");
     const back = document.activeElement;
     const close = () => { $("#modal").classList.add("hidden"); this.modalRefocus(back); };
-    if (onOK) { const ok = el("button", "btn primary", "OK"); ok.onclick = async () => { try { await onOK(); close(); } catch { /* toast shown */ } }; foot.append(ok); }
+    if (onOK) { 
+      const ok = el("button", "btn primary", "OK"); foot.append(ok);
+      ok.onclick = async () => {
+        if (ok.disabled) return; // (a double-click, or Enter again while it works: once is enough)
+        ok.disabled = true;
+        try {
+          await onOK();
+          if (foot.isConnected) close(); // (not a dialog that onOK, or the user meanwhile, opened in its place)
+        } catch (err) { if (this.unseen(err)) { console.error(err); this.toast(this.unseen(err), "err"); } } finally { ok.disabled = false; }
+      };
+    }
     const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = close; foot.append(c);
     $("#modal").classList.remove("hidden");
     dragDialog(box, box.querySelector(".mb-title"), title);

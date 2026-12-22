@@ -33,6 +33,26 @@ formats or commands; files are migrated automatically and the change is listed h
   to reach the server. When they cannot be sent (offline, say), it tells you instead of using the older state.
 - Saving an assembly through a directory symlink keeps references to parts beside it relative to the
   assembly's actual folder, so they still resolve when the folder is moved.
+- Saving no longer risks the file you already had: a part, assembly or drawing is written beside it and put in its
+  place when complete, so a full disk or a crash halfway leaves the old file whole.
+- A name with a dot in it keeps it: "Bracket v1.5" and "Bracket v1.6" were both saved as `Bracket v1.oswprt`, the
+  second over the first. The same for exports.
+- An export that could not be written (a read-only or open file, a missing folder) says so. STL, BREP and glTF reported
+  success.
+- Move Face with a distance that takes the face past the far side, a pocket or a step is an error. It crashed openswx.
+  A cylinder moved past its own axis is refused instead of giving a wrong body.
+- `cam_generate` refuses a stock height, stepdown or tolerance that would take hours (metres typed for millimetres, say).
+- A command that fails changes nothing: Redo still works, no Undo step that undoes nothing is left, the next feature is
+  not numbered past the failed one, and a saved document is not marked as changed.
+- Every failure is shown. A file that could not be written, a fault in openswx or a server that does not answer left the
+  page silent.
+- A double-click on OK in a panel or dialog does the thing once, not twice, and OK with a value that is not a number
+  asks for one instead of using the value from before.
+- Switching to another document closes the panel or sketch open on the one before. They stayed open and changed the
+  wrong part.
+- Mates, measuring and the exported viewer work on parts inside a subassembly of an imported assembly.
+- Section View and Section Properties work on assemblies and parts of several bodies.
+- Points, numbers and lists of the wrong shape are refused with what was expected, before anything runs.
 
 ## 0.7.0 (2026-12-22)
 
