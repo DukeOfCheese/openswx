@@ -14,6 +14,12 @@ formats or commands; files are migrated automatically and the change is listed h
   and a picture of the view with your loop on it) and answers with `resolve_mark`, which ticks the mark off with its
   reply. Marks are kept while the document is open and are not saved in the file.
 
+### Fixed
+
+- On Linux without GTK or Qt for Python, as in the packed Linux build, `openswx` opens in the default browser instead
+  of ending with an error. Its tray icon, where the desktop shows one, opens the page again and quits openswx.
+- The packed Linux build no longer passes its own library path to the browser and file manager it starts.
+
 ## 0.7.0 (2026-12-22)
 
 Cloud libraries shared across an organisation and copying a cloud project, partial open of SOLIDWORKS parts whose

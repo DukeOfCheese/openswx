@@ -16,7 +16,6 @@ import json
 import os
 import sys
 import threading
-import webbrowser
 from pathlib import Path
 
 
@@ -69,9 +68,18 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd in cli.COMMANDS:
         return cli.run(a)
 
+    in_browser = False  # (the desktop app without a window of its own)
+
     if a.cmd == "desktop":
-        from openswx.shell.desktop import run as run_desktop
-        return run_desktop(a.port, a.file)
+        from openswx.shell import desktop
+        try:
+            return desktop.run(a.port, a.file)
+        except desktop.NoWebView:  # (Linux without GTK or Qt for Python, as in the packed app: use the browser)
+            print("openswx: no web view (GTK or Qt) for a window of its own; opening in the browser instead. "
+                  "Quit from the tray icon, or with Ctrl+C here.", file=sys.stderr)
+        port, file = desktop._free_port(a.port), a.file
+        a = ap.parse_args(["serve", "--open", "--port", str(port)])
+        a.file, in_browser = file, True
 
     if a.cmd == "serve":
         from openswx.server import security
@@ -87,11 +95,17 @@ def main(argv: list[str] | None = None) -> int:
         from openswx import session as S
         from openswx.server.web_server import run
         if a.file:
-            S.call("open_part", {"path": a.file}, "ui")  # (the file named on the command line: the user's)
+            try:
+                S.call("open_part", {"path": a.file}, "ui")  # (the file named on the command line: the user's)
+            except Exception as exc:  # noqa: BLE001 - as in the window: the app still opens, the error is reported
+                if not in_browser:
+                    raise
+                print(f"openswx: could not open {a.file}: {exc}", file=sys.stderr)
         url = f"http://{a.host}:{a.port}/"
         link = url + (f"?token={token}" if token else "")
         if a.open:
-            threading.Timer(1.0, lambda: webbrowser.open(link)).start()
+            from openswx.system.browser import open_url
+            threading.Timer(1.0, lambda: open_url(link)).start()
         print(f"openswx UI: {link}\nMCP (streamable HTTP): {url}mcp"
               + ("   header  Authorization: Bearer <token>  (the token: `openswx token`)" if token else ""), file=sys.stderr)
         view = security.view_token() if a.share and token else None
@@ -104,6 +118,9 @@ def main(argv: list[str] | None = None) -> int:
         if token:  # (agents' `openswx mcp` relays with the user's token: a --no-token server is not offered to them)
             from openswx.server import windows
             windows.register(a.port, "serve")
+        if in_browser:  # (no window to close: the tray icon quits it)
+            from openswx.shell import tray
+            tray.start("openswx is running", url=link)
         run(a.host, a.port, token=token, view_token=view)
         return 0
 
