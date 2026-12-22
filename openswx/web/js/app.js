@@ -46,10 +46,10 @@ class App {
     this.bindViewport(); this.bindKeys(); this.bindSearch(); this.bindFileInput();
     this.renderCommandManager(); this.renderConfirm();
     this.initCollab();
-    this.connect();
     this.loadUserSettings();
     this.homeStart();
-    this.checkRecovery();
+    // Let the event stream load the final document once, after recovery or cancellation.
+    this.checkRecovery().finally(() => this.connect());
     // leaving with unsaved changes asks first (the desktop window has its own check on close)
     window.addEventListener("beforeunload", (e) => { if (!this.desk && (this.docs?.documents || []).some((d) => d.dirty)) { e.preventDefault(); e.returnValue = ""; } });
   }
@@ -59,15 +59,38 @@ class App {
     const r = await this.api("/api/command", { name: "list_recovered", args: {} }).catch(() => null);
     const list = r?.ok ? r.result.recovered : [];
     if (!list.length) return;
-    const rows = list.map((d) => `<tr><td><input type="checkbox" class="rcv" value="${escapeHtml(d.id)}" checked></td><td><b>${escapeHtml(d.name)}</b></td><td>${d.kind}</td><td>${new Date(d.saved * 1000).toLocaleString()}</td><td>${escapeHtml(d.path || "(never saved)")}</td></tr>`).join("");
-    this.modal("Document Recovery", `<p>openswx did not close normally last time. These documents had unsaved changes:</p>
-      <table class="dw-bom"><tr><th></th><th>Document</th><th>Type</th><th>Autosaved</th><th>File</th></tr>${rows}</table>
-      <p>OK opens the ticked ones (save them to keep the changes) and deletes the autosaved copies of the others.</p>`, async () => {
-      for (const c of document.querySelectorAll(".rcv")) {
-        await this.api("/api/command", { name: c.checked ? "recover_document" : "discard_recovered", args: { id: c.value } });
+    const rows = list.map((d) => `<tr><td><input type="checkbox" class="rcv" value="${escapeHtml(d.id)}" checked></td><td><b>${escapeHtml(d.name)}</b></td><td>${escapeHtml(d.kind)}</td><td>${new Date(d.saved * 1000).toLocaleString()}</td><td>${escapeHtml(d.path || "(never saved)")}</td></tr>`).join("");
+    const choices = await new Promise((resolve) => {
+      this.modal("Document Recovery", `<p>openswx found autosaves from a previous session.</p>
+        <table class="dw-bom"><tr><th></th><th>Document</th><th>Type</th><th>Autosaved</th><th>File</th></tr>${rows}</table>
+        <p>OK opens checked documents and deletes unchecked autosaves. Save recovered documents to keep your changes.</p>
+        <p>Cancel skips recovery and keeps all autosaves for later.</p>`, () => {
+        const inputs = $("#modal-box").querySelectorAll(".rcv");
+        resolve(new Map(Array.from(inputs, (c) => [c.value, c.checked])));
+      }, "open", () => resolve(null));
+    });
+    if (choices) await this.applyRecovery(list, choices);
+  }
+
+  async applyRecovery(list, choices) {
+    const progress = el("div", "toast");
+    $("#toasts").append(progress);
+    const restore = list.filter((d) => choices.get(d.id) === true);
+    const discard = list.filter((d) => choices.get(d.id) === false);
+    try {
+      // Finish the requested restores before deleting any unchecked copies.
+      for (const d of [...restore, ...discard]) {
+        const recover = choices.get(d.id);
+        progress.textContent = recover ? `Recovering ${d.name}…` : `Discarding autosave for ${d.name}…`;
+        const name = recover ? "recover_document" : "discard_recovered";
+        const res = await this.api("/api/command", { name, args: { id: d.id } });
+        if (!res.ok) throw new Error(res.error);
       }
-      await this.refresh();
-    }, "open");
+    } catch (err) {
+      this.toast(`${progress.textContent} ${err.message}`, "err");
+    } finally {
+      progress.remove();
+    }
   }
 
   async api(path, body) {

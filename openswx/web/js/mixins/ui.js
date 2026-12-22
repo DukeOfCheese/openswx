@@ -578,17 +578,18 @@ const MIXIN = {
     $("#lp-filter").classList.toggle("hidden", p !== "tree");
   },
 
-  modal(title, body, onOK, ic = "help") {
+  modal(title, body, onOK, ic = "help", onCancel = null) {
     const box = $("#modal-box");
     box.innerHTML = `<div class="mb-title">${icon(ic)}<span>${escapeHtml(title)}</span></div><div class="mb-body">${body}</div><div class="mb-foot"></div>`;
     const foot = box.querySelector(".mb-foot");
     const back = document.activeElement;
     const close = () => { $("#modal").classList.add("hidden"); this.modalRefocus(back); };
     if (onOK) { const ok = el("button", "btn primary", "OK"); ok.onclick = async () => { try { await onOK(); close(); } catch { /* toast shown */ } }; foot.append(ok); }
-    const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = close; foot.append(c);
+    const cancel = () => { close(); onCancel?.(); };
+    const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = cancel; foot.append(c);
     $("#modal").classList.remove("hidden");
     dragDialog(box, box.querySelector(".mb-title"), title);
-    box.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter" && onOK) foot.querySelector(".primary").click(); if (e.key === "Escape") close(); };
+    box.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter" && onOK) foot.querySelector(".primary").click(); if (e.key === "Escape") cancel(); };
     setTimeout(() => box.querySelector("input")?.focus());
   },
 
