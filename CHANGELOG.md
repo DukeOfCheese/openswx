@@ -6,6 +6,11 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- Saving an assembly through a directory symlink keeps references to parts beside it relative to the
+  assembly's actual folder, so they still resolve when the folder is moved.
+
 ## 0.7.0 (2026-12-22)
 
 Cloud libraries shared across an organisation and copying a cloud project, partial open of SOLIDWORKS parts whose

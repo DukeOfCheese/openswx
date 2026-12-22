@@ -58,6 +58,20 @@ def test_saving_an_assembly_writes_each_part_to_its_own_file(tmp_path):
     assert part["format"] == "openswx-part"
 
 
+def test_assembly_saved_through_a_symlink_keeps_local_part_references(tmp_path):
+    folder = tmp_path / "real" / "parts"
+    folder.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(folder, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    _assembly(alias)
+    saved = json.loads((folder / "Asm.oswasm").read_text(encoding="utf-8"))
+    assert [c["file"] for c in saved["components"]] == ["Plate.oswprt", "Pin.oswprt"]
+
+
 def test_opening_an_assembly_reads_its_parts_from_their_files(tmp_path):
     _close_all()
     _assembly(tmp_path)
