@@ -599,7 +599,9 @@ def get_mass_properties() -> dict:
     """Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass,
     inertia tensor at the centre of mass, bounding box and topology counts."""
     d = APP.active_doc
-    return mass_properties(d.body, getattr(d, "material", {"density": 1000.0})["density"])
+    if getattr(d, "kind", "part") == "assembly":
+        return d.mass_properties()
+    return mass_properties(d.body, d.material["density"])
 
 
 @command(mutates=False, category="query")
