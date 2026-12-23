@@ -234,9 +234,12 @@ def _fetch_orgs(s) -> list:
     """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role, kind}]}]), as the
     collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them."""
     orgs = _ok(s.get("/api/orgs"), "listing organisations")
-    saved = None
+    saved, out = None, []
     for o in orgs:
         got = _org_projects(s, o)
+        if got is _GONE:
+            continue
+        out.append(o)
         if got is None:  # (its region does not answer: the projects seen last, and the rest is listed)
             saved = _saved_projects() if saved is None else saved
             o["projects"], o["unavailable"] = saved.get(o["id"], []), True
@@ -245,24 +248,29 @@ def _fetch_orgs(s) -> list:
         for p in o["projects"]:  # (a server that does not know libraries says no kind: a plain project)
             if isinstance(p, dict) and p.get("kind") not in ("project", "library"):
                 p["kind"] = "project"
-    return orgs
+    return out
 
 
-def _org_projects(s, o: dict) -> list | None:
-    """An organisation's projects. None: its region could not be asked, which is that organisation's alone when
-    the server has several regions (with one, the failure is the listing's)."""
+_GONE = object()
+
+
+def _org_projects(s, o: dict):
+    """An organisation's projects. When the server has several regions, a failure is that organisation's alone:
+    None when its region could not be asked, _GONE when the server says there is no such organisation."""
     import httpx
 
     from openswx.collab import auth, regions
-    several = len({r["api_base"] for r in regions.of(auth.server()).listed()}) > 1
+    several = regions.of(auth.server()).several()
     try:
         r = s.get(f"/api/orgs/{o['id']}/projects")
     except httpx.HTTPError:
         if not several:
             raise
         return None
-    if several and (r.status_code in (408, 425, 429) or r.status_code >= 500):
+    if several and (r.status_code in (408, 421, 425, 429) or r.status_code >= 500):
         return None
+    if several and r.status_code == 404:
+        return _GONE if regions._own_404(r) else None
     return _ok(r, "listing projects")
 
 
@@ -386,6 +394,8 @@ def _project(s, project: str) -> dict:
     found, unasked = [], None
     for o in _ok(s.get("/api/orgs"), "listing organisations"):
         got = _org_projects(s, o)
+        if got is _GONE:
+            continue
         if got is None:
             unasked = o.get("name") or o.get("id")
             continue
@@ -1517,10 +1527,14 @@ def _id(v: str, what: str) -> str:
     return v
 
 
-def _regions(s) -> list:
-    """The regions the signed-in server lists, asked now ([] when it has none, or does not say)."""
+def _regions(s, required: bool = False) -> list:
+    """The regions the signed-in server lists, asked now ([] when it has none, or does not say; `required`: an
+    error when it does not answer)."""
     from openswx.collab import auth, regions
     r = s.get("/api/server")  # (the transport takes the list from the answer)
+    if required and r.status_code != 200:
+        raise DocumentError(f"cannot read the server's list of regions (HTTP {r.status_code}), which says where "
+                            f"an organisation may be kept: try again")
     return regions.of(auth.server()).listed() if r.status_code == 200 else []
 
 
@@ -1535,7 +1549,7 @@ def collab_create_org(name: str, region: str | None = None) -> dict:
         raise DocumentError("give the organisation a name")
     body = {"name": name[:200]}
     with _server() as s:
-        listed = _regions(s)
+        listed = _regions(s, required=True)
         accepting = [r for r in listed if r.get("accepting") is not False]
         if region is None:
             if len(accepting) > 1:
@@ -1555,7 +1569,8 @@ def collab_libraries(org: str | None = None) -> dict:
     can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default:
     your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty
     when there are none, or when the server does not know libraries. When the server cannot be reached, the list
-    last seen here is given, with offline: true and saved_at. Make one with collab_create_project(library=True)."""
+    last seen here is given, with offline: true and saved_at. When only the organisation's region cannot be reached,
+    the answer has unavailable: true and the libraries seen here last (an empty list then does not mean none). Make one with collab_create_project(library=True)."""
     def fetch():
         with _server() as s:
             return _fetch_orgs(s)
@@ -1565,7 +1580,7 @@ def collab_libraries(org: str | None = None) -> dict:
     libs = [{"id": p["id"], "name": p.get("name"), "org_id": o["id"], "role": p.get("role")}
             for p in o.get("projects") or [] if isinstance(p, dict) and p.get("kind") == "library"
             and isinstance(p.get("id"), str)]
-    return {"libraries": libs, **offline}
+    return {"libraries": libs, **({"unavailable": True} if o.get("unavailable") else {}), **offline}
 
 
 @command(mutates=False, category="collab")

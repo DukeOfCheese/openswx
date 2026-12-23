@@ -67,6 +67,8 @@ class World:
         self.invite_at = B
         self.status = {}  # (host -> the status it answers everything with)
         self.server_status = None  # (what GET /api/server answers instead)
+        self.server_body = None  # (the JSON GET /api/server answers instead)
+        self.plain = set()  # (hosts whose proxy answers a plain-text 404 about projects, documents and so on)
 
     def __call__(self, request):
         host = f"{request.url.scheme}://{request.url.netloc.decode()}"
@@ -77,6 +79,10 @@ class World:
             raise httpx.ConnectError("down", request=request)
         if path == "/api/server" and self.server_status:
             return httpx.Response(self.server_status, json={"detail": "busy"})
+        if path == "/api/server" and self.server_body is not None:
+            return httpx.Response(200, json=self.server_body)
+        if request.url.host in self.plain and len(path.split("/")) > 3:
+            return httpx.Response(404, text="404 page not found")
         if host in self.status and path != "/api/server":
             return httpx.Response(self.status[host], json={"detail": "x"})
         return self.answer(request.method, host, path, body)
@@ -617,7 +623,7 @@ def two():
             return 200, {"regions": listed}
         if path == "/api/orgs":
             return 200, [{"id": "ob", "name": "B", "api_base": b.url}]
-        return 404, {}
+        return 404, {"detail": "no such thing"}
 
     def region(method, path, body):
         if path == "/api/orgs/ob/projects":
@@ -630,7 +636,7 @@ def two():
             return 200, json.loads(body)
         if "/blobs/" in path:
             return 200, b"the bytes"
-        return 404, {}
+        return 404, {"detail": "no such thing"}
     a.answer, b.answer = directory, region
     yield a, b
     a.close()
@@ -837,7 +843,7 @@ def test_a_region_that_could_not_be_asked_is_not_a_not_found(world, monkeypatch,
     assert not forgotten
 
 
-@pytest.mark.parametrize("status", [400, 403, 409, 413, 422, 421])
+@pytest.mark.parametrize("status", [400, 403, 409, 413, 422])
 def test_a_regions_own_answer_is_given_not_the_first_404(world, status):
     sign_in()
     world.status[B] = status
@@ -1129,7 +1135,7 @@ def test_a_websocket_closed_as_gone_is_confirmed_over_http_first(two):
         listed = [{"id": "home", "name": "H", "api_base": a.url}, {"id": "eu", "name": "EU", "api_base": c.url},
                   {"id": "us", "name": "US", "api_base": b.url}]
         regions.of(a.url).allow(listed)
-        b.answer = lambda method, path, body: (404, {})
+        b.answer = lambda method, path, body: (404, {"detail": "gone"})
         b.closes = [4404]
         part = Part(a.url)
         n = connect(part)
@@ -1146,7 +1152,7 @@ def test_a_websocket_closed_as_gone_stops_when_every_region_agrees(two):
     a, b = two
     sign_in(a.url)
     learned(a)
-    b.answer = lambda method, path, body: (404, {})
+    b.answer = lambda method, path, body: (404, {"detail": "gone"})
     b.closes = [4404]
     part = Part(a.url)
     n = connect(part)
@@ -1247,3 +1253,247 @@ def test_an_invite_asks_the_signed_in_server_once(world):
     command("collab_accept_invite", code="tok123")
     assert [h for _m, h, p, *_ in world.seen if p == "/api/invites/accept"] == [A, B]
     assert listings_of_server(world) == 1
+
+
+# ------------------------------------------------------------------------------- what proves that something is gone
+
+HOME = {"id": "home", "name": "H", "api_base": A}
+US = {"id": "us", "name": "US", "api_base": B}
+EU = {"id": "eu", "name": "EU", "api_base": C}
+PLAIN_HTTP = {"id": "us", "name": "US", "api_base": "http://us-1.example.com"}
+
+# (the list before, the list now, the organisations' addresses as learned, is a 404 for db proof, and for dz
+# (never learned))
+PROOF = {
+    "all listed": ([HOME, US], [HOME, US], {"ob": B}, True, True),
+    "grew": ([HOME, US], [HOME, US, EU], {"ob": B}, True, True),
+    "emptied": ([HOME, US], [], {"ob": B}, False, False),
+    "emptied, nothing routed": ([HOME, US], [], {}, False, False),
+    "null": ([HOME, US], None, {"ob": B}, False, False),
+    "a string": ([HOME, US], "us", {"ob": B}, False, False),
+    "an object": ([HOME, US], {"us": B}, {}, False, False),
+    "shrank": ([HOME, US], [HOME], {"ob": B}, False, False),
+    "shrank, routed to what stays": ([HOME, US], [HOME], {"ob": A}, True, False),
+    "a refused address": ([HOME, US], [HOME, PLAIN_HTTP], {"ob": B}, False, False),
+    "a refused entry, never learned": ([], [HOME, PLAIN_HTTP], {}, False, False),
+    "an entry that is not an object": ([], [HOME, "us"], {}, False, False),
+    "a route to an address never listed": ([HOME], [HOME], {"ob": B}, False, False),
+    "never any regions": ([], [], {}, True, True),
+}
+
+
+@pytest.mark.parametrize("name", PROOF)
+def test_what_proves_that_something_is_gone(name):
+    before, now, orgs, db, dz = PROOF[name]
+    sign_in()
+    r = regions.of(A)
+    r.allow(before)
+    r.learn_orgs([{"id": o, "api_base": u} for o, u in orgs.items()])
+    if orgs:
+        r.learn_project("pb", "ob")
+        r.learn_document("db", "pb")
+    r.allow(now)
+    assert r.proves_gone("/api/documents/db") is db
+    assert r.proves_gone("/api/documents/dz") is dz
+    restart()
+    again = regions.of(A)
+    again.allow(now)
+    assert again.proves_gone("/api/documents/db") is db
+    assert again.proves_gone("/api/documents/dz") is dz
+
+
+WRONG = {"empty": {"regions": []}, "no key": {"protocol": 2}, "null": {"regions": None},
+         "not a list": {"regions": "us"}, "without the holder": {"regions": [HOME]},
+         "a refused address": {"regions": [HOME, PLAIN_HTTP]}}
+
+
+def later(monkeypatch):
+    now = regions.time.monotonic()
+    monkeypatch.setattr(regions.time, "monotonic", lambda: now + 3600)
+
+
+@pytest.mark.parametrize("when", ["after a restart", "on a reread"])
+@pytest.mark.parametrize("wrong", WRONG)
+def test_a_wrong_region_list_deletes_nothing(world, monkeypatch, wrong, when):
+    from openswx.files import cloud
+    forgotten = keep_in_recent(monkeypatch)
+    sign_in()
+    list_everything()
+    world.server_body = WRONG[wrong]
+    if when == "after a restart":
+        restart()
+    else:
+        later(monkeypatch)
+    for _ in range(2):
+        for doc in ("db", "db2"):  # (learned, and never learned: both in B)
+            with pytest.raises((cloud.OfflineError, FileNotFoundError)) as e:
+                stat(doc)
+            assert e.type is cloud.OfflineError
+        assert regions.of(A).confirm_gone("db", TOKEN) is False
+        restart()
+    assert not forgotten
+
+
+def test_a_proxys_not_found_deletes_nothing(world, monkeypatch):
+    from openswx.files import cloud
+    forgotten = keep_in_recent(monkeypatch)
+    sign_in()
+    list_everything()
+    world.plain.add("us-1.example.com")
+    with pytest.raises(cloud.OfflineError):
+        stat("db")
+    assert regions.of(A).confirm_gone("db", TOKEN) is False
+    with auth.shared(A) as c, pytest.raises(httpx.ConnectError):
+        c.delete("/api/documents/db")
+    assert not forgotten
+    world.plain = {"collab.example.com"}  # (the first one asked, and the document is elsewhere)
+    assert get("/api/documents/db").status_code == 200
+
+
+def test_a_removed_region_ends_once_no_organisation_names_it(world, monkeypatch):
+    sign_in()
+    list_everything()
+    world.listed = [HOME]
+    world.orgs = {"oa": A, "ob": A}
+    restart()
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/dz")
+    get("/api/orgs")
+    assert get("/api/documents/dz").status_code == 404
+    restart()
+    assert get("/api/documents/dz").status_code == 404
+
+
+def test_a_server_that_never_listed_regions_keeps_its_plain_404(world):
+    world.server_body = {"protocol": 2}
+    world.plain.add("collab.example.com")
+    sign_in()
+    assert get("/api/documents/dz").status_code == 404
+    assert regions.of(A).confirm_gone("dz", TOKEN) is True
+
+
+# ------------------------------------------------------------------------------------------- 421 in the search
+
+
+def healthy(monkeypatch, named):
+    """oa lives at A, which has no member u9; B says 421 for what A holds."""
+    w = World()
+
+    def server(request):
+        path = request.url.path
+        if request.url.host == "us-1.example.com" and "/pa" in path:
+            w.seen.append((request.method, B, path, None, b""))
+            return httpx.Response(421, json={"detail": {"code": "wrong_region", "message": "x", "api_base": named}})
+        if path == "/api/projects/pa/members/u9":
+            w.seen.append((request.method, A, path, None, b""))
+            return httpx.Response(404, json={"detail": "no such member"})
+        return w(request)
+    monkeypatch.setattr(regions, "_direct", lambda: httpx.MockTransport(server))
+    sign_in()
+    get("/api/orgs")
+    w.seen.clear()
+    return w
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_an_ordinary_404_stays_one_when_another_region_says_421(monkeypatch, method):
+    w = healthy(monkeypatch, A)
+    with auth.shared(A) as c:
+        r = c.request(method, "/api/projects/pa/members/u9")
+    assert (r.status_code, r.json()) == (404, {"detail": "no such member"})
+    assert [m for m, h, p, *_ in w.seen if h == B and "members/u9" in p] == ([] if method == "DELETE" else ["GET"])
+
+
+def test_a_421_naming_a_region_not_listed_leaves_it_unknown(monkeypatch):
+    healthy(monkeypatch, C)
+    with auth.shared(A) as c, pytest.raises(httpx.ConnectError):
+        c.get("/api/projects/pa/members/u9")
+
+
+# ------------------------------------------------------------------------------------ an organisation's own 404
+
+
+def org_404(world, plain):
+    w = world.answer
+
+    def answer(method, host, path, body):
+        if path == "/api/orgs/ob/projects":
+            return httpx.Response(404, text="404 page not found") if plain \
+                else httpx.Response(404, json={"detail": "no such organisation"})
+        return w(method, host, path, body)
+    world.answer = answer
+
+
+@pytest.mark.parametrize("plain", [False, True])
+def test_one_organisations_404_does_not_fail_the_listing(world, plain):
+    sign_in()
+    command("collab_projects")
+    org_404(world, plain)
+    orgs = {o["id"]: o for o in command("collab_projects")["orgs"]}
+    assert [p["id"] for p in orgs["oa"]["projects"]] == ["pa"]
+    if plain:
+        assert orgs["ob"]["unavailable"] is True and orgs["ob"]["projects"]
+    else:
+        assert "ob" not in orgs
+
+
+# ------------------------------------------------------------------------------ unavailable is not "there is none"
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_an_unreachable_organisation_is_said_to_be_so(world, saved):
+    from openswx.files import cloud
+    sign_in()
+    get("/api/orgs")
+    if saved:
+        command("collab_projects")
+    world.down.add("us-1.example.com")
+    assert command("collab_libraries", org="ob")["unavailable"] is True
+    assert "unavailable" not in command("collab_libraries", org="oa")
+    root = cloud.root()
+    root.list(None)
+    assert root.list("org:ob").parent.sync["unavailable"] is True
+    assert root.projects_of_org("pb")[1]["offline"] is True
+    assert not root.projects_of_org("pa")[1].get("offline")
+
+    class Assembly:
+        server = root.host
+    from openswx.collab import commands_collab as CC
+    assert CC._insertable_online(Assembly(), "pb", []) is None
+
+
+# --------------------------------------------------------------------------------------- creating, and rereading
+
+
+@pytest.mark.parametrize("status", [503, 404])
+def test_no_organisation_is_created_while_the_regions_cannot_be_read(world, status):
+    sign_in()
+    world.server_status = status
+    with pytest.raises(S.CommandError, match="region"):
+        command("collab_create_org", name="New")
+    assert not [1 for m, _h, p, *_ in world.seen if (m, p) == ("POST", "/api/orgs")]
+
+
+def test_a_failing_region_brings_one_reread_a_minute_with_a_short_timeout(monkeypatch):
+    w, waits = World(), []
+
+    def server(request):
+        if request.url.path == "/api/server":
+            waits.append(request.extensions["timeout"]["connect"])
+        return w(request)
+    monkeypatch.setattr(regions, "_direct", lambda: httpx.MockTransport(server))
+    sign_in()
+    list_everything()
+    w.down.add("us-1.example.com")
+    waits.clear()
+    clock = [regions.time.monotonic()]
+    monkeypatch.setattr(regions.time, "monotonic", lambda: clock[0])
+    for _ in range(5):
+        with pytest.raises(httpx.ConnectError):
+            get("/api/documents/db")
+    assert len(waits) == 1 and waits[0] <= 5
+    clock[0] += 61
+    for _ in range(3):
+        with pytest.raises(httpx.ConnectError):
+            get("/api/documents/db")
+    assert len(waits) == 2

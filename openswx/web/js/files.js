@@ -315,8 +315,9 @@ const MIXIN = {
     if (res.parent) { fb.info.set(idOf(here), here); fb.trail[fb.trail.length - 1] = here; }
     fb.listing = res;
     const offline = !!here.sync?.offline;
+    const unavailable = !!here.sync?.unavailable; // (only this organisation's region does not answer)
     this.fbBar(here, offline);
-    this.fbBanner(offline ? "offline" : null, offline ? `Offline: showing the listing saved on this computer${here.sync.saved_at ? ` (${esc(new Date(here.sync.saved_at * 1000).toLocaleString())})` : ""}; parts kept here open, and changes wait for the connection` : "");
+    this.fbBanner(offline ? "offline" : null, offline ? `${unavailable ? "This organisation cannot be reached" : "Offline"}: showing the listing saved on this computer${here.sync.saved_at ? ` (${esc(new Date(here.sync.saved_at * 1000).toLocaleString())})` : ""}; parts kept here open, and changes wait for the connection` : "");
     const list = res.entries || [];
     const kind = cloud ? (cur.key || "").split(":")[0] : "local";
     const head = cloud ? "<th>Name</th><th>Status</th><th>Here now</th><th>Changed</th>" : "<th>Name</th><th>Changed</th><th>Size</th>";
@@ -330,7 +331,7 @@ const MIXIN = {
         : `<td>${name}</td><td class="hm-when">${esc(when(x.modified))}</td><td class="hm-when">${esc(size(x.size))}</td>`;
       return `<tr class="fb-row hm-file${x.key === fb.sel ? " selected" : ""}" data-key="${esc(x.key)}"${docAttr} tabindex="-1" draggable="${can(x, "move") || (cloud && /^(doc|folder):/.test(x.key)) ? "true" : "false"}">${cells}</tr>`;
     };
-    const empty = res.unreadable ? "This folder cannot be read." : kind === "" ? "Your account is not in any organisation on this server yet. Ask its owner for an invitation (and join below), or start one."
+    const empty = res.unreadable ? "This folder cannot be read." : unavailable ? "This organisation cannot be reached, so what is in it cannot be listed." : kind === "" ? "Your account is not in any organisation on this server yet. Ask its owner for an invitation (and join below), or start one."
       : kind === "org" ? "No projects in this organisation that you can open yet." : "Nothing here yet.";
     body.innerHTML = `${kind === "" && cloud ? this.fbAccountHtml() : ""}
       ${list.length ? `<table class="hm-files fb-list${cloud ? " cloud" : ""}"><thead><tr>${head}</tr></thead><tbody>${list.map(rowHtml).join("")}</tbody></table>` : `<p class="hm-empty fb-empty">${empty}</p>`}

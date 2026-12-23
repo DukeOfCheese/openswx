@@ -3897,7 +3897,7 @@ Create an organisation on the collaboration server (you become its owner). Organ
 collab_libraries(org: str | None = None)
 ```
 
-The libraries of an organisation that you can open: projects that hold its shared parts, which every member can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default: your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty when there are none, or when the server does not know libraries. When the server cannot be reached, the list last seen here is given, with offline: true and saved_at. Make one with collab_create_project(library=True).
+The libraries of an organisation that you can open: projects that hold its shared parts, which every member can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default: your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty when there are none, or when the server does not know libraries. When the server cannot be reached, the list last seen here is given, with offline: true and saved_at. When only the organisation's region cannot be reached, the answer has unavailable: true and the libraries seen here last (an empty list then does not mean none). Make one with collab_create_project(library=True).
 
 ### `collab_set_library` *(read-only)*
 

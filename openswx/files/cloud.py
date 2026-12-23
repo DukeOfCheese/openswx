@@ -389,7 +389,7 @@ class Cloud:
     def _libs_entry(self, o: dict, extra: dict) -> Entry:
         return Entry(ROOT, key_of("libs", o["id"]), "Libraries", "folder",
                      (str(o.get("name") or o.get("id")), "Libraries"), None, None, role=o.get("role"),
-                     sync=self._offline(extra), can=frozenset({"open"}), library=True)
+                     sync=self._offline(self._org_extra(o, extra)), can=frozenset({"open"}), library=True)
 
     def _org_entry(self, o: dict, extra: dict) -> Entry:
         name = str(o.get("name") or o.get("id"))
@@ -412,11 +412,16 @@ class Cloud:
     @staticmethod
     def _org_extra(o: dict, extra: dict) -> dict:
         """An organisation whose region did not answer is offline by itself."""
-        return {"offline": True, "saved_at": None} if o.get("unavailable") and not extra else extra
+        if not o.get("unavailable"):
+            return extra
+        return {"offline": True, "saved_at": extra.get("saved_at"), "unavailable": True}
 
     @staticmethod
     def _offline(extra: dict) -> dict | None:
-        return {"offline": True, "saved_at": extra.get("saved_at")} if extra.get("offline") else None
+        if not extra.get("offline"):
+            return None
+        return {"offline": True, "saved_at": extra.get("saved_at"),
+                **({"unavailable": True} if extra.get("unavailable") else {})}
 
     # ------------------------------------------------------------------------------- folders and documents
     def _fetch_folders(self, s, pid: str) -> list:
@@ -447,7 +452,11 @@ class Cloud:
         """The projects of the organisation that holds project pid, fresh from the server (as saved when it cannot
         be reached: the extra then has offline), and the listing's extra. OfflineError when never listed here."""
         orgs, extra = self._orgs(True)
-        return org_projects(orgs, pid), extra
+        mine = next((o for o in orgs if any(isinstance(p, dict) and p.get("id") == pid
+                                            for p in o.get("projects") or [])), None)
+        # (not found while an organisation could not be asked: it may be that one's)
+        of = mine if mine is not None else next((o for o in orgs if o.get("unavailable")), {})
+        return org_projects(orgs, pid), self._org_extra(of, extra)
 
     def project_folders(self, pid: str) -> tuple[dict[str, dict], dict]:
         """Every folder of a project by id, and the listing's extra (offline: as saved)."""
