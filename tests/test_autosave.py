@@ -16,7 +16,10 @@ from openswx.system import autosave, settings
 
 
 @pytest.fixture(autouse=True)
-def _prefs(tmp_path, monkeypatch):
+def _prefs(tmp_path_factory, monkeypatch):
+    # xdist workers inherit the same OPENSWX_HOME. Keep this worker's autosave
+    # preference out of other workers' Open Part and close-without-saving tests.
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path_factory.mktemp("autosave-prefs")))
     monkeypatch.setattr(autosave, "DEBOUNCE", 0.05)
     yield
     autosave.cancel_all()
