@@ -549,3 +549,30 @@ def test_convergence_refuses_runs_of_two_different_models(monkeypatch):
     monkeypatch.setattr("openswx.analysis.fea.solve_static", solve)
     with pytest.raises(CommandError, match="changed while the study ran"):
         call("simulation_convergence", {"element_sizes": [5, 2.5]})
+
+
+# --- subassemblies that came from a file
+
+def test_figures_follow_a_part_inside_a_subassembly_that_is_not_open(tmp_path):
+    """Top > Mid > Rod from files, with only Rod open besides Top: Mid has no document of its own to follow."""
+    box("Rod", 10, 10, 10, 1000)
+    S.new_assembly("Mid")
+    S.insert_component("Rod")
+    S.new_assembly("Top")
+    S.insert_component("Mid")
+    call("save_part", {"path": str(tmp_path / "Top.oswasm")})
+    S.APP.documents.clear()
+    call("open_part", {"path": str(tmp_path / "Rod.oswprt")})
+    call("open_part", {"path": str(tmp_path / "Top.oswasm")})
+    top = S.APP.active_doc
+    assert set(S.APP.documents) == {"Rod", "Top"} and top.components[0].link not in S.APP.documents
+    assert call("get_model", {})["volume_mm3"] == pytest.approx(1000)
+    from openswx.commands.support import _study_key
+    before = _study_key(top)
+    assert _study_key(top) == before
+    S.APP.active = "Rod"
+    S.edit_feature("Boss-Extrude1", {"depth": 40})
+    S.APP.active = "Top"
+    assert _study_key(top) != before  # (what every study, toolpath and harness result is kept under)
+    assert call("get_model", {})["volume_mm3"] == pytest.approx(4000)
+    assert call("get_mass_properties", {})["mass"] == pytest.approx(4)

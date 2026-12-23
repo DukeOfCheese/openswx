@@ -758,8 +758,20 @@ class AssemblyDocument:
 
     def _followed(self) -> dict:
         """The open documents the components show, each as edited so far: changes when one is edited in its tab
-        (a subassembly's own components too, however deep)."""
-        live = {c.link: self.live_docs[c.link] for c in self.components if c.link in self.live_docs}
+        (a subassembly's own components too, however deep, whether or not it is open itself)."""
+        live, seen = {}, set()
+        nested = [(c.link, c.part, c.ref) for c in self.components]
+        while nested:
+            link, part, ref = nested.pop()
+            shown = self.live_docs.get(link) if isinstance(link, str) else None
+            if shown is not None:
+                live[link] = shown
+            if getattr(shown, "kind", "part") != "assembly" and ref is None and isinstance(part, dict) and part.get("format") == FORMAT and id(part) not in seen:
+                # a subassembly that is not open: its stored copy names the parts it links to (nothing is loaded)
+                seen.add(id(part))
+                inner = part.get("components")
+                nested += [(c.get("link"), c.get("part"), c.get("ref")) for c in (inner if isinstance(inner, list) else [])
+                           if isinstance(c, dict)]
         return {n: (id(d), getattr(d, "revision", 0), d._followed() if isinstance(d, AssemblyDocument) else None)
                 for n, d in live.items()}
 
