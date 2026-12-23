@@ -112,7 +112,7 @@ const MIXIN = {
       r.onclick = (e) => opts.click?.(e); r.ondblclick = (e) => opts.dbl?.(e); r.oncontextmenu = (e) => { e.preventDefault(); opts.ctx?.(e); };
       tree.append(r);
     };
-    row("assembly", `${m.name}  (Default) <Display State-1>`, 0, { cls: "t-root" });
+    row("assembly", `${m.name}  (${m.active_config || "Default"}) <${m.display_state || "Display State-1"}>`, 0, { cls: "t-root" });
     for (const [k, l] of [["history", "History"], ["sensors", "Sensors"], ["annotations", "Annotations"]]) row(k, l, 0.6);
     for (const p of ["Front", "Top", "Right"]) row("plane_item", `${p} Plane`, 0.6);
     row("origin", "Origin", 0.6);

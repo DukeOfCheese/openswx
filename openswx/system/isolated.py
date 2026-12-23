@@ -51,7 +51,9 @@ def _worker(fn, args, conn) -> None:
         conn.send(("ok", fn(*args)))
     except BaseException as exc:  # noqa: BLE001 - whatever went wrong is the answer
         try:
-            conn.send(("error", f"{type(exc).__name__}: {exc}"))
+            from openswx.exchange.sldprt import EmptyPartition
+            status = "empty_partition" if isinstance(exc, EmptyPartition) else "error"
+            conn.send((status, f"{type(exc).__name__}: {exc}"))
         except Exception:  # noqa: BLE001
             pass
     finally:
@@ -91,6 +93,9 @@ def compute(fn, *args, doing: str, timeout: float | None = None):
     if result is None:
         raise IsolationError(f"the geometry kernel crashed while {doing}")
     status, data = result
+    if status == "empty_partition":
+        from openswx.exchange.sldprt import EmptyPartition
+        raise EmptyPartition(data)
     if status != "ok":
         raise ValueError(data)
     return data

@@ -156,3 +156,149 @@ def test_a_stored_body_open_reports_progress(tmp_path):
         jobs.progress = real
     assert job["state"] == "done", job["error"]
     assert "reading the stored body" in seen
+
+
+def test_assembly_active_configuration_nested_virtual_and_suppressed(tmp_path):
+    """The first assembly in the model list is a child. The file has also been renamed."""
+    part = _sw_package({"Contents/Config-7-Partition": _cylinder_partition()})
+    child = _sw_package({"VirtualComp/Pin": part})
+    (tmp_path / "Group.SLDASM").write_bytes(_sw_package({"VirtualComp/Nested": child}))
+    _good_part(tmp_path, "cyl")
+    xml = f"""<swSolidWorks xmlns="{NS}"><swHeader>
+      <swFile id="a" swDocType="ASSEMBLY" swPath="D:\\old\\Original.SLDASM"/>
+      <swFile id="b" swDocType="ASSEMBLY" swPath="D:\\old\\group.sldasm"/>
+      <swFile id="c" swDocType="ASSEMBLY" swPath="Nested^Group.SLDASM"/>
+      <swFile id="d" swDocType="PART" swPath="Pin^Nested_Group.SLDPRT"/>
+      <swFile id="e" swDocType="PART" swPath="cyl.SLDPRT"/>
+    </swHeader><swModelList>
+      <swModel id="group" swFileRef="b">
+        <swReference swName="Nested" swModelRef="nested" swIsVirtualComponent="YES"/>
+      </swModel>
+      <swModel id="nested" swFileRef="c">
+        <swReference swName="Pin" swModelRef="pin" swIsVirtualComponent="YES" swConfigurationName="LONG" swConfigurationId="15"/>
+      </swModel>
+      <swModel id="pin" swFileRef="d" swConfigurationName="Long" swConfigurationId="7"/>
+      <swModel id="cyl" swFileRef="e"/>
+      <swModel id="other" swFileRef="a">
+        <swReference swName="Short" swModelRef="cyl"/>
+      </swModel>
+      <swModel id="top" swFileRef="a">
+        <swReference swName="Group" swModelRef="group" swHidden="YES" swTransform="1 0 0 0 0 1 0 0 0 0 1 0 0.02 0 0 1"/>
+        <swReference swName="Group" swReferenceNumber="2" swModelRef="group" swSuppressed="YES"/>
+        <swReference swName="Base" swModelRef="cyl"/>
+      </swModel>
+    </swModelList><swConfigurationList>
+      <swConfiguration swID="0" swName="Default" swModelRef="other"/>
+      <swConfiguration swID="9" swName="Extended" swMostRecentConfiguration="YES" swModelRef="top"/>
+    </swConfigurationList></swSolidWorks>"""
+    path = tmp_path / "Renamed.SLDASM"
+    path.write_bytes(_sw_package({"swXmlContents/COMPINSTANCETREE": xml.encode()}))
+    opened = S.call("open_part", {"path": str(path)})
+    assert opened["model"]["active_config"] == "Extended"
+    assert opened["model"]["hidden_components"] == ["Group-1/Nested-1/Pin-1"]
+    assert [c["name"] for c in opened["model"]["components"]] == ["Group-1/Nested-1/Pin-1", "Base-1"]
+    assert opened["model"]["components"][0]["position"] == pytest.approx([20, 0, 0])
+    assert "warning" not in opened
+
+
+def test_assembly_ambiguous_root_never_picks_first_child(tmp_path):
+    from openswx.exchange.sldprt import assembly_tree
+    xml = """<swSolidWorks><swHeader><swFile id="1" swDocType="ASSEMBLY" swPath="different.sldasm"/>
+    </swHeader><swModelList><swModel id="2" swFileRef="1"><swReference/></swModel>
+    <swModel id="3" swFileRef="1"><swReference/></swModel></swModelList></swSolidWorks>"""
+    path = tmp_path / "unknown.SLDASM"
+    path.write_bytes(_sw_package({"swXmlContents/COMPINSTANCETREE": xml.encode()}))
+    with pytest.raises(ValueError, match="ambiguous"):
+        assembly_tree(str(path))
+
+
+def test_missing_component_configuration_does_not_substitute_stored_part(tmp_path):
+    from openswx.exchange.sldprt import part_face_ids
+    _good_part(tmp_path)
+    path = tmp_path / "other.SLDPRT"
+    path.write_bytes(_sw_package({"Contents/Config-9-Partition": _cylinder_partition()}))
+    result = S.call("open_part", {"path": _assembly(tmp_path, ["cyl", "other"])})
+    assert "configuration 0" in result["warning"]
+    assert [c["name"] for c in result["model"]["components"]] == ["cyl-1"]
+    with pytest.raises(ValueError, match="configuration 0"):
+        part_face_ids(str(path), 0)
+
+
+def test_reference_and_surface_parts_survive_reopen(tmp_path, monkeypatch):
+    from build123d import Face
+    from openswx.commands import support
+    from openswx.exchange.sldprt import EmptyPartition
+
+    def read(path, config):
+        if path.endswith("reference.SLDPRT"):
+            raise EmptyPartition("no stored bodies")
+        return Face.make_rect(10, 20), []
+
+    _good_part(tmp_path, "reference")
+    _good_part(tmp_path, "sheet")
+    monkeypatch.setattr(support, "_read_foreign", read)
+    result = S.call("open_part", {"path": _assembly(tmp_path, ["reference", "sheet"])})
+    assert [c["name"] for c in result["model"]["components"] if c.get("import_issue") == "No stored body"] == ["reference-1"]
+    assert [c["name"] for c in result["model"]["components"] if c.get("import_issue") == "No solid bodies"] == ["sheet-1"]
+    assert result["model"]["volume_mm3"] == 0
+    assert "stored body" in result["warning"]
+    saved = S.call("save_part", {"path": str(tmp_path / "again.oswasm")})["saved"]
+    model = S.call("open_part", {"path": saved})
+    assert model["import_warning"] == result["model"]["import_warning"]
+    assert [c["import_issue"] for c in model["components"]] == ["No stored body", "No solid bodies"]
+    assert len(S.call("assembly_bom", {})["bom"]) == 2
+    assert {f["component"] for f in S.call("get_mesh", {})["faces"]} == {"sheet-1"}
+
+
+def test_exclude_from_bom_keeps_geometry_and_survives_save(tmp_path):
+    from openswx.exchange.sldprt import read_streams
+    from pathlib import Path
+    _good_part(tmp_path)
+    path = Path(_assembly(tmp_path, ["cyl"]))
+    streams = read_streams(path)
+    key = "swXmlContents/COMPINSTANCETREE"
+    streams[key] = streams[key].replace(b"<swReference ", b'<swReference swExcludeFromBOM="YES" ')
+    path.write_bytes(_sw_package(streams))
+    result = S.call("open_part", {"path": str(path)})
+    assert result["model"]["volume_mm3"] > 0
+    saved = S.call("save_part", {"path": str(tmp_path / "excluded.oswasm")})["saved"]
+    assert S.call("open_part", {"path": saved})["volume_mm3"] == result["model"]["volume_mm3"]
+    assert S.call("assembly_bom", {})["bom"] == []
+
+
+def test_mixed_local_bodies_keep_sheets_and_solid(tmp_path, monkeypatch):
+    from build123d import Box, Compound, Face
+    from openswx.commands import support
+    _good_part(tmp_path)
+    body = Compound([Box(2, 3, 4), Face.make_rect(1, 1)])
+    monkeypatch.setattr(support, "_read_foreign", lambda path, config: (body, []))
+    result = S.call("open_part", {"path": _assembly(tmp_path, ["cyl"])})
+    assert result["model"]["volume_mm3"] == pytest.approx(24)
+    assert len(S.call("get_mesh", {})["faces"]) == 7
+
+
+def test_sheet_only_partition_requires_matching_local_sheet_inventory(monkeypatch):
+    from types import SimpleNamespace
+    from openswx.exchange import parasolid, sldprt
+    partition = "Contents/Config-4-Partition"
+    local = "Config-4-FeatureBodies/LocalBodies"
+    streams = {partition: [(3, 2)], local: [(3, 2), (1, 6)]}
+
+    def blocks(streams):
+        name, data = next(iter(streams.items()))
+        return [{"stream": name, "kind": "partition" if name == partition else "bodies", "data": item}
+                for item in data]
+
+    def read(item):
+        kind, count = item
+        nodes = {1: (12, {"body_type": kind}), 2: (13, {"body": 1})}
+        nodes.update({i + 3: (14, {"shell": 2}) for i in range(count)})
+        return SimpleNamespace(nodes=nodes)
+
+    monkeypatch.setattr(sldprt, "parasolid_blocks", blocks)
+    monkeypatch.setattr(parasolid, "read_xt_bytes", read)
+    assert [b["stream"] for b in sldprt._body_blocks(streams, 4)] == [local, local]
+    streams[local] = [(3, 3), (1, 6)]
+    assert [b["stream"] for b in sldprt._body_blocks(streams, 4)] == [partition]
+    streams[partition] = [(1, 12)]
+    assert [b["data"] for b in sldprt._body_blocks(streams, 4)] == [(1, 12)]

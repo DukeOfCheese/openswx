@@ -92,55 +92,129 @@ def _sw_properties(doc, info: dict) -> None:
 
 
 def _open_sldasm_native(p: Path):
-    """A SOLIDWORKS assembly as an openswx assembly without SOLIDWORKS: the component tree from the file's
-    XML summary, each part's B-rep from its embedded Parasolid data (the component's configuration), placed
-    at its saved position, then the mates. Returns (assembly, notes, failed): failed lists "component: why" for
-    each component that could not be opened. In a job, progress names the component being read (N of M)."""
-    import numpy as np
-    from scipy.spatial.transform import Rotation
-    from openswx.core.assembly import AssemblyDocument
+    """Read one saved assembly configuration, retaining virtual files until mate resolution finishes."""
+    import tempfile
     from openswx.exchange.sldprt import assembly_tree
-    from openswx.system import jobs
+
     tree = assembly_tree(str(p))
+    with tempfile.TemporaryDirectory(prefix="openswx-assembly-") as scratch:
+        asm, report, notes = _assemble_sldasm(p, tree, Path(scratch))
+    APP.documents[asm.name] = asm
+    APP.active = asm.name
+    return asm, report, notes
+
+
+def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
+    from pathlib import PureWindowsPath
+    from scipy.spatial.transform import Rotation
+    from openswx.core.assembly import AssemblyDocument, Component
+    from openswx.exchange.sldprt import EmptyPartition, read_info, read_streams
+    from openswx.system import jobs
+
     asm = AssemblyDocument(p.stem)
     asm.live_docs = APP.documents
-    parts, notes, placed, failed = {}, [], {}, []
+    if tree["configuration"] and tree["configuration"] != asm.active_config:
+        asm.add_configuration(tree["configuration"])
+
+    virtual = {}
+
+    def part_path(c):
+        source = c["path"]
+        for stream in c["virtual_streams"]:
+            key = (source, stream)
+            if key not in virtual:
+                data = read_streams(source).get(stream)
+                if not data:
+                    raise DocumentError(f"missing embedded document {stream}")
+                # Never use a name supplied by the assembly as a filesystem path.
+                dest = scratch / f"{len(virtual)}.sldprt"
+                dest.write_bytes(data)
+                virtual[key] = str(dest)
+            source = virtual[key]
+        return source
+
     comps = [c for c in tree["components"] if not c["suppressed"]]
+    parts, errors, placed = {}, {}, {}
+    failed, hidden = [], []
+    issues = {"references": [], "surfaces": [], "invalid": []}
+    labels = {"references": "No stored body", "surfaces": "No solid bodies", "invalid": "Invalid solid geometry"}
     for i, c in enumerate(comps):
-        jobs.progress(i / len(comps), f"reading component {c['name']} ({i + 1} of {len(comps)})")
+        name = c["name"]
+        jobs.progress(i / len(comps), f"reading component {name} ({i + 1} of {len(comps)})")
         if c["type"] != "PART" or not c["path"]:
-            failed.append(f"{c['name']}: {'file not found: ' + str(c['stored_path']) if not c['path'] else 'not a part'}")
+            reason = f"file not found: {PureWindowsPath(c['stored_path'] or name).name}" if not c["path"] else "unresolved subassembly"
+            failed.append(f"{name}: {c['error'] or reason}")
             continue
-        key = (c["path"], c["configuration_id"])
-        if key not in parts:
-            part = PartDocument(Path(c["path"]).stem)
+        key = (c["path"], c["virtual_streams"], c["configuration_id"])
+        if key not in parts and key not in errors:
             try:
-                _import_file(part, c["path"], c["configuration_id"])
+                source = part_path(c)
+                part = PartDocument(PureWindowsPath(c["stored_path"]).stem)
+                try:
+                    _import_file(part, source, c["configuration_id"], allow_surfaces=True)
+                except EmptyPartition:
+                    # A saved occurrence with an empty partition still belongs in the tree and BOM.
+                    issue = "references"
+                else:
+                    if part.body is None:
+                        raise DocumentError("no geometry")
+                    if not part.body.solids():
+                        issue = "surfaces"
+                    elif not part.body.is_valid:
+                        issue = "invalid"
+                    else:
+                        issue = None
+                _sw_properties(part, read_info(source))
+                parts[key] = (source, part.to_dict(), issue)
             except jobs.Cancelled:
                 raise
             except Exception as exc:
-                failed.append(f"{c['name']}: {exc}")
-                parts[key] = None
-                continue
-            parts[key] = part
-        if parts[key] is None:
-            failed.append(f"{c['name']}: {Path(c['path']).name} could not be read (as above)")
+                errors[key] = str(exc)
+        if key in errors:
+            failed.append(f"{name}: {errors[key]}")
             continue
-        R = np.array(c["rotation"])
-        comp = asm.insert(parts[key], None, [float(v) for v in c["translation"]], [0, 0, 0], True)
-        comp.x[:3] = Rotation.from_matrix(R).as_rotvec()  # direct: Euler angles lose information at gimbal lock
-        comp.name = c["name"]  # keep the SOLIDWORKS component name (mates refer to it)
-        placed[c["name"]] = (key, R, np.array(c["translation"]))
-    if not asm.components:
+        source, data, issue = parts[key]
+        if c["hidden"]:
+            hidden.append(name)
+        # Load the saved poses together. Interactive insert checkpoints and solves after every addition.
+        rotation = Rotation.from_matrix(c["rotation"]).as_rotvec()
+        comp = Component(name, data, None, [*rotation, *c["translation"]], fixed=True)
+        if c.get("exclude_from_bom"):
+            comp.raw["exclude_from_bom"] = True
+        if c["configuration"]:
+            comp.raw["source_configuration"] = c["configuration"]
+        asm.components.append(comp)
+        if issue:
+            issues[issue].append(name)
+            comp.raw["import_issue"] = labels[issue]
+        if issue != "references":
+            placed[name] = (source, c["configuration_id"])
+    if not placed:
         raise DocumentError("no component could be read" + (f" ({'; '.join(failed[:3])})" if failed else ""))
     jobs.progress(1.0, "reading the mates")
-    notes += _import_sldasm_mates(asm, p, placed)
-    APP.documents[asm.name] = asm
-    APP.active = asm.name
-    return asm, notes, failed
+    if hidden:
+        asm.save_display_state("Imported", hidden)
+    asm.evaluate()
+    notes, total = _import_sldasm_mates(asm, p, placed, tree["configuration_id"])
+    asm._undo.clear()  # opening a document is one operation, without intermediate mate or configuration edits
+    report = {"failed": failed, "invalid": issues["invalid"]}
+    warnings = []
+    if failed:
+        warnings.append(f"{len(failed)} of {len(comps)} components could not be opened and are left out")
+    if issues["references"]:
+        warnings.append(f"References with no stored body: {len(issues['references'])}")
+    if issues["surfaces"]:
+        warnings.append(f"Surface-only components: {len(issues['surfaces'])}")
+    if issues["invalid"]:
+        warnings.append(f"Failed solid validation: {len(issues['invalid'])}")
+    if total is None or total != len(asm.mates):
+        warnings.append(notes[0])
+    if warnings:
+        asm._extra = {"import_warning": ". ".join(warnings)}
+    return asm, report, notes
 
 
-def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:
+def _import_sldasm_mates(asm, p: Path, placed: dict, config: int) -> tuple[list[str], int | None]:
     """Rebuild the assembly's mates. A mated entity is named in the file by a face (its SOLIDWORKS face id:
     FACE_ID_2001 attributes in the part's Parasolid data, matched to the component's face by position), a
     component reference plane / origin, or nothing (the assembly's own planes / origin). Mates on edges and
@@ -156,17 +230,17 @@ def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:
     from openswx.core.geom import edge_ref, face_ref
     from openswx.exchange.sldprt import assembly_mates, face_geometry, match_face_ref, part_face_ids
     try:
-        mates = assembly_mates(str(p))
+        mates = assembly_mates(str(p), config)
     except Exception as exc:
-        return [f"mates not read: {exc}"]
+        return [f"mates not read: {exc}"], None
     notes, ids_cache, done = [], {}, 0
     frame = asm.component(ASSEMBLY)
     SUPPORTED = ("coincident", "concentric", "parallel", "perpendicular", "distance", "angle", "tangent")
 
     def local_face(ref):
-        key, R, t = placed[ref["component"]]
+        key = placed[ref["component"]]
         if key not in ids_cache:
-            ids_cache[key] = part_face_ids(*key)
+            ids_cache[key] = part_face_ids(*key, body=asm._local_body(asm.component(ref["component"])))
         hit = match_face_ref(ids_cache[key], ref["numbers"])
         hit = face_geometry(hit) if hit is not None else None
         if hit is None:
@@ -352,7 +426,7 @@ def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:
                 c.fixed = True
             notes.append("mates imported, components kept fixed (solving them would move parts)")
     notes.insert(0, f"{done} of {len(expanded)} mates imported")
-    return notes
+    return notes, len(expanded)
 
 
 def _recreate_drawing(drw: dict) -> dict:
@@ -551,7 +625,7 @@ def _read_foreign(path: str, config: int | None = None):
         raise DocumentError(str(exc)) from exc
 
 
-def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dict:
+def _import_file(doc: PartDocument, path: str, config: int | None = None, *, allow_surfaces: bool = False) -> dict:
     from build123d import import_brep, import_step
     p = Path(path)
     ext, notes = p.suffix.lower(), []
@@ -573,9 +647,14 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dic
             raise DocumentError(str(exc)) from exc
     else:
         shape = import_step(str(p)) if ext in (".step", ".stp") else import_brep(str(p))
-    if not shape.solids():
+    surface_only = not shape.solids()
+    if surface_only and not (allow_surfaces and shape.faces()):
         raise DocumentError("file contains no solid bodies")
     params = {"brep": encode_shape(shape), "source": p.name}
+    if surface_only:
+        params["op"] = "replace"
+    elif allow_surfaces and len(shape.faces()) > sum(len(s.faces()) for s in shape.solids()):
+        params.update(op="replace", keep_surfaces=True)
     if notes:
         params["notes"] = notes
     return doc.add_feature("import", params)

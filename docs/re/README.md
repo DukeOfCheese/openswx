@@ -262,6 +262,26 @@ SOLIDWORKS' own mass properties as ground truth):
 - `.sldasm`: `swXmlContents/COMPINSTANCETREE` (plain XML) lists swFile (doc type, absolute path), swModel
   (configuration id, bounding box in m) and per-component swReference (swTransform: row-major 4x4 in m:
   three rows of [component axis, 0], then [translation, 1]; nested swModels for subassemblies).
+  - The assembly's own `swConfigurationList` maps each `swConfiguration` to its root `swModel`
+    by `swModelRef`. The saved active entry has `swMostRecentConfiguration="YES"`. Its `swID`
+    selects the mates stream. Several configurations can share one file. Models appear in
+    dependency order in some files. The first model with children can be a nested assembly.
+  - Stored paths use Windows separators even in a flat Pack and Go ZIP. An instance's
+    `swConfigurationId` can be stale. For matching configuration names (ignoring case)
+    the linked `swModel` carries the id of the stored partition.
+  - A reference with `swIsVirtualComponent="YES"` can name a model stored inside the
+    immediate parent document. The stream `VirtualComp/<name>` contains a document container
+    with its own records. The name is the filename stem before the caret that introduces
+    the owner. A virtual subassembly can contain further virtual documents.
+  - A suppressed subassembly suppresses its descendants even when their own flags are clear.
+    A component can have a saved transform but no bounding box and an empty partition.
+    If the partition has no bodies, the configuration's FeatureBodies/LocalBodies
+    can hold the solids and their face attributes in individual body transmit records.
+    A partition can also contain just the sheet bodies, with the same configuration's
+    LocalBodies holding the sheets and a solid. The native solid's face count and
+    volume agree with the local transmit. Sheet mass properties are separate.
+  - `swExcludeFromBOM="YES"` on a part reference is independent of suppression and
+    visibility. A component with no solid or sheet bodies can still be a BOM item.
 - Mates (`Contents/Config-<n>-MatesList`, MFC-style serialisation: a class name is written once, later
   objects of the class follow untagged): per mate a name, then pairs of a UTF-16 face reference such as
   `moFromSktEntSurfIdRep_c,22,3` / `moEndFaceSurfIdRep_c,22,1,0` and a component `name-1@assembly`. The

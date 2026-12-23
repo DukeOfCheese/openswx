@@ -125,7 +125,7 @@ def build_import(ctx: Ctx, p: dict, name: str) -> None:
     finally:
         os.unlink(tmp)
     if p.get("op") == "replace":  # the body becomes the imported one (the rest of a part read from a file)
-        ctx.body = _compound(shape.solids()) if shape.solids() else shape
+        ctx.body = shape if p.get("keep_surfaces") or not shape.solids() else _compound(shape.solids())
         ctx.tools[name] = []
         return
     op = "cut" if p.get("op") == "cut" else "add"  # cut: remove the imported material (a feature read from a file)

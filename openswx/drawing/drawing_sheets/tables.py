@@ -66,7 +66,8 @@ def bom_rows(doc, tb: dict) -> list[dict]:
     """The BOM's rows: {"item", "part", "part_number", "description", "qty"} - parts grouped by source, in the
     table's own order (tb["order"]) then as they come, with the user's part number / description overrides."""
     from collections import Counter
-    counts = Counter(c.source_name for c in doc.components if not getattr(c, "envelope", False))
+    counts = Counter(c.source_name for c in doc.components
+                     if not getattr(c, "envelope", False) and getattr(c, "raw", {}).get("exclude_from_bom") is not True)
     order = [p for p in tb.get("order", []) if p in counts] + [p for p in counts if p not in tb.get("order", [])]
     over = tb.get("rows", {})
     out = []

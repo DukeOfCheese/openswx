@@ -173,18 +173,24 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         native_error = None
         if ext == ".sldasm":
             try:
-                asm, notes, failed = _open_sldasm_native(p)
+                asm, report, notes = _open_sldasm_native(p)
             except jobs.Cancelled:
                 raise
             except Exception as exc:  # (said in the error below)
                 native_error = str(exc)
             else:
-                res = {"model": asm.summary(), "geometry": "read natively (component tree + embedded Parasolid data)",
-                       "notes": failed + notes, "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
-                if failed:
-                    n = len(failed) + len(asm.summary().get("components") or [])
-                    res["warning"] = (f"{len(failed)} of {n} components could not be opened and are left out: "
-                                      + "; ".join(failed[:5]) + (f"; and {len(failed) - 5} more" if len(failed) > 5 else ""))
+                failed = report["failed"]
+                model = asm.summary()
+                res = {"model": model, "geometry": "read natively (component tree + embedded Parasolid data)",
+                       "notes": failed + notes,
+                       "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
+                if "import_warning" in model:
+                    details = failed + [f"{name}: invalid solid" for name in report["invalid"]]
+                    res["warning"] = model["import_warning"]
+                    if details:
+                        res["warning"] += ": " + "; ".join(details[:5])
+                    if len(details) > 5:
+                        res["warning"] += f"; and {len(details) - 5} more"
                 return res
         history_error = None
         if ext == ".sldprt" and history:

@@ -1840,11 +1840,14 @@ class AssemblyDocument:
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
         pending = coll.pending_repin_ids() if marks is not None and hasattr(coll, "pending_repin_ids") else frozenset()
         dup = self.duplicate_names() if marks is not None else frozenset()
-        return {**cloud, "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
+        warning = getattr(self, "_extra", {}).get("import_warning")
+        return {**cloud, **({"import_warning": warning} if isinstance(warning, str) else {}),
+                "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
                 "dirty": self.dirty, "can_undo": bool(self._undo), "can_redo": bool(self._redo),
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
                 "components": [{"name": c.name, "fixed": c.fixed is True, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
                                 "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
+                                **({"import_issue": c.raw["import_issue"]} if isinstance(c.raw.get("import_issue"), str) else {}),
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,

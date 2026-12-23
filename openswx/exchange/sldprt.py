@@ -10,7 +10,8 @@ from __future__ import annotations
 import re
 import struct
 import zlib
-from pathlib import Path
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
 from xml.etree import ElementTree as ET
 
 RECORD = b"\x14\x00\x06\x00\x08\x00"  # version 20, flags 6, method 8
@@ -187,48 +188,81 @@ def read_sldprt(path: str, config: int | None = None):
     return shape, notes
 
 
+def _partition(streams: dict, config: int | None):
+    """Never substitute another configuration's geometry or face IDs for a requested one."""
+    if config is not None:
+        name = f"Contents/Config-{config}-Partition"
+        if name not in streams:
+            raise ValueError(f"no stored geometry for configuration {config}")
+        return config, name
+    parts = {int(m.group(1)): n for n in streams if (m := re.fullmatch(r"Contents/Config-(\d+)-Partition", n))}
+    if not parts:
+        raise ValueError("the document holds no Parasolid partition (is it a part file?)")
+    active = _active_config(streams)
+    selected = active if active in parts else min(parts)
+    return selected, parts[selected]
+
+
+class EmptyPartition(ValueError):
+    """The selected configuration contains no stored bodies or local body records."""
+
+
+def _body_blocks(streams, config):
+    """Choose the same source for geometry and for mate face identifiers."""
+    from collections import Counter
+    from openswx.exchange.parasolid import _Builder, read_xt_bytes
+
+    def inventory(block):
+        builder = _Builder(read_xt_bytes(block["data"]))
+        faces = Counter(builder._shell_body(r["shell"] or r["front_shell"])
+                        for kind, r in builder.nodes.values() if kind == 14)
+        return [(builder.node(i)[1]["body_type"], faces[i]) for i in builder.body_ids()]
+
+    n_cfg, name = _partition(streams, config)
+    local = f"Config-{n_cfg}-FeatureBodies/LocalBodies"
+    partitions = [b for b in parasolid_blocks({name: streams[name]}) if b["kind"] == "partition"]
+    if not partitions:
+        raise ValueError(f"no stored partition in {name}")
+    partition = partitions[0]  # later snapshots are not the active configuration
+    bodies = inventory(partition)
+    if any(kind == 1 for kind, _ in bodies) or local not in streams:
+        if not bodies:
+            raise EmptyPartition(f"no bodies stored in {name}")
+        return [partition]
+    blocks = [b for b in parasolid_blocks({local: streams[local]}) if b["kind"] == "bodies"]
+    if not bodies:
+        return blocks
+    # A sheet-only partition can be the sheet subset of a complete local body set.
+    # Require a corresponding sheet inventory before taking its additional solids.
+    records = [item for block in blocks for item in inventory(block)]
+    sheets = [item for item in records if item[0] != 1]
+    if len(sheets) < len(records) and Counter(sheets) == Counter(bodies):
+        return blocks
+    return [partition]
+
+
 def _read_sldprt(path: str, config: int | None = None):
     """B-rep geometry of a .sldprt without SOLIDWORKS: (build123d shape in mm, notes).
 
-    Reads the Parasolid partition of `Contents/Config-<n>-Partition` (the lowest n unless `config` is
-    given) with the clean-room XT reader in parasolid.py. Solid bodies are returned when there are any,
-    otherwise sheet bodies; several bodies come back as a Compound."""
+    Reads the saved active Parasolid partition (the lowest n if unknown, unless `config` is
+    given) with the clean-room XT reader in parasolid.py. Several bodies come back as a Compound."""
     from build123d import Compound, Shape
 
-    from openswx.exchange.parasolid import XTError
     streams = read_streams(path)
-    parts = sorted((int(m.group(1)), n) for n in streams if (m := re.fullmatch(r"Contents/Config-(\d+)-Partition", n)))
-    if not parts:
-        raise ValueError("the document holds no Parasolid partition (is it a part file?)")
-    if config is None:
-        config = _active_config(streams)  # the configuration SOLIDWORKS opens (last saved active)
-    if config is not None:
-        parts = [p for p in parts if p[0] == config] or parts
-    n_cfg, name = parts[0]
-    notes = []
-    # the partition normally holds the bodies; some parts (e.g. plastics studies) keep an empty partition and
-    # store them as plain body transmit files in Config-<n>-FeatureBodies/LocalBodies
-    local = f"Config-{n_cfg}-FeatureBodies/LocalBodies"
-    sources = [(name, "partition")] + ([(local, "bodies")] if local in streams else [])
-    for stream, kind in sources:
-        found = []
-        for blk in parasolid_blocks({stream: streams[stream]}):
-            if blk["kind"] != kind:
-                continue  # rollback deltas
-            try:
-                model, b, built = _build(path, stream, blk)
-            except XTError as exc:
-                notes.append(f"{stream}: {exc}")
-                continue
-            bodies = [(model.nodes[i][1]["body_type"], s) for i, s in zip(b.body_ids(), built)]
-            chosen = [Shape.cast(s) for t, s in bodies if t == 1] or [Shape.cast(s) for t, s in bodies if t in (3, 6)]
-            found += [s for s in chosen if s.faces()]
-            notes += b.warnings
-            if found and kind == "partition":
-                break
-        if found:
-            return (found[0] if len(found) == 1 else Compound(found)), notes
-    raise ValueError(f"no bodies found in {name}" + (f" ({'; '.join(notes)})" if notes else ""))
+    notes, solids, sheets = [], [], []
+    for blk in _body_blocks(streams, config):
+        model, b, built = _build(path, blk["stream"], blk)
+        for idx, shape in zip(b.body_ids(), built):
+            kind = model.nodes[idx][1]["body_type"]
+            if kind in (1, 3, 6):
+                body = Shape.cast(shape)
+                if body.faces():
+                    (solids if kind == 1 else sheets).append(body)
+        notes += b.warnings
+    found = solids + sheets
+    if not found:
+        raise ValueError("no bodies found in the selected configuration")
+    return (found[0] if len(found) == 1 else Compound(found)), notes
 
 
 _BUILD_CACHE: dict = {}
@@ -252,24 +286,23 @@ def _build(path: str, stream: str, blk: dict):
     return hit
 
 
-def part_face_ids(path: str, config: int | None = None) -> list[dict]:
+def part_face_ids(path: str, config: int | None = None, *, body=None) -> list[dict]:
     """SOLIDWORKS face ids of a part (FACE_ID_2001 attributes in its Parasolid partition), what assembly
     mate references resolve against. The geometry of an entry (centre, normal, surface type in part
     coordinates, mm) is worked out on demand by face_geometry(), since mates name only a few faces."""
-    from openswx.exchange.parasolid import face_attributes
+    from openswx.exchange.parasolid import _Builder, face_attributes, read_xt_bytes
     streams = read_streams(path)
-    parts = sorted((int(m.group(1)), n) for n in streams if (m := re.fullmatch(r"Contents/Config-(\d+)-Partition", n)))
-    if config is None:
-        config = _active_config(streams)
-    if config is not None:
-        parts = [q for q in parts if q[0] == config] or parts
-    for blk in parasolid_blocks({parts[0][1]: streams[parts[0][1]]}) if parts else []:
-        if blk["kind"] != "partition":
-            continue
-        model, b, built = _build(path, parts[0][1], blk)
-        ctx = {"model": model, "builder": b, "built": built}
-        return [{"ids": ids, "_ctx": ctx, "_idx": idx} for idx, ids in face_attributes(model).items()]
-    return []
+    entries = []
+    for blk in _body_blocks(streams, config):
+        if body is None:
+            model, builder, built = _build(path, blk["stream"], blk)
+        else:
+            # Reuse the isolated reader's result. Only the referenced faces need reconstruction.
+            model = read_xt_bytes(blk["data"])
+            builder, built = _Builder(model), [body.wrapped]
+        ctx = {"model": model, "builder": builder, "built": built}
+        entries.extend({"ids": ids, "_ctx": ctx, "_idx": idx} for idx, ids in face_attributes(model).items())
+    return entries
 
 
 def face_geometry(entry: dict) -> dict | None:
@@ -428,70 +461,131 @@ def _transform(text: str, row_major: bool = True):
     return R, t
 
 
-def assembly_tree(path: str, _depth: int = 0) -> dict:
-    """Structure of a .sldasm from its published XML summary (swXmlContents/COMPINSTANCETREE): component
-    names, the part/assembly file and configuration each one uses, and its transform, flattened through
-    subassemblies to world coordinates (mm). Paths are resolved next to the assembly when the stored
-    absolute path does not exist."""
+def _assembly_root(root, models, files, here, configuration):
+    """Follow the configuration's explicit link. Older summaries can omit the configuration list."""
+    def is_assembly(model):
+        file = files.get(model.get("swFileRef")) if model is not None else None
+        return file is not None and file.get("swDocType") == "ASSEMBLY"
+
+    configs = root.findall("./{*}swConfigurationList/{*}swConfiguration")
+    if configs:
+        if configuration is not None:
+            selected = [c for c in configs if c.get("swName", "").casefold() == configuration.casefold()]
+        else:
+            selected = [c for c in configs if c.get("swMostRecentConfiguration") == "YES"] or configs
+        if len(selected) != 1:
+            choices = ", ".join(c.get("swName", "?") for c in configs)
+            raise ValueError(f"missing or ambiguous assembly configuration {configuration or '(active)'!r}; available: {choices}")
+        cfg = selected[0]
+        model = models.get(cfg.get("swModelRef"))
+        if not is_assembly(model):
+            raise ValueError("assembly configuration references an unknown root model")
+        return model, cfg.get("swName"), int(cfg.get("swID") or model.get("swConfigurationId") or 0)
+
+    children = {r.get("swModelRef") for r in root.findall(".//{*}swReference")}
+    roots = [m for key, m in models.items() if key not in children and is_assembly(m)]
+    named = [m for m in roots if PureWindowsPath(files[m.get("swFileRef")].get("swPath", "")).name.casefold()
+             == here.name.casefold()]
+    roots = named or roots  # a renamed document may still have one unambiguous root
+    if configuration is not None:
+        roots = [m for m in roots if m.get("swConfigurationName", "").casefold() == configuration.casefold()]
+    if len(roots) != 1:
+        raise ValueError("missing or ambiguous top-level assembly model or configuration")
+    model = roots[0]
+    return model, model.get("swConfigurationName"), int(model.get("swConfigurationId") or 0)
+
+
+def assembly_tree(path: str, _depth: int = 0, *, configuration: str | None = None) -> dict:
+    """Flatten the saved or requested assembly configuration into world coordinates (mm).
+    Embedded parts identify their owning file and the chain of virtual document streams."""
     import numpy as np
-    streams = read_streams(path)
-    raw = streams.get("swXmlContents/COMPINSTANCETREE")
+    here = Path(path).resolve()
+    raw = read_streams(path).get("swXmlContents/COMPINSTANCETREE")
     if not raw:
         raise ValueError("the document has no component tree (is it an assembly?)")
     root = ET.fromstring(raw.lstrip(b"\x86").decode("utf-8", "replace"))
-    tag = lambda el: el.tag.split("}")[-1]  # noqa: E731
-    files = {el.get("id"): el for el in root.iter() if tag(el) == "swFile"}
-    models = {el.get("id"): el for el in root.iter() if tag(el) == "swModel"}
-    here = Path(path).resolve()
-    top = next((m for m in models.values()
-                if files.get(m.get("swFileRef")) is not None and files[m.get("swFileRef")].get("swDocType") == "ASSEMBLY"
-                and Path(files[m.get("swFileRef")].get("swPath", "")).name.lower() == here.name.lower()), None)
-    if top is None:
-        top = next((m for m in models.values() if any(tag(c) == "swReference" for c in m)), None)
-    if top is None:
-        raise ValueError("no top-level assembly model in the component tree")
+    files = {el.get("id"): el for el in root.findall(".//{*}swFile")}
+    models = {el.get("id"): el for el in root.findall(".//{*}swModel")}
+    top, config_name, config_id = _assembly_root(root, models, files, here, configuration)
 
-    def resolve(stored: str) -> str | None:
-        p = Path(stored)
-        if p.exists():
-            return str(p)
-        name = Path(stored.replace("\\", "/")).name
-        for cand in [here.parent / name, *here.parent.rglob(name)]:
-            if cand.exists():
-                return str(cand)
-        return None
+    # Prefer the co-located Pack and Go copy to an old absolute vault/cache path.
+    nearby = {}
+    for path in here.parent.iterdir():
+        if path.is_file():
+            nearby.setdefault(path.name.casefold(), []).append(path)
 
-    out = []
-    depth = _depth
+    @lru_cache(None)
+    def resolve(stored):
+        if not stored:
+            return None
+        name = PureWindowsPath(stored).name
+        local = nearby.get(name.casefold(), [])
+        if len(local) == 1:
+            return str(local[0])
+        if len(local) > 1:
+            return None
+        original = Path(stored)
+        if original.is_absolute() and original.is_file():
+            return str(original)
+        candidates = [p for p in here.parent.rglob("*") if p.name.casefold() == name.casefold() and p.is_file()]
+        return str(candidates[0]) if len(candidates) == 1 else None
 
-    def walk(model, R0, t0, prefix):
-        for ref in model:
-            if tag(ref) != "swReference":
-                continue
+    out, subassemblies = [], []
+
+    def walk(model, R0, t0, prefix, owner, embedded, suppressed, hidden, ancestors):
+        if model in ancestors:
+            raise ValueError("cyclic assembly model references")
+        for ref in model.findall("./{*}swReference"):
             sub = models.get(ref.get("swModelRef"))
             fil = files.get(sub.get("swFileRef")) if sub is not None else None
             R, t = _transform(ref.get("swTransform", ""))
             Rw, tw = R0 @ R, R0 @ t + t0
             name = prefix + ref.get("swComponentName", ref.get("swName", "?")) + "-" + ref.get("swReferenceNumber", "1")
-            entry = {"name": name, "suppressed": ref.get("swSuppressed") == "YES", "hidden": ref.get("swHidden") == "YES",
-                     "configuration": ref.get("swConfigurationName"), "configuration_id": int(ref.get("swConfigurationId", "0") or 0),
-                     "stored_path": fil.get("swPath") if fil is not None else None,
-                     "path": resolve(fil.get("swPath")) if fil is not None else None,
-                     "type": fil.get("swDocType") if fil is not None else None,
-                     "rotation": Rw.tolist(), "translation": tw.tolist()}
-            if sub is not None and any(tag(c) == "swReference" for c in sub):
-                walk(sub, Rw, tw, name + "/")  # a subassembly: its own references follow, in world coordinates
-            elif entry["type"] == "ASSEMBLY" and entry["path"] and depth < 8:
-                for c in assembly_tree(entry["path"], _depth=depth + 1)["components"]:  # subassembly in its own file
-                    Rc, tc = np.array(c["rotation"]), np.array(c["translation"])
-                    out.append({**c, "name": name + "/" + c["name"], "rotation": (Rw @ Rc).tolist(),
-                                "translation": (Rw @ tc + tw).tolist(),
-                                "suppressed": c["suppressed"] or entry["suppressed"]})
+            stored = fil.get("swPath") if fil is not None else None
+            skip = suppressed or ref.get("swSuppressed") == "YES"
+            hide = hidden or ref.get("swHidden") == "YES"
+            virtual = ref.get("swIsVirtualComponent") == "YES"
+            if virtual:
+                key = PureWindowsPath(stored or "").stem.split("^", 1)[0]
+                source, streams = owner, embedded + ("VirtualComp/" + key,)
             else:
-                out.append(entry)
+                source, streams = resolve(stored), ()
+            kind = fil.get("swDocType") if fil is not None else None
+            cfg = ref.get("swConfigurationName")
+            cfg_id = ref.get("swConfigurationId")
+            if sub is not None:
+                model_name = sub.get("swConfigurationName")
+                if not cfg or (model_name and cfg.casefold() == model_name.casefold()):
+                    cfg_id = sub.get("swConfigurationId") or cfg_id
+                    cfg = cfg or model_name
+            if kind == "ASSEMBLY":
+                subassemblies.append({"name": name, "configuration": cfg, "suppressed": skip,
+                                      "rotation": Rw.tolist(), "translation": tw.tolist()})
+            if sub is not None and sub.find("./{*}swReference") is not None:
+                walk(sub, Rw, tw, name + "/", source, streams, skip, hide, ancestors | {model})
+                continue
+            error = None
+            if kind == "ASSEMBLY" and source and not virtual and not skip and _depth < 8:
+                try:
+                    nested = assembly_tree(source, _depth + 1, configuration=cfg)
+                except (OSError, ValueError, ET.ParseError) as exc:
+                    error = str(exc)
+                else:
+                    for key, destination in (("components", out), ("subassemblies", subassemblies)):
+                        for c in nested[key]:
+                            Rc, tc = np.array(c["rotation"]), np.array(c["translation"])
+                            destination.append({**c, "name": name + "/" + c["name"], "hidden": hide or c.get("hidden", False),
+                                                "rotation": (Rw @ Rc).tolist(), "translation": (Rw @ tc + tw).tolist()})
+                    continue
+            out.append({"name": name, "suppressed": skip, "hidden": hide,
+                        "exclude_from_bom": ref.get("swExcludeFromBOM") == "YES",
+                        "configuration": cfg, "configuration_id": int(cfg_id) if cfg_id else None, "stored_path": stored,
+                        "path": source, "virtual_streams": streams, "type": kind, "error": error,
+                        "rotation": Rw.tolist(), "translation": tw.tolist()})
 
-    walk(top, np.eye(3), np.zeros(3), "")
-    return {"assembly": top.get("swName"), "components": out}
+    walk(top, np.eye(3), np.zeros(3), "", str(here), (), False, False, set())
+    return {"assembly": top.get("swName"), "configuration": config_name, "configuration_id": config_id,
+            "components": out, "subassemblies": subassemblies}
 
 
 def extract(path: str, outdir: str) -> list[str]:
