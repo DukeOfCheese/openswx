@@ -60,8 +60,7 @@ def make_drawing(doc, sheet: str = "A3", projection: str = "third", scale: float
     """state (the document's drawing settings): offsets {view: [dx, dy]} (sheet mm), notes, datums, gdt,
     model_items (bool). Top/side views move with the front view and slide along their projection axis."""
     state = state if state is not None else getattr(doc, "drawing", None) or {}
-    units = getattr(doc, "units", "mm") or "mm"
-    _UNIT.update(f=UNIT_FACTORS.get(units, 1.0), name=units if units in UNIT_FACTORS else "mm")
+    use_units(doc)
     if state.get("sheets"):  # a drawing document with sheets and placed views (drawing_sheets)
         from openswx.drawing.drawing_sheets import active_sheet, render_sheet
         sh = active_sheet(state)
@@ -280,7 +279,7 @@ def _tol_text(doc, sketch: str, d: dict, base: str) -> str:
     from openswx.analysis import tolerance
     tol = getattr(doc, "tolerances", {}).get(f"{dim_name(d)}@{sketch}")
     try:
-        return tolerance.text(base, float(d["value"]), tol)
+        return tolerance.text(base, float(d["value"]), tol, unit_mm=1.0 if d.get("type") == "angle" else _UNIT["f"])
     except tolerance.ToleranceError:
         return base
 
@@ -508,11 +507,18 @@ _UNIT = {"f": 1.0, "name": "mm"}  # document units for dimension text (set per m
 UNIT_FACTORS = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "ft": 304.8}
 
 
+def use_units(doc) -> None:
+    """Write dimension text in the document's units from now on (_fmt)."""
+    units = getattr(doc, "units", "mm") or "mm"
+    _UNIT.update(f=UNIT_FACTORS.get(units, 1.0), name=units if units in UNIT_FACTORS else "mm")
+
+
 def _fmt(v: float, raw: bool = False) -> str:
     if not raw:
         v = v / _UNIT["f"]
-        if _UNIT["name"] in ("in", "ft"):
-            return f"{v:.3f}".rstrip("0").rstrip(".")
+        places = {"cm": 3, "m": 5, "in": 3, "ft": 4}.get(_UNIT["name"])  # (two places of a metre are 10 mm)
+        if places:
+            return f"{v:.{places}f}".rstrip("0").rstrip(".")
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 

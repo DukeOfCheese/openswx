@@ -149,6 +149,21 @@ def view_holes(doc, st: dict, view: dict, cache: dict | None = None) -> list[dic
     return holes
 
 
+def hole_size(hole: dict) -> str:
+    """A hole's size as drawings give it, in the drawing's units: '⌀8 THRU', '⌀8 ↧10'."""
+    return f"⌀{D._fmt(hole['d'])} " + ("THRU" if hole["depth"] is None else f"↧{D._fmt(hole['depth'])}")
+
+
+def hole_callout_text(doc, st: dict, view: dict, centre, radius: float, cache: dict | None = None) -> str:
+    """The Hole Callout of the circle at `centre` (view coordinates): the hole's size and depth, or only the
+    circle's diameter when it is not a hole's."""
+    holes = view_holes(doc, st, view, cache)
+    hole = min(holes, key=lambda h: math.dist(h["c"], centre) + abs(h["d"] / 2 - radius), default=None)
+    if hole is None or math.dist(hole["c"], centre) > 1e-3 or abs(hole["d"] - 2 * radius) > 1e-3:
+        return "⌀" + D._fmt(2 * radius)
+    return hole_size(hole)
+
+
 def _letters(i: int) -> str:
     s = ""
     i += 1
@@ -181,8 +196,7 @@ def _hole_table(doc, st, tb, cache) -> list[str]:
         hx, hy = t(*h["c"])
         rr = h["d"] / 2 * s
         out.append(f'<text x="{hx + rr * 0.8 + 0.6:.3f}" y="{hy - rr * 0.8 - 0.6:.3f}" font-size="2.6">{escape(h["tag"])}</text>')
-        size = f"⌀{D._fmt(h['d'])} " + ("THRU" if h["depth"] is None else f"↧{D._fmt(h['depth'])}")
-        rows.append((h["tag"], D._fmt(h["c"][0] - ox), D._fmt(h["c"][1] - oy), size))
+        rows.append((h["tag"], D._fmt(h["c"][0] - ox), D._fmt(h["c"][1] - oy), hole_size(h)))
     out += _table(tb["x"], tb["y"], ("TAG", "X LOC", "Y LOC", "SIZE"), (14, 22, 22, 34), rows, attr=f' data-table="{escape(tb["id"])}"')
     return out
 

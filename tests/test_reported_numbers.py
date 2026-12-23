@@ -353,3 +353,70 @@ def test_a_hole_beyond_the_iso_286_table_has_no_made_up_limits():
     from openswx.analysis.inspection import _iso286
     assert _hole_tol(600) == ""
     assert _iso286("⌀600", _hole_tol(600)) == (None, None)
+
+
+# --- drawings in inches
+
+def inch_plate():
+    """A 2 x 1 in plate, 1 in thick, with a 0.5 in hole 0.4 in deep, and its standard views."""
+    box("Plate", 50.8, 25.4, 25.4)
+    S.hole(faces((0, 0, 1))[0], [[12.7, 12.7]], diameter=12.7, depth=10.16)
+    S.set_units("in")
+    S.drawing_new()
+    return S.drawing_info()["sheets"][0]["views"][0]["id"]
+
+
+@pytest.mark.parametrize("tol, shown", [
+    ({"type": "symmetric", "plus": 0.254}, "2 ±0.01"),
+    ({"type": "bilateral", "plus": 0.508, "minus": -0.254}, "2 +0.02/-0.01"),
+    ({"type": "limit", "plus": 0.254, "minus": -0.254}, "2.01 / 1.99"),
+    ({"type": "fit", "fit": "H7"}, "2 H7 (+0.0012/0)"),  # 50 to 80 mm: +0.030 mm
+])
+def test_tolerances_are_in_the_drawings_unit(tol, shown):
+    dim = call("drawing_dimension_value", {"view": inch_plate(), "text": "2", "units": "in"})["dimension"]["id"]
+    call("drawing_edit_dimension", {"id": dim, "tolerance": tol})
+    assert texts(call("create_drawing", {})["svg"], dim) == [shown]
+    S.set_units("mm")
+    assert texts(call("create_drawing", {})["svg"], dim)[0].startswith("51.054" if tol["type"] == "limit" else "50.8 ")
+
+
+def first_view():
+    v = S.APP.doc.drawing["sheets"][0]["views"][0]
+    from openswx.drawing import drawing_sheets as DS
+    return v, DS.placement(S.APP.doc.drawing, v, DS.view_geometry(S.APP.doc, S.APP.doc.drawing, v)), DS
+
+
+def test_a_hole_callout_follows_the_unit_and_the_hole():
+    view = inch_plate()
+    v, place, DS = first_view()
+    x, y = place(12.7, 12.7)
+    dim = call("drawing_add_dimension", {"view": view, "kind": "callout",
+                                         "p1": [x + 6.35 * DS.view_scale(S.APP.doc.drawing, v), y]})["dimension"]["id"]
+    assert texts(call("create_drawing", {})["svg"], dim) == ["⌀0.5 ↧0.4"]
+    S.set_units("mm")
+    assert texts(call("create_drawing", {})["svg"], dim) == ["⌀12.7 ↧10.16"]
+    S.edit_feature("Hole1", {"depth": 15})
+    assert texts(call("create_drawing", {})["svg"], dim) == ["⌀12.7 ↧15"]
+
+
+@pytest.mark.parametrize("unit, shown", [("mm", "50.8"), ("cm", "5.08"), ("m", "0.0508"), ("in", "2"), ("ft", "0.1667")])
+def test_dimensions_keep_their_precision_in_every_unit(unit, shown):
+    dim = call("drawing_dimension_value", {"view": inch_plate(), "text": "2", "units": "in"})["dimension"]["id"]
+    S.set_units(unit)
+    assert texts(call("create_drawing", {})["svg"], dim) == [shown]
+
+
+def test_angles_are_degrees_in_an_inch_drawing():
+    inch_plate()
+    call("create_drawing", {})
+    v, place, DS = first_view()
+    square = {"id": "Dim1", "view": v["id"], "kind": "angle", "l1": [[0, 0], [50, 0]], "l2": [[0, 0], [0, 25]],
+              "at": [10, 10], "tol": {"type": "symmetric", "plus": 0.5}}
+    assert texts("".join(DS._render_angle(S.APP.doc.drawing, v, square, place)), "Dim1") == ["90° ±0.5"]
+
+
+def test_inspection_reads_an_override_in_the_drawings_unit():
+    dim = call("drawing_dimension_value", {"view": inch_plate(), "text": "2", "units": "in"})["dimension"]["id"]
+    call("drawing_edit_dimension", {"id": dim, "text": "2.000", "tolerance": {"type": "symmetric", "plus": 0.254}})
+    c = next(c for c in call("inspection_characteristics", {})["characteristics"] if c["source"] == dim)
+    assert (c["nominal"], c["min"], c["max"]) == (pytest.approx(50.8), pytest.approx(50.546), pytest.approx(51.054))

@@ -897,12 +897,8 @@ def _hole_callout(st, DS, v, sh, g, did, q1, tol, offset, text, angle) -> dict:
     c = DS.pick_circle(g, q1, tol)
     if c is None:
         raise DocumentError("no hole seen end-on near that point")
-    holes = DS.view_holes(APP.active_doc, st, v)
-    hole = min(holes, key=lambda h: math.dist(h["c"], c[0])) if holes else None
-    if hole is not None and math.dist(hole["c"], c[0]) < 1e-3 and abs(hole["d"] - 2 * c[1]) < 1e-3:
-        callout = "⌀" + DS.D._fmt(hole["d"]) + " " + ("THRU" if hole["depth"] is None else "↧" + DS.D._fmt(hole["depth"]))
-    else:
-        callout = "⌀" + DS.D._fmt(2 * c[1])
+    DS.D.use_units(APP.active_doc)
+    callout = DS.hole_callout_text(APP.active_doc, st, v, *c)  # (written afresh each time the sheet is drawn)
     ang = angle if angle is not None else math.degrees(math.atan2(q1[1] - c[0][1], q1[0] - c[0][0]))
     d = {"id": did, "view": v["id"], "kind": "callout", "c": list(c[0]), "r": c[1], "angle": ang, "offset": offset,
          "callout": callout}

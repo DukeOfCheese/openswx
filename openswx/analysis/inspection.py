@@ -91,6 +91,14 @@ def _iso286(text: str, fallback: str) -> tuple[float | None, float | None]:
     return None, None
 
 
+def _text_unit(doc, shown: float, model: float) -> float:
+    """mm in one unit of a dimension's override text: the document's unit - unless the text gives the model's own
+    value in the other of mm and inches (a drawing's text kept as it was imported)."""
+    from openswx.drawing.drawing import UNIT_FACTORS
+    unit = UNIT_FACTORS.get(getattr(doc, "units", "mm") or "mm", 1.0)
+    return next((f for f in (unit, 1.0, 25.4) if math.isclose(shown * f, model, rel_tol=0.01)), unit)
+
+
 def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
     """Every inspectable item, before numbering: drawing dimensions, GD&T frames, surface finishes, PMI."""
     from openswx.drawing import drawing_sheets as DS
@@ -105,7 +113,7 @@ def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
             value, kind, text = DS.dim_value(d), d["kind"], d.get("text") or ""
             parsed = DS.parse_dim_text(text) if text else None
             if parsed:  # text that overrides the value: inspect what the drawing says
-                value = parsed["value"]
+                value = parsed["value"] * (1.0 if kind == "angle" else _text_unit(doc, parsed["value"], value))
             m = re.match(r"\s*(\d+)\s*[Xx×]", text)
             count = int(m.group(1)) if m else 1
             if kind == "angle":

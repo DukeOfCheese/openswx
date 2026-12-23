@@ -82,6 +82,7 @@ from openswx.drawing.drawing_sheets.tables import (
     _sheet_tables,
     _table,
     bom_rows,
+    hole_callout_text,
     item_numbers,
     view_holes,
 )
