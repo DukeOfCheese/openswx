@@ -6,6 +6,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+## 0.7.2 (2026-12-23)
+
+Fixes for the macOS desktop window, for assembly tools that ignored part of the selection, and for path-traced renders.
+
 ### Fixed
 
 - On macOS the desktop window can call native menus and file dialogs, and signs in again if WebKit
