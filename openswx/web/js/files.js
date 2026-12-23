@@ -236,7 +236,8 @@ const MIXIN = {
   async fbLoad(first) {
     const fb = this.fbState(), cur = fb.trail[fb.trail.length - 1];
     if (!cur) return;
-    const id = idOf(cur), had = fb.cache.get(id);
+    const id = idOf(cur);
+    let had = fb.cache.get(id);
     const body = $("#home .fb-body");
     if (first) {
       if (had) this.fbDrawList(had.value);
@@ -244,14 +245,15 @@ const MIXIN = {
     }
     const r = await this.api("/api/command", { name: "files_list", args: { root: cur.root, key: cur.key || null } }).catch((e) => ({ ok: false, error: String(e) }));
     if (fb.view !== id || !$("#home .fb-body")) return;
+    had = fb.cache.get(id); // (another load of it may have been drawn meanwhile)
     if (!r?.ok) {
       if (had) { if (first) this.fbBanner("offline", `Offline: showing what was last loaded (${esc(r?.error || "no answer")})`); return; }
       $("#home .fb-body").innerHTML = `<p class="hm-empty">${esc(r?.error || "Could not list this folder.")}</p><button class="btn fb-retry">Try Again</button>`;
       $("#home .fb-retry").onclick = () => this.fbDrawView();
       return;
     }
-    const sig = JSON.stringify(r.result);
-    if (!had || had.sig !== sig || first) { fb.cache.set(id, { value: r.result, sig }); this.fbDrawList(r.result); }
+    const sig = JSON.stringify(r.result); // (the same again: the rows stay, one being pressed or dragged must not go)
+    if (!had || had.sig !== sig) { fb.cache.set(id, { value: r.result, sig }); this.fbDrawList(r.result); }
   },
 
   fbCrumbs() {
