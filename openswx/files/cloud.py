@@ -572,12 +572,24 @@ class Cloud:
                          for d in sorted(docs, key=lambda d: str(d.get("name") or "").lower())])
         if not extra:
             self._follow_all(docs, folders)
+        if not extra:
+            self._reached(pid)
         if kind == "project":
             o, p = self._project(pid)
             parent = self._project_entry(o, p, extra)
         else:
             parent = self._folder_entry(folders[fid], pid, folders, extra)
         return out, parent
+
+    def _reached(self, pid: str) -> None:
+        """A project's contents were just read online: its organisation's region is back, whatever the
+        organisations listing, kept here and saved, still says."""
+        orgs, extra = self._orgs(False)
+        for o in orgs:
+            if o.get("unavailable") and any(isinstance(p, dict) and p.get("id") == pid for p in o.get("projects") or []):
+                del o["unavailable"]
+                if not extra:
+                    _cc()._save_listing("orgs", "", orgs)
 
     def _check_dropped(self, ids: set) -> set:
         """Documents that left a folder's listing since it was saved and are kept on this computer: asked about

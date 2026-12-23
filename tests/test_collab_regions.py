@@ -1497,3 +1497,36 @@ def test_a_failing_region_brings_one_reread_a_minute_with_a_short_timeout(monkey
         with pytest.raises(httpx.ConnectError):
             get("/api/documents/db")
     assert len(waits) == 2
+
+
+# ----------------------------------------------------------------------------------- after a region is back
+
+
+@pytest.mark.parametrize("key", ["project:pb", "folder:fb"])
+def test_a_region_that_is_back_is_not_still_shown_as_unreachable(world, key):
+    from openswx.files import cloud
+    sign_in()
+    root = cloud.root()
+    root.list(None)
+    root.list("project:pb")
+    world.down.add("us-1.example.com")
+    root.list(None)  # (the organisations listing, saved with ob marked)
+    still = root.list("project:pb").parent
+    assert still.sync["unavailable"] is True and still.can == {"open"}
+    world.down.clear()
+    parent = root.list(key).parent
+    assert not (parent.sync or {}).get("unavailable")
+    for entry in (root.list("project:pb").parent, root.stat("project:pb")):
+        assert not entry.sync and entry.can != {"open"}
+    restart()
+    again = cloud.root().stat("project:pb")  # (from the saved organisations listing, in a new run)
+    assert not again.sync and again.can != {"open"}
+
+
+@pytest.mark.parametrize("listed", [[HOME], [HOME, PLAIN_HTTP]], ids=["unlisted", "refused"])
+def test_a_421_stays_its_organisations_with_one_region_accepted(world, listed):
+    world.listed = listed
+    sign_in()
+    orgs = {o["id"]: o for o in command("collab_projects")["orgs"]}
+    assert [p["id"] for p in orgs["oa"]["projects"]] == ["pa"]
+    assert orgs["ob"]["unavailable"] is True

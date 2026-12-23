@@ -260,14 +260,17 @@ def _org_projects(s, o: dict):
     import httpx
 
     from openswx.collab import auth, regions
-    several = regions.of(auth.server()).several()
+    home = regions.of(auth.server())
+    several = home.several()
     try:
         r = s.get(f"/api/orgs/{o['id']}/projects")
     except httpx.HTTPError:
         if not several:
             raise
         return None
-    if several and (r.status_code in (408, 421, 425, 429) or r.status_code >= 500):
+    if r.status_code == 421 and home.had():  # (in a region that cannot be asked, even with only one accepted)
+        return None
+    if several and (r.status_code in (408, 425, 429) or r.status_code >= 500):
         return None
     if several and r.status_code == 404:
         return _GONE if regions._own_404(r) else None
