@@ -233,3 +233,26 @@ def test_open_part_from_tree_face_and_edge_reuses_the_tab(page, tmp_path):
         menu.click(timeout=5000)
         page.wait_for_function("app.model.name === 'Plate (copy)'")
         assert page.evaluate("T.tabs()") == tabs + ["Plate (copy)"]
+
+
+def test_open_part_opens_the_parts_own_file_and_the_view_shows_its_edits(page, tmp_path):
+    from build123d import Box
+    from openswx.core.document import PartDocument
+    from openswx.core.features import encode_shape
+
+    plate = PartDocument("Rail")
+    plate.add_feature("import", {"brep": encode_shape(Box(20, 10, 5))})
+    plate.save(str(tmp_path / "Rail.oswprt"))
+    path = tmp_path / "Bench.oswasm"
+    path.write_text(json.dumps({"format": "openswx-assembly", "version": 1, "name": path.stem, "components": [
+        {"name": f"Rail-{i}", "part": plate.to_dict(), "file": "Rail.oswprt", "fixed": True, "x": [0, 0, 0, 30 * i, 0, 0]}
+        for i in (1, 2)]}))
+    assert page.evaluate("p => T.open(p)", str(path))["ok"]
+    page.locator("#tree [data-component='Rail-2']").click(button="right")
+    page.locator("#ctxmenu").get_by_text("Open Part", exact=True).click(timeout=5000)
+    page.wait_for_function("app.model.name === 'Rail' && app.vp.faces.size === 6")
+    assert page.evaluate("app.model.path").endswith("Rail.oswprt")
+    face = page.evaluate("[...app.vp.faces.keys()][0]")
+    page.evaluate("f => app.run('shell', { thickness: 1, faces_to_remove: [f] })", face)
+    page.locator("#doctabs .dt-tab[data-name='Bench']").click()
+    page.wait_for_function("app.model.name === 'Bench' && app.vp.faces.size === 22")  # (both occurrences, hollow)

@@ -2199,7 +2199,7 @@ Motion study > Save as animation: drive a distance/angle mate from start to end 
 open_component(component: str)
 ```
 
-Open Part in its own tab from a local assembly. Give the full component name from get_model, including any subassembly path. Activates a linked open part or opens an independent copy of an embedded part in its local coordinates. Use edit_in_context to change the embedded part in the assembly. Returns the active part's summary.
+Open Part in its own tab from a local assembly, in the part's own coordinates. Give the full component name from get_model, including any subassembly path. A linked part that is open becomes the active document. A part with its own .oswprt file opens from that file, and the assembly follows it: edits show there. A part stored only in the assembly opens as an independent copy, named "<part> (copy)", whose edits do not change the assembly (use edit_in_context for that); so does one whose file is missing, with a "warning". Opening the same component again returns to its tab. Returns the active part's summary.
 
 ### `edit_in_context`
 

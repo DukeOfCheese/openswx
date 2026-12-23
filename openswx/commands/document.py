@@ -441,7 +441,10 @@ def activate_document(name: str) -> dict:
     if name not in APP.documents:
         raise DocumentError(f"no open document {name!r}")
     APP.active = name
-    return APP.active_doc.summary()
+    d = APP.active_doc
+    if getattr(d, "kind", "part") == "assembly" and not d.cloud:
+        d.follow_edits()
+    return d.summary()
 
 
 @command(category="document")
@@ -451,7 +454,11 @@ def close_document(name: str | None = None) -> dict:
     name = name or APP.active
     from openswx.system import autosave
     autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)
-    APP.documents.pop(name, None)
+    closed = APP.documents.pop(name, None)
+    if getattr(closed, "kind", "part") == "part" and getattr(closed, "path", None):
+        for d in APP.documents.values():
+            if getattr(d, "kind", "part") == "assembly" and not d.cloud:
+                d.file_closed(closed.path, name)
     APP.active = next(iter(APP.documents), None)
     if isinstance(APP.context, dict) and isinstance(APP.context.get("cloud"), dict):
         from openswx.collab.commands_collab import settle_cloud_context

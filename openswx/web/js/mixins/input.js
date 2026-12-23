@@ -105,7 +105,8 @@ const MIXIN = {
           await this.run("collab_open", { document_id: c.cloud.document });
           this.refreshCollab();
         } else {
-          await this.run("open_component", { component: c.name });
+          const res = await this.run("open_component", { component: c.name });
+          if (res.result?.warning) this.toast(res.result.warning, "warn");
         }
         this.vp.zoomFit(false);
       } finally { this.openingPart = false; }

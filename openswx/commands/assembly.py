@@ -342,11 +342,14 @@ def motion_export(mate: str, start: float, end: float, path: str, frames: int = 
 
 @command(category="assembly")
 def open_component(component: str) -> dict:
-    """Open Part in its own tab from a local assembly. Give the full component name from get_model,
-    including any subassembly path. Activates a linked open part or opens an independent copy of an
-    embedded part in its local coordinates. Use edit_in_context to change the embedded part in the
-    assembly. Returns the active part's summary."""
+    """Open Part in its own tab from a local assembly, in the part's own coordinates. Give the full component
+    name from get_model, including any subassembly path. A linked part that is open becomes the active document.
+    A part with its own .oswprt file opens from that file, and the assembly follows it: edits show there. A part
+    stored only in the assembly opens as an independent copy, named "<part> (copy)", whose edits do not change
+    the assembly (use edit_in_context for that); so does one whose file is missing, with a "warning". Opening the
+    same component again returns to its tab. Returns the active part's summary."""
     import weakref
+    from openswx.core.assembly import component_file
     asm = APP.asm
     c = asm.component(component)
     if asm.cloud or c.ref is not None:
@@ -358,6 +361,11 @@ def open_component(component: str) -> dict:
         result = source.summary()
         APP.active = c.link
         return result
+    file = component_file({"file": c.file}, Path(asm.path).parent if asm.path else Path.cwd())
+    if file is not None and file.is_file():
+        return _open_component_file(asm, file.resolve())
+    missing = {} if file is None else {"warning": f"{file.name} was not found: this is a copy of the part as stored "
+                                                  f"in the assembly"}
     if source.body is None:
         raise DocumentError("the component has no stored body")
     for name, doc in APP.documents.items():
@@ -365,7 +373,7 @@ def open_component(component: str) -> dict:
         if origin and origin() is source:
             result = doc.summary()
             APP.active = name
-            return result
+            return {**result, **missing}
     # Edits in this tab must not mutate the component's cached document or
     # silently create an external link when the assembly is next saved.
     doc = PartDocument()
@@ -388,7 +396,25 @@ def open_component(component: str) -> dict:
     result = doc.summary()
     APP.documents[name] = doc
     APP.active = name
-    return result
+    return {**result, **missing}
+
+
+def _open_component_file(asm, file: Path) -> dict:
+    """Open Part on a component with its own file: its tab when that file is open, else the file opened as
+    open_part does. The components of `asm` that refer to the file follow it from then on."""
+    from openswx.commands.document import _same_file
+    name = next((n for n, d in APP.documents.items() if getattr(d, "kind", "part") == "part"
+                 and getattr(d, "path", None) and _same_file(file, d.path)), None)
+    if name is None:
+        _S.confine("open_component", file)  # (no argument names it: the assembly does)
+        if file.stem in APP.documents:  # (tabs are named after their files: it would take the other one's place)
+            raise DocumentError(f"another document named {file.stem!r} is open: close it, or save it under another "
+                                f"name, to open {file}")
+        _S.open_part(str(file))
+        name = APP.active
+    asm.follow_file(file, name)
+    APP.active = name
+    return APP.documents[name].summary()
 
 
 @command(category="assembly")
