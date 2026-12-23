@@ -1087,12 +1087,19 @@ def test_new_assembly_in_a_live_cloud_folder_creates_it_there_and_opens_it(cloud
     page.click("#home .fb-bar [data-act='assembly']")
     page.wait_for_function("T.open() && document.querySelector('#cl-aname')")
     page.fill("#cl-aname", "Frame")
+    # Home opened again before New Assembly has ended (its refresh can take another pass, held here) stays: its end
+    # hid that Home too, now and then in this test
+    page.evaluate("""() => { const app = window.app, run = app.run.bind(app), hold = new Promise((r) => { window.RELEASE = r; });
+      app.run = async (...a) => { delete app.run; const r = await run(...a); await hold;
+        setTimeout(() => { window.ENDED = true; }, 0); return r; }; }""")
     page.evaluate("T.ok()")
     page.wait_for_function(HIDDEN, timeout=30000)
     page.wait_for_function("window.app.collabDoc()?.document === 'Frame'", timeout=30000)
     assert page.evaluate("(async () => (await T.run('get_model')).result.components)()") == []  # (an assembly: empty, not a part)
     page.evaluate("window.app.homeShow('cloud')")
-    page.wait_for_function(SHOWN)
+    page.evaluate("window.RELEASE()")
+    page.wait_for_function("window.ENDED", timeout=30000)
+    assert page.evaluate(SHOWN)
     page.wait_for_function("T.crumbs().join('/') === 'Cloud/Robotics/Rover/Brackets' && T.rows().includes('Frame')", timeout=30000)
     assert page.get_attribute(f"{row('Frame')} .fb-sync", "data-s") in ("up", "waiting")
     svg = "e => e.closest('.fb-row').querySelector('svg').innerHTML"

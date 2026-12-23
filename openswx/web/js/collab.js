@@ -856,9 +856,11 @@ const MIXIN = {
   },
 
   async collabHomeOpen(id) {
+    const shown = this.homeShown; // (as in fbOpenEntry)
     const r = await this.run("collab_open", { document_id: id }).catch(() => null);
     if (!r) return; // (the error is shown; Home stays)
-    this.homeHide(); this.vp.zoomFit(false); this.refreshCollab();
+    if (this.homeShown === shown) this.homeHide();
+    this.vp.zoomFit(false); this.refreshCollab();
   },
 
   // a project's parts: name, who is in it now, last change; pick (one click) and open (double click)

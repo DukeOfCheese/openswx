@@ -614,6 +614,55 @@ def test_save_on_a_cloud_part_says_it_saves_itself(world):
     a.wait_for_function("document.querySelector('#toasts').innerText.includes('save automatically')")
 
 
+def _open_part_menu(page, component: str | None) -> None:
+    """Right-click Open Part: on the component in the tree, or (None) on the model in the middle of the 3D view."""
+    page.evaluate("document.querySelectorAll('#toasts .toast').forEach((t) => t.remove())")
+    if component:
+        page.locator(f"#tree [data-component='{component}']").click(button="right")
+    else:
+        page.evaluate("() => { app.vp._setView('front', false); app.vp.zoomFit(false); }")
+        x, y = page.evaluate("""() => { const p = [...app.vp.faces.values()][0].geometry; p.computeBoundingSphere();
+            const v = app.vp.toScreen(p.boundingSphere.center.toArray()); return [v[0], v[1]]; }""")
+        page.locator("#view").click(button="right", position={"x": x, "y": y})
+    page.locator("#ctxmenu").get_by_text("Open Part", exact=True).click(timeout=5000)
+
+
+def test_open_part_on_a_cloud_component_opens_its_live_document(world):
+    """From the tree and from the 3D view, with the part's tab open and closed; then for someone who may only view it."""
+    a, b = world["a"], world["b"]
+    live = "window.app.collabDoc()?.document === 'Bracket' && window.app.collabDoc().state === 'online'"
+    bracket = a.evaluate("window.app.collabDoc().document_id")
+    rig = a.evaluate("""async (id) => {
+        const r = await window.app.run('collab_new_assembly', {project: 'Rover', name: 'Rig'});
+        await window.app.run('insert_component', {document_id: id});
+        await window.app.run('insert_component', {document_id: id, position: [150, 0, 0]});
+        await window.app.refresh(); window.app.refreshCollab();
+        return r.result.document_id; }""", bracket)
+    a.wait_for_function("window.app.model.name === 'Rig' && window.app.asmIsCloud() && window.app.vp.faces.size > 0")
+    tabs = "[...document.querySelectorAll('#doctabs .dt-tab')].map((t) => t.dataset.name)"
+    before = a.evaluate(tabs)
+    _open_part_menu(a, "Bracket-2")  # (its tab is open: that one)
+    a.wait_for_function(f"window.app.model.name === 'Bracket' && {live}", timeout=20000)
+    assert a.evaluate(tabs) == before
+    a.evaluate("async () => { await window.app.run('close_document'); await window.app.switchDocument('Rig'); }")
+    a.wait_for_function("window.app.model.name === 'Rig' && window.app.vp.faces.size > 0")
+    assert "Bracket" not in a.evaluate(tabs)
+    _open_part_menu(a, None)  # (closed: opened again, the live document and not a copy)
+    a.wait_for_function(f"window.app.model.name === 'Bracket' && {live}", timeout=20000)
+    assert a.evaluate("window.app.collabDoc().document_id") == bracket and "Bracket (copy)" not in a.evaluate(tabs)
+    assert a.evaluate("window.app.collabDoc().read_only") is False
+
+    b.evaluate("async () => { await window.app.switchDocument('Bracket'); await window.app.run('close_document'); }")
+    _bob_role(world, "viewer")
+    b.evaluate("async (id) => { await window.app.run('collab_open', {document_id: id}); window.app.refreshCollab(); }", rig)
+    b.wait_for_function("window.app.model.name === 'Rig' && window.app.collabDoc()?.read_only && window.app.vp.faces.size > 0",
+                        timeout=30000)
+    _open_part_menu(b, "Bracket-1")
+    b.wait_for_function(f"window.app.model.name === 'Bracket' && {live} && window.app.collabDoc().read_only", timeout=20000)
+    _bob_role(world, "editor")
+    b.wait_for_function("window.app.collabDoc()?.read_only === false && window.app.collabDoc().state === 'online'", timeout=20000)
+
+
 def test_a_crashed_page_s_locks_are_freed(world):
     a, b = world["a"], world["b"]
     a.evaluate("window.app.editFeature('Boss-Extrude1')")
