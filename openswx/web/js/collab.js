@@ -936,6 +936,7 @@ const MIXIN = {
       ${powner && members.some((m) => !inProj.has(m.id)) ? `<div class="cl-invite"><select id="cl-padd">${members.filter((m) => !inProj.has(m.id)).map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("")}</select>
         <select id="cl-paddrole"><option>editor</option><option>viewer</option><option>owner</option></select><button class="btn" id="cl-paddb">Add to ${esc(proj.name)}</button></div>` : ""}` : "";
     box.innerHTML = `<div class="hm-head"><h2>Team · ${esc(org.name)}</h2><span class="muted">you are ${esc(mine)}</span></div>
+      ${org.region_name ? `<p class="muted">Region: ${esc(org.region_name)}</p>` : ""}
       <table class="hm-files cl-members"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th></th></tr></thead><tbody>${rows}</tbody></table>${inv}${proj_}`;
     const again = () => this.collabHomeTeam(box, org, proj, me);
     for (const s of box.querySelectorAll(".cl-role")) s.onchange = async () => { if (await this.collabCmd("collab_set_role", { org: org.id, user: s.dataset.u, role: s.value })) this.toast("Role changed"); again(); };
@@ -976,12 +977,18 @@ const MIXIN = {
     }
   },
 
-  collabNewOrgDialog() {
-    this.modal("New Organisation", `<div class="field"><label>Name</label><input id="cl-oname" maxlength="200"></div>
+  async collabNewOrgDialog() {
+    // a server with several regions asks where the organisation's data is kept
+    const st = await this.api("/api/command", { name: "collab_status", args: {} }).catch(() => null);
+    const info = st?.result?.server ? await this.api("/api/command", { name: "collab_server_info", args: { server: st.result.server } }).catch(() => null) : null;
+    const regions = (info?.result?.regions || []).filter((r) => r.accepting !== false);
+    const pick = regions.length > 1 ? `<div class="field"><label>Region</label><select id="cl-oregion">${regions.map((r) => `<option value="${esc(r.id)}">${esc(r.name || r.id)}</option>`).join("")}</select></div>` : "";
+    this.modal("New Organisation", `<div class="field"><label>Name</label><input id="cl-oname" maxlength="200"></div>${pick}
       <p class="muted">You become its owner, and invite the others.</p>`, async () => {
       const name = $("#cl-oname").value.trim();
       if (!name) { this.toast("Name the organisation", "err"); throw new Error("no name"); }
-      const o = await this.collabCmd("collab_create_org", { name });
+      const region = $("#cl-oregion")?.value;
+      const o = await this.collabCmd("collab_create_org", { name, ...(region ? { region } : {}) });
       if (!o) throw new Error("refused");
       this.fbCloudChanged(false);
     }, "folder");

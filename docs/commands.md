@@ -3886,10 +3886,10 @@ Update components of the active cloud assembly to a newer state of the part or s
 ### `collab_create_org` *(read-only)*
 
 ```
-collab_create_org(name: str)
+collab_create_org(name: str, region: str | None = None)
 ```
 
-Create an organisation on the collaboration server (you become its owner). Organisations hold projects and the people who work in them. Servers may allow only their admin to do this. Returns {id, name, role}.
+Create an organisation on the collaboration server (you become its owner). Organisations hold projects and the people who work in them. Servers may allow only their admin to do this. region: where its data is kept, on a server with several regions (collab_server_info lists them: id or name); it must be given when more than one accepts new organisations, and cannot be changed later. Returns {id, name, role}.
 
 ### `collab_libraries` *(read-only)*
 
@@ -3929,7 +3929,7 @@ The assemblies that use a cloud part or subassembly directly (the ones in projec
 collab_members(org: str | None = None)
 ```
 
-The people in an organisation (id or name; default: your only one) with their roles (owner, admin, member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}.
+The people in an organisation (id or name; default: your only one) with their roles (owner, admin, member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}; on a server with several regions, org.region_name says where the organisation's data is kept.
 
 ### `collab_invite` *(read-only)*
 

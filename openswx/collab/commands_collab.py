@@ -1470,15 +1470,36 @@ def _id(v: str, what: str) -> str:
     return v
 
 
+def _regions(s) -> list:
+    """The regions the signed-in server lists, asked now ([] when it has none, or does not say)."""
+    from openswx.collab import auth, regions
+    r = s.get("/api/server")  # (the transport takes the list from the answer)
+    return regions.of(auth.server()).listed() if r.status_code == 200 else []
+
+
 @command(mutates=False, category="collab")
-def collab_create_org(name: str) -> dict:
+def collab_create_org(name: str, region: str | None = None) -> dict:
     """Create an organisation on the collaboration server (you become its owner). Organisations hold projects
-    and the people who work in them. Servers may allow only their admin to do this. Returns {id, name, role}."""
+    and the people who work in them. Servers may allow only their admin to do this. region: where its data is
+    kept, on a server with several regions (collab_server_info lists them: id or name); it must be given when
+    more than one accepts new organisations, and cannot be changed later. Returns {id, name, role}."""
     name = name.strip()
     if not name:
         raise DocumentError("give the organisation a name")
+    body = {"name": name[:200]}
     with _server() as s:
-        return _ok(s.post("/api/orgs", json={"name": name[:200]}), "creating the organisation")
+        listed = _regions(s)
+        accepting = [r for r in listed if r.get("accepting") is not False]
+        if region is None:
+            if len(accepting) > 1:
+                names = ", ".join(f"{r['id']} ({r['name']})" for r in accepting)
+                raise DocumentError(f"name the region (region=) among: {names}")
+            if accepting:
+                body["region"] = accepting[0]["id"]
+        else:
+            body["region"] = next((r["id"] for r in listed
+                                   if region.lower() in (r["id"].lower(), r["name"].lower())), region)
+        return _ok(s.post("/api/orgs", json=body), "creating the organisation")
 
 
 @command(mutates=False, category="collab")
@@ -1625,13 +1646,20 @@ def collab_used_in(document_id: str) -> dict:
 @command(mutates=False, category="collab")
 def collab_members(org: str | None = None) -> dict:
     """The people in an organisation (id or name; default: your only one) with their roles (owner, admin,
-    member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}."""
+    member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}; on a
+    server with several regions, org.region_name says where the organisation's data is kept."""
     with _server() as s:
         o = _org(s, org)
         members = _ok(s.get(f"/api/orgs/{o['id']}/members"), "listing the members")
         invites = []
         if o.get("role") in ("owner", "admin"):
             invites = _ok(s.get(f"/api/orgs/{o['id']}/invites"), "listing the invitations")
+    from openswx.collab import auth, regions
+    listed = regions.of(auth.server()).listed()
+    if len(listed) > 1:
+        name = next((r["name"] for r in listed if r["id"] == o.get("region")), None)
+        if name:
+            o = {**o, "region_name": name}
     return {"org": o, "members": members, "invites": invites}
 
 
@@ -1693,11 +1721,35 @@ def collab_remove_member(user: str, org: str | None = None) -> dict:
 def collab_accept_invite(code: str) -> dict:
     """Join an organisation with the code (or the whole link) from an invitation, as the signed-in account.
     Returns {org, role}."""
-    code = code.strip().rstrip("/").rsplit("/", 1)[-1]
+    link = code.strip().rstrip("/")
+    code = link.rsplit("/", 1)[-1]
     if not code or len(code) > 200:
         raise DocumentError("give the invitation code or link")
     with _server() as s:
-        return _ok(s.post("/api/invites/accept", json={"token": code}), "accepting the invitation")
+        return _ok(_accept(s, link, code), "accepting the invitation")
+
+
+def _accept(s, link: str, code: str):
+    """An invitation is accepted in its organisation's region (elsewhere it does not exist: 404). A link to a
+    listed region says which; else the signed-in server is asked, then each region."""
+    from openswx.collab import auth, regions
+    home = regions.of(auth.server())
+
+    def accept(base: str = ""):
+        return s.post(f"{base}/api/invites/accept", json={"token": code})
+
+    if "://" in link and not link.startswith(auth.server() + "/"):
+        _regions(s)
+        base = home.region_of(link)
+        if base is not None:
+            return accept(base)
+    r = accept()
+    if r.status_code == 404:
+        for base in dict.fromkeys(x["api_base"] for x in _regions(s)):
+            other = accept(base)
+            if other.status_code != 404:
+                return other
+    return r
 
 
 @command(mutates=False, category="collab")
