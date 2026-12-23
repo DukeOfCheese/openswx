@@ -340,7 +340,7 @@ def mass_properties(shape: Shape | None, density_kg_m3: float = 1000.0) -> dict:
     return dict(out)
 
 
-def _mass_properties(shape: Shape, density_kg_m3: float) -> dict:
+def _integrals(shape: Shape):
     # OCC's default fixed-order Gauss rule is exact on analytic and swept faces but can be off by tenths of a
     # percent on B-spline faces; those get adaptive integration instead
     from build123d import GeomType
@@ -358,18 +358,46 @@ def _mass_properties(shape: Shape, density_kg_m3: float) -> dict:
         if vol_shape is not None:
             BRepGProp.VolumeProperties_s(vol_shape, props)
         BRepGProp.SurfaceProperties_s(shape.wrapped, aprops)
-    vol = props.Mass()
+    return props, aprops.Mass()
+
+
+def _mass_properties(shape: Shape, density_kg_m3: float) -> dict:
+    props, area = _integrals(shape)
+    return _properties(shape, props, props.Mass(), area, density_kg_m3, density_kg_m3 * 1e-6)
+
+
+def assembly_mass_properties(components) -> dict:
+    """Combine placed solids in world coordinates. GProps.Add shifts each inertia to the common centre."""
+    solids = []
+    weighted = GProp_GProps()
+    volume = area = 0.0
+    for shape, density in components:
+        placed = list(shape.solids())
+        if not placed:
+            continue
+        solids.extend(placed)
+        props, surface = _integrals(Compound(placed))
+        volume += props.Mass()
+        area += surface
+        if props.Mass() and density > 0:
+            weighted.Add(props, density)
+    if not solids:
+        return mass_properties(None)
+    density = weighted.Mass() / volume if volume else 0.0
+    return _properties(Compound(solids), weighted, volume, area, density, 1e-6)
+
+
+def _properties(shape, props, vol, area, density_kg_m3, scale):
     com = props.CentreOfMass()
     m = props.MatrixOfInertia()
-    rho = density_kg_m3 * 1e-9  # kg/mm^3
     bb = shape.bounding_box()
     return {
         "volume": vol,  # mm^3
-        "surface_area": aprops.Mass(),  # mm^2
-        "mass": vol * rho * 1000.0,  # g
+        "surface_area": area,  # mm^2
+        "mass": props.Mass() * scale,  # g
         "density": density_kg_m3,
         "center_of_mass": [com.X(), com.Y(), com.Z()],
-        "inertia_at_com": [[m.Value(i, j) * rho * 1000.0 for j in (1, 2, 3)] for i in (1, 2, 3)],  # g*mm^2
+        "inertia_at_com": [[m.Value(i, j) * scale for j in (1, 2, 3)] for i in (1, 2, 3)],  # g*mm^2
         "bounding_box": {"min": [bb.min.X, bb.min.Y, bb.min.Z], "max": [bb.max.X, bb.max.Y, bb.max.Z]},
         "bodies": len(shape.solids()),
         "faces": len(shape.faces()),

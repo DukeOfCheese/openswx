@@ -436,6 +436,41 @@ def test_cam_and_path_mates():
     assert p[1] == pytest.approx(10, abs=1e-5) and p[2] in (pytest.approx(10, abs=1e-5), pytest.approx(5, abs=1e-5))
 
 
+def test_assembly_mass_uses_placed_component_densities():
+    for name, density in (("LightCube", 1000), ("HeavyCube", 3000)):
+        S.new_part(name)
+        sk = S.create_sketch("Front")["sketch"]
+        S.sketch_rectangle(sk, [-5, -5], [5, 5])
+        S.extrude(sk, depth=10)
+        S.call("set_material", {"name": name, "density_kg_m3": density})
+    S.new_assembly("Pair")
+    S.insert_component("LightCube")
+    S.insert_component("HeavyCube", position=[20, 0, 0])
+    S.insert_component("HeavyCube", position=[100, 0, 0])
+    S.set_envelope("HeavyCube-2", True)
+    m = S.call("get_mass_properties", {})
+    assert m["volume"] == pytest.approx(2000)
+    assert m["surface_area"] == pytest.approx(1200)
+    assert m["mass"] == pytest.approx(4)
+    assert m["density"] == pytest.approx(2000)
+    assert m["center_of_mass"] == pytest.approx([15, 0, 5])
+    # Two cubes of 1 g and 3 g. Cube inertia is m*a²/6, plus m*d² about the transverse axes.
+    axial = 4 * 100 / 6
+    transverse = axial + 15**2 + 3 * 5**2
+    assert m["inertia_at_com"][0] == pytest.approx([axial, 0, 0], abs=1e-8)
+    assert m["inertia_at_com"][1] == pytest.approx([0, transverse, 0], abs=1e-8)
+    S.new_assembly("RotatedPair")
+    S.insert_component("Pair", position=[30, 0, 0], rotation_deg=[0, 0, 90])
+    nested = S.call("get_mass_properties", {})
+    assert nested["mass"] == pytest.approx(4)
+    assert nested["center_of_mass"] == pytest.approx([30, 15, 5])
+    assert nested["inertia_at_com"][0] == pytest.approx([transverse, 0, 0], abs=1e-8)
+    S.mirror_components(["Pair-1"], plane="Right")
+    mirrored = S.call("get_mass_properties", {})
+    assert mirrored["mass"] == pytest.approx(8)
+    assert mirrored["center_of_mass"] == pytest.approx([0, 15, 5])
+
+
 def test_assembly_bonded_multimaterial_simulation():
     for name, mat in (("SteelBar", "AISI 1020"), ("AluBar", "6061-T6 (SS)")):
         S.new_part(name)

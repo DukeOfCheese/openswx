@@ -1218,22 +1218,32 @@ class AssemblyDocument:
                 o = np.array(f["axis_origin"], float)
                 c.x = np.array([*(R * Rotation.from_matrix(Rs)).as_rotvec(), *(R.apply(ts - o) + o)])
 
+    def _source_and_mirror(self, c, shown):
+        """The source document and, for an opposite-hand copy, the seed placement and mirror plane."""
+        if not (c.derived and c.derived.get("mirror")):
+            return c.doc(self.live_docs), None
+        from build123d import Plane
+        feature = next((f for f in self.features if f["name"] == c.derived.get("feature")), None)
+        if feature is None:
+            return None, None
+        try:
+            seed = self.component(c.derived.get("seed"))
+        except DocumentError:
+            return None, None
+        seed_at = seed.location(self.shown_pose(seed) if shown else None)
+        return seed.doc(self.live_docs), (seed_at, Plane(origin=feature["origin"], z_dir=feature["normal"]))
+
     def _local_body(self, c: Component, shown: bool = False):
         """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity;
         shown: of the seed where it is shown, see shown_pose - for display only, never for mates)."""
-        if c.derived and c.derived.get("mirror"):
-            f = next((f for f in self.features if f["name"] == c.derived.get("feature")), None)
-            try:
-                seed = self.component(c.derived.get("seed"))
-            except DocumentError:  # (its seed is gone, or its name is ambiguous: nothing to mirror)
-                return None
-            body = seed.doc(self.live_docs).body
-            if f is None or body is None:
-                return None
-            from build123d import Plane
-            seed_at = seed.location(self.shown_pose(seed) if shown else None)
-            return self._apply_cuts(c, body.moved(seed_at).mirror(Plane(origin=f["origin"], z_dir=f["normal"])))
-        return self._apply_cuts(c, c.doc(self.live_docs).body)
+        doc, mirror = self._source_and_mirror(c, shown)
+        return self._modified_body(c, doc.body, mirror) if doc is not None else None
+
+    def _modified_body(self, c, body, mirror):
+        if mirror and body is not None:
+            seed_at, plane = mirror
+            body = body.moved(seed_at).mirror(plane)
+        return self._apply_cuts(c, body)
 
     def _apply_cuts(self, c: Component, body):
         """Assembly cut features (Hole Series / assembly Extruded Cut) on a component, in its own frame: they
@@ -1610,6 +1620,27 @@ class AssemblyDocument:
     def body(self):
         shapes = [s for c, s in self.world_shapes() if not c.envelope]  # (envelopes are reference only)
         return Compound([sol for s in shapes for sol in s.solids()]) if shapes else None
+
+    def _mass_shapes(self):
+        """Keep each leaf's density through nested placements, mirrors and assembly cuts."""
+        for c in self.components:
+            if c.envelope:
+                continue
+            doc, mirror = self._source_and_mirror(c, shown=False)
+            if doc is None:
+                continue
+            if isinstance(doc, AssemblyDocument):
+                bodies = doc._mass_shapes()
+            else:
+                bodies = [(doc.body, doc.material["density"])]
+            for body, density in bodies:
+                local = self._modified_body(c, body, mirror)
+                if local is not None:
+                    yield local.moved(c.location()), density
+
+    def mass_properties(self):
+        from openswx.core.features._base import assembly_mass_properties
+        return assembly_mass_properties(self._mass_shapes())
 
     def summary(self) -> dict:
         # mass properties integrate every component: reuse them while nothing has moved or changed
