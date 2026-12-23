@@ -1298,7 +1298,8 @@ class AssemblyDocument:
         except DocumentError:
             return None, None
         seed_at = seed.location(self.shown_pose(seed) if shown else None)
-        return seed.doc(self.live_docs), (seed_at, Plane(origin=feature["origin"], z_dir=feature["normal"]))
+        key = (tuple(self.shown_pose(seed) if shown else seed.x), tuple(feature["origin"]), tuple(feature["normal"]))
+        return seed.doc(self.live_docs), (seed_at, Plane(origin=feature["origin"], z_dir=feature["normal"]), key)
 
     def _local_body(self, c: Component, shown: bool = False):
         """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity;
@@ -1307,9 +1308,15 @@ class AssemblyDocument:
         return self._modified_body(c, doc.body, mirror) if doc is not None else None
 
     def _modified_body(self, c, body, mirror):
-        if mirror and body is not None:
-            seed_at, plane = mirror
-            body = body.moved(seed_at).mirror(plane)
+        if mirror and body is not None:  # (kept while the seed's body, its place and the plane are the same)
+            seed_at, plane, at = mirror
+            cache = self.__dict__.setdefault("_mirror_cache", {})
+            hit = cache.get((c.name, id(body), at))
+            if hit is None or hit[0] is not body:
+                if len(cache) > max(64, 4 * len(self.components)):
+                    cache.clear()
+                hit = cache[(c.name, id(body), at)] = (body, body.moved(seed_at).mirror(plane))
+            body = hit[1]
         return self._apply_cuts(c, body)
 
     def _apply_cuts(self, c: Component, body):
@@ -1328,7 +1335,7 @@ class AssemblyDocument:
         for f in cuts:
             res = out.cut(_cut_tool(f, self).moved(inv))
             out = Compound(list(res.solids())) if res is not None else out
-        if len(cache) > 64:
+        if len(cache) > max(64, 4 * len(self.components)):
             cache.clear()
         cache[key] = (body, out)
         return out
@@ -1668,22 +1675,35 @@ class AssemblyDocument:
         return c.x
 
     def world_shapes(self):
-        out = []
+        """[(component, its body placed where it is shown)]. A component whose body and place did not change gives the
+        same shape object again, so what is kept per shape (its display mesh) is still found."""
+        out, placed, before = [], {}, self.__dict__.get("_placed", {})
         for c in self.components:
             body = self._local_body(c, shown=True)
             if body is None:
                 continue
-            shape = body.moved(c.location(self.shown_pose(c)))
-            off = self._explode_offset(c.name)
-            if off.any():
-                shape = shape.moved(Location(Vector(*off)))
-            out.append((c, shape))
+            pose, off = self.shown_pose(c), self._explode_offset(c.name)
+            at = (tuple(pose), tuple(off))
+            hit = before.get(c.name)
+            if hit is None or hit[0] is not body or hit[1] != at:
+                shape = body.moved(c.location(pose))
+                if off.any():
+                    shape = shape.moved(Location(Vector(*off)))
+                hit = (body, at, shape)
+            placed[c.name] = hit
+            out.append((c, hit[2]))
+        self._placed = placed
         return out
 
     @property
     def body(self):
         shapes = [s for c, s in self.world_shapes() if not c.envelope]  # (envelopes are reference only)
-        return Compound([sol for s in shapes for sol in s.solids()]) if shapes else None
+        if not shapes:
+            return None
+        kept = self.__dict__.get("_body")  # (one body while nothing in it changed, as a part has between rebuilds)
+        if kept is None or len(kept[0]) != len(shapes) or any(a is not b for a, b in zip(kept[0], shapes)):
+            kept = self._body = (shapes, Compound([sol for s in shapes for sol in s.solids()]))
+        return kept[1]
 
     def _mass_shapes(self):
         """Keep each leaf's density through nested placements, mirrors and assembly cuts."""
@@ -1719,13 +1739,22 @@ class AssemblyDocument:
             from nanocct.BRepGProp import BRepGProp
             from nanocct.GProp import GProp_GProps
             vol, nb = 0.0, 0
+            before, volumes = self.__dict__.get("_volumes", {}), {}  # id(body) -> (body, volume of each solid)
             for c in self.components:
                 body = self._local_body(c)
-                if body is not None:
+                if body is None:
+                    continue
+                hit = volumes.get(id(body)) or before.get(id(body))
+                if hit is None or hit[0] is not body:
+                    hit = (body, [])
                     for sol in body.solids():
                         g = GProp_GProps()
                         BRepGProp.VolumeProperties_s(sol.wrapped, g)
-                        vol, nb = vol + g.Mass(), nb + 1
+                        hit[1].append(g.Mass())
+                volumes[id(body)] = hit
+                for v in hit[1]:
+                    vol, nb = vol + v, nb + 1
+            self._volumes = volumes
             mp = {"volume": vol, "bodies": nb}
             self._mp_cache = (key, mp)
         coll = getattr(self, "_collab", None) if self.cloud else None
@@ -1831,8 +1860,6 @@ class AssemblyDocument:
         Local part bodies are immutable and replaced on rebuild. Keep the actual
         shapes in the key so a recycled Python id cannot match an older frame.
         """
-        if any(c.is_subassembly or (c.derived and c.derived.get("mirror")) for c in self.components):
-            return None  # these construct a fresh compound or reflected body on every call
         parts = []
         for c in self.components:
             body = self._local_body(c, shown=True)

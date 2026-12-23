@@ -202,7 +202,9 @@ def edge_info(i: int, e: Edge) -> dict:
     return info
 
 
-_TESS_CACHE: dict = {}
+_TESS_CACHE: dict = {}  # least recently used first: key -> (shape, mesh, how many numbers the mesh holds)
+_TESS_NUMBERS = 4_000_000  # the meshes kept, in coordinates and indices together (about 32 bytes each)
+_NODES: dict = {}  # id(triangulation) -> (triangulation, its nodes, its triangles), oldest first
 
 
 def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict:
@@ -213,14 +215,40 @@ def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict
     if shape is None:
         return out
     key = (hash(shape), str(shape.wrapped.Location().Transformation().TranslationPart().Coord()), tol, ang)
-    hit = _TESS_CACHE.get(key)
+    hit = _TESS_CACHE.pop(key, None)
     if hit is None or not hit[0].IsSame(shape.wrapped):
-        hit = (shape.wrapped, _tessellate(shape, tol, ang))
-        if len(_TESS_CACHE) > 16:
-            _TESS_CACHE.clear()
-        _TESS_CACHE[key] = hit
+        made = _tessellate(shape, tol, ang)
+        size = sum(len(f["v"]) + len(f["t"]) for f in made["faces"]) + sum(len(e["p"]) for e in made["edges"])
+        hit = (shape.wrapped, made, size)
+        total = size + sum(h[2] for h in list(_TESS_CACHE.values()))
+        for old in list(_TESS_CACHE):  # (by size, not number: an assembly has a mesh for each of its components)
+            if total <= _TESS_NUMBERS:
+                break
+            total -= _TESS_CACHE.pop(old, (None, None, 0))[2]
+    _TESS_CACHE[key] = hit
     m = hit[1]
     return {"faces": [dict(f) for f in m["faces"]], "edges": [dict(e) for e in m["edges"]]}
+
+
+def _nodes(poly) -> tuple:
+    """A face's triangulation as arrays (nodes, triangles from 0), before its placement. Kept per triangulation: the
+    occurrences of a part in an assembly share it, and reading it node by node is most of the work."""
+    import numpy as np
+    hit = _NODES.get(id(poly))
+    if hit is not None and hit[0] is poly:
+        return hit[1], hit[2]
+    v = np.empty((poly.NbNodes(), 3))
+    for k in range(len(v)):
+        p = poly.Node(k + 1)
+        v[k] = (p.X(), p.Y(), p.Z())
+    t = np.empty((poly.NbTriangles(), 3), int)
+    for k in range(len(t)):
+        t[k] = poly.Triangle(k + 1).Get()
+    t -= 1
+    while len(_NODES) >= 4096:
+        _NODES.pop(next(iter(_NODES)), None)
+    _NODES[id(poly)] = (poly, v, t)
+    return v, t
 
 
 def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
@@ -257,18 +285,12 @@ def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
             v = np.array([(p.X, p.Y, p.Z) for p in verts], float).reshape(-1, 3)
             t = np.array(tris, int).reshape(-1, 3)
         else:
-            trsf = loc.Transformation()
-            n = poly.NbNodes()
-            v = np.empty((n, 3))
-            for k in range(n):
-                p = poly.Node(k + 1).Transformed(trsf)
-                v[k] = (p.X(), p.Y(), p.Z())
-            m = poly.NbTriangles()
-            t = np.empty((m, 3), int)
-            for k in range(m):
-                a, b, c = poly.Triangle(k + 1).Get()
-                t[k] = (a, b, c)
-            t -= 1
+            v, t = _nodes(poly)
+            if not loc.IsIdentity():
+                m = loc.Transformation()
+                x, y, z = v.T
+                v = np.column_stack([m.Value(r, 1) * x + m.Value(r, 2) * y + m.Value(r, 3) * z + m.Value(r, 4)
+                                     for r in (1, 2, 3)])
             if f.wrapped.Orientation() == TopAbs_REVERSED:
                 t = t[:, [0, 2, 1]]
         out["faces"].append({"id": f"Face{i}", "type": geom_name(f), "v": np.round(v, 5).ravel().tolist(),
