@@ -597,18 +597,20 @@ class AssemblyDocument:
             c.raw["ref"] = cd["ref"]
         return c
 
-    def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None, cloud: bool = False) -> None:
+    def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None, cloud: bool = False,
+                  owned: bool = False) -> None:
         """Read the assembly from its file or cloud form. solve=False: positions stay as given (a cloud assembly
         shows what the change that wrote them solved) and the mate status is evaluated at them. docs: documents
         already made for pinned states, by (document, seq), that the components pinned to them use instead of
         loading their state again (`share_state_docs`). cloud: the cloud form, as peers wrote it (`_component_from`).
         Either form: a mate openswx cannot use (`usable_mate`) and a configuration that is not a map of the right
         shape (or configurations that are not a map) are kept as they came and written back unchanged; such a mate
-        shows failing and is never solved."""
+        shows failing and is never solved. owned: `d` was made for this call and nobody else holds it (undo), so it is
+        not copied first."""
         from openswx.exchange import migrate
         newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         try:
-            d = migrate.migrate(copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
+            d = migrate.migrate(d if owned else copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
         except migrate.FormatError as exc:
             raise DocumentError(str(exc)) from exc
         self._extra = migrate.extras(d, {"format", "version", "name", "mate_counter", "components", "mates", "features",
@@ -1034,13 +1036,13 @@ class AssemblyDocument:
         if not self._undo:
             raise DocumentError("nothing to undo")
         self._redo.append(snapshots.pack(self.to_dict()))
-        self.load_dict(snapshots.unpack(self._undo.pop()))
+        self.load_dict(snapshots.unpack(self._undo.pop()), owned=True)
 
     def redo(self):
         if not self._redo:
             raise DocumentError("nothing to redo")
         self._undo.append(snapshots.pack(self.to_dict()))
-        self.load_dict(snapshots.unpack(self._redo.pop()))
+        self.load_dict(snapshots.unpack(self._redo.pop()), owned=True)
 
     def duplicate_names(self) -> frozenset[str]:
         """Names (as shown) that more than one component has: a peer of a cloud assembly can write them (two equal
