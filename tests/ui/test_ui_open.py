@@ -183,3 +183,24 @@ def test_component_selection_in_tree_and_view(page, tmp_path):
     assert selected.get_attribute("data-component") == last
     click(x - 10, y, 5)
     assert selected.count() == 0 and page.evaluate("T.colors", last) == base
+
+
+def test_component_tools_use_the_highlighted_occurrences(page):
+    """Two picks on one occurrence and a tree row with the same leaf name give exactly two targets."""
+    calls = page.evaluate("""async () => {
+        const tools = Object.create(app), calls = [];
+        tools.selection = [{kind: "face", id: "Left/Plate/Face1"}, {kind: "edge", id: "Left/Plate/Edge2"},
+                           {kind: "component", id: "Right/Plate"}];
+        tools.run = async (name, args) => { calls.push([name, args.components || args.component]); };
+        tools.componentPatternDialog("linear");
+        await document.querySelector("#modal-box .primary").onclick();
+        tools.mirrorComponentsDialog();
+        await document.querySelector("#modal-box .primary").onclick();
+        tools.explodeDialog();
+        await document.querySelector("#modal-box .primary").onclick();
+        await tools.smartFasteners();
+        return calls;
+    }""")
+    both = ["Left/Plate", "Right/Plate"]
+    assert calls == [["component_pattern", both], ["mirror_components", both], ["explode_step", both],
+                     ["smart_fasteners", "Left/Plate"], ["smart_fasteners", "Right/Plate"]]

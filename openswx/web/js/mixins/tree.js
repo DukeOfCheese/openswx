@@ -197,11 +197,9 @@ const MIXIN = {
       async () => { await this.run("edit_mate", { name: mt.name, value: parseFloat($("#mv").value) }); }, "mate");
   },
 
-  selectedComponents() { return this.selection.filter((s) => s.kind === "component").map((s) => s.id); },
-
   componentPatternDialog(kind) {
-    const comps = this.selectedComponents();
-    if (!comps.length) return this.toast("Select the seed component(s) in the tree first (Ctrl+click for several).");
+    const comps = this.selectedComponentsAny();
+    if (!comps.length) return this.toast("Select the seed components in the tree or the view (Ctrl+click for several).");
     const lin = kind === "linear";
     this.modal(lin ? "Linear Component Pattern" : "Circular Component Pattern", `<p>Seed: <b>${comps.map(escapeHtml).join(", ")}</b></p>
       ${lin ? `<div class="field"><label>Direction (x, y, z)</label><input id="cpd" value="1, 0, 0"></div><div class="field"><label>Spacing (mm)</label><input id="cps" type="number" value="50"></div>`
@@ -215,8 +213,8 @@ const MIXIN = {
   },
 
   mirrorComponentsDialog() {
-    const comps = this.selectedComponents();
-    if (!comps.length) return this.toast("Select the component(s) to mirror in the tree first.");
+    const comps = this.selectedComponentsAny();
+    if (!comps.length) return this.toast("Select the components to mirror in the tree or the view.");
     this.modal("Mirror Components", `<p>Components: <b>${comps.map(escapeHtml).join(", ")}</b> (opposite-hand copies)</p>
       <div class="field"><label>Mirror plane</label><select id="mcp"><option>Right</option><option>Front</option><option>Top</option></select></div>
       <div class="field"><label>Plane origin (x, y, z)</label><input id="mco" value="0, 0, 0"></div>`, async () => {
@@ -225,7 +223,7 @@ const MIXIN = {
   },
 
   explodeDialog() {
-    const comps = this.selectedComponents();
+    const comps = this.selectedComponentsAny();
     if (!comps.length) return this.toast("Select the component(s) to move in this explode step.");
     this.modal("Explode Step", `<p>Components: <b>${comps.map(escapeHtml).join(", ")}</b></p>
       <div class="field"><label>Direction (x, y, z)</label><input id="exd" value="0, 1, 0"></div>
@@ -284,7 +282,7 @@ const MIXIN = {
   },
 
   async smartFasteners() {
-    const comps = this.selectedComponents();
+    const comps = this.selectedComponentsAny();
     if (!comps.length) return this.toast("Select the component with the holes, then Smart Fasteners.");
     for (const c of comps) {
       const r = await this.run("smart_fasteners", { component: c }).catch(() => null);
