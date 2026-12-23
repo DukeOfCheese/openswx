@@ -928,7 +928,7 @@ class PartDocument:
 
     def face_colors(self) -> list:
         """Per-face display colour (None = default), in body.faces() order: face > feature > part."""
-        from openswx.core.geom import resolve_face
+        from openswx.core.geom import face_ref, resolve_face
         body = self.body
         if body is None:
             return []
@@ -945,6 +945,12 @@ class PartDocument:
                     cols[i] = self.appearance["features"][name]
         for item in self.appearance.get("faces", []):
             try:
+                # Imported palettes can cover thousands of faces. Check the saved slot before
+                # scanning the body for a reference that moved during a later edit.
+                index = item.get("index")
+                if isinstance(index, int) and 0 <= index < len(faces) and face_ref(faces[index], body) == item["ref"]:
+                    cols[index] = item["color"]
+                    continue
                 target = resolve_face(body, item["ref"])
             except Exception:  # the face no longer exists after an edit
                 continue

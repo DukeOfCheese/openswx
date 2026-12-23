@@ -114,8 +114,9 @@ def _xml_props(raw: bytes) -> dict:
     return out
 
 
-def read_info(path: str) -> dict:
-    streams = read_streams(path)
+def read_info(path: str, *, streams: dict[str, bytes] | None = None) -> dict:
+    if streams is None:
+        streams = read_streams(path)
     info = {"file": str(Path(path).resolve()), "streams": {k: len(v) for k, v in sorted(streams.items())}}
     feat_xml = streams.get("swXmlContents/Features")
     if feat_xml:

@@ -188,6 +188,27 @@ Serialized objects use an MFC-style class tag: `FF FF 01 00 <u16 len> <ascii cla
 
 
 
+#### Physical materials and saved display colours
+
+* In the observed 2025 part files, `Contents/Config-<n>-LWDATA` stores the configuration
+  density in kg/m³ as a little-endian double at byte 84, immediately before the class
+  declaration for `gcXhatch_c`. Different configurations can have different densities.
+  `swXmlContents/MATERIALTREE` is XML. A classification can contain several materials,
+  named `library|grade`. The material's swatch uses RGB hex. Its physical properties
+  use SI units, including Pa for EX, SIGXT and SIGYLD, and kg/m³ for DENS.
+* The first `moVisualProperties_c` in a part's `Contents/DisplayLists` gives its saved
+  base colour. The payload starts with RGB and a zero byte, four bytes, another RGB
+  and zero, then two Unicode CStrings (shader and material). The latter can contain
+  `library|grade|id`. A bare Steel string occurs on unassigned parts too.
+* A `uoTempFaceTessData_c` payload starts with u32 triangle and strip counts, then
+  4, 8, 2, the strip count again, one length per strip, 12, 100, 2 and the vertex
+  count (triangles plus twice the strip count). The XYZ triples are float32 metres
+  in part coordinates. The face visual link follows the tessellation and optional
+  surface identifier, after the u32 pair 1, 0xffffffff. A zero link inherits the
+  colour. A high-bit class word introduces a new object, a low word references a
+  previous object. Class declarations and object instances each consume one ID.
+  Each body ends with a `uoBodyPropInfo_c` object, separate from the last face.
+
 ### 3.3 Geometry: Parasolid binary transmit
 
 

@@ -81,13 +81,15 @@ def _dim_id(dim: str) -> tuple[str | None, str]:
     return None, dim
 
 
-def _sw_properties(doc, info: dict) -> None:
+def _sw_properties(doc, info: dict, streams: dict, config: int | None = None) -> None:
     """Carry a SOLIDWORKS file's summary and custom properties (docProps) over as custom properties, without
     replacing any the document already has. Who last saved the file is left out."""
     skip = {"lastmodifiedby", "last saved by", "revision", "totaltime"}
     for k, v in (info.get("properties") or {}).items():
         if isinstance(v, (str, int, float)) and str(v).strip() and k.lower() not in skip and k not in doc.properties:
             doc.properties[str(k)] = str(v)
+    from openswx.exchange.sw_appearance import apply_appearance
+    apply_appearance(doc, streams, config)
     doc.dirty = False
 
 
@@ -164,7 +166,8 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
                         issue = "invalid"
                     else:
                         issue = None
-                _sw_properties(part, read_info(source))
+                streams = read_streams(source)
+                _sw_properties(part, read_info(source, streams=streams), streams, c["configuration_id"])
                 parts[key] = (source, part.to_dict(), issue)
             except jobs.Cancelled:
                 raise

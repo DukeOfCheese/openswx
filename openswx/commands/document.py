@@ -167,9 +167,10 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 "note": "sheets and views recreated from the SOLIDWORKS drawing (sheet size, view orientations, positions and scales), "
                         "dimensions placed by value on what measures them; notes and other annotations are not imported yet", "model_open": {k: v for k, v in res.items() if k != "model"}}
     if ext in (".sldprt", ".sldasm"):
-        from openswx.exchange.sldprt import read_info
+        from openswx.exchange.sldprt import read_info, read_streams
         from openswx.system import jobs
-        info = read_info(str(p))
+        streams = read_streams(str(p)) if ext == ".sldprt" else None
+        info = read_info(str(p), streams=streams)
         native_error = None
         if ext == ".sldasm":
             try:
@@ -235,7 +236,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             else:
                 doc._undo.clear()
                 doc.path, doc.dirty = None, False
-                _sw_properties(doc, info)
+                _sw_properties(doc, info, streams)
                 return {"model": doc.summary(include_volume=include_volume),
                         "geometry": "feature history rebuilt from the file (editable)" + (
                             f" up to {report['partial']['feature']}; the stored body stands in for the rest"
@@ -267,7 +268,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 if history_error:  # (kept on the feature, so the feature tree says so for as long as the part is open
                     # and after it is saved: the warning below is only seen once)
                     feat["params"]["history_not_rebuilt"] = history_error
-                _sw_properties(doc, info)
+                _sw_properties(doc, info, streams)
                 res = {"model": doc.summary(include_volume=include_volume), "geometry": "read natively from the embedded Parasolid data",
                        "notes": feat["params"].get("notes", []) + ([f"feature history not rebuilt: {history_error}"]
                                                                    if history_error else []),
