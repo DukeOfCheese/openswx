@@ -163,3 +163,30 @@ def test_envelopes_are_not_in_a_study():
     assert r["max_displacement"] == pytest.approx(stretch, rel=0.03)
     kg = call("frequency_run", {"element_size": 5, "mesh": "voxel", "modes": 1})["mass_kg"]
     assert kg == pytest.approx(call("get_mass_properties", {})["mass"] / 1000, rel=1e-3)
+
+
+# --- a study's results belong to the document that was solved
+
+def test_results_are_not_given_to_another_document():
+    for name, length in (("One", 50.0), ("Two", 100.0)):
+        bar(name, "AISI 1020", length)
+        pull()
+    assert S.APP.documents["One"].revision == S.APP.documents["Two"].revision  # (what hid the difference)
+    S.APP.active = "One"
+    call("simulation_run", {"element_size": 5, "mesh": "voxel"})
+    assert call("simulation_probe", {"points": [[25, 5, 0]]})["probes"][0]["von_mises"] == pytest.approx(10, rel=0.05)
+    S.APP.active = "Two"
+    with pytest.raises(CommandError, match="run the static study"):
+        call("simulation_probe", {"points": [[25, 5, 0]]})
+    with pytest.raises(CommandError):
+        call("fatigue_run", {})
+
+
+def test_results_end_when_a_part_is_edited_in_its_own_tab():
+    two_bars()
+    call("simulation_run", {"element_size": 5, "mesh": "voxel"})
+    S.APP.active = "Alu"
+    S.edit_feature("Boss-Extrude1", {"depth": 100})
+    S.APP.active = "Bars"
+    with pytest.raises(CommandError, match="run the static study"):
+        call("simulation_probe", {"points": [[25, 5, 0]]})

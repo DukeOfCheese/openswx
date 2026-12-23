@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 
 from openswx.core.document import DocumentError
-from openswx.commands.support import _sim_doc
+from openswx.commands.support import _sim_doc, _study_key
 from openswx.session import APP, Vec3, command
 from openswx.system import safefile
 
@@ -18,7 +18,7 @@ __all__ = ["simulation_probe", "simulation_report", "simulation_convergence"]
 def _result():
     doc = _sim_doc()
     cached = getattr(APP, "sim_result", None)
-    if not cached or cached[0] != doc.revision:
+    if not cached or cached[0] != _study_key(doc):
         raise DocumentError("run the static study first (simulation_run); the model changed since the last run")
     return doc, cached[1]
 

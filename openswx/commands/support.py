@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import weakref
 from pathlib import Path
 
 from openswx.core.document import DocumentError, PartDocument
@@ -646,6 +647,14 @@ def _study_edit(fn):
     doc.dirty = True
     APP.sim_result = None
     return {"study": out if out is not None else st}
+
+
+def _study_key(doc) -> tuple:
+    """What a study's results are kept under: this document as it is now. Two documents can have the same revision
+    number, and an assembly changes when a part it shows is edited in its own tab. Take it before solving: the
+    document can be edited while a study runs."""
+    followed = doc._followed() if getattr(doc, "kind", "part") == "assembly" else None
+    return weakref.ref(doc), doc.revision, followed
 
 
 def _study_body(doc):
