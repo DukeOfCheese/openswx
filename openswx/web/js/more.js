@@ -5,6 +5,24 @@
 import * as THREE from "three";
 import { el, escapeHtml } from "./propman.js";
 
+// renderSample queues GPU work. Keep at most one pass in flight so reading the PNG
+// doesn't block WebKit on the entire render. A fence can only signal on a later turn.
+async function waitForPass(gl, isCancelled) {
+  const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  if (!fence) throw new Error("could not track rendering progress");
+  try {
+    gl.flush();
+    while (!isCancelled()) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const status = gl.clientWaitSync(fence, 0, 0);
+      if (status === gl.WAIT_FAILED || gl.isContextLost()) throw new Error("could not finish rendering");
+      if (status !== gl.TIMEOUT_EXPIRED) break;
+    }
+  } finally {
+    gl.deleteSync(fence);
+  }
+}
+
 const $ = (s) => document.querySelector(s);
 const vec = (s) => String(s ?? "").split(/[,\s]+/).filter(Boolean).map(Number);
 const vec3 = (s, d = null) => { const v = vec(s); return v.length === 3 && v.every((x) => !isNaN(x)) ? v : d; };
@@ -551,9 +569,11 @@ const MIXIN = {
       const url = samples ? await this.renderPathTracedWithProgress(s, scale, samples) : this.renderPhoto(s, scale);
       if (!url) return; // cancelled
       await this.run("set_render_scene", s);
-      const name = `${this.model.name}-render.png`;
-      if (this.desk?.save_data_url) { const path = await this.askPath("save", name, ["PNG image (*.png)"], "Save Rendering"); if (path) await this.desk.save_data_url(path, url); }
-      else { const a = document.createElement("a"); a.href = url; a.download = name; a.click(); }
+      if (this.desk) return this.deskCall("save_render", url);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${this.model.name}-render.png`;
+      a.click();
     }, "appearance");
     const foot = document.querySelector("#modal-box .mb-foot");
     const ok = foot.querySelector(".primary"); if (ok) ok.textContent = "Render";
@@ -671,7 +691,7 @@ const MIXIN = {
     try {
       pt.setScene(scene, cam);
       pt.reset();
-      const t0 = performance.now(), pause = () => new Promise((res) => setTimeout(res, 0));
+      const t0 = performance.now();
       let traced = 0;
       while (pt.samples < samples) {
         if (isCancelled()) return null;
@@ -682,9 +702,12 @@ const MIXIN = {
           await new Promise((res) => setTimeout(res, 100));
           continue;
         }
-        onProgress(Math.min(pt.samples, samples), "tracing");
         if (++traced > samples * 64) throw new Error("the path tracer made no progress");
-        if (traced % 4 === 0) await pause(); // let the page breathe (and the toast update) between tiles
+        if (traced % 4 === 0 || pt.samples >= samples) { // 2 × 2 tiles per pass
+          await waitForPass(r.getContext(), isCancelled);
+          if (isCancelled()) return null;
+          onProgress(Math.min(pt.samples, samples), "tracing");
+        }
       }
       return r.domElement.toDataURL("image/png");
     } finally {

@@ -33,6 +33,8 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
 - On Linux without GTK or Qt for Python, as in the packed Linux build, `openswx` opens in the default browser instead
   of ending with an error. Its tray icon, where the desktop shows one, opens the page again and quits openswx.
 - The packed Linux build no longer passes its own library path to the browser and file manager it starts.
+- Path tracing waits for the GPU between passes so the window stays responsive while finishing the image.
+  Render Tools saves the resulting PNG through the desktop app's Save dialog.
 - Home stays open when you go back to it while a recent file is still opening.
 - Dragging a file in Home no longer does nothing now and then: the list was drawn again, unchanged, just as the file
   was picked up.
