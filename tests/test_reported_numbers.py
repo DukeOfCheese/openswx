@@ -445,3 +445,13 @@ def test_angle_between_an_edge_and_a_face_is_from_the_face():
         r = call("measure_items", {"items": [top, e["id"]]})
         up = abs(r["items"][1]["direction"][2]) > 0.5
         assert r["angle"] == pytest.approx(90 if up else 0)
+
+
+# --- the viewer file
+
+def test_viewer_measures_in_the_unit_it_names(tmp_path):
+    box("Cube", 25.4, 25.4, 25.4)
+    S.set_units("in")
+    call("export_edrawing", {"path": str(tmp_path / "v.html")})
+    page = (tmp_path / "v.html").read_text(encoding="utf-8")
+    assert re.search(r'"unit_mm": ?25\.4', page) and "1 / M.unit_mm" in page
