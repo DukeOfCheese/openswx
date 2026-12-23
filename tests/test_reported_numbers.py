@@ -490,3 +490,62 @@ def test_harness_lengths_follow_the_connectors(tmp_path):
     with pytest.raises(CommandError, match="route the harness first"):
         call("electrical_formboard", {"path": str(board)})  # the old lengths
     assert call("electrical_harness", {"build": False})["wires"][0]["length"] == pytest.approx(300 * 1.05 + 50)
+
+
+# --- a document edited while a study runs
+
+SOLVERS = [  # the solver, the command that runs it, the command that shows the kept result
+    ("openswx.analysis.fea.solve_static", "simulation_run", "simulation_results", {}),
+    ("openswx.analysis.fea.solve_modal", "frequency_run", "frequency_mode_shape", {}),
+    ("openswx.analysis.fea.solve_buckling", "buckling_run", "buckling_mode_shape", {}),
+    ("openswx.analysis.fea.solve_thermal", "thermal_run", "thermal_results", {}),
+    ("openswx.analysis.fea_more.solve_nonlinear", "nonlinear_run", "simulation_results", {}),
+    ("openswx.analysis.fea_more.solve_drop", "drop_test_run", "simulation_results", {"height": 100, "impact_faces": ["Face0"]}),
+    ("openswx.analysis.analysis_more.flow_study", "flow_simulation", "flow_results", {}),
+    ("openswx.analysis.cfd.external_flow", "cfd_external", "cfd_results", {}),
+    ("openswx.analysis.cfd.internal_flow", "cfd_internal", "cfd_results", {}),
+    ("openswx.manufacturing.cam.generate", "cam_generate", "cam_toolpaths", {"tolerance": 0.25}),
+    ("openswx.manufacturing.plastics.fill", "plastics_fill", "plastics_results", {"gates": [[5, 5, 0]]}),
+]
+
+
+@pytest.mark.parametrize("edited", ["during", "other part"])
+@pytest.mark.parametrize("solver, run, show, args", SOLVERS, ids=[s[1] for s in SOLVERS])
+def test_a_result_is_only_for_the_model_that_was_solved(monkeypatch, solver, run, show, args, edited):
+    """The solver is replaced by one that edits the part before it answers, as a user can while it runs."""
+    import importlib
+    for name in ("Part", "Other"):
+        bar(name, "AISI 1020", 20)
+        S.simulation_add_fixture(faces((-1, 0, 0))[0])
+    S.APP.active = "Part"
+    module, function = solver.rsplit(".", 1)
+    module = importlib.import_module(module)
+    real, solved = getattr(module, function), []
+
+    def solve(body, *a, **kw):
+        solved.append(body.volume)
+        if edited == "during":
+            S.edit_feature("Boss-Extrude1", {"depth": 40})
+        return real(body, *a, **kw) if function == "generate" else {}
+    monkeypatch.setattr(module, function, solve)
+    call(run, {**args, **({"mesh": "voxel"} if module.__name__.startswith("openswx.analysis.fea") else {})})
+    assert solved == [pytest.approx(2000)]
+    if edited == "other part":
+        S.APP.active = "Other"
+        assert S.APP.documents["Other"].revision == S.APP.documents["Part"].revision
+    with pytest.raises(CommandError, match="first"):
+        call(show, {})
+
+
+def test_convergence_refuses_runs_of_two_different_models(monkeypatch):
+    from openswx.analysis import fea_tet
+    bar("Part", "AISI 1020", 20)
+    pull()
+
+    def solve(body, material, fixtures, loads, size, **kw):
+        S.edit_feature("Boss-Extrude1", {"depth": 40})
+        return {"element_size": size, "elements": 1, "dofs": 3, "max_displacement": 1.0, "max_von_mises": 1.0}
+    monkeypatch.setattr(fea_tet, "available", lambda: False)
+    monkeypatch.setattr("openswx.analysis.fea.solve_static", solve)
+    with pytest.raises(CommandError, match="changed while the study ran"):
+        call("simulation_convergence", {"element_sizes": [5, 2.5]})

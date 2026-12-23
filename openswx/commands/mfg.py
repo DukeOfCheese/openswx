@@ -48,10 +48,10 @@ def cam_generate(setup: Literal["+Z", "-Z", "+X", "-X", "+Y", "-Y"] = "+Z", tool
     `tolerance` is the raster cell (precision, default D/30 within 0.05-0.25 mm). Then cam_gcode."""
     from openswx.manufacturing.cam import generate
     doc = _part()
-    key = _study_key(doc)
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
-            r = generate(doc.body, setup, tool_diameter, flutes, stepdown, stepover, leave, stock_margin, stock_top,
+            r = generate(body, setup, tool_diameter, flutes, stepdown, stepover, leave, stock_margin, stock_top,
                          material, drill, max_drill_diameter, tolerance)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
@@ -90,11 +90,11 @@ def plastics_gate_advisor(candidates: int = 6, points: list | None = None, mater
         mat = plastic(material, None, None)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    rows = []
+    rows, body = [], doc.body  # (one body for every candidate: it can be edited while this runs)
     with unlocked():
         for pt, why in unique:
             try:
-                r = fill(doc.body, [pt], mat, fill_time, max_pressure, None, max_cells=6000, clamp_axis=clamp_axis)
+                r = fill(body, [pt], mat, fill_time, max_pressure, None, max_cells=6000, clamp_axis=clamp_axis)
             except ValueError as exc:
                 rows.append({"gate": pt, "from": why, "error": str(exc)})
                 continue
@@ -212,11 +212,11 @@ def plastics_fill(gates: list, material: str = "ABS", melt_temperature: float | 
             gs.append(shape)
         else:
             gs.append([float(v) for v in g])
-    key = _study_key(doc)
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         mat = plastic(material, melt_temperature, mold_temperature)
         with unlocked():
-            r = fill(doc.body, gs, mat, fill_time, max_pressure, element_size, clamp_axis=clamp_axis)
+            r = fill(body, gs, mat, fill_time, max_pressure, element_size, clamp_axis=clamp_axis)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.plastics_result = (doc.name, key, r, gates)

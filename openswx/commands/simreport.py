@@ -154,6 +154,7 @@ def simulation_convergence(element_sizes: list[float] | None = None, refinements
     doc = _sim_doc()
     if doc.body is None:
         raise DocumentError("the part has no body")
+    key = _study_key(doc)
     if element_sizes:
         sizes = sorted({float(s) for s in element_sizes if s and s > 0}, reverse=True)
         if len(sizes) < 2:
@@ -166,6 +167,8 @@ def simulation_convergence(element_sizes: list[float] | None = None, refinements
     runs = []
     for h in sizes:
         r = S.simulation_run.__wrapped__(element_size=h)
+        if _study_key(_sim_doc()) != key:  # (the lock is let go while it solves)
+            raise DocumentError("the model changed while the study ran, so its runs cannot be compared: run it again")
         runs.append({"element_size": round(r["element_size"], 5), "elements": r["elements"], "dofs": r["dofs"],
                      "max_displacement": r["max_displacement"], "max_von_mises": r["max_von_mises"],
                      "factor_of_safety": r.get("factor_of_safety")})

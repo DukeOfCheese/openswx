@@ -338,11 +338,11 @@ def buckling_run(modes: int = 3, element_size: float | None = None, mesh: Litera
     if doc.body is None:
         raise DocumentError("the part has no body")
     fixtures, loads, _con = _resolve_study(doc)
-    key = _study_key(doc)
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
             solver = fea_tet.solve_buckling if _mesh_kind(mesh) == "tetrahedral" else solve_buckling
-            r = solver(doc.body, doc.material, fixtures, loads, modes, element_size or doc.study.get("element_size"))
+            r = solver(body, doc.material, fixtures, loads, modes, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.buckling_result = (key, r)
@@ -414,7 +414,7 @@ def thermal_run(element_size: float | None = None, transient: bool = False, dura
     loads = ([(rf(x["face"]), x["value"]) for x in th["temperatures"]],
              [(rf(x["face"]), x["value"]) for x in th["heat"]],
              [(rf(x["face"]), x["h"], x["ambient"]) for x in th["convection"]])
-    key = _study_key(doc)
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         if transient:
             from openswx.core.materials import lookup
@@ -422,13 +422,13 @@ def thermal_run(element_size: float | None = None, transient: bool = False, dura
             cp = mat.get("specific_heat") or (lookup(mat.get("name") or "") or {}).get("specific_heat")
             with unlocked():
                 solver = fea_tet.solve_thermal_transient if kind == "tetrahedral" else solve_thermal_transient
-                r = solver(doc.body, mat.get("thermal_conductivity"), mat.get("density"), cp, *loads,
+                r = solver(body, mat.get("thermal_conductivity"), mat.get("density"), cp, *loads,
                                             initial=initial_temperature, duration=duration, steps=steps,
                                             element_size=element_size)
         else:
             with unlocked():
                 solver = fea_tet.solve_thermal if kind == "tetrahedral" else solve_thermal
-                r = solver(doc.body, doc.material.get("thermal_conductivity"), *loads, element_size)
+                r = solver(body, doc.material.get("thermal_conductivity"), *loads, element_size)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.thermal_result = (key, r)

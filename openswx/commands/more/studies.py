@@ -35,11 +35,11 @@ def nonlinear_run(steps: int = 10, hardening: float = 0.05, element_size: float 
     from openswx.commands.simulation import _mesh_kind
     from openswx.analysis.fea_more import solve_nonlinear
     doc, (fixtures, loads, _con) = _part_study()
-    key = _study_key(doc)
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
             solver = fea_tet.solve_nonlinear if _mesh_kind(mesh) == "tetrahedral" else solve_nonlinear
-            r = solver(doc.body, doc.material, fixtures, loads, steps, hardening, element_size or doc.study.get("element_size"))
+            r = solver(body, doc.material, fixtures, loads, steps, hardening, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.sim_result = (key, r)
@@ -96,11 +96,11 @@ def drop_test_run(height: float, impact_faces: list[str], direction: Vec3 = (0, 
     if not impact_faces:
         raise DocumentError("pick the faces the part lands on")
     faces = [resolve_face(doc.body, _face(doc, f)) for f in impact_faces]
-    key = _study_key(doc)
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
             solver = fea_tet.solve_drop if _mesh_kind(mesh) == "tetrahedral" else solve_drop
-            r = solver(doc.body, doc.material, faces, height, direction, element_size or doc.study.get("element_size"))
+            r = solver(body, doc.material, faces, height, direction, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.sim_result = (key, r)
@@ -199,10 +199,10 @@ def cfd_external(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Litera
     doc = _cfd_body()
     if speed <= 0:
         raise DocumentError("speed must be positive")
-    key = _study_key(doc)
+    key, body = _study_key(doc), _study_body(doc)  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
-            r = external_flow(_study_body(doc), direction, speed, fluid, cells_across, budget=max_seconds)
+            r = external_flow(body, direction, speed, fluid, cells_across, budget=max_seconds)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.cfd_result = (key, r)
@@ -220,10 +220,10 @@ def cfd_internal(axis: Literal["X", "Y", "Z"] = "X", speed: float = 1.0, fluid: 
     doc = _cfd_body()
     if speed <= 0:
         raise DocumentError("speed must be positive")
-    key = _study_key(doc)
+    key, body = _study_key(doc), _study_body(doc)  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
-            r = internal_flow(_study_body(doc), axis, speed, fluid, cells_across, budget=max_seconds)
+            r = internal_flow(body, axis, speed, fluid, cells_across, budget=max_seconds)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.cfd_result = (key, r)
