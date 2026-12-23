@@ -232,3 +232,26 @@ def test_review_reports_the_faces_without_draft():
     box("Block", 30, 20, 10)
     found = [f for f in call("review_model", {"draft_direction": "Z"})["findings"] if f["subject"] == "draft"]
     assert len(found) == 1 and found[0]["message"].startswith("4 face(s)")  # the four walls
+
+
+def test_compare_sees_a_density_change(tmp_path):
+    box("P", 10, 10, 10, 1000)
+    S.save_part(str(tmp_path / "P.oswprt"))
+    assert call("compare_documents", {"a": str(tmp_path / "P.oswprt")})["identical"] is True
+    S.set_material("P material", 5000)
+    r = call("compare_documents", {"a": str(tmp_path / "P.oswprt")})
+    assert r["measures"]["mass"]["change"] == pytest.approx(4)
+    assert r["identical"] is False
+
+
+def test_compare_sees_a_changed_part_in_an_assembly(tmp_path):
+    pair()
+    S.save_part(str(tmp_path / "Pair.oswasm"))
+    assert call("compare_documents", {"a": str(tmp_path / "Pair.oswasm")})["identical"] is True
+    S.APP.active = "B"
+    S.edit_feature("Boss-Extrude1", {"depth": 30})
+    S.APP.active = "Pair"
+    r = call("compare_documents", {"a": str(tmp_path / "Pair.oswasm")})
+    assert r["measures"]["mass"]["change"] == pytest.approx(6)  # B: 3 g -> 9 g
+    assert r["measures"]["surface_area"]["change"] == pytest.approx(4 * 10 * 20)
+    assert r["identical"] is False

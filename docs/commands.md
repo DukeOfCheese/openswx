@@ -2279,7 +2279,7 @@ Smart Fasteners: find the cylindrical holes of `component`, pick the ISO size wh
 check_interference()
 ```
 
-Interference Detection: volumes where components overlap (envelopes are left out).
+Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded view is ignored: the components are checked where they are assembled.
 
 ### `hole_series`
 
@@ -2998,7 +2998,7 @@ Evaluate > Undercut Detection: for a mold pulled along +/- direction ('X'/'Y'/'Z
 clearance_verification(min_clearance: float = 1.0, components: list[str] | None = None)
 ```
 
-Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those listed); pairs closer than min_clearance mm - touching or interfering included - are reported.
+Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those listed); pairs closer than min_clearance mm - touching or interfering included - are reported. Envelopes are left out unless listed, and an exploded view is ignored.
 
 ### `curvature_analysis` *(read-only)*
 
@@ -3062,7 +3062,7 @@ Sustainability: carbon footprint (kg CO2e), total energy (MJ) and water (L) of t
 compare_documents(a: str, b: str | None = None)
 ```
 
-What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass, surface area and bounding box. For parts it also gives the volume of material added and removed.
+What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass and surface area (and a part's bounding box). For parts it also gives the volume of material added and removed. identical: none of these differ.
 
 ### `check_requirements` *(read-only)*
 

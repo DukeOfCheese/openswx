@@ -99,11 +99,23 @@ def _short(v, n=80):
     return v if len(s) <= n else s[:n] + "..."
 
 
+def _same(a, b) -> bool:
+    """Whether two measures are equal, but for rounding in the kernel (a bounding box: every number of it)."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-6)
+    return a == b
+
+
 def _measure(doc) -> dict:
     from openswx.core.features import mass_properties
     if _kind(doc) == "assembly":
-        s = doc.summary()
-        return {"volume": s.get("volume_mm3"), "components": len(doc.components), "mates": len(doc.mates)}
+        m = doc.mass_properties()
+        return {"volume": m["volume"], "mass": m["mass"], "surface_area": m["surface_area"],
+                "components": len(doc.components), "mates": len(doc.mates)}
     if doc.body is None:
         return {"volume": 0.0, "mass": 0.0, "surface_area": 0.0, "faces": 0}
     m = mass_properties(doc.body, doc.material.get("density", 1000.0))
@@ -116,8 +128,8 @@ def compare_documents(a: str, b: str | None = None) -> dict:
     """What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm
     files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with
     what is open). Reports features (or components and mates) added, removed and changed - with the
-    parameters that differ - plus the change in volume, mass, surface area and bounding box. For parts it
-    also gives the volume of material added and removed."""
+    parameters that differ - plus the change in volume, mass and surface area (and a part's bounding box). For
+    parts it also gives the volume of material added and removed. identical: none of these differ."""
     da = _load(a)
     db = _load(b) if b else APP.active_doc
     if _kind(da) != _kind(db):
@@ -163,7 +175,8 @@ def compare_documents(a: str, b: str | None = None) -> dict:
     out["identical"] = not (f.get("added") or f.get("removed") or f.get("changed") or f.get("reordered")
                             or c.get("added") or c.get("removed") or c.get("moved")
                             or (out.get("mates") or {}).get("added") or (out.get("mates") or {}).get("removed")
-                            or (out.get("mates") or {}).get("changed") or out.get("global_variables") or out.get("material"))
+                            or (out.get("mates") or {}).get("changed") or out.get("global_variables") or out.get("material")
+                            or not _same(ma, mb))  # (a part inside an assembly, or a material's density, changed)
     return out
 
 
