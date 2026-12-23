@@ -6,6 +6,15 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- On macOS the desktop window can call native menus and file dialogs, and signs in again if WebKit
+  reloads the editor without its cookie.
+- Component Pattern, Mirror Components, Explode Step and Smart Fasteners now use all highlighted
+  components, including those selected by a face or edge in the view.
+- Path tracing waits for the GPU between passes so the window stays responsive while finishing the image.
+  Render Tools saves the resulting PNG through the desktop app's Save dialog.
+
 ## 0.7.1 (2026-12-23)
 
 Point an agent at a spot on the model with Mark for Agent, get parts, print advice and assembly steps from Build it, and
@@ -33,8 +42,6 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
 - On Linux without GTK or Qt for Python, as in the packed Linux build, `openswx` opens in the default browser instead
   of ending with an error. Its tray icon, where the desktop shows one, opens the page again and quits openswx.
 - The packed Linux build no longer passes its own library path to the browser and file manager it starts.
-- Path tracing waits for the GPU between passes so the window stays responsive while finishing the image.
-  Render Tools saves the resulting PNG through the desktop app's Save dialog.
 - Home stays open when you go back to it while a recent file is still opening.
 - Dragging a file in Home no longer does nothing now and then: the list was drawn again, unchanged, just as the file
   was picked up.
@@ -46,8 +53,6 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
   assembly's actual folder, so they still resolve when the folder is moved.
 - Selecting a component in the assembly tree highlights it in the view. Picking a face or edge highlights
   the same component and brings its tree row into view.
-- Component Pattern, Mirror Components, Explode Step and Smart Fasteners now use all highlighted
-  components, including those selected by a face or edge in the view.
 - Saving no longer risks the file you already had: a part, assembly or drawing is written beside it and put in its
   place when complete, so a full disk or a crash halfway leaves the old file whole.
 - A name with a dot in it keeps it: "Bracket v1.5" and "Bracket v1.6" were both saved as `Bracket v1.oswprt`, the

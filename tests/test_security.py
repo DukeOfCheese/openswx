@@ -178,6 +178,41 @@ def test_the_policy_fits_the_ui():
     assert "unsafe-inline" not in second.headers["Content-Security-Policy"].split("style-src")[0]
 
 
+def test_only_the_mac_window_editor_page_allows_the_bridge(monkeypatch):
+    from openswx.server import web_server
+    from openswx.shell import desktop
+    monkeypatch.setattr(web_server, "_UI_EVAL", False)
+    headers = {"User-Agent": desktop.MAC_USER_AGENT}
+
+    def allows_eval(response):
+        return "'unsafe-eval'" in response.headers["Content-Security-Policy"]
+
+    with client() as c:
+        c.get("/?token=" + TOKEN)
+        assert not allows_eval(c.get("/", headers=headers))
+    with client(desktop_user_agent=desktop.MAC_USER_AGENT, view_token="viewer") as c:
+        assert not allows_eval(c.get("/", headers=headers))  # refused
+        c.get("/?view=viewer")
+        assert not allows_eval(c.get("/", headers=headers))  # view-only
+        c.get("/?token=" + TOKEN)
+        assert not allows_eval(c.get("/"))  # browser on the same server
+        assert not allows_eval(c.get("/static/js/app.js", headers=headers))
+        page = c.get("/", headers=headers)
+        assert page.status_code == 200 and allows_eval(page)
+        assert "'nonce-" in page.headers["Content-Security-Policy"]
+
+
+def test_the_page_still_knows_the_mac_window_is_on_a_mac():
+    """The window's own user agent replaces WebKit's, which files.js reads to say Finder and not File Manager."""
+    import re
+    from pathlib import Path
+    import openswx
+    from openswx.shell import desktop
+    js = (Path(openswx.__file__).parent / "web" / "js" / "files.js").read_text(encoding="utf-8")
+    pattern = re.search(r'/(\w+)/\.test\(navigator\.userAgent\) \? "Finder"', js).group(1)
+    assert re.search(pattern, desktop.MAC_USER_AGENT)
+
+
 def test_the_ui_and_the_vendored_libraries_are_revalidated():
     """Every UI file, the vendored libraries included, is revalidated on each load (a 304 when unchanged): the
     vendored files have no version in their names, so a long-lived cache would keep an old three.js after an

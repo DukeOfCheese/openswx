@@ -48,10 +48,11 @@ _INLINE_SCRIPT = re.compile(r'<script(?=[\s>])(?![^>]*\bsrc=)(?![^>]*\bnonce=)',
 
 
 def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "127.0.0.1",
-               view_token: str | None = None) -> FastAPI:
+               view_token: str | None = None, *, desktop_user_agent: str | None = None) -> FastAPI:
     """The server application. `token`: what /api/ and /mcp ask for ("auto": the user's saved token; None: no
     token, for tests and --no-token). `host`: the address being served; anything but loopback also accepts
-    requests addressed to other names (see security.py)."""
+    requests addressed to other names (see security.py). The macOS shell identifies its own webview
+    with desktop_user_agent so regular browsers keep the default script policy."""
     from openswx.server import security
     if token == "auto":
         token = security.user_token()
@@ -84,8 +85,13 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers[name] = value
-        response.headers["Content-Security-Policy"] = CSP.format(nonce=nonce, eval=" 'unsafe-eval'" if _UI_EVAL else "")
         path = request.url.path
+        # Cocoa pywebview builds its API with new Function and returns results through eval.
+        # The user agent selects a policy only after the normal token check.
+        bridge = (desktop_user_agent and token and security.is_loopback(host)
+                  and path == "/" and response.status_code == 200 and not request.scope.get("openswx.view_only")
+                  and request.headers.get("user-agent") == desktop_user_agent)
+        response.headers["Content-Security-Policy"] = CSP.format(nonce=nonce, eval=" 'unsafe-eval'" if _UI_EVAL or bridge else "")
         if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = UI_CACHE
         return response
