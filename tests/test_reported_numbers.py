@@ -255,3 +255,46 @@ def test_compare_sees_a_changed_part_in_an_assembly(tmp_path):
     assert r["measures"]["mass"]["change"] == pytest.approx(6)  # B: 3 g -> 9 g
     assert r["measures"]["surface_area"]["change"] == pytest.approx(4 * 10 * 20)
     assert r["identical"] is False
+
+
+# --- costing
+
+def test_costing_counts_holes_not_fillets():
+    box("Plate", 100, 50, 20)
+    top = faces((0, 0, 1))[0]
+    S.hole(top, [[20, 20], [60, 20]], diameter=8, depth=10)
+    assert call("costing", {})["holes"] == 2
+    corners = [e["id"] for e in call("get_topology", {})["edges"] if e["type"] == "line" and abs(e["length"] - 20) < 1e-6]
+    S.fillet(3, edges=corners)
+    assert call("costing", {})["holes"] == 2
+
+
+def test_costing_counts_every_bend():
+    S.new_part("Sheet")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [100, 50])
+    S.base_flange(sk, 2, bend_radius=3, k_factor=0.4)
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_line(sk, [30, 0], [30, 50])
+    S.jog(sk, distance=15)  # a jog is two bends
+    assert call("costing", {"method": "sheet_metal"})["bends"] == 2
+
+
+def test_costing_uses_the_price_given_for_printing():
+    box("Cube", 100, 100, 100, 1000)  # 1 kg
+    r = call("costing", {"method": "additive", "price_per_kg": 40})
+    assert {b["item"]: b["cost"] for b in r["breakdown"]}["Material"] == pytest.approx(40)
+
+
+def test_a_hole_in_two_halves_is_one_hole():
+    """STEP files from other programs often split a hole's wall into two half cylinders."""
+    from build123d import Plane, Solid
+    from openswx.analysis.analysis_more import _hole_faces
+    block = Solid.make_box(40, 40, 10).cut(Solid.make_cylinder(5, 10, Plane((20, 20, 0))))
+    halves = [s for piece in (Solid.make_box(20, 40, 10), Solid.make_box(20, 40, 10, Plane((20, 0, 0))))
+              for s in block.intersect(piece).solids()]
+
+    class Body:  # the two halves of the block, taken together
+        def faces(self):
+            return [f for s in halves for f in s.faces()]
+    assert len(halves) == 2 and len(_hole_faces(Body())) == 1

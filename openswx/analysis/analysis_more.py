@@ -127,7 +127,38 @@ PRICE_PER_KG = {"Steel": 1.2, "Stainless Steel": 4.5, "Iron": 0.9, "Aluminium Al
                 "Titanium Alloys": 35.0, "Plastics": 3.0, "Rubber": 4.0, "Woods": 1.5, "Other": 2.0}  # generic, USD/kg
 REMOVAL_CM3_MIN = {"Steel": 12.0, "Stainless Steel": 8.0, "Iron": 15.0, "Aluminium Alloys": 50.0, "Copper Alloys": 25.0,
                    "Titanium Alloys": 5.0, "Plastics": 60.0, "Rubber": 30.0, "Woods": 80.0, "Other": 20.0}
-BEND_FEATURES = ("edge_flange", "hem", "sketched_bend", "miter_flange", "jog")
+def _hole_faces(body) -> list[tuple]:
+    """The body's round holes: (cylinder, a point on its axis, the axis direction) of every full cylinder that
+    faces inwards, whole or in pieces around one axis (as other programs often write them). Fillets and other
+    partial cylinders are not holes, and neither are bosses."""
+    from build123d import Vector
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from openswx.core.geom import face_normal, geom_name, interior_point
+    out, pieces = [], {}
+    full = 2 * math.pi - 1e-3
+    for f in body.faces():
+        if geom_name(f) != "cylinder":
+            continue
+        ad = BRepAdaptor_Surface(f.wrapped)
+        cyl = ad.Cylinder()
+        q = interior_point(f)
+        o, dd = cyl.Axis().Location(), cyl.Axis().Direction()
+        a = Vector(dd.X(), dd.Y(), dd.Z())
+        to_axis = Vector(o.X(), o.Y(), o.Z()) - q
+        to_axis = to_axis - a * to_axis.dot(a)
+        if face_normal(f, q).dot(to_axis) <= 0:
+            continue
+        turn, centre = ad.LastUParameter() - ad.FirstUParameter(), q + to_axis
+        if turn >= full:
+            out.append((cyl, centre, a))
+            continue
+        foot = centre - a * centre.dot(a)  # (where the axis line passes the origin: the same for every piece)
+        key = tuple(round(v, 4) for v in (cyl.Radius(), *foot, *(abs(c) for c in a)))
+        turned = pieces.get(key, 0.0)
+        pieces[key] = turned + turn
+        if turned < full <= turned + turn:
+            out.append((cyl, centre, a))
+    return out
 
 
 def _material(doc):
@@ -155,7 +186,7 @@ def cost_estimate(doc, method: str = "machining", quantity: int = 1, rate_per_ho
         bb = body.bounding_box()
         stock_cm3 = (bb.size.X + 4) * (bb.size.Y + 4) * (bb.size.Z + 4) / 1000
         removed = max(0.0, stock_cm3 - vol_cm3)
-        holes = sum(1 for f in body.faces() if f.geom_type.name.lower() == "cylinder")
+        holes = len(_hole_faces(body))
         minutes = removed / REMOVAL_CM3_MIN.get(cat, 20.0) + 0.5 * holes + 0.1 * len(body.faces())
         lines = [("Material (stock)", stock_cm3 * density / 1e6 * price), ("Machining", minutes * rate_min),
                  ("Setup (shared over the batch)", setup_hours * rate_per_hour / batch)]
@@ -167,13 +198,14 @@ def cost_estimate(doc, method: str = "machining", quantity: int = 1, rate_per_ho
         t = float(sheet["thickness"])
         area = mp["volume"] / t
         cut_m = (4 * math.sqrt(area) + sum(e.length for e in body.edges()) / 6) / 1000  # outline + openings, roughly
-        bends = sum(1 for f in doc.features if f["type"] in BEND_FEATURES and not f.get("suppressed"))
+        bends = len(sheet.get("bends") or [])  # (every bend: a jog has two, a miter flange one an edge)
         lines = [("Material (blank + 10% scrap)", area * 1.1 * t * density / 1e9 * price), ("Laser cutting", cut_m / 5.0 * rate_min),
                  ("Bending", bends * 0.5 * rate_min), ("Setup (shared over the batch)", setup_hours * rate_per_hour / batch)]
         detail = {"thickness": t, "blank_area_mm2": area, "cut_length_m": cut_m, "bends": bends}
     elif method == "additive":
         hours = vol_cm3 / 15.0 + 0.5
-        lines = [("Material", vol_cm3 * 0.25), ("Machine time", hours * 5.0), ("Post-processing", 10.0 / batch + 2.0)]
+        material = vol_cm3 * 0.25 if price_per_kg is None else mass_kg * price
+        lines = [("Material", material), ("Machine time", hours * 5.0), ("Post-processing", 10.0 / batch + 2.0)]
         detail = {"print_hours": hours}
     elif method == "casting":
         tooling = 2000.0 + 40.0 * len(body.faces())
@@ -244,8 +276,6 @@ def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: fl
     """An automatic dimension and tolerance scheme in 3D (PMI): datums A (largest planar face), B and C (the
     largest planar faces at right angles to it and to each other), the overall sizes with a general
     tolerance, hole patterns (count x diameter, H7) with a position tolerance to the datums."""
-    from build123d import Vector
-    from nanocct.BRepAdaptor import BRepAdaptor_Surface
     from openswx.core.geom import face_normal, geom_name, interior_point
     planes = sorted((f for f in body.faces() if geom_name(f) == "plane"), key=lambda f: -f.area)
     if not planes:
@@ -268,22 +298,9 @@ def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: fl
         pmi.append({"type": "size", "axis": axis, "value": round(size, 4), "text": f"{size:.2f} ±{general_tolerance:g}",
                     "anchor": anchor})
     groups: dict = {}
-    for f in body.faces():
-        if geom_name(f) != "cylinder":
-            continue
-        ad = BRepAdaptor_Surface(f.wrapped)
-        if ad.LastUParameter() - ad.FirstUParameter() < 2 * math.pi - 1e-3:
-            continue  # fillets and partial cylinders are not holes
-        cyl = ad.Cylinder()
-        q = interior_point(f)
-        o, dd = cyl.Axis().Location(), cyl.Axis().Direction()
-        a = Vector(dd.X(), dd.Y(), dd.Z())
-        to_axis = Vector(o.X(), o.Y(), o.Z()) - q
-        to_axis = to_axis - a * to_axis.dot(a)
-        if face_normal(f, q).dot(to_axis) <= 0:
-            continue  # a boss, not a hole
+    for cyl, centre, a in _hole_faces(body):
         key = (round(2 * cyl.Radius(), 4), tuple(round(abs(v), 3) for v in (a.X, a.Y, a.Z)))
-        groups.setdefault(key, []).append(q + to_axis)
+        groups.setdefault(key, []).append(centre)
     refs = " | ".join("ABC"[:len(datums)])
     for (dia, _ax), centres in sorted(groups.items()):
         n = len(centres)
