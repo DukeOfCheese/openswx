@@ -178,6 +178,29 @@ def test_the_policy_fits_the_ui():
     assert "unsafe-inline" not in second.headers["Content-Security-Policy"].split("style-src")[0]
 
 
+def test_only_the_mac_window_editor_page_allows_the_bridge(monkeypatch):
+    from openswx.server import web_server
+    monkeypatch.setattr(web_server, "_UI_EVAL", False)
+    headers = {"User-Agent": "openswx-mac"}
+
+    def allows_eval(response):
+        return "'unsafe-eval'" in response.headers["Content-Security-Policy"]
+
+    with client() as c:
+        c.get("/?token=" + TOKEN)
+        assert not allows_eval(c.get("/", headers=headers))
+    with client(desktop_user_agent="openswx-mac", view_token="viewer") as c:
+        assert not allows_eval(c.get("/", headers=headers))  # refused
+        c.get("/?view=viewer")
+        assert not allows_eval(c.get("/", headers=headers))  # view-only
+        c.get("/?token=" + TOKEN)
+        assert not allows_eval(c.get("/"))  # browser on the same server
+        assert not allows_eval(c.get("/static/js/app.js", headers=headers))
+        page = c.get("/", headers=headers)
+        assert page.status_code == 200 and allows_eval(page)
+        assert "'nonce-" in page.headers["Content-Security-Policy"]
+
+
 def test_the_ui_and_the_vendored_libraries_are_revalidated():
     """Every UI file, the vendored libraries included, is revalidated on each load (a 304 when unchanged): the
     vendored files have no version in their names, so a long-lived cache would keep an old three.js after an

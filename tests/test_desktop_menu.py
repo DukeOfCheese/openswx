@@ -6,6 +6,25 @@ import pytest
 webview = pytest.importorskip("webview", reason="pywebview (the desktop extra) is not installed")
 
 
+def test_mac_window_retries_only_its_own_refused_page_once():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from openswx.shell import desktop
+
+    home = "http://127.0.0.1:8765/"
+    window = Mock()
+    received = desktop.retry_refused_page(window, home, "test")
+    for url in (home + "api/state", home + "?token=test", "http://127.0.0.1:8766/"):
+        received(SimpleNamespace(url=url, status_code=401))
+    window.load_url.assert_not_called()
+    received(SimpleNamespace(url=home, status_code=401))
+    received(SimpleNamespace(url=home, status_code=401))
+    window.load_url.assert_called_once_with(home + "?token=test")
+    received(SimpleNamespace(url=home, status_code=200))
+    received(SimpleNamespace(url=home, status_code=401))
+    assert window.load_url.call_count == 2
+
+
 def test_the_window_keeps_its_title_bar_until_the_shell_takes_it_over():
     from openswx.shell import desktop
     api = desktop.DesktopApi()

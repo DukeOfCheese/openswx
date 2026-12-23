@@ -422,6 +422,24 @@ class NoWebView(RuntimeError):
     """This computer has nothing to show the window with (on Linux: neither GTK nor Qt for Python)."""
 
 
+def retry_refused_page(window, home: str, token: str):
+    """After WebKit restarts it can reload the editor without its cookie. Retry the original
+    sign-in link once, rearming only when the editor itself has loaded successfully."""
+    retried = False
+
+    def received(response):
+        nonlocal retried
+        if str(response.url) != home:
+            return
+        if response.status_code == 200:
+            retried = False
+        elif response.status_code == 401 and not retried:
+            retried = True
+            window.load_url(f"{home}?token={token}")
+
+    return received
+
+
 def run(port: int = 8765, file: str | None = None) -> int:
     """Run the app in its own window until it closes. NoWebView when no window can be made here."""
     import webview
@@ -429,6 +447,7 @@ def run(port: int = 8765, file: str | None = None) -> int:
 
     api = DesktopApi()
     mac = sys.platform == "darwin"  # (there the content goes under a transparent title bar; see integrate_title_bar)
+    user_agent = "openswx-mac" if mac else None
     if mac:
         webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True  # (the bar itself drags; its menus and buttons do not)
     window = webview.create_window("openswx", html=SPLASH, js_api=api, width=1600, height=960, frameless=mac,
@@ -518,7 +537,7 @@ def run(port: int = 8765, file: str | None = None) -> int:
             from openswx.server import security
             from openswx.server.web_server import create_app  # imports the session: the geometry kernel
             token = security.user_token()
-            app = create_app(token=token)
+            app = create_app(token=token, desktop_user_agent=user_agent)
         except Exception as exc:  # noqa: BLE001 - shown on the splash instead of hanging on it
             import traceback
             done.set()
@@ -547,14 +566,17 @@ def run(port: int = 8765, file: str | None = None) -> int:
         from openswx.server import windows
         windows.register(p, "desktop")  # (`openswx mcp` finds this window by it, whatever port it got)
         show(100, "Starting the user interface")
-        window.load_url(f"http://127.0.0.1:{p}/?token={token}")  # (kept as a cookie; the page reloads without it)
+        home = f"http://127.0.0.1:{p}/"
+        if mac:
+            window.events.response_received += retry_refused_page(window, home, token)
+        window.load_url(f"{home}?token={token}")  # (kept as a cookie; the page reloads without it)
         if sys.platform == "win32" and not gone.is_set():
             taskbar_previews()
         print(f"openswx: agents can connect over MCP at http://127.0.0.1:{p}/mcp "
               "(header Authorization: Bearer <token>; the token: `openswx-cli token`)", file=sys.stderr)
 
     try:
-        webview.start(boot, private_mode=False)
+        webview.start(boot, private_mode=False, user_agent=user_agent)
     except WebViewException as exc:
         if booted.is_set():
             raise
