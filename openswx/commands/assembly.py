@@ -341,13 +341,14 @@ def motion_export(mate: str, start: float, end: float, path: str, frames: int = 
 
 
 @command(category="assembly")
-def open_component(component: str) -> dict:
+def open_component(component: str, include_volume: bool = True) -> dict:
     """Open Part in its own tab from a local assembly, in the part's own coordinates. Give the full component
     name from get_model, including any subassembly path. A linked part that is open becomes the active document.
     A part with its own .oswprt file opens from that file, and the assembly follows it: edits show there. A part
     stored only in the assembly opens as an independent copy, named "<part> (copy)", whose edits do not change
     the assembly (use edit_in_context for that); so does one whose file is missing, with a "warning". Opening the
-    same component again returns to its tab. Returns the active part's summary."""
+    same component again returns to its tab. Returns the active part's summary. Set include_volume to false
+    to omit an uncached volume_mm3 for display."""
     import weakref
     from openswx.core.assembly import component_file
     asm = APP.asm
@@ -358,12 +359,12 @@ def open_component(component: str) -> dict:
         raise DocumentError("select a part component")
     source = c.doc(asm.live_docs)
     if APP.documents.get(c.link) is source:
-        result = source.summary()
+        result = source.summary(include_volume=include_volume)
         APP.active = c.link
         return result
     file = component_file({"file": c.file}, Path(asm.path).parent if asm.path else Path.cwd())
     if file is not None and file.is_file():
-        return _open_component_file(asm, file.resolve())
+        return _open_component_file(asm, file.resolve(), include_volume)
     missing = {} if file is None else {"warning": f"{file.name} was not found: this is a copy of the part as stored "
                                                   f"in the assembly"}
     if source.body is None:
@@ -371,7 +372,7 @@ def open_component(component: str) -> dict:
     for name, doc in APP.documents.items():
         origin = getattr(doc, "_component_source", None)
         if origin and origin() is source:
-            result = doc.summary()
+            result = doc.summary(include_volume=include_volume)
             APP.active = name
             return {**result, **missing}
     # Edits in this tab must not mutate the component's cached document or
@@ -380,6 +381,8 @@ def open_component(component: str) -> dict:
     doc.newer_format = getattr(source, "newer_format", None)
     if doc.newer_format:
         doc.newer_source = c.part
+    # load_dict copies the editable inputs and validates the cached geometry on rebuild.
+    doc._rb_cache = source._rb_cache.copy()
     doc.load_dict(source.to_dict())
     doc._component_source = weakref.ref(source)
     base = f"{source.name} (copy)"
@@ -393,13 +396,13 @@ def open_component(component: str) -> dict:
         name = f"{base} {suffix}"
     doc.name = name
     doc.dirty = False
-    result = doc.summary()
+    result = doc.summary(include_volume=include_volume)
     APP.documents[name] = doc
     APP.active = name
     return {**result, **missing}
 
 
-def _open_component_file(asm, file: Path) -> dict:
+def _open_component_file(asm, file: Path, include_volume: bool) -> dict:
     """Open Part on a component with its own file: its tab when that file is open, else the file opened as
     open_part does. The components of `asm` that refer to the file follow it from then on."""
     from openswx.commands.document import _same_file
@@ -410,11 +413,11 @@ def _open_component_file(asm, file: Path) -> dict:
         if file.stem in APP.documents:  # (tabs are named after their files: it would take the other one's place)
             raise DocumentError(f"another document named {file.stem!r} is open: close it, or save it under another "
                                 f"name, to open {file}")
-        _S.open_part(str(file))
+        _S.open_part(str(file), include_volume=include_volume)
         name = APP.active
     asm.follow_file(file, name)
     APP.active = name
-    return APP.documents[name].summary()
+    return APP.documents[name].summary(include_volume=include_volume)
 
 
 @command(category="assembly")
