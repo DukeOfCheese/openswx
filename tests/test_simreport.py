@@ -46,7 +46,7 @@ def test_report(tmp_path):
     assert out["saved"].endswith("beam.html") and out["factor_of_safety"] == pytest.approx(r["factor_of_safety"])
     assert out["force_balance_pct"] < 0.01  # the reactions balance the load
     for text in ("Beam - static study", "Plain Carbon Steel", "Maximum von Mises stress", "Fixture 1", "Load 1",
-                 "force [0, -100, 0] N", "Probes", "does not yield", "data:image/png;base64,", "finite-cell"):
+                 "force [0, -100, 0] N", "Probes", "does not yield", "data:image/png;base64,", r["mesh"]):
         assert text in page
     S.new_part("NoStudy")
     with pytest.raises(S.CommandError):

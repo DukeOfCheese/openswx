@@ -164,6 +164,19 @@ class Component:
         self.follows = None
 
     @property
+    def source_name(self) -> str:
+        """The part this component is of, as the BOM counts it: its open document, else its name without the
+        instance number - but Replace Components keeps the name, so then the part it now holds."""
+        if self.link:
+            return self.link
+        base = self.name.rsplit("-", 1)[0]
+        if self.ref is not None:
+            return base
+        own = [self.part.get("name"), Path(self.file).stem if isinstance(self.file, str) else None]
+        own = [n for n in own if isinstance(n, str) and n]
+        return own[0] if own and base.rsplit("/", 1)[-1] not in own else base
+
+    @property
     def name(self) -> str:
         return self._name
 
@@ -836,9 +849,23 @@ class AssemblyDocument:
         return missing
 
     def _followed(self) -> dict:
-        """The open documents the components show, each as edited so far: changes when one is edited in its tab."""
-        live = {c.link: self.live_docs[c.link] for c in self.components if c.link in self.live_docs}
-        return {n: (id(d), getattr(d, "revision", 0)) for n, d in live.items()}
+        """The open documents the components show, each as edited so far: changes when one is edited in its tab
+        (a subassembly's own components too, however deep, whether or not it is open itself)."""
+        live, seen = {}, set()
+        nested = [(c.link, c.part, c.ref) for c in self.components]
+        while nested:
+            link, part, ref = nested.pop()
+            shown = self.live_docs.get(link) if isinstance(link, str) else None
+            if shown is not None:
+                live[link] = shown
+            if getattr(shown, "kind", "part") != "assembly" and ref is None and isinstance(part, dict) and part.get("format") == FORMAT and id(part) not in seen:
+                # a subassembly that is not open: its stored copy names the parts it links to (nothing is loaded)
+                seen.add(id(part))
+                inner = part.get("components")
+                nested += [(c.get("link"), c.get("part"), c.get("ref")) for c in (inner if isinstance(inner, list) else [])
+                           if isinstance(c, dict)]
+        return {n: (id(d), getattr(d, "revision", 0), d._followed() if isinstance(d, AssemblyDocument) else None)
+                for n, d in live.items()}
 
     def follow_edits(self) -> None:
         """Solve again when a part it shows was edited in its own tab since the last solve: its mates may have moved."""
@@ -1330,7 +1357,10 @@ class AssemblyDocument:
         """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity;
         shown: of the seed where it is shown, see shown_pose - for display only, never for mates)."""
         doc, mirror = self._source_and_mirror(c, shown)
-        return self._modified_body(c, doc.body, mirror) if doc is not None else None
+        if doc is None:
+            return None
+        # (a subassembly comes assembled: its exploded view is a picture of its own, not where its parts are)
+        return self._modified_body(c, doc.assembled_body if isinstance(doc, AssemblyDocument) else doc.body, mirror)
 
     def _modified_body(self, c, body, mirror):
         if mirror and body is not None:  # (kept while the seed's body, its place and the plane are the same)
@@ -1699,15 +1729,30 @@ class AssemblyDocument:
                 return np.array(p, float)
         return c.x
 
+    def assembled_shapes(self, shown: bool = True) -> list:
+        """(component, placed shape) of what the assembly is made of: no envelopes, and no exploded view (it only
+        moves the picture). shown: where the active alternate position has them, else where the mates do."""
+        return self._placed_shapes("shown" if shown else "mated", shown, False, [c for c in self.components if not c.envelope])
+
+    @property
+    def assembled_body(self):
+        """`body` without the exploded view."""
+        return self._one_body("_assembled_body", [s for _, s in self.assembled_shapes()])
+
     def world_shapes(self):
-        """[(component, its body placed where it is shown)]. A component whose body and place did not change gives the
-        same shape object again, so what is kept per shape (its display mesh) is still found."""
-        out, placed, before = [], {}, self.__dict__.get("_placed", {})
-        for c in self.components:
-            body = self._local_body(c, shown=True)
+        """(component, shape) as they are on screen: exploded, envelopes included."""
+        return self._placed_shapes("screen", True, True, self.components)
+
+    def _placed_shapes(self, use: str, shown: bool, exploded: bool, components: list) -> list:
+        """[(component, its body placed)]. A component whose body and place did not change since the last call for
+        the same `use` gives the same shape object again, so what is kept per shape (its display mesh) is still found."""
+        kept = self.__dict__.setdefault("_placed", {})
+        out, placed, before = [], {}, kept.get(use, {})
+        for c in components:
+            body = self._local_body(c, shown)
             if body is None:
                 continue
-            pose, off = self.shown_pose(c), self._explode_offset(c.name)
+            pose, off = self.shown_pose(c) if shown else c.x, self._explode_offset(c.name) if exploded else np.zeros(3)
             at = (tuple(pose), tuple(off))
             hit = before.get(c.name)
             if hit is None or hit[0] is not body or hit[1] != at:
@@ -1717,17 +1762,20 @@ class AssemblyDocument:
                 hit = (body, at, shape)
             placed[c.name] = hit
             out.append((c, hit[2]))
-        self._placed = placed
+        kept[use] = placed
         return out
 
     @property
     def body(self):
-        shapes = [s for c, s in self.world_shapes() if not c.envelope]  # (envelopes are reference only)
+        return self._one_body("_body", [s for c, s in self.world_shapes() if not c.envelope])  # (envelopes are reference only)
+
+    def _one_body(self, use: str, shapes: list):
+        """The shapes as one body: the same one while nothing in it changed, as a part has between rebuilds."""
         if not shapes:
             return None
-        kept = self.__dict__.get("_body")  # (one body while nothing in it changed, as a part has between rebuilds)
+        kept = self.__dict__.get(use)
         if kept is None or len(kept[0]) != len(shapes) or any(a is not b for a, b in zip(kept[0], shapes)):
-            kept = self._body = (shapes, Compound([sol for s in shapes for sol in s.solids()]))
+            kept = self.__dict__[use] = (shapes, Compound([sol for s in shapes for sol in s.solids()]))
         return kept[1]
 
     def _mass_shapes(self):
@@ -1766,7 +1814,7 @@ class AssemblyDocument:
             vol, nb = 0.0, 0
             before, volumes = self.__dict__.get("_volumes", {}), {}  # id(body) -> (body, volume of each solid)
             for c in self.components:
-                body = self._local_body(c)
+                body = None if c.envelope else self._local_body(c)  # (envelopes are reference only)
                 if body is None:
                     continue
                 hit = volumes.get(id(body)) or before.get(id(body))

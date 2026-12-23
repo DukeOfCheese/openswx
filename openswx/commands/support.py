@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import weakref
 from pathlib import Path
 
 from openswx.core.document import DocumentError, PartDocument
@@ -648,6 +649,42 @@ def _study_edit(fn):
     return {"study": out if out is not None else st}
 
 
+def _study_key(doc) -> tuple:
+    """What a study's results are kept under: this document as it is now. Two documents can have the same revision
+    number, and an assembly changes when a part it shows is edited in its own tab. Take it before solving: the
+    document can be edited while a study runs."""
+    followed = doc._followed() if getattr(doc, "kind", "part") == "assembly" else None
+    return weakref.ref(doc), doc.revision, followed
+
+
+def _study_body(doc):
+    """The body a study solves: an assembly's as assembled (no envelopes, no exploded view, no alternate position)."""
+    if getattr(doc, "kind", "part") != "assembly":
+        return doc.body
+    from build123d import Compound
+    sols = [s for _, shape in doc.assembled_shapes(shown=False) for s in shape.solids()]
+    return Compound(sols) if sols else None
+
+
+def _where_solved(doc, mesh: dict) -> dict:
+    """The display mesh moved to where the study solved it, to look results up: an assembly may be on screen
+    exploded or in an alternate position. The faces keep their ids."""
+    if getattr(doc, "kind", "part") != "assembly":
+        return mesh
+    import numpy as np
+    faces = []
+    for f in mesh["faces"]:
+        c = doc.component(doc.split_id(f["id"])[0])
+        shown, off = doc.shown_pose(c), doc._explode_offset(c.name)
+        if off.any() or shown is not c.x:
+            R, t = c.matrix(np.asarray(shown, float))
+            local = (np.asarray(f["v"], float).reshape(-1, 3) - off - t) @ R
+            R, t = c.matrix()
+            f = {**f, "v": (local @ R.T + t).ravel().tolist()}
+        faces.append(f)
+    return {**mesh, "faces": faces}
+
+
 def _resolve_study(doc):
     from openswx.core.geom import face_normal, resolve_face
     body = doc.body
@@ -860,12 +897,8 @@ def _hole_callout(st, DS, v, sh, g, did, q1, tol, offset, text, angle) -> dict:
     c = DS.pick_circle(g, q1, tol)
     if c is None:
         raise DocumentError("no hole seen end-on near that point")
-    holes = DS.view_holes(APP.active_doc, st, v)
-    hole = min(holes, key=lambda h: math.dist(h["c"], c[0])) if holes else None
-    if hole is not None and math.dist(hole["c"], c[0]) < 1e-3 and abs(hole["d"] - 2 * c[1]) < 1e-3:
-        callout = "⌀" + DS.D._fmt(hole["d"]) + " " + ("THRU" if hole["depth"] is None else "↧" + DS.D._fmt(hole["depth"]))
-    else:
-        callout = "⌀" + DS.D._fmt(2 * c[1])
+    DS.D.use_units(APP.active_doc)
+    callout = DS.hole_callout_text(APP.active_doc, st, v, *c)  # (written afresh each time the sheet is drawn)
     ang = angle if angle is not None else math.degrees(math.atan2(q1[1] - c[0][1], q1[0] - c[0][0]))
     d = {"id": did, "view": v["id"], "kind": "callout", "c": list(c[0]), "r": c[1], "angle": ang, "offset": offset,
          "callout": callout}

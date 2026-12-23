@@ -3,7 +3,7 @@
 // DimXpert, rendering, PDM, the Design Library and macros. Mixed into the App class by installMore().
 
 import * as THREE from "three";
-import { el, escapeHtml } from "./propman.js";
+import { UNITS, el, escapeHtml } from "./propman.js";
 
 // renderSample queues GPU work. Keep at most one pass in flight so reading the PNG
 // doesn't block WebKit on the entire render. A fence can only signal on a later turn.
@@ -869,29 +869,33 @@ const MIXIN = {
     if (r) this.toast(`Saved ${r.result.commands} commands to ${escapeHtml(r.result.path)}`);
   },
 
-  // Tools > Dimension Tolerances: every model dimension with its tolerance (type, values or ISO 286 fit)
+  // Tools > Dimension Tolerances: every model dimension with its tolerance (type, values or ISO 286 fit);
+  // lengths are shown and typed in the document's units, angles in degrees (the command takes mm and degrees)
   async toleranceDialog() {
     if ((this.model.kind || "part") !== "part") return this.toast("Dimension tolerances belong to a part.", "err");
     const r = await this.evalCall("get_dimension_tolerances", { all_dimensions: true });
     if (!r) return;
     if (!r.dimensions.length) return this.toast("This part has no dimensions yet.");
     const types = ["none", "symmetric", "bilateral", "limit", "fit"];
+    const factor = (d) => (d.unit === "mm" ? UNITS.f : 1);
+    const show = (d, v) => (v == null ? "" : String(+(v / factor(d)).toFixed(6)));
     const rows = r.dimensions.map((d, i) => {
       const t = d.tolerance || { type: "none" };
-      return `<tr data-i="${i}"><td>${escapeHtml(d.dimension)}</td><td>${d.value == null ? "" : +d.value.toFixed(4)}</td>
+      return `<tr data-i="${i}"><td>${escapeHtml(d.dimension)}</td><td>${d.value == null ? "" : +(d.value / factor(d)).toFixed(4)}</td><td>${d.unit === "mm" ? UNITS.name : d.unit === "deg" ? "°" : ""}</td>
         <td><select class="tt">${types.map((x) => `<option${x === t.type ? " selected" : ""}>${x}</option>`).join("")}</select></td>
-        <td><input class="tp" type="number" step="0.01" min="0" value="${t.plus ?? ""}" style="width:70px"></td>
-        <td><input class="tm" type="number" step="0.01" min="0" value="${t.minus ?? ""}" style="width:70px"></td>
+        <td><input class="tp" type="number" step="any" min="0" value="${show(d, t.plus)}" style="width:70px"></td>
+        <td><input class="tm" type="number" step="any" min="0" value="${show(d, t.minus)}" style="width:70px"></td>
         <td><input class="tf" value="${escapeHtml(t.fit || "")}" placeholder="H7" style="width:60px"></td>
-        <td>${d.min == null ? "" : `${d.min} … ${d.max}`}</td></tr>`;
+        <td>${d.min == null ? "" : `${show(d, d.min)} … ${show(d, d.max)}`}</td></tr>`;
     }).join("");
-    this.modal("Dimension Tolerances", `<p>Symmetric: ± plus. Bilateral and limit: +plus / −minus. Fit: an ISO 286 class (H7, g6, ...).</p>
-      <div style="max-height:50vh;overflow:auto"><table class="dw-bom"><tr><th>Dimension</th><th>Value</th><th>Type</th><th>Plus</th><th>Minus</th><th>Fit</th><th>Limits</th></tr>${rows}</table></div>`,
+    this.modal("Dimension Tolerances", `<p>Symmetric: ± plus. Bilateral and limit: +plus / −minus. Fit: an ISO 286 class (H7, g6, ...). Lengths are in ${UNITS.name}, angles in degrees.</p>
+      <div style="max-height:50vh;overflow:auto"><table class="dw-bom"><tr><th>Dimension</th><th>Value</th><th>Unit</th><th>Type</th><th>Plus</th><th>Minus</th><th>Fit</th><th>Limits</th></tr>${rows}</table></div>`,
     async () => {
       for (const tr of document.querySelectorAll("#modal-box tr[data-i]")) {
         const d = r.dimensions[+tr.dataset.i], was = d.tolerance || { type: "none" };
-        const now = { type: tr.querySelector(".tt").value, plus: parseFloat(tr.querySelector(".tp").value) || 0,
-          minus: parseFloat(tr.querySelector(".tm").value) || 0, fit: tr.querySelector(".tf").value.trim() || null };
+        // (a field left as it was shown keeps its exact value: what is shown is rounded)
+        const mm = (cls, v) => { const s = tr.querySelector(cls).value; return s === show(d, v) ? v || 0 : (parseFloat(s) || 0) * factor(d); };
+        const now = { type: tr.querySelector(".tt").value, plus: mm(".tp", was.plus), minus: mm(".tm", was.minus), fit: tr.querySelector(".tf").value.trim() || null };
         const same = was.type === now.type && (was.plus || 0) === now.plus && (was.minus ?? (was.type === "symmetric" ? 0 : 0)) === now.minus && (was.fit || null) === now.fit;
         if (same || (was.type === "none" && now.type === "none")) continue;
         await this.run("set_dimension_tolerance", { dimension: d.dimension, ...now });

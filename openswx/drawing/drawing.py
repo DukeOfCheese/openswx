@@ -60,8 +60,7 @@ def make_drawing(doc, sheet: str = "A3", projection: str = "third", scale: float
     """state (the document's drawing settings): offsets {view: [dx, dy]} (sheet mm), notes, datums, gdt,
     model_items (bool). Top/side views move with the front view and slide along their projection axis."""
     state = state if state is not None else getattr(doc, "drawing", None) or {}
-    units = getattr(doc, "units", "mm") or "mm"
-    _UNIT.update(f=UNIT_FACTORS.get(units, 1.0), name=units if units in UNIT_FACTORS else "mm")
+    use_units(doc)
     if state.get("sheets"):  # a drawing document with sheets and placed views (drawing_sheets)
         from openswx.drawing.drawing_sheets import active_sheet, render_sheet
         sh = active_sheet(state)
@@ -280,7 +279,7 @@ def _tol_text(doc, sketch: str, d: dict, base: str) -> str:
     from openswx.analysis import tolerance
     tol = getattr(doc, "tolerances", {}).get(f"{dim_name(d)}@{sketch}")
     try:
-        return tolerance.text(base, float(d["value"]), tol)
+        return tolerance.text(base, float(d["value"]), tol, unit_mm=1.0 if d.get("type") == "angle" else _UNIT["f"])
     except tolerance.ToleranceError:
         return base
 
@@ -364,9 +363,9 @@ def _detail_view(front_vis, t_front, box, scale, W, margin) -> list[str]:
 
 
 def _bom(doc, margin) -> list[str]:
-    """Bill of materials for assemblies: item, part number, quantity (grouped by source part)."""
-    from collections import Counter
-    counts = Counter((c.link or c.name.rsplit("-", 1)[0]) for c in doc.components)
+    """Bill of materials for assemblies: item, part number, quantity (as assembly_bom counts them)."""
+    from openswx.drawing.drawing_sheets import bom_rows
+    counts = {r["part"]: r["qty"] for r in bom_rows(doc, {})}
     x0, y0, rh, cw = margin + 4, margin + 4, 5.5, (17, 60, 14)
     out = [f'<rect x="{x0}" y="{y0}" width="{sum(cw)}" height="{rh * (len(counts) + 1)}" fill="none" stroke="#000" stroke-width="0.35"/>']
     for i, (label, x) in enumerate(zip(("ITEM NO.", "PART NUMBER", "QTY."), (x0, x0 + cw[0], x0 + cw[0] + cw[1]))):
@@ -391,7 +390,9 @@ def _balloons(doc, t_iso, body) -> list[str]:
     c0 = body.bounding_box().center()
     items, out, seen = {}, [], set()
     for c in doc.components:
-        key = c.link or c.name.rsplit("-", 1)[0]
+        if c.envelope:  # (not an item of the BOM)
+            continue
+        key = c.source_name
         items.setdefault(key, len(items) + 1)
         if key in seen:
             continue
@@ -506,11 +507,18 @@ _UNIT = {"f": 1.0, "name": "mm"}  # document units for dimension text (set per m
 UNIT_FACTORS = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "ft": 304.8}
 
 
+def use_units(doc) -> None:
+    """Write dimension text in the document's units from now on (_fmt)."""
+    units = getattr(doc, "units", "mm") or "mm"
+    _UNIT.update(f=UNIT_FACTORS.get(units, 1.0), name=units if units in UNIT_FACTORS else "mm")
+
+
 def _fmt(v: float, raw: bool = False) -> str:
     if not raw:
         v = v / _UNIT["f"]
-        if _UNIT["name"] in ("in", "ft"):
-            return f"{v:.3f}".rstrip("0").rstrip(".")
+        places = {"cm": 3, "m": 5, "in": 3, "ft": 4}.get(_UNIT["name"])  # (two places of a metre are 10 mm)
+        if places:
+            return f"{v:.{places}f}".rstrip("0").rstrip(".")
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 

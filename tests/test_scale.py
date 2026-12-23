@@ -225,6 +225,34 @@ def test_kept_meshes_are_bounded(monkeypatch):
     assert last == pytest.approx(29.5)  # (still the right one after others were dropped)
 
 
+def test_kept_triangulations_are_bounded(monkeypatch):
+    """By size: one face of an imported part can have a million triangles."""
+    monkeypatch.setattr(geom, "_NODES_NUMBERS", 500)
+    geom._TESS_CACHE.clear()
+    geom._NODES.clear()
+    for i in range(30):
+        got = geom.tessellate(Box(1 + i, 2, 3))["faces"]
+        held = sum(v.size + t.size for _, v, t in geom._NODES.values())
+        assert 0 < held <= 500 and held == geom._nodes_held
+        assert max(x for f in got for x in f["v"][::3]) == pytest.approx((1 + i) / 2)
+
+
+def test_assembled_shapes_are_kept_beside_the_exploded_ones():
+    """An exploded view, an envelope and an edit each change what they should and nothing else."""
+    asm = assembly(6, turned=False)
+    placed = asm.assembled_shapes()
+    S.explode_step(["Block-1"], [0, 1, 0], 40)
+    assert all(a[1] is b[1] for a, b in zip(placed, asm.assembled_shapes()))
+    on_screen = {c.name: s.center() for c, s in asm.world_shapes()}
+    assert any((on_screen[c.name] - s.center()).length > 1 for c, s in placed)
+    want = 2 * sum(volume(p) for p in SIZES)
+    assert asm.assembled_body.volume == pytest.approx(want, rel=1e-6)
+    S.set_envelope("Bar-1", True)
+    assert "Bar-1" not in [c.name for c, _ in asm.assembled_shapes()] and len(asm.world_shapes()) == 6
+    assert S.get_model()["volume_mm3"] == pytest.approx(want - volume("Bar"), rel=1e-6)
+    assert asm.assembled_body.volume == pytest.approx(want - volume("Bar"), rel=1e-6)
+
+
 def test_summary_integrates_each_part_once(monkeypatch):
     from nanocct import BRepGProp as module
     real, calls = module.BRepGProp, []

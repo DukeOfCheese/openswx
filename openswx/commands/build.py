@@ -23,7 +23,7 @@ def _parts(doc) -> list[dict]:
     for c in doc.components:
         if c.envelope or c.placeholder:
             continue
-        key = c.link or c.name.rsplit("-", 1)[0]  # (grouped as the BOM groups them)
+        key = c.source_name  # (grouped as the BOM groups them)
         row = out.setdefault(key, {"part": Path(key.replace("\\", "/")).stem if c.link and re.search(r"[\\/]", key) else key,
                                    "doc": c.doc(doc.live_docs), "components": []})
         row["components"].append(c.name)

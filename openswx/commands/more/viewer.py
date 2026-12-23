@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from openswx.core.document import DocumentError
+from openswx.drawing.drawing import UNIT_FACTORS
 from openswx.session import APP, command
 from openswx.system import safefile
 
@@ -32,7 +33,8 @@ def viewer_payload(doc) -> dict:
         props.update({"Material": mat.get("name") or "-", "Mass": f"{mp['mass'] / 1000:.4g} kg",
                       "Volume": f"{mp['volume']:.6g} mm³"})
     props.update({k: str(v) for k, v in (getattr(doc, "properties", {}) or {}).items()})
-    return {"name": doc.name, "units": getattr(doc, "units", "mm"), "color": mat.get("color"), "faces": faces,
+    units = getattr(doc, "units", "mm")
+    return {"name": doc.name, "units": units, "unit_mm": UNIT_FACTORS.get(units, 1.0), "color": mat.get("color"), "faces": faces,
             "edges": edges, "properties": props, "components": [c.name for c in doc.components] if asm else [],
             "pmi": [] if asm else list(getattr(doc, "pmi", []) or [])}
 

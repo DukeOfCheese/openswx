@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import threading
 
 from build123d import Axis, Edge, Face, Plane, Shape, Vector
 from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
@@ -205,6 +206,9 @@ def edge_info(i: int, e: Edge) -> dict:
 _TESS_CACHE: dict = {}  # least recently used first: key -> (shape, mesh, how many numbers the mesh holds)
 _TESS_NUMBERS = 4_000_000  # the meshes kept, in coordinates and indices together (about 32 bytes each)
 _NODES: dict = {}  # id(triangulation) -> (triangulation, its nodes, its triangles), oldest first
+_NODES_NUMBERS = 4_000_000  # the most kept, in coordinates and indices together (8 bytes each)
+_nodes_held = 0  # how many are kept now
+_NODES_MU = threading.Lock()  # for the two above; nothing else is taken while it is held
 
 
 def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict:
@@ -245,9 +249,14 @@ def _nodes(poly) -> tuple:
     for k in range(len(t)):
         t[k] = poly.Triangle(k + 1).Get()
     t -= 1
-    while len(_NODES) >= 4096:
-        _NODES.pop(next(iter(_NODES)), None)
-    _NODES[id(poly)] = (poly, v, t)
+    global _nodes_held
+    with _NODES_MU:  # (by size, not number: one face of an imported part can have a million triangles)
+        if id(poly) not in _NODES:
+            _nodes_held = (_nodes_held if _NODES else 0) + v.size + t.size
+            while _NODES and _nodes_held > _NODES_NUMBERS:
+                _, ov, ot = _NODES.pop(next(iter(_NODES)))
+                _nodes_held -= ov.size + ot.size
+            _NODES[id(poly)] = (poly, v, t)
     return v, t
 
 

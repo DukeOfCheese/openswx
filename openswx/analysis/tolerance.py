@@ -13,6 +13,7 @@ fundamental deviations of the common classes, for sizes up to 500 mm.
 
 from __future__ import annotations
 
+import math
 import re
 
 TYPES = ("none", "symmetric", "bilateral", "limit", "fit")
@@ -135,23 +136,27 @@ def _num(v: float, decimals: int = 3) -> str:
     return f"{v:.{decimals}f}".rstrip("0").rstrip(".") or "0"
 
 
-def _signed(v: float) -> str:
-    return ("+" if v > 0 else "-" if v < 0 else "") + _num(abs(v))
+def _signed(v: float, decimals: int = 3) -> str:
+    return ("+" if v > 0 else "-" if v < 0 else "") + _num(abs(v), decimals)
 
 
-def text(nominal_text: str, nominal: float, tol: dict | None, show_fit_deviations: bool = True) -> str:
-    """The dimension text with its tolerance: '25 ±0.1', '25 +0.1/-0.05', '25.1 / 24.95', '25 H7 (+0.021/0)'."""
+def text(nominal_text: str, nominal: float, tol: dict | None, show_fit_deviations: bool = True, unit_mm: float = 1.0) -> str:
+    """The dimension text with its tolerance: '25 ±0.1', '25 +0.1/-0.05', '25.1 / 24.95', '25 H7 (+0.021/0)'.
+    nominal and tol are in mm (degrees for an angle); unit_mm: the size of the unit nominal_text is written in
+    (25.4 for inches), which the tolerance is then written in too."""
     tol = normalize(tol)
     if tol is None:
         return nominal_text
-    lo, hi = deviations(nominal, tol)
+    lo, hi = (v / unit_mm for v in deviations(nominal, tol))
+    nominal /= unit_mm
+    places = 3 + max(0, round(math.log10(unit_mm)))  # (a micrometre step stays readable: 4 places in inches)
     if tol["type"] == "symmetric":
-        return f"{nominal_text} ±{_num(hi)}"
+        return f"{nominal_text} ±{_num(hi, places)}"
     if tol["type"] == "bilateral":
-        return f"{nominal_text} {_signed(hi)}/{_signed(lo)}"
+        return f"{nominal_text} {_signed(hi, places)}/{_signed(lo, places)}"
     if tol["type"] == "limit":
-        return f"{_num(nominal + hi)} / {_num(nominal + lo)}"
-    extra = f" ({_signed(hi)}/{_signed(lo)})" if show_fit_deviations else ""
+        return f"{_num(nominal + hi, places)} / {_num(nominal + lo, places)}"
+    extra = f" ({_signed(hi, places)}/{_signed(lo, places)})" if show_fit_deviations else ""
     return f"{nominal_text} {tol['fit']}{extra}"
 
 
