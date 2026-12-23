@@ -696,8 +696,9 @@ def face_features() -> dict:
 @command(mutates=False, category="query")
 def measure_items(items: list[str | Vec3]) -> dict:
     """Measure: one item gives its size (face area, radius/diameter, edge length,
-    vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders, dX/dY/dZ and the
-    angle between planar faces or straight edges. Items: Face#/Edge# ids (Component/Face# in an assembly) or
+    vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders (parallel cylinders:
+    square to their axes), dX/dY/dZ and the angle in degrees between planar faces, straight edges and cylinder
+    axes (an edge or axis against a face: from the face, 90 = perpendicular to it). Items: Face#/Edge# ids (Component/Face# in an assembly) or
     [x, y, z] vertices."""
     import numpy as _np
     got = [_measure_item(i) for i in items]
@@ -709,6 +710,10 @@ def measure_items(items: list[str | Vec3]) -> dict:
         pa, pb = ref(ia), ref(ib)
         if pa and pb:
             d = _np.array(pb) - _np.array(pa)
+            if ia.get("axis") and ib.get("axis"):  # (each centre is any point of its axis: leave out the way along)
+                u = _np.array(ia["axis"]) / _np.linalg.norm(ia["axis"])
+                if _np.linalg.norm(_np.cross(u, ib["axis"])) < 1e-9 * _np.linalg.norm(ib["axis"]):
+                    d = d - u * float(d @ u)
             out["center_distance" if ("center" in ia or "center" in ib) else "point_distance"] = float(_np.linalg.norm(d))
             out["dx"], out["dy"], out["dz"] = (float(v) for v in d)
         da = ia.get("normal") or ia.get("direction") or ia.get("axis")
@@ -716,6 +721,8 @@ def measure_items(items: list[str | Vec3]) -> dict:
         if da and db:
             c = abs(float(_np.dot(da, db)) / (_np.linalg.norm(da) * _np.linalg.norm(db)))
             out["angle"] = math.degrees(math.acos(min(1.0, c)))
+            if ("normal" in ia) != ("normal" in ib):  # a line against a face: the normal is square to the face
+                out["angle"] = 90.0 - out["angle"]
             if c > 1 - 1e-9 and "normal" in ia and "normal" in ib:  # parallel planes: their separation
                 out["normal_distance"] = abs(float(_np.dot(_np.array(list(sb.center())) - _np.array(list(sa.center())), da)))
     return out

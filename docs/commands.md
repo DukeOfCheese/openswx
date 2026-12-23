@@ -360,7 +360,7 @@ Which feature made each face of the part: {"Face3": "Boss-Extrude1", ...} (assem
 measure_items(items: list[str | Vec3])
 ```
 
-Measure: one item gives its size (face area, radius/diameter, edge length, vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders, dX/dY/dZ and the angle between planar faces or straight edges. Items: Face#/Edge# ids (Component/Face# in an assembly) or [x, y, z] vertices.
+Measure: one item gives its size (face area, radius/diameter, edge length, vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders (parallel cylinders: square to their axes), dX/dY/dZ and the angle in degrees between planar faces, straight edges and cylinder axes (an edge or axis against a face: from the face, 90 = perpendicular to it). Items: Face#/Edge# ids (Component/Face# in an assembly) or [x, y, z] vertices.
 
 ### `list_materials` *(read-only)*
 

@@ -420,3 +420,28 @@ def test_inspection_reads_an_override_in_the_drawings_unit():
     call("drawing_edit_dimension", {"id": dim, "text": "2.000", "tolerance": {"type": "symmetric", "plus": 0.254}})
     c = next(c for c in call("inspection_characteristics", {})["characteristics"] if c["source"] == dim)
     assert (c["nominal"], c["min"], c["max"]) == (pytest.approx(50.8), pytest.approx(50.546), pytest.approx(51.054))
+
+
+# --- measure
+
+def test_centre_distance_of_parallel_holes_is_square_to_them():
+    box("Plate", 100, 50, 20)
+    S.hole(faces((0, 0, 1))[0], [[20, 20]], diameter=8, depth=10)
+    # a second part, so that the two axes start at different heights
+    box("Block", 10, 10, 10)
+    S.hole(faces((0, 0, 1))[0], [[5, 5]], diameter=4, depth=5)
+    S.new_assembly("Asm")
+    S.insert_component("Plate")
+    S.insert_component("Block", position=[45, 45, 60])
+    cyl = [f["id"] for f in call("get_topology", {})["faces"] if f["type"] == "cylinder"]
+    r = call("measure_items", {"items": cyl})  # axes at (20, 20) and (50, 50)
+    assert r["center_distance"] == pytest.approx(math.hypot(30, 30))
+
+
+def test_angle_between_an_edge_and_a_face_is_from_the_face():
+    box("Block", 30, 20, 10)
+    top = faces((0, 0, 1))[0]
+    for e in [e for e in call("get_topology", {})["edges"] if e["type"] == "line"]:
+        r = call("measure_items", {"items": [top, e["id"]]})
+        up = abs(r["items"][1]["direction"][2]) > 0.5
+        assert r["angle"] == pytest.approx(90 if up else 0)
