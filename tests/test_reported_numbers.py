@@ -330,3 +330,26 @@ def test_automatic_drawing_leaves_envelopes_out_of_its_bom():
     assert "Room" not in shown
     assert ["2", "B", "1"] in [shown[i:i + 3] for i in range(len(shown))]  # item 2, B, one of
     assert "3" not in shown  # (no third item, and no balloon for one)
+
+
+# --- limits and fits
+
+@pytest.mark.parametrize("dia, um", [(100, 35), (150, 40), (200, 46), (300, 52), (390, 57), (450, 63)])
+def test_hole_annotations_use_the_iso_286_h7_limit(dia, um):
+    """ISO 286-1 table 1, grade IT7."""
+    S.new_part("Ring")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [-250, -250], [250, 250])
+    S.sketch_circle(sk, [0, 0], dia / 2)
+    S.extrude(sk, depth=20)
+    hole = next(p for p in call("dimxpert_auto", {})["pmi"] if p["type"] == "hole")
+    assert hole["text"] == f"⌀{dia} H7 (+{um / 1000:.3f}/0)"
+    c = next(c for c in call("inspection_characteristics", {})["characteristics"] if c["designator"] == "Hole diameter")
+    assert c["max"] == pytest.approx(dia + um / 1000)
+
+
+def test_a_hole_beyond_the_iso_286_table_has_no_made_up_limits():
+    from openswx.analysis.analysis_more import _hole_tol
+    from openswx.analysis.inspection import _iso286
+    assert _hole_tol(600) == ""
+    assert _iso286("⌀600", _hole_tol(600)) == (None, None)

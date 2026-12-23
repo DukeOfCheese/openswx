@@ -81,13 +81,14 @@ def state(st: dict) -> dict:
     return ins
 
 
-def _iso286(text: str, fallback: str) -> tuple[float, float]:
-    """(lower, upper) deviations in mm from a '(+0.015/0)'-style ISO 286 note, else from the fallback text."""
+def _iso286(text: str, fallback: str) -> tuple[float | None, float | None]:
+    """(lower, upper) deviations in mm from a '(+0.015/0)'-style ISO 286 note, else from the fallback text;
+    (None, None) when neither gives them (no tolerance)."""
     for s in (text, fallback):
         m = re.search(r"\+\s*(\d*\.?\d+)\s*/\s*([+-]?\s*\d*\.?\d+)", s or "")
         if m:
             return float(m.group(2).replace(" ", "")), float(m.group(1))
-    return 0.0, 0.0
+    return None, None
 
 
 def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:

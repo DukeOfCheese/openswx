@@ -264,12 +264,13 @@ def sustainability(doc, region: str = "Oceania", process: str = "machining", tra
             "units": {"co2": "kg CO2e", "energy": "MJ", "water": "L"}}
 
 
-def _hole_tol(dia: float) -> str:  # ISO 286 H7
-    for top, tol in ((3, "+0.010"), (6, "+0.012"), (10, "+0.015"), (18, "+0.018"), (30, "+0.021"), (50, "+0.025"),
-                     (80, "+0.030"), (120, "+0.035")):
-        if dia <= top:
-            return f"{tol}/0"
-    return "+0.040/0"
+def _hole_tol(dia: float) -> str:
+    """The H7 deviations of a hole as text ('+0.021/0'), as fit_calculator gives them (ISO 286, up to 500 mm)."""
+    from openswx.analysis.tolerance import ToleranceError, fit_deviations
+    try:
+        return f"+{fit_deviations(dia, 'H7')[1]:.3f}/0"
+    except ToleranceError:
+        return ""
 
 
 def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: float = 0.1) -> list[dict]:
@@ -303,9 +304,9 @@ def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: fl
         groups.setdefault(key, []).append(centre)
     refs = " | ".join("ABC"[:len(datums)])
     for (dia, _ax), centres in sorted(groups.items()):
-        n = len(centres)
+        n, limits = len(centres), _hole_tol(dia)
         pmi.append({"type": "hole", "diameter": dia, "count": n,
-                    "text": f"{n}X ⌀{dia:g} H7 ({_hole_tol(dia)})" if n > 1 else f"⌀{dia:g} H7 ({_hole_tol(dia)})",
+                    "text": (f"{n}X " if n > 1 else "") + f"⌀{dia:g}" + (f" H7 ({limits})" if limits else ""),
                     "anchor": list(centres[0]), "position": f"⌖ ⌀{position_tolerance:g} | {refs}"})
     for i, p in enumerate(pmi, 1):
         p["id"] = f"PMI{i}"
