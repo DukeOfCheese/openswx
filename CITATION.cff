@@ -6,8 +6,8 @@ authors:
   - name: "The openswx authors"
 repository-code: "https://github.com/DukeOfCheese/openswx"
 license: Apache-2.0
-version: 0.7.0
-date-released: 2026-12-22
+version: 0.8.0
+date-released: 2026-12-23
 keywords:
   - CAD
   - parametric modelling
