@@ -137,3 +137,40 @@ def test_closing_asks_without_deadlocking_on_macos(monkeypatch):
     assert out == [True] and asked[-1] == ("pywebview", "Close?")
     monkeypatch.setattr(desktop.sys, "platform", "win32")
     assert desktop.confirm_close(Win(), "Close?") is True and asked[-1] == ("pywebview", "Close?")
+
+
+def test_every_file_dialog_has_filters_pywebview_accepts(monkeypatch):
+    """pywebview refuses the whole dialog over one name with brackets or a slash in it: Save As did not open at all
+    from the day '3MF (3D printing)' was a format. So its own check runs on each dialog here."""
+    import re
+    from pathlib import Path
+    from types import SimpleNamespace
+    from webview.util import parse_file_type
+    from openswx.exchange import formats
+    from openswx.session import APP, call
+    from openswx.shell import desktop
+    seen = []
+
+    def create_file_dialog(mode, save_filename="", file_types=()):
+        seen.append([parse_file_type(t) for t in file_types])
+    api = desktop.DesktopApi()
+    api._window = SimpleNamespace(create_file_dialog=create_file_dialog)
+    call("new_part", {"name": "Dialogs"})
+    assert APP.active_doc.name == "Dialogs"
+    assert api.save_as() == api.open_file() == {"cancelled": True}
+    assert ("3MF 3D printing", "*.3mf") in seen[0] and ("3MF 3D printing", "*.3mf") in seen[1]
+    for f in formats.all_formats():
+        if f.export:
+            assert api.export(f.id) == {"cancelled": True}
+            assert seen[-1] == [(seen[-1][0][0], ";".join("*" + e for e in f.extensions))]
+    web = Path(desktop.__file__).parent.parent / "web" / "js"  # (the filters the page asks for)
+    page = {t for js in web.rglob("*.js") for t in re.findall(r'"([^"\n]*\(\*\.[^"()\n]*\))"', js.read_text("utf-8"))}
+    assert "DXF/DWG drawing (*.dxf;*.dwg)" in page
+    for t in page:
+        api.pick_file("open", "", [t])
+        assert len(seen[-1]) == 1, t
+
+
+def test_a_filter_with_patterns_pywebview_cannot_read_is_left_out():
+    from openswx.shell.desktop import dialog_types
+    assert dialog_types(["Odd (*.a-b)", "A/B, c (x) (*.ab;*.c)", "((( (*.*)", "none"]) == ("A B c x (*.ab;*.c)", "Files (*.*)")

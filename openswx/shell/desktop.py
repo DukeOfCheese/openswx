@@ -4,6 +4,7 @@ engine and the MCP endpoint running in-process. This is what `openswx.exe` start
 from __future__ import annotations
 
 import functools
+import re
 import socket
 import sys
 import threading
@@ -147,7 +148,7 @@ class DesktopApi:
     def _dialog(self, kind, name="", types=()):
         import webview
         mode = {"open": webview.FileDialog.OPEN, "save": webview.FileDialog.SAVE}[kind]
-        res = self._window.create_file_dialog(mode, save_filename=name, file_types=types)
+        res = self._window.create_file_dialog(mode, save_filename=name, file_types=dialog_types(types))
         if not res:
             return None
         return res if isinstance(res, str) else res[0]
@@ -258,6 +259,20 @@ class DesktopApi:
         with open(path, "wb") as fh:
             fh.write(base64.b64decode(png))
         return {"ok": True, "result": {"saved": path}}
+
+
+_FILE_TYPE = re.compile(r"\s*(.*?)\s*\((\*(?:\.(?:\w+|\*))*(?:;\*(?:\.(?:\w+|\*))*)*)\)\s*", re.DOTALL)
+
+
+def dialog_types(types) -> tuple[str, ...]:
+    """File filters ('STEP (*.step;*.stp)') as pywebview takes them. It allows only letters, digits, underscores and
+    spaces in the name and otherwise refuses the whole dialog, so '3MF (3D printing) (*.3mf)' becomes
+    '3MF 3D printing (*.3mf)'. A filter whose patterns it cannot read (a plugin's, say) is left out."""
+    out = []
+    for m in filter(None, map(_FILE_TYPE.fullmatch, map(str, types))):
+        name = " ".join(re.sub(r"[^\w ]+", " ", m[1]).split()) or "Files"
+        out.append(f"{name} ({m[2]})")
+    return tuple(out)
 
 
 def menu_objects(menus: list, invoke) -> list:
