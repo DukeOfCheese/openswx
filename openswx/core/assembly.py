@@ -743,6 +743,62 @@ class AssemblyDocument:
         self.solve()
         return missing
 
+    def _followed(self) -> dict:
+        """The open documents the components show, each as edited so far: changes when one is edited in its tab."""
+        live = {c.link: self.live_docs[c.link] for c in self.components if c.link in self.live_docs}
+        return {n: (id(d), getattr(d, "revision", 0)) for n, d in live.items()}
+
+    def follow_edits(self) -> None:
+        """Solve again when a part it shows was edited in its own tab since the last solve: its mates may have moved."""
+        if getattr(self, "_solved_for", None) not in (None, self._followed()):
+            self._solve_again()
+
+    def _solve_again(self) -> None:
+        """Solve after a part it shows changed outside it: unsaved changes only when that moved a component (the
+        part's own changes are its file's)."""
+        dirty, before = self.dirty, [c.x.copy() for c in self.components]
+        self.revision += 1
+        self.solve()
+        self.dirty = dirty or any(not np.allclose(c.x, x, atol=1e-9) for c, x in zip(self.components, before))
+
+    def _of_file(self, file) -> list:
+        """The components whose own file is `file`."""
+        key = str(Path(file).resolve()).lower()
+        base = Path(self.path).parent if self.path else Path.cwd()
+        named = [(c, component_file({"file": c.file}, base)) for c in self._all_components() if c.file]
+        return [c for c, f in named if f is not None and str(f.resolve()).lower() == key]
+
+    def _parts_changed(self, changed: list) -> None:
+        for c in changed:
+            c._doc = None
+        self._unshare(changed)
+        self.__dict__.pop("_ent_cache", None)
+        self.__dict__.pop("_cut_cache", None)
+        self._solve_again()
+
+    def follow_file(self, file, name: str) -> None:
+        """The part in `file` is open as document `name`: the components that refer to the file show it, as they do
+        when the assembly is opened while its parts are open."""
+        changed = [c for c in self._of_file(file) if c.link != name or name not in self.live_docs]
+        if changed:
+            for c in changed:
+                c.link, c.missing = name, False
+            self._parts_changed(changed)
+
+    def file_closed(self, file, name: str) -> None:
+        """Document `name`, the part in `file`, was closed: the components that followed it show the part as it is
+        in the file, not as it was when the assembly was last saved."""
+        changed = [c for c in self._of_file(file) if c.link == name and not c.is_subassembly]
+        if not changed:
+            return
+        try:
+            part = json.loads(Path(file).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return  # (gone or unreadable: the copy in the assembly)
+        for c in changed:
+            c.part = part
+        self._parts_changed(changed)
+
     def has_newer_parts(self) -> bool:
         """Whether a component's part (or a part inside a subassembly) was saved by a newer openswx: open_part then
         opens the assembly view only, as for an assembly file of a newer format."""
@@ -1484,6 +1540,7 @@ class AssemblyDocument:
         """Solve the mates. hold: {component: rotvec} orientations kept while the rest solves (Rotate
         Component drives mechanical mates this way: the turned part may still slide); hold_pose:
         {component: x} whole poses kept (a dragged part leading)."""
+        self._solved_for = self._followed()
         free, idx, x0, ents, comp_x, residuals = self._mate_system(hold or {}, hold_pose or {})
         res0, owners = residuals(x0)
 
@@ -1557,7 +1614,8 @@ class AssemblyDocument:
     def summary(self) -> dict:
         # mass properties integrate every component: reuse them while nothing has moved or changed
         key = (self.revision, tuple(tuple(np.round(c.x, 9)) for c in self.components),
-               tuple(id(c.part) for c in self.components))
+               tuple(id(c.part) for c in self.components),
+               self._followed())
         cached = getattr(self, "_mp_cache", None)
         if cached and cached[0] == key:
             mp = cached[1]

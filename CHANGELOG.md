@@ -6,6 +6,19 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Added
+
+- **Open Part** from an assembly: right-click a part in the tree, or a face or edge in the view, to open it in its
+  own tab. A part with its own file opens that file, and the assembly shows your edits. A part stored only in the
+  assembly opens as an independent "(copy)"; use Edit Part in context to change it in the assembly. For agents:
+  `open_component`.
+
+### Fixed
+
+- Closing a part's tab after saving it no longer puts the part back, in an open assembly, to how it was when the
+  assembly was last saved.
+- After a part is edited in its own tab, the assembly's mates and volume follow when you go back to it.
+
 ## 0.7.2 (2026-12-23)
 
 Fixes for the macOS desktop window, for assembly tools that ignored part of the selection, and for path-traced renders.

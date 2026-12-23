@@ -45,6 +45,163 @@ def _assembly(folder: Path, name="Asm") -> str:
     return S.save_part(str(folder / f"{name}.oswasm"))["saved"]
 
 
+def test_open_nested_component_in_a_separate_tab(tmp_path):
+    _close_all()
+    _plate()
+    S.new_assembly("Fixture")
+    S.insert_component("Plate", position=[100, 0, 0])
+    asm = S.APP.asm
+    c = asm.components[0]
+    c.name, c.link = "Frame-1/Rail-2/Plate-1", None
+    path = S.save_part(str(tmp_path / "Fixture.oswasm"))["saved"]
+    _close_all()
+    S.open_part(path)
+    asm = S.APP.asm
+    before = json.dumps(asm.to_dict(), sort_keys=True)
+    part = S.call("open_component", {"component": c.name})
+    assert part["volume_mm3"] == pytest.approx(40 * 20 * 5)
+    assert part["path"] is None and "context" not in S.get_mesh()
+    assert S.get_mass_properties()["bounding_box"]["max"][0] == pytest.approx(40.)
+    S.edit_feature(_extrude(), {"depth": 10})
+    S.activate_document("Fixture")
+    assert not asm.dirty and json.dumps(asm.to_dict(), sort_keys=True) == before
+    assert S.get_mass_properties()["volume"] == pytest.approx(40 * 20 * 5)
+    reopened = S.call("open_component", {"component": c.name})
+    assert reopened["name"] == part["name"] and reopened["volume_mm3"] == pytest.approx(40 * 20 * 10)
+    assert len(S.list_documents()["documents"]) == 2
+
+
+def test_open_component_reuses_linked_part():
+    _close_all()
+    _pin()
+    S.new_assembly("Fixture")
+    S.insert_component("Pin")
+    part = S.call("open_component", {"component": "Pin-1"})
+    assert part["name"] == "Pin" and S.APP.active == "Pin"
+    assert len(S.list_documents()["documents"]) == 2
+
+
+def _component(name):
+    return next(c for c in S.APP.documents["Asm"].components if c.name == name)
+
+
+def test_open_component_opens_the_parts_own_file_and_the_assembly_follows_it(tmp_path):
+    _close_all()
+    path = _assembly(tmp_path)
+    _close_all()
+    S.open_part(path)
+    part = S.call("open_component", {"component": "Plate-1"})
+    assert part["name"] == "Plate" and Path(part["path"]).samefile(tmp_path / "Plate.oswprt")
+    S.edit_feature(_extrude(), {"depth": 10})
+    S.activate_document("Asm")
+    assert not S.APP.asm.dirty
+    assert S.get_model()["volume_mm3"] == pytest.approx(40 * 20 * 10 + PIN)
+    assert S.call("open_component", {"component": "Plate-1"})["name"] == "Plate"
+    assert len(S.list_documents()["documents"]) == 2
+    S.save_part()
+    S.close_document("Plate")  # (the assembly was not saved since: the part is still as it is in its file)
+    S.activate_document("Asm")
+    assert S.get_model()["volume_mm3"] == pytest.approx(40 * 20 * 10 + PIN)
+    assert S.call("open_component", {"component": "Plate-1"})["volume_mm3"] == pytest.approx(40 * 20 * 10)
+
+
+def test_closing_an_opened_component_without_saving_drops_its_edits(tmp_path):
+    _close_all()
+    path = _assembly(tmp_path)
+    _close_all()
+    S.open_part(path)
+    S.call("open_component", {"component": "Plate-1"})
+    S.edit_feature(_extrude(), {"depth": 10})
+    S.close_document("Plate")
+    S.activate_document("Asm")
+    assert S.get_model()["volume_mm3"] == pytest.approx(40 * 20 * 5 + PIN)
+
+
+def test_mated_parts_follow_an_edit_made_in_the_parts_tab():
+    """The pin stands on the plate's top face (z = the plate's depth), so it rises with it."""
+    _close_all()
+    _plate()
+    _pin()
+
+    def face(name, z):
+        S.activate_document(name)
+        return next(f["id"] for f in S.get_topology()["faces"] if f["type"] == "plane" and abs(f["normal"][2]) > 0.9
+                    and f["point"][2] == pytest.approx(z))
+
+    top, foot = face("Plate", 5), face("Pin", 0)
+    S.new_assembly("Asm")
+    S.insert_component("Plate")
+    S.insert_component("Pin", position=[10, 10, 5])
+    S.add_mate("coincident", f"Plate-1/{top}", f"Pin-1/{foot}")
+    assert _component("Pin-1").x[5] == pytest.approx(5)
+    S.call("open_component", {"component": "Plate-1"})
+    S.edit_feature(_extrude(), {"depth": 10})
+    assert S.activate_document("Asm")["volume_mm3"] == pytest.approx(40 * 20 * 10 + PIN)
+    assert _component("Pin-1").x[5] == pytest.approx(10)
+
+
+def test_open_component_uses_the_tab_its_file_is_already_open_in(tmp_path):
+    _close_all()
+    path = _assembly(tmp_path)
+    _close_all()
+    S.open_part(path)
+    S.open_part(str(tmp_path / "Plate.oswprt"))
+    _component("Plate-1").link = None  # (not followed yet)
+    S.activate_document("Asm")
+    assert S.call("open_component", {"component": "Plate-1"})["name"] == "Plate"
+    assert len(S.list_documents()["documents"]) == 2 and _component("Plate-1").link == "Plate"
+
+
+def test_open_component_with_a_missing_file_opens_a_copy_and_says_so(tmp_path):
+    _close_all()
+    path = _assembly(tmp_path)
+    _close_all()
+    (tmp_path / "Plate.oswprt").unlink()
+    S.open_part(path)
+    part = S.call("open_component", {"component": "Plate-1"})
+    assert part["name"] == "Plate (copy)" and part["path"] is None and "Plate.oswprt" in part["warning"]
+    assert part["volume_mm3"] == pytest.approx(40 * 20 * 5)
+
+
+def test_open_component_never_takes_the_place_of_another_document(tmp_path):
+    _close_all()
+    path = _assembly(tmp_path)
+    _close_all()
+    S.open_part(path)
+    _component("Plate-1").link = None
+    _plate(depth=7)  # (another, unsaved Plate)
+    other = S.APP.documents["Plate"]
+    S.activate_document("Asm")
+    with pytest.raises(S.CommandError, match="another document named 'Plate' is open"):
+        S.call("open_component", {"component": "Plate-1"})
+    assert S.APP.documents["Plate"] is other and S.APP.active == "Asm"
+
+
+def test_an_agent_opens_no_component_file_outside_its_workspace(tmp_path, monkeypatch):
+    _close_all()
+    path = _assembly(tmp_path)
+    _close_all()
+    S.open_part(path)
+    (tmp_path / "ws").mkdir()
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(tmp_path / "ws"))
+    with pytest.raises(S.CommandError, match="outside the agent workspace"):
+        S.call("open_component", {"component": "Plate-1"}, origin="agent")
+    assert list(S.APP.documents) == ["Asm"]
+
+
+def test_open_component_refuses_a_subassembly_without_switching_tabs():
+    _close_all()
+    _plate()
+    S.new_assembly("Frame")
+    S.insert_component("Plate")
+    S.new_assembly("Fixture")
+    S.insert_component("Frame")
+    before = S.list_documents()
+    with pytest.raises(S.CommandError, match="part component"):
+        S.call("open_component", {"component": "Frame-1"})
+    assert S.list_documents() == before
+
+
 def test_saving_an_assembly_writes_each_part_to_its_own_file(tmp_path):
     _close_all()
     path = _assembly(tmp_path)
