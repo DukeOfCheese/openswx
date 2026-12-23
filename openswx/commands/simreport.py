@@ -64,6 +64,23 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
     doc, r = _result()
     mat = getattr(doc, "material", {}) or {}
     study = doc.study
+    if getattr(doc, "kind", "part") == "assembly":  # (each component has its own part's material)
+        parts_ = [(c.name, getattr(c.doc(doc.live_docs), "material", None) or {}) for c, _ in doc.assembled_shapes(shown=False)]
+        material = [(f"Material of {n}", f"{m.get('name') or '(none)'}, E = {_num(m.get('elastic_modulus'))} MPa, "
+                                         f"Poisson ratio {_num(m.get('poisson'))}") for n, m in parts_]
+        grams = doc.mass_properties()["mass"]
+    else:
+        from openswx.core.features import mass_properties
+        material = [("Material", mat.get("name") or "(none)"), ("Elastic modulus", f"{_num(mat.get('elastic_modulus'))} MPa"),
+                    ("Poisson ratio", _num(mat.get("poisson")))]
+        grams = mass_properties(doc.body, mat.get("density", 1000.0))["mass"]
+    kind = r.get("mesh") or "voxel (hexahedral, finite-cell)"
+    if kind.startswith("tetrahedral"):
+        about = ("Quadratic tetrahedra that follow the faces: peak stresses at fillets and holes are resolved as the "
+                 "elements get smaller; at a sharp inside corner the stress has no limit and grows with every refinement.")
+    else:
+        about = ("Voxel (finite-cell) hexahedra with incompatible modes: displacements and stresses in the bulk are "
+                 "reliable; peak stresses at curved boundaries and sharp corners are approximate.")
     png = ""
     try:
         png = S.get_view_image.__wrapped__(view="isometric", width=900, height=600)["png_base64"]
@@ -90,17 +107,14 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
              f"<p class='muted'>openswx {html.escape(__import__('openswx').__version__)}, {datetime.date.today().isoformat()}</p>"]
     if png:
         parts.append(f"<img alt='model' src='data:image/png;base64,{png}'>")
-    parts += ["<h2>Model</h2>", _table([("Document", doc.name), ("Material", mat.get("name") or "(none)"),
-                                        ("Elastic modulus", f"{_num(mat.get('elastic_modulus'))} MPa"),
-                                        ("Poisson ratio", _num(mat.get("poisson_ratio"))),
+    parts += ["<h2>Model</h2>", _table([("Document", doc.name), *material,
                                         ("Yield strength", f"{_num(r.get('yield_strength'))} MPa"),
+                                        ("Mass", f"{_num(grams, 6)} g"),
                                         ("Volume", f"{_num(r.get('mesh_volume'), 6)} mm3 (as meshed)")]),
               "<h2>Study</h2>", _table(fixtures + loads or [("", "no fixtures or loads recorded")]),
-              "<h2>Mesh</h2>", _table([("Element size", f"{_num(r.get('element_size'))} mm"), ("Elements", r.get("elements")),
+              "<h2>Mesh</h2>", _table([("Mesh", kind), ("Element size", f"{_num(r.get('element_size'))} mm"), ("Elements", r.get("elements")),
                                        ("Nodes", r.get("nodes")), ("Degrees of freedom", r.get("dofs"))]),
-              "<p class='muted'>Voxel (finite-cell) hexahedra with incompatible modes: displacements and stresses in "
-              "the bulk are reliable; peak stresses at curved boundaries and sharp corners are approximate. Halve the "
-              "element size and compare before relying on a peak value.</p>",
+              f"<p class='muted'>{about} Halve the element size and compare before relying on a peak value.</p>",
               "<h2>Results</h2>", _table([("Maximum displacement", f"{_num(r.get('max_displacement'))} mm"),
                                           ("Maximum von Mises stress", f"{_num(r.get('max_von_mises'))} MPa"),
                                           ("Result", verdict),

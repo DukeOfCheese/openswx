@@ -190,3 +190,37 @@ def test_results_end_when_a_part_is_edited_in_its_own_tab():
     S.APP.active = "Bars"
     with pytest.raises(CommandError, match="run the static study"):
         call("simulation_probe", {"points": [[25, 5, 0]]})
+
+
+# --- the simulation report
+
+def cells(path):
+    page = path.read_text(encoding="utf-8")
+    return page, dict(re.findall(r"<tr><th>([^<]*)</th><td>([^<]*)</td></tr>", page))
+
+
+def test_simulation_report_gives_the_material_mass_and_mesh(tmp_path):
+    bar("Rod", "AISI 1020")
+    pull()
+    mat = S.APP.doc.material
+    call("simulation_run", {"element_size": 5, "mesh": "voxel"})
+    result = S.APP.sim_result[1]
+    call("simulation_report", {"path": str(tmp_path / "r.html")})
+    page, row = cells(tmp_path / "r.html")
+    assert float(row["Poisson ratio"]) == pytest.approx(mat["poisson"])
+    assert float(row["Mass"].split()[0]) == pytest.approx(5000 * mat["density"] * 1e-6, rel=1e-3)  # g
+    assert "Voxel" in page
+    result["mesh"] = "tetrahedral (quadratic, curvature-based)"
+    call("simulation_report", {"path": str(tmp_path / "r.html")})
+    page, row = cells(tmp_path / "r.html")
+    assert "Voxel" not in page and row["Mesh"].startswith("tetrahedral")
+
+
+def test_simulation_report_names_each_components_material(tmp_path):
+    two_bars()
+    call("simulation_run", {"element_size": 5, "mesh": "voxel"})
+    call("simulation_report", {"path": str(tmp_path / "r.html")})
+    page, row = cells(tmp_path / "r.html")
+    assert "AISI 1020" in page and "6061-T6 (SS)" in page and "None" not in page
+    kg = sum(5000e-9 * S.APP.documents[n].material["density"] for n in ("Steel", "Alu"))
+    assert float(row["Mass"].split()[0]) == pytest.approx(1000 * kg, rel=1e-3)
