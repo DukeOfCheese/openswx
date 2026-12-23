@@ -635,13 +635,15 @@ const MIXIN = {
     if (!pid) return this.toast("Open the project first: a cloud part is made in a project", "err");
     this.modal("New Cloud Part", `<div class="field"><label>Name</label><input id="cl-cname" value="Part" maxlength="200"></div>
       <p class="muted">Made in <b>${esc(at.name)}</b> on the server: everyone in the project can open it and edit it with you, whether or not you are online.</p>`, async () => {
+      const shown = this.homeShown; // (as in fbOpenEntry)
       const r = await this.run("collab_new_part", { project: pid, name: $("#cl-cname").value.trim() || "Part" });
       if ((at.key || "").startsWith("folder:") && r.result?.document_id) {
         const m = await this.api("/api/command", { name: "files_move", args: { root: "cloud", key: `doc:${r.result.document_id}`, to_root: "cloud", to_key: at.key } });
         if (!m.ok) this.toast(`Made in the project, not in ${esc(at.name)}: ${esc(m.error)}`, "warn", { html: true });
       }
       this.fbChanged([at]);
-      this.homeHide(); this.vp.setView("trimetric"); this.vp.zoomFit(); this.refreshCollab();
+      if (this.homeShown === shown) this.homeHide();
+      this.vp.setView("trimetric"); this.vp.zoomFit(); this.refreshCollab();
     }, "part");
   },
 
@@ -654,9 +656,11 @@ const MIXIN = {
       <p class="muted">Made in <b>${esc(at.name)}</b> on the server: everyone in the project can open it and edit it with you. Put the project's cloud parts into it with Insert.</p>`, async () => {
       const args = { project: pid, name: $("#cl-aname").value.trim() || "Assem1" };
       if ((at.key || "").startsWith("folder:")) args.folder = at.key.slice(7);
+      const shown = this.homeShown; // (as in fbOpenEntry)
       await this.run("collab_new_assembly", args);
       this.fbChanged([at]);
-      this.homeHide(); this.vp.setView("trimetric"); this.vp.zoomFit(); this.refreshCollab();
+      if (this.homeShown === shown) this.homeHide();
+      this.vp.setView("trimetric"); this.vp.zoomFit(); this.refreshCollab();
     }, "assembly");
   },
 
@@ -1003,10 +1007,13 @@ const MIXIN = {
   },
 
   async fbIssueOpen(it) {
+    const shown = this.homeShown; // (as in fbOpenEntry)
     const r = await this.commandOrJob("collab_issue_open", { id: it.id });
     await this.refresh();
     if (!r.ok) return this.toast(r.error, "err");
-    this.refreshCollab(); this.homeHide(); this.vp.zoomFit(false);
+    this.refreshCollab();
+    if (this.homeShown === shown) this.homeHide();
+    this.vp.zoomFit(false);
   },
 
   async fbIssueApply(it) {

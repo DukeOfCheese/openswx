@@ -18,6 +18,7 @@ formats or commands; files are migrated automatically and the change is listed h
 - Closing a part's tab after saving it no longer puts the part back, in an open assembly, to how it was when the
   assembly was last saved.
 - After a part is edited in its own tab, the assembly's mates and volume follow when you go back to it.
+- Home stays open if you go back to it while a new cloud part or assembly is still opening.
 
 ## 0.7.2 (2026-12-23)
 
