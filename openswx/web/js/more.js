@@ -877,18 +877,19 @@ const MIXIN = {
     if (!r) return;
     if (!r.dimensions.length) return this.toast("This part has no dimensions yet.");
     const types = ["none", "symmetric", "bilateral", "limit", "fit"];
-    const factor = (d) => (d.unit === "mm" ? UNITS.f : 1);
+    const unit = UNITS.name, f = UNITS.f; // (as shown: an agent may change the document's units before OK)
+    const factor = (d) => (d.unit === "mm" ? f : 1);
     const show = (d, v) => (v == null ? "" : String(+(v / factor(d)).toFixed(6)));
     const rows = r.dimensions.map((d, i) => {
       const t = d.tolerance || { type: "none" };
-      return `<tr data-i="${i}"><td>${escapeHtml(d.dimension)}</td><td>${d.value == null ? "" : +(d.value / factor(d)).toFixed(4)}</td><td>${d.unit === "mm" ? UNITS.name : d.unit === "deg" ? "°" : ""}</td>
+      return `<tr data-i="${i}"><td>${escapeHtml(d.dimension)}</td><td>${d.value == null ? "" : +(d.value / factor(d)).toFixed(4)}</td><td>${d.unit === "mm" ? unit : d.unit === "deg" ? "°" : ""}</td>
         <td><select class="tt">${types.map((x) => `<option${x === t.type ? " selected" : ""}>${x}</option>`).join("")}</select></td>
         <td><input class="tp" type="number" step="any" min="0" value="${show(d, t.plus)}" style="width:70px"></td>
         <td><input class="tm" type="number" step="any" min="0" value="${show(d, t.minus)}" style="width:70px"></td>
         <td><input class="tf" value="${escapeHtml(t.fit || "")}" placeholder="H7" style="width:60px"></td>
         <td>${d.min == null ? "" : `${show(d, d.min)} … ${show(d, d.max)}`}</td></tr>`;
     }).join("");
-    this.modal("Dimension Tolerances", `<p>Symmetric: ± plus. Bilateral and limit: +plus / −minus. Fit: an ISO 286 class (H7, g6, ...). Lengths are in ${UNITS.name}, angles in degrees.</p>
+    this.modal("Dimension Tolerances", `<p>Symmetric: ± plus. Bilateral and limit: +plus / −minus. Fit: an ISO 286 class (H7, g6, ...). Lengths are in ${unit}, angles in degrees.</p>
       <div style="max-height:50vh;overflow:auto"><table class="dw-bom"><tr><th>Dimension</th><th>Value</th><th>Unit</th><th>Type</th><th>Plus</th><th>Minus</th><th>Fit</th><th>Limits</th></tr>${rows}</table></div>`,
     async () => {
       for (const tr of document.querySelectorAll("#modal-box tr[data-i]")) {

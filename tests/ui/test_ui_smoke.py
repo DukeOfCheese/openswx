@@ -133,6 +133,8 @@ def test_tolerance_dialog_is_in_the_documents_units(page):
     sketch = next(n for n in rows if n.endswith("@Sketch1"))
     assert rows[sketch] == ["1.5748", "in", "0.003937"]  # (40 mm and 0.1 mm)
     assert rows["D1@Boss-Extrude1"] == ["0.2362", "in", ""] and rows["D3@Boss-Extrude1"][1] == "°"
+    # another client changes the units while the dialog is open: what it shows and takes is still inches
+    page.evaluate("async () => { await T.run('set_units', {units: 'mm'}); await window.app.refresh(); }")
     page.evaluate("""() => { for (const r of document.querySelectorAll('#modal-box tr[data-i]')) {
         const plus = {'D1@Boss-Extrude1': '0.01', 'D3@Boss-Extrude1': '0.5'}[r.cells[0].textContent];
         if (plus) { r.querySelector('.tt').value = 'symmetric'; r.querySelector('.tp').value = plus; } } T.ok(); }""")
