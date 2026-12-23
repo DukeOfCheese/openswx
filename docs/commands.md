@@ -3793,7 +3793,7 @@ Live collaboration status: the server and who is signed in, and for every open c
 collab_projects()
 ```
 
-The organisations and projects you can use on the collaboration server: [{id, name, role, projects: [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be reached, the list last seen here is given, with offline: true and saved_at (the time it was seen).
+The organisations and projects you can use on the collaboration server: [{id, name, role, projects: [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be reached, the list last seen here is given, with offline: true and saved_at (the time it was seen). On a server with several regions, an organisation whose region cannot be reached has unavailable: true and the projects seen here last; the others are listed as usual.
 
 ### `collab_create_project` *(read-only)*
 

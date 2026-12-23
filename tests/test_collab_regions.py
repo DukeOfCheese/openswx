@@ -65,6 +65,8 @@ class World:
         self.down = set()  # (hosts that cannot be reached)
         self.wrong = {}  # path -> the api_base a 421 gives, whatever host asks
         self.invite_at = B
+        self.status = {}  # (host -> the status it answers everything with)
+        self.server_status = None  # (what GET /api/server answers instead)
 
     def __call__(self, request):
         host = f"{request.url.scheme}://{request.url.netloc.decode()}"
@@ -73,6 +75,10 @@ class World:
         self.seen.append((request.method, host, path, request.headers.get("authorization"), body))
         if request.url.host in self.down:
             raise httpx.ConnectError("down", request=request)
+        if path == "/api/server" and self.server_status:
+            return httpx.Response(self.server_status, json={"detail": "busy"})
+        if host in self.status and path != "/api/server":
+            return httpx.Response(self.status[host], json={"detail": "x"})
         return self.answer(request.method, host, path, body)
 
     def answer(self, method, host, path, body):
@@ -259,18 +265,18 @@ def test_a_request_to_another_host_loses_the_token(world):
     assert world.seen[-1][3] == f"Bearer {TOKEN}"
 
 
-def test_a_redirect_is_not_followed(world, monkeypatch):
-    seen = []
-
-    def moved(request):
-        seen.append(request.url.host)
-        return httpx.Response(307, headers={"Location": "https://evil.example/api/orgs"})
-    monkeypatch.setattr(regions, "_direct", lambda: httpx.MockTransport(moved))
-    sign_in()
-    assert get("/api/orgs").status_code == 307
-    with auth.http(A) as c:
-        assert c.get("/api/orgs").status_code == 307
-    assert set(seen) == {"collab.example.com"}
+def test_a_redirect_is_not_followed():
+    a, evil = Live(), Live()
+    try:
+        a.answer = lambda method, path, body: (307, {}, {"location": evil.url + "/api/orgs"})
+        sign_in(a.url)
+        assert get("/api/orgs", a.url).status_code == 307
+        with auth.http(a.url) as c:
+            assert c.get("/api/orgs").status_code == 307
+        assert len(a.seen) == 2 and not evil.seen
+    finally:
+        a.close()
+        evil.close()
 
 
 def test_the_network_token_is_for_the_server_and_its_regions_only(world):
@@ -551,6 +557,7 @@ class Live:
         self.seen: list = []  # (method or "WS", path, authorization, body or first frame)
         self.answer = lambda method, path, body: (200, {})
         self.redirect = None
+        self.closes: list = []  # (the close code of each next WebSocket, after its first frame)
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         self.port = s.getsockname()[1]
@@ -575,6 +582,9 @@ class Live:
             await send({"type": "websocket.accept"})
             got = await receive()
             self.seen.append(("WS", path, given, got.get("bytes")))
+            if self.closes:
+                await send({"type": "websocket.close", "code": self.closes.pop(0)})
+                return
             while (await receive())["type"] != "websocket.disconnect":
                 pass
             return
@@ -585,9 +595,11 @@ class Live:
             if not m.get("more_body"):
                 break
         self.seen.append((scope["method"], path, given, body))
-        status, answer = self.answer(scope["method"], path, body)
+        status, answer, *more = self.answer(scope["method"], path, body)
         data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
-        await send({"type": "http.response.start", "status": status, "headers": [(b"content-length", str(len(data)).encode())]})
+        extra = [(k.encode(), v.encode()) for k, v in (more[0] if more else {}).items()]
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-length", str(len(data)).encode()), *extra]})
         await send({"type": "http.response.body", "body": data})
 
     def close(self):
@@ -771,3 +783,467 @@ def test_with_no_connection_nothing_is_called_not_found(world, doc):
     world.down |= {"collab.example.com", "us-1.example.com"}
     with pytest.raises(httpx.ConnectError):
         get(f"/api/documents/{doc}")
+
+
+# ------------------------------------------------------------------------------------- "gone" is not guessed
+
+
+def keep_in_recent(monkeypatch):
+    """Cloud._gone, watched."""
+    from openswx.collab import store
+    forgotten = []
+    monkeypatch.setattr(store, "forget_document",
+                        lambda host, doc: forgotten.append(doc) or store.Forgotten(store.REMOVED))
+    return forgotten
+
+
+def stat(doc):
+    from openswx.files import cloud
+    return cloud.root().stat(f"doc:{doc}")
+
+
+@pytest.mark.parametrize("status", [503, 404, 500])
+def test_nothing_is_gone_while_the_region_list_cannot_be_read(world, monkeypatch, status):
+    """A new sign-in, or the first run after upgrading (no regions.json), and GET /api/server fails."""
+    from openswx.files import cloud
+    forgotten = keep_in_recent(monkeypatch)
+    sign_in()
+    world.server_status = status
+    with pytest.raises(cloud.OfflineError):
+        stat("db")
+    assert not forgotten
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/db")
+
+
+def test_a_saved_list_is_not_enough_in_a_new_run(world, monkeypatch):
+    forgotten = keep_in_recent(monkeypatch)
+    sign_in()
+    list_everything()
+    restart()
+    world.server_status = 503
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/dz")
+    assert not forgotten
+
+
+@pytest.mark.parametrize("status", [401, 408, 425, 429, 302, 307, 500, 502, 503])
+def test_a_region_that_could_not_be_asked_is_not_a_not_found(world, monkeypatch, status):
+    forgotten = keep_in_recent(monkeypatch)
+    sign_in()
+    world.status[B] = status
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/db")
+    assert not forgotten
+
+
+@pytest.mark.parametrize("status", [400, 403, 409, 413, 422, 421])
+def test_a_regions_own_answer_is_given_not_the_first_404(world, status):
+    sign_in()
+    world.status[B] = status
+    assert get("/api/documents/db").status_code == status
+
+
+@pytest.mark.parametrize("status, expected", [(200, True), (403, True), (404, True), (500, False), (429, False),
+                                              (400, False), (409, False)])
+def test_before_a_websocket_the_status_counts(world, status, expected):
+    sign_in()
+    get("/api/orgs")
+    if status != 200:
+        world.status[B] = status
+    assert regions.of(A).locate("db", TOKEN) is expected
+
+
+def test_before_a_websocket_an_ended_session_is_left_to_the_sign_in(world):
+    sign_in()
+    get("/api/orgs")
+    world.status[A] = 401
+    assert regions.of(A).locate("db", TOKEN) is True
+
+
+def moved_to_eu(world):
+    """ob was learned in B, and now lives in C."""
+    world.listed = [{"id": i, "name": i.upper(), "api_base": u} for i, u in (("home", A), ("us", B), ("eu", C))]
+    sign_in()
+    list_everything()
+    with auth.shared(A) as c:
+        c.get("/api/projects/pb/folders")
+    world.orgs["ob"] = C
+    world.seen.clear()
+
+
+@pytest.mark.parametrize("path", ["/api/documents/db", "/api/projects/pb/documents"])
+def test_an_organisation_that_moved_is_found_through_what_it_holds(world, path):
+    moved_to_eu(world)
+    assert get(path).status_code == 200
+    assert regions.of(A).base_for(path) == C
+    for other in ("/api/documents/db/ws", "/api/projects/pb/blobs", "/api/orgs/ob/projects"):
+        assert regions.of(A).base_for(other) == C
+    world.seen.clear()
+    get(path)
+    assert [h for _m, h, *_ in world.seen] == [C]
+
+
+def test_a_learned_document_that_is_deleted_is_asked_everywhere_and_then_believed(world):
+    moved_to_eu(world)
+    world.orgs["ob"] = "nowhere"
+    assert get("/api/documents/db").status_code == 404
+    assert {h for _m, h, *_ in world.seen} == {A, B, C}
+    world.down.add("eu-1.example.com")
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/db")
+
+
+def test_an_unlearned_write_is_found_with_a_get_first(world):
+    world.listed = [{"id": i, "name": i, "api_base": u} for i, u in (("home", A), ("us", B), ("eu", C))]
+    sign_in()
+    world.orgs["ob"] = C
+    with auth.shared(A) as c:
+        assert c.patch("/api/documents/db", json={"name": "N"}).status_code == 200
+    assert [(m, h) for m, h, p, *_ in world.seen if p == "/api/documents/db"] == [
+        ("PATCH", A), ("GET", B), ("GET", C), ("PATCH", C)]
+
+
+# --------------------------------------------------------------------------------------------- the file
+
+
+def writes(monkeypatch):
+    count = []
+    real = regions.os.replace
+    monkeypatch.setattr(regions.os, "replace", lambda a, b: count.append(str(b)) or real(a, b))
+    return count
+
+
+@pytest.mark.parametrize("what", ["documents", "folders"])
+def test_one_answer_writes_the_file_once(world, monkeypatch, what):
+    w = World()
+
+    def server(request):
+        if request.url.path == f"/api/projects/pb/{what}" and request.url.host == "us-1.example.com":
+            return httpx.Response(200, json=[{"id": f"x{n}", "project_id": "pb"} for n in range(2000)])
+        return w(request)
+    monkeypatch.setattr(regions, "_direct", lambda: httpx.MockTransport(server))
+    sign_in()
+    get("/api/orgs")
+    get("/api/orgs/ob/projects")
+    count = writes(monkeypatch)
+    assert len(get(f"/api/projects/pb/{what}").json()) == 2000
+    assert len([p for p in count if p.endswith("regions.json")]) == 1
+    assert regions.of(A).base_for("/api/documents/x1999" if what == "documents" else "/api/folders/x1999") == B
+
+
+def test_an_organisation_no_longer_listed_loses_its_entries(world):
+    sign_in()
+    list_everything()
+    del world.orgs["ob"]
+    get("/api/orgs")
+    saved = (auth.folder() / "regions.json").read_text(encoding="utf-8")
+    assert not any(f'"{x}"' in saved for x in ("ob", "pb", "db"))
+
+
+def test_another_account_starts_with_no_routes(world):
+    sign_in()
+    list_everything()
+    auth._remember(A, {"token": "other", "user": {"id": "u2"}})
+    assert regions.of(A).base_for("/api/documents/db") == A
+    restart()
+    assert regions.of(A).base_for("/api/documents/db") == A
+
+
+def test_the_same_account_keeps_its_routes(world):
+    sign_in()
+    list_everything()
+    sign_in(token="again")
+    assert regions.of(A).base_for("/api/documents/db") == B
+
+
+def test_a_torn_file_is_ignored_and_written_over(world):
+    sign_in()
+    (auth.folder() / "regions.json").write_text('{"https|collab', encoding="utf-8")
+    list_everything()
+    restart()
+    assert regions.of(A).base_for("/api/documents/db") == B
+
+
+def test_many_threads_at_once(world):
+    sign_in()
+    r = regions.of(A)
+    r.allow(world.listed)
+    r.learn_orgs([{"id": "ob", "api_base": B}])
+    failed = []
+
+    def work(n):
+        try:
+            for i in range(25):
+                r.learn_project(f"p{n}-{i}", "ob")
+                r.learn_document(f"d{n}-{i}", f"p{n}-{i}")
+                assert r.base_for(f"/api/documents/d{n}-{i}") == B
+        except Exception as exc:  # noqa: BLE001
+            failed.append(exc)
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not failed
+    restart()
+    assert all(regions.of(A).base_for(f"/api/documents/d{n}-24") == B for n in range(8))
+
+
+def test_another_process_does_not_write_routes_back_after_signing_out(world):
+    sign_in()
+    list_everything()
+    other = regions.Regions(A)  # (what another run of openswx holds: loaded from the same file)
+    assert other.base_for("/api/documents/db") == B
+    auth.forget()
+    other.learn_project("p-new", "ob")
+    saved = (auth.folder() / "regions.json").read_text(encoding="utf-8")
+    assert B not in saved and '"ob"' not in saved
+    assert other.base_for("/api/documents/db") == A
+
+
+def test_two_processes_share_the_file(world):
+    sign_in()
+    list_everything()
+    one, two_ = regions.Regions(A), regions.Regions(A)
+    one.learn_project("p1", "ob")
+    two_.learn_project("p2", "ob")
+    assert regions.Regions(A).base_for("/api/projects/p2") == B
+
+
+# --------------------------------------------------------------------------------------------- freshness
+
+
+def listings_of_server(world):
+    return [p for _m, _h, p, *_ in world.seen].count("/api/server")
+
+
+def test_the_list_is_read_again_after_a_while(world, monkeypatch):
+    sign_in()
+    get("/api/orgs")
+    get("/api/orgs")
+    assert listings_of_server(world) == 1
+    now = regions.time.monotonic()
+    monkeypatch.setattr(regions.time, "monotonic", lambda: now + 3600)
+    get("/api/orgs")
+    assert listings_of_server(world) == 2
+
+
+def test_the_list_is_read_again_when_a_region_cannot_be_reached(world):
+    sign_in()
+    list_everything()
+    world.down.add("us-1.example.com")
+    world.listed = [{"id": "us", "name": "US", "api_base": C}, {"id": "home", "name": "H", "api_base": A}]
+    world.orgs["ob"] = C
+    world.seen.clear()
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/db")
+    assert listings_of_server(world) == 0
+    assert get("/api/documents/db").status_code == 200
+    assert listings_of_server(world) == 1
+    assert regions.of(A).base_for("/api/documents/db") == C
+
+
+def test_a_proxy_from_the_environment_is_used(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append((self.path, self.headers.get("authorization")))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"[]")
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for name in ("http_proxy", "HTTP_PROXY"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{srv.server_address[1]}")
+        sign_in("http://collab.test")
+        assert get("/api/orgs", "http://collab.test").json() == []
+        assert seen == [("http://collab.test/api/orgs", f"Bearer {TOKEN}")]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# -------------------------------------------------------------------------------------------- old servers
+
+
+def old_server(a):
+    """A server of 0.3.0: no `regions`, and organisations without an api_base key."""
+    def answer(method, path, body):
+        if path == "/api/server":
+            return 200, {"protocol": 2}
+        if path == "/api/orgs":
+            return 200, [{"id": "ob", "name": "B", "role": "owner"}]
+        return 404, {}
+    a.answer = answer
+
+
+def log(a):
+    return [(m, p) for m, p, _a, _b in a.seen]
+
+
+@pytest.mark.parametrize("listed_first", [True, False])
+def test_reconnecting_to_an_old_server_asks_nothing_more(listed_first):
+    a = Live()
+    try:
+        old_server(a)
+        sign_in(a.url)
+        if listed_first:
+            get("/api/orgs", a.url)
+        a.closes = [1012, 1012, 1012]
+        n = connect(Part(a.url))
+        try:
+            wait_for(lambda: log(a).count(("WS", "/api/documents/db/ws")) == 4)
+        finally:
+            n.stop()
+        first = ("GET", "/api/orgs") if listed_first else ("GET", "/api/server")
+        assert log(a) == [first] + [("WS", "/api/documents/db/ws")] * 4
+    finally:
+        a.close()
+
+
+# ------------------------------------------------------------------------------------- 4404 on a WebSocket
+
+
+def learned(a):
+    with auth.shared(a.url) as c:
+        for path in ("/api/orgs", "/api/orgs/ob/projects", "/api/projects/pb/documents"):
+            assert c.get(path).status_code == 200
+
+
+def test_a_websocket_closed_as_gone_is_confirmed_over_http_first(two):
+    """The organisation moved: the region it was learned in closes the socket with 4404."""
+    a, b = two
+    c = Live()
+    try:
+        sign_in(a.url)
+        learned(a)
+        c.answer = b.answer
+        listed = [{"id": "home", "name": "H", "api_base": a.url}, {"id": "eu", "name": "EU", "api_base": c.url},
+                  {"id": "us", "name": "US", "api_base": b.url}]
+        regions.of(a.url).allow(listed)
+        b.answer = lambda method, path, body: (404, {})
+        b.closes = [4404]
+        part = Part(a.url)
+        n = connect(part)
+        try:
+            wait_for(lambda: any(s[0] == "WS" for s in c.seen))
+        finally:
+            n.stop()
+        assert not any(s == "gone" for s, _m in part.states)
+    finally:
+        c.close()
+
+
+def test_a_websocket_closed_as_gone_stops_when_every_region_agrees(two):
+    a, b = two
+    sign_in(a.url)
+    learned(a)
+    b.answer = lambda method, path, body: (404, {})
+    b.closes = [4404]
+    part = Part(a.url)
+    n = connect(part)
+    try:
+        wait_for(lambda: any(s == "gone" for s, _m in part.states))
+    finally:
+        n.stop()
+    assert ("GET", "/api/documents/db") in log(a) and ("GET", "/api/documents/db") in log(b)
+
+
+def test_a_websocket_closed_as_gone_waits_while_a_region_cannot_be_asked(two):
+    a, b = two
+    sign_in(a.url)
+    learned(a)
+    b.answer = lambda method, path, body: (503, {})
+    b.closes = [4404, 4404]
+    part = Part(a.url)
+    n = connect(part)
+    try:
+        wait_for(lambda: log(b).count(("WS", "/api/documents/db/ws")) >= 3)
+    finally:
+        n.stop()
+    assert not any(s == "gone" for s, _m in part.states)
+
+
+def test_a_websocket_waits_while_nothing_can_be_asked(world):
+    """Offline, before anything was listed in this run: no connection is tried, and only /api/server is asked."""
+    sign_in()
+    world.down |= {"collab.example.com"}
+    assert regions.of(A).locate("db", TOKEN) is False
+    assert [(h, p) for _m, h, p, *_ in world.seen] == [(A, "/api/server")]
+    n = net.Network(first_delay=0.01, max_delay=0.01)
+    part = Part(A)
+    n.attach(part)
+    try:
+        wait_for(lambda: sum(1 for s, _m in part.states if s == "offline") >= 3)
+    finally:
+        n.stop()
+    assert not any(s == "connecting" for s, _m in part.states)
+    assert {p for _m, _h, p, *_ in world.seen} == {"/api/server"}
+
+
+# ---------------------------------------------------------------------------------- one region down
+
+
+@pytest.mark.parametrize("failure", ["down", 502, 503])
+def test_one_failing_region_does_not_take_the_other_organisations_down(world, failure):
+    sign_in()
+    command("collab_projects")
+
+    def fail():
+        if failure == "down":
+            world.down.add("us-1.example.com")
+        else:
+            world.status[B] = failure
+    fail()
+    got = command("collab_projects")
+    assert "offline" not in got
+    orgs = {o["id"]: o for o in got["orgs"]}
+    assert [p["id"] for p in orgs["oa"]["projects"]] == ["pa"] and "unavailable" not in orgs["oa"]
+    assert orgs["ob"]["unavailable"] is True and [p["id"] for p in orgs["ob"]["projects"]] == ["pb"]
+
+    from openswx.files import cloud
+    root = cloud.root()
+    listing = {e.key: e for e in root.list(None)}
+    assert listing["org:ob"].sync["offline"] is True and not listing["org:oa"].sync
+    assert [e.key for e in root.list("org:ob")] == ["project:pb"]
+    with pytest.raises(cloud.OfflineError):
+        root.stat("project:not-there")
+
+
+def test_a_project_is_found_past_a_failing_region_and_never_called_missing(world):
+    sign_in()
+    world.down.add("us-1.example.com")
+    with auth.shared(A) as c:
+        from openswx.collab import commands_collab as CC
+        assert CC._project(c, "pa")["id"] == "pa"
+        with pytest.raises(S.DocumentError, match="cannot"):
+            CC._project(c, "pzz")
+
+
+def test_with_one_region_a_failure_is_as_before(world):
+    world.listed = [{"id": "home", "name": "H", "api_base": A}]
+    world.orgs = {"oa": A, "ob": A}
+    sign_in()
+    command("collab_projects")
+    w = world.answer
+
+    def answer(method, host, path, body):
+        return httpx.Response(502, json={}) if path == "/api/orgs/ob/projects" else w(method, host, path, body)
+    world.answer = answer
+    with pytest.raises(S.CommandError, match="listing projects"):
+        command("collab_projects")
+
+
+def test_an_invite_asks_the_signed_in_server_once(world):
+    sign_in()
+    command("collab_accept_invite", code="tok123")
+    assert [h for _m, h, p, *_ in world.seen if p == "/api/invites/accept"] == [A, B]
+    assert listings_of_server(world) == 1

@@ -382,6 +382,8 @@ class Network:
             else:
                 what = decide(code, error, conn.refused)
                 conn.refused = conn.refused + 1 if code == 4429 and error == "too_many_connections" else 0
+            if what[1] == "gone" and not await self._confirm_gone(conn):
+                what = ("wait", None, None)  # (it may have moved to another region)
             if what[0] == "stop":
                 log.warning("collaboration on %s stopped (%s)", conn.doc_id, code)
                 conn.stopped = True
@@ -497,6 +499,15 @@ class Network:
             if hello_sent and not conn.stopped:
                 await self._call(conn, "on_disconnected")
         return code, reason, welcomed, error
+
+    async def _confirm_gone(self, conn: _Conn) -> bool:
+        """Before a part is given up as gone (its local copy then goes too): asked once over HTTP."""
+        token = await self._token(conn)
+        if not token:
+            return False
+        from openswx.collab import regions
+        home = await asyncio.to_thread(regions.of, conn.client.server)
+        return await asyncio.to_thread(home.confirm_gone, conn.doc_id, token)
 
     async def _token(self, conn: _Conn) -> str | None:
         try:

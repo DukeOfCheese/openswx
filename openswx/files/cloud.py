@@ -375,6 +375,8 @@ class Cloud:
                 for p in o.get("projects") or []:
                     if isinstance(p, dict) and p.get("id") == pid:
                         return o, p
+        if any(o.get("unavailable") for o in self._orgs(False)[0]):
+            raise OfflineError(f"project {pid}: an organisation's region cannot be reached, so it cannot be looked up")
         raise FileNotFoundError(f"no project {pid} that you can use")
 
     @staticmethod
@@ -392,10 +394,11 @@ class Cloud:
     def _org_entry(self, o: dict, extra: dict) -> Entry:
         name = str(o.get("name") or o.get("id"))
         return Entry(ROOT, key_of("org", o["id"]), name, "folder", (name,), None, None, role=o.get("role"),
-                     sync=self._offline(extra), can=frozenset({"open"}))
+                     sync=self._offline(self._org_extra(o, extra)), can=frozenset({"open"}))
 
     def _project_entry(self, o: dict, p: dict, extra: dict) -> Entry:
         name = str(p.get("name") or p.get("id"))
+        extra = self._org_extra(o, extra)
         can = frozenset({"open"}) if extra else _can_project(p.get("role"))
         return Entry(ROOT, key_of("project", p["id"]), name, "folder", self._base(o, p), None, None,
                      role=p.get("role"), sync=self._offline(extra), can=can, library=self._is_library(p))
@@ -405,6 +408,11 @@ class Cloud:
         """The names down to a project: organisation, (Libraries,) project."""
         return (str(o.get("name") or o.get("id")), *(("Libraries",) if cls._is_library(p) else ()),
                 str(p.get("name") or p.get("id")))
+
+    @staticmethod
+    def _org_extra(o: dict, extra: dict) -> dict:
+        """An organisation whose region did not answer is offline by itself."""
+        return {"offline": True, "saved_at": None} if o.get("unavailable") and not extra else extra
 
     @staticmethod
     def _offline(extra: dict) -> dict | None:

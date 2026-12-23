@@ -433,7 +433,7 @@ def _check(r, what: str) -> None:
     or a stalled upload is worth trying again."""
     if r.status_code < 300:
         return
-    final = r.status_code not in (400, 401, 408, 421, 425, 429) and r.status_code < 500
+    final = r.status_code not in (400, 401, 408, 425, 429) and r.status_code < 500
     raise TransferError(f"{what}: {_detail(r)}", final)
 
 
@@ -453,19 +453,6 @@ class Http:
         return httpx.AsyncClient(base_url=regions.of(server).base_for(f"/api/projects/{_q(project)}/blobs"),
                                  headers={"Authorization": f"Bearer {token}"}, timeout=self.timeout, **kw)
 
-    @staticmethod
-    def _moved(server: str, project: str, r) -> None:
-        """A 421 (another region): the address it names, when allowed, is where the next try goes."""
-        if r.status_code != 421:
-            return
-        from openswx.collab import regions
-        try:
-            body = r.json()
-            body = body.get("detail", body)
-            regions.of(server).moved(f"/api/projects/{_q(project)}/blobs", body.get("api_base"))
-        except (ValueError, RecursionError, AttributeError):
-            pass
-
     async def missing(self, server: str, token: str, project: str, shas: list[str]) -> list[str]:
         import httpx
         out: list[str] = []
@@ -473,7 +460,6 @@ class Http:
             async with self._client(server, token, project) as c:
                 for i in range(0, len(shas), MISSING_BATCH):
                     r = await c.post(f"/api/projects/{_q(project)}/blobs/missing", json=shas[i:i + MISSING_BATCH])
-                    self._moved(server, project, r)
                     _check(r, "asking which blobs the server lacks")
                     got = r.json()
                     out += [s for s in got if isinstance(s, str)] if isinstance(got, list) else []
@@ -489,7 +475,6 @@ class Http:
                                 headers={"Content-Type": "application/octet-stream"})
         except httpx.HTTPError as exc:
             raise TransferError(f"cannot reach the collaboration server: {type(exc).__name__}") from exc
-        self._moved(server, project, r)
         _check(r, "uploading an imported body")
 
     async def get(self, server: str, token: str, project: str, sha: str, limit: int = MAX_BLOB) -> bytes:
@@ -500,7 +485,6 @@ class Http:
                 async with c.stream("GET", f"/api/projects/{_q(project)}/blobs/{_q(sha)}") as r:
                     if r.status_code >= 300:
                         await r.aread()
-                        self._moved(server, project, r)
                         _check(r, "downloading an imported body")
                     chunks, size = [], 0
                     async for chunk in r.aiter_bytes():

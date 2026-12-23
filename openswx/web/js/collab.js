@@ -978,13 +978,8 @@ const MIXIN = {
   },
 
   async collabNewOrgDialog() {
-    // a server with several regions asks where the organisation's data is kept
-    const st = await this.api("/api/command", { name: "collab_status", args: {} }).catch(() => null);
-    const info = st?.result?.server ? await this.api("/api/command", { name: "collab_server_info", args: { server: st.result.server } }).catch(() => null) : null;
-    const regions = (info?.result?.regions || []).filter((r) => r.accepting !== false);
-    const pick = regions.length > 1 ? `<div class="field"><label>Region</label><select id="cl-oregion">${regions.map((r) => `<option value="${esc(r.id)}">${esc(r.name || r.id)}</option>`).join("")}</select></div>` : "";
-    this.modal("New Organisation", `<div class="field"><label>Name</label><input id="cl-oname" maxlength="200"></div>${pick}
-      <p class="muted">You become its owner, and invite the others.</p>`, async () => {
+    this.modal("New Organisation", `<div class="field"><label>Name</label><input id="cl-oname" maxlength="200"></div>
+      <div id="cl-oregionbox"></div><p class="muted">You become its owner, and invite the others.</p>`, async () => {
       const name = $("#cl-oname").value.trim();
       if (!name) { this.toast("Name the organisation", "err"); throw new Error("no name"); }
       const region = $("#cl-oregion")?.value;
@@ -992,6 +987,13 @@ const MIXIN = {
       if (!o) throw new Error("refused");
       this.fbCloudChanged(false);
     }, "folder");
+    // a server with several regions asks where the organisation's data is kept: filled in when the answer comes
+    const box = $("#cl-oregionbox");
+    const st = await this.api("/api/command", { name: "collab_status", args: {} }).catch(() => null);
+    const info = st?.result?.server ? await this.api("/api/command", { name: "collab_server_info", args: { server: st.result.server } }).catch(() => null) : null;
+    const listed = info?.result?.regions;
+    const regions = (Array.isArray(listed) ? listed : []).filter((r) => r && r.accepting !== false);
+    if (box && regions.length > 1) box.innerHTML = `<div class="field"><label>Region</label><select id="cl-oregion">${regions.map((r) => `<option value="${esc(r.id)}">${esc(r.name || r.id)}</option>`).join("")}</select></div>`;
   },
 
   collabNewProjectDialog(org) {

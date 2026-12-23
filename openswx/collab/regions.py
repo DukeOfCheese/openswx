@@ -19,11 +19,13 @@ here is not taken for deleted because its region was not known.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import logging
 import os
 import threading
+import time
 import uuid
 from urllib.parse import quote, unquote
 
@@ -34,6 +36,13 @@ log = logging.getLogger("openswx.collab")
 _OWNED = ("orgs", "projects", "documents", "folders")  # (/api/<kind>/<id>...: the paths that may be elsewhere)
 _FIXED = ("me", "auth", "server")  # (/api/<these>...: always the signed-in server's)
 _TIMEOUT = 30.0
+_AGE = 900.0  # (seconds after which the server's list is asked for again)
+_PROBE = {"orgs": "/members", "projects": "/members", "documents": ""}  # (a GET that says who has it)
+
+
+def _unasked(status: int) -> bool:
+    """Does this status leave open whether the region has what was asked for?"""
+    return status in (401, 408, 425, 429) or 300 <= status < 400 or status >= 500
 
 
 def _parse(url) -> httpx.URL | None:
@@ -88,7 +97,7 @@ _KINDS = ("orgs", "projects", "documents", "folders", "direct")
 
 
 class Regions:
-    """Which address holds what, for one signed-in server. Safe to use from any thread.
+    """Which address holds what, for one signed-in server and account. Safe to use from any thread.
 
     orgs: id -> api_base (as the server said it; allowed or not is decided when it is used); projects: id -> org id;
     documents and folders: id -> project id; direct: "<kind>/<id>" -> the address it was found at, used when the
@@ -98,11 +107,39 @@ class Regions:
         from openswx.collab import auth
         self.server = server.rstrip("/")
         self.file = auth.folder() / "regions.json"
-        self.fresh = False  # (the server's list was asked for in this run)
+        self.fresh = False  # (the server's list was read in this run)
+        self.stale = False  # (a region could not be reached: ask for the list again)
+        self._asked = 0.0
+        self._held, self._dirty = 0, False
         self._mu = threading.RLock()
         self._listed: list[dict] = []
         self._maps: dict[str, dict[str, str]] = {k: {} for k in _KINDS}
+        self._user = self._account()
         self._load()
+
+    @staticmethod
+    def _account() -> str:
+        """Who is signed in on this computer now ("": nobody)."""
+        from openswx.collab import auth
+        u = auth.user()
+        return "" if u is None else str(u.get("id") or u.get("email") or "?")
+
+    def sync(self) -> bool:
+        """False after another account (or none) took over, here or in another process: what was learned is not
+        for it, and is dropped."""
+        with self._mu:
+            who = self._account()
+            if who == self._user:
+                return True
+            self._user = who
+            self._clear()
+            self._load()
+            return False
+
+    def _clear(self) -> None:
+        self._listed, self.fresh, self.stale = [], False, False
+        for m in self._maps.values():
+            m.clear()
 
     # ------------------------------------------------------------------------------------------------- the file
 
@@ -118,7 +155,7 @@ class Regions:
 
     def _load(self) -> None:
         d = self._read().get(self._key())
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or not self._user or d.get("user") != self._user:
             return
         self._listed = self._entries(d.get("listed"))
         for k in _KINDS:
@@ -128,7 +165,13 @@ class Regions:
 
     def _save(self, forget: bool = False) -> None:
         with self._mu, _SAVE_MU:  # (held over the write, so an older state never lands on a newer one)
-            mine = None if forget else {"listed": self._listed, **self._maps}
+            if not forget:
+                if self._held:
+                    self._dirty = True
+                    return
+                if not self.sync() or not self._user:  # (never written back after a sign-out)
+                    return
+            mine = None if forget else {"user": self._user, "listed": self._listed, **self._maps}
             d = self._read()
             if mine is None:
                 if d.pop(self._key(), None) is None:
@@ -144,11 +187,23 @@ class Regions:
                 log.warning("could not save the regions of %s", self.server)
                 tmp.unlink(missing_ok=True)
 
+    @contextlib.contextmanager
+    def batch(self):
+        """One write of the file for all that is learned inside."""
+        with self._mu:
+            self.sync()
+            self._held += 1
+            try:
+                yield
+            finally:
+                self._held -= 1
+                if not self._held and self._dirty:
+                    self._dirty = False
+                    self._save()
+
     def forget(self) -> None:
         with self._mu:
-            self._listed, self.fresh = [], False
-            for m in self._maps.values():
-                m.clear()
+            self._clear()
             self._save(forget=True)
 
     # ------------------------------------------------------------------------------------------------ the list
@@ -168,11 +223,22 @@ class Regions:
         """`regions` of the signed-in server's GET /api/server: the only other addresses the token may go to."""
         entries = self._entries(listed)
         with self._mu:
-            self.fresh = True
+            self.sync()
+            self.fresh, self.stale, self._asked = True, False, time.monotonic()
             if entries == self._listed:
                 return
             self._listed = entries
             self._save()
+
+    def due(self) -> bool:
+        """Is it time to ask for the list again: a region was not reached, or it was read a while ago. Says so
+        once."""
+        with self._mu:
+            now = time.monotonic()
+            if not self._listed or not (self.stale or self.fresh and now - self._asked > _AGE):
+                return False
+            self.stale, self._asked = False, now
+            return True
 
     def listed(self) -> list[dict]:
         """The allowed regions, [{id, name, api_base}]."""
@@ -210,6 +276,8 @@ class Regions:
     def _put(self, kind: str, pairs) -> None:
         """pairs: (key, value or None to forget it)."""
         with self._mu:
+            if not self._held:
+                self.sync()
             m, changed = self._maps[kind], False
             for key, value in pairs:
                 if not isinstance(key, str) or not key or m.get(key) == value:
@@ -239,10 +307,41 @@ class Regions:
     def learn_folder(self, folder: str, project: str) -> None:
         self._put("folders", [(folder, project)])
 
+    def keep_orgs(self, ids: set) -> None:
+        """A listing of all the account's organisations: what belonged to any other is forgotten."""
+        with self._mu:
+            maps = self._maps
+            gone = {"orgs": (set(maps["orgs"]) | set(maps["projects"].values())) - ids}
+            if not gone["orgs"]:
+                return
+            gone["projects"] = {p for p, o in maps["projects"].items() if o in gone["orgs"]}
+            for kind in ("documents", "folders"):
+                gone[kind] = {i for i, p in maps[kind].items() if p in gone["projects"]}
+            for kind, idents in gone.items():
+                for i in idents:
+                    maps[kind].pop(i, None)
+                    maps["direct"].pop(f"{kind}/{i}", None)
+            self._save()
+
+    def _org_of(self, kind: str, ident: str) -> str | None:
+        """The organisation of what a path names, when known."""
+        with self._mu:
+            at = ident
+            if kind in ("documents", "folders"):
+                at = self._maps[kind].get(at)
+            if kind != "orgs":
+                at = self._maps["projects"].get(at)
+            return at
+
     def found(self, path: str, address: str) -> None:
-        """What `path` names was found at `address`."""
+        """What `path` names was found at `address`: its organisation is there, when it is known."""
         k = _owner(path)
-        if k is not None and self.resolved(path) != address:
+        if k is None or self.resolved(path) == address:
+            return
+        org = self._org_of(*k)
+        if org is not None:
+            self._put("orgs", [(org, address)])
+        else:
             self._put("direct", [(f"{k[0]}/{k[1]}", address)])
 
     # ------------------------------------------------------------------------------------------------- asking
@@ -252,20 +351,14 @@ class Regions:
         k = _owner(path)
         if k is None:
             return None
-        kind, ident = k
         with self._mu:
-            maps = self._maps
-            at = ident
-            if kind in ("documents", "folders"):
-                at = maps[kind].get(at)
-            if kind != "orgs":
-                at = maps["projects"].get(at)
-            chain = maps["orgs"].get(at)
-            direct = maps["direct"].get(f"{kind}/{ident}")
+            chain = self._maps["orgs"].get(self._org_of(*k))
+            direct = self._maps["direct"].get(f"{k[0]}/{k[1]}")
         return self.listed_address(chain) or self.listed_address(direct)
 
     def base_for(self, path: str) -> str:
         """The address for a request path; the signed-in server's own if unknown."""
+        self.sync()
         return self.resolved(path) or self.server
 
     def moved(self, path: str, api_base: str) -> bool:
@@ -274,37 +367,50 @@ class Regions:
         new = self.listed_address(api_base)
         if new is None or (len(seg) > 2 and seg[2] in _FIXED) or _address(new) == _address(self.base_for(path)):
             return False
-        k = _owner(path)
-        if k is not None:
-            kind, ident = k
-            with self._mu:
-                at = ident
-                if kind in ("documents", "folders"):
-                    at = self._maps[kind].get(at)
-                if kind != "orgs":
-                    at = self._maps["projects"].get(at)
-            if at is not None:
-                self._put("orgs", [(at, new)])
-            else:
-                self._put("direct", [(f"{kind}/{ident}", new)])
+        self.found(path, new)
         return True
 
     def locate(self, document: str, token: str) -> bool:
         """Before a WebSocket, which cannot be asked twice (a wrong region closes it as "gone"): find a document
         that was not learned, also before anything was listed (a part kept here from before signing out, or from
-        before the server had regions). False: the server or a region could not be asked, so try again later."""
-        from openswx.collab import auth
+        before the server had regions). False: the server or a region could not be asked, so try again later.
+        An ended session (401) is left to the WebSocket, whose answer signs out."""
+        self.sync()
+        if not self.listed():
+            if self._no_regions():
+                return True
+            status = self._status("/api/server", token)
+            if status is None or status != 401 and _unasked(status):
+                return False
+            if not self.listed():
+                return True
         path = f"/api/documents/{quote(document, safe='')}"
         if self.resolved(path) is not None:
             return True
-        if not self.listed() and (self.fresh or self.server != (auth.server() or "").rstrip("/")):
-            return True  # (no regions, or not the signed-in server)
+        status = self._status(path, token)
+        return status is not None and (status < 300 or status in (401, 403, 404))
+
+    def confirm_gone(self, document: str, token: str) -> bool:
+        """A WebSocket closed as "gone": is it, or did it move? True only when there are no regions, or every
+        one was asked (the transport's search on a 404) and none has it."""
+        self.sync()
+        if not self.listed() and self._no_regions():
+            return True
+        return self._status(f"/api/documents/{quote(document, safe='')}", token) in (403, 404)
+
+    def _no_regions(self) -> bool:
+        """With nothing listed: is there nothing to ask about (the list was read, or not the signed-in server)?"""
+        from openswx.collab import auth
+        return self.fresh or self.server != (auth.server() or "").rstrip("/")
+
+    def _status(self, path: str, token: str) -> int | None:
+        """The status of a GET through the transport (which learns from it), or None: not reached."""
+        from openswx.collab import auth
         try:
             with auth.shared(self.server, token) as c:
-                c.get(path)
+                return c.get(path).status_code
         except httpx.HTTPError:
-            return False
-        return True
+            return None
 
 
 _ALL: dict[tuple[str, str], Regions] = {}
@@ -334,7 +440,7 @@ class _Direct(httpx.BaseTransport):
         self._client = httpx.Client()
 
     def handle_request(self, request):
-        return self._client._transport_for_url(request.url).handle_request(request)
+        return self._client.send(request, stream=True, follow_redirects=False)
 
     def close(self):
         self._client.close()
@@ -376,14 +482,27 @@ class RegionTransport(httpx.BaseTransport):
         path = rest.split(b"?", 1)[0].decode("ascii")
         body = request.read()  # (whole, before anything is sent: it may have to go a second time)
 
-        def send(address: str) -> httpx.Response:
+        def send(address: str, probe: str | None = None) -> httpx.Response:
+            """The request at `address`; with `probe`, a GET of that path there instead."""
             to = httpx.URL(address)
-            url = to.copy_with(raw_path=to.raw_path.rstrip(b"/") + rest)
+            target = rest if probe is None else probe.encode("ascii")
+            url = to.copy_with(raw_path=to.raw_path.rstrip(b"/") + target)
             headers = request.headers.copy()
             headers["host"] = url.netloc.decode("ascii")
-            return self.inner.handle_request(httpx.Request(
-                request.method, url, headers=headers, stream=httpx.ByteStream(body), extensions=request.extensions))
+            if probe is not None:
+                for name in ("content-length", "content-type", "transfer-encoding"):
+                    headers.pop(name, None)
+            try:
+                return self.inner.handle_request(httpx.Request(
+                    request.method if probe is None else "GET", url, headers=headers,
+                    stream=httpx.ByteStream(body if probe is None else b""), extensions=request.extensions))
+            except httpx.TransportError:
+                if _address(address) != _address(self.server):
+                    regions.stale = True
+                raise
 
+        if path != "/api/server" and regions.due():
+            self._refresh(regions, request)
         address = regions.base_for(path)
         response = send(address)
         if response.status_code == 421:
@@ -391,7 +510,7 @@ class RegionTransport(httpx.BaseTransport):
             if new is not None:
                 response.close()
                 address, response = new, send(new)
-        elif response.status_code == 404 and _owner(path) is not None and regions.resolved(path) is None:
+        if response.status_code == 404 and _owner(path) is not None:
             address, response = self._search(regions, path, address, response, request, send)
         if response.status_code < 300:
             try:
@@ -400,8 +519,9 @@ class RegionTransport(httpx.BaseTransport):
                 log.exception("could not learn the region of %s", path)
         return response
 
-    def _refresh(self, regions: Regions, request: httpx.Request) -> None:
-        """Ask the signed-in server for its regions (without the token; a failure keeps what was saved)."""
+    def _refresh(self, regions: Regions, request: httpx.Request) -> bool:
+        """Ask the signed-in server for its regions (without the token). False: they could not be read (what was
+        saved is kept)."""
         url = self.server + "/api/server"
         timeout = request.extensions.get("timeout") or httpx.Timeout(_TIMEOUT).as_dict()
         try:
@@ -411,9 +531,11 @@ class RegionTransport(httpx.BaseTransport):
             finally:
                 r.close()
         except httpx.HTTPError:
-            return
-        if isinstance(info, dict):
-            regions.allow(info.get("regions") or [])
+            return False
+        if not isinstance(info, dict):
+            return False
+        regions.allow(info.get("regions") or [])
+        return True
 
     def _elsewhere(self, regions: Regions, path: str, asked: str, response, request) -> str | None:
         """The address a 421 names, when the request may be repeated there."""
@@ -431,25 +553,41 @@ class RegionTransport(httpx.BaseTransport):
         return new if regions.moved(path, api_base) or new == regions.base_for(path) else None
 
     def _search(self, regions: Regions, path: str, asked: str, response, request, send):
-        """A 404 for something never learned: (address, answer) of the region that has it, else the 404. An error
-        when a region could not be asked, as then "not found" is not known."""
-        if not regions.fresh:
-            self._refresh(regions, request)
+        """A 404 for something of an organisation: (address, answer) of the region that has it, else the 404. The
+        404 stands only when the list was read in this run and every listed region said 404; a region that could
+        not be asked is an error, as then "not found" is not known."""
+        if not regions.fresh and not self._refresh(regions, request):
+            response.close()
+            raise httpx.ConnectError("the collaboration server's list of regions could not be read",
+                                     request=request)
+        kind, ident = _owner(path)
+        probe = None
+        if request.method not in ("GET", "HEAD") and kind in _PROBE:  # (a write goes only to who has it)
+            probe = f"/api/{kind}/{quote(ident, safe='')}{_PROBE[kind]}"
         failed = None
         for address in dict.fromkeys(r["api_base"] for r in regions.listed()):
             if _address(address) == _address(asked):
                 continue
             try:
+                if probe is not None:
+                    other = send(address, probe)
+                    other.close()
+                    if other.status_code == 404:
+                        continue
+                    if _unasked(other.status_code):
+                        failed = httpx.ConnectError(f"a region answered HTTP {other.status_code}", request=request)
+                        continue
                 other = send(address)
             except httpx.TransportError as exc:
                 failed = exc
                 continue
-            if other.status_code < 300 or other.status_code == 403:
-                response.close()
-                regions.found(path, address)
-                return address, other
-            if other.status_code >= 500:
+            if _unasked(other.status_code):
                 failed = httpx.ConnectError(f"a region answered HTTP {other.status_code}", request=request)
+            elif other.status_code != 404:
+                response.close()
+                if other.status_code < 300 or other.status_code == 403:
+                    regions.found(path, address)
+                return address, other
             other.close()
         if failed is not None:
             response.close()
@@ -474,18 +612,28 @@ class RegionTransport(httpx.BaseTransport):
                 got = got.get("orgs") if isinstance(got, dict) else None
             elif isinstance(got, dict):
                 got = [got]  # (a new organisation)
-            rows = [o for o in got if isinstance(o, dict) and "api_base" in o] if isinstance(got, list) else []
+            every = [o for o in got if isinstance(o, dict)] if isinstance(got, list) else []
+            rows = [o for o in every if "api_base" in o]
             said = [o["api_base"] for o in rows if isinstance(o["api_base"], str)]
             if (said or regions.listed()) and (not regions.fresh
                                                or any(regions.listed_address(u) is None for u in said)):
                 self._refresh(regions, request)
             if regions.listed():
-                regions.learn_orgs(rows)
-            elif rows and not said:
-                regions.fresh = True  # (the server says it has no regions: nothing to ask it about)
+                with regions.batch():
+                    regions.learn_orgs(rows)
+                    if method == "GET" and all(isinstance(o.get("id"), str) for o in every):
+                        regions.keep_orgs({o["id"] for o in every})
+            elif every and not said:
+                regions.allow([])  # (no api_base: a server without regions)
             return
         if not regions.listed():  # (no regions: nothing else to know)
             return
+        with regions.batch():
+            self._learn_owned(regions, seg, address, response)
+
+    def _learn_owned(self, regions: Regions, seg: list[str], address: str, response) -> None:
+        """What the answer about an organisation's things (/api/<kind>/...) says."""
+        path = "/" + "/".join(quote(s, safe="") for s in seg)
         if _address(address) != _address(self.server):
             regions.found(path, address)
 

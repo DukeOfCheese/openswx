@@ -220,7 +220,9 @@ def collab_projects() -> dict:
     """The organisations and projects you can use on the collaboration server: [{id, name, role, projects:
     [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or
     "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be
-    reached, the list last seen here is given, with offline: true and saved_at (the time it was seen)."""
+    reached, the list last seen here is given, with offline: true and saved_at (the time it was seen). On a server
+    with several regions, an organisation whose region cannot be reached has unavailable: true and the projects seen
+    here last; the others are listed as usual."""
     def fetch():
         with _server() as s:
             return _fetch_orgs(s)
@@ -232,12 +234,47 @@ def _fetch_orgs(s) -> list:
     """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role, kind}]}]), as the
     collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them."""
     orgs = _ok(s.get("/api/orgs"), "listing organisations")
+    saved = None
     for o in orgs:
-        o["projects"] = _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects")
+        got = _org_projects(s, o)
+        if got is None:  # (its region does not answer: the projects seen last, and the rest is listed)
+            saved = _saved_projects() if saved is None else saved
+            o["projects"], o["unavailable"] = saved.get(o["id"], []), True
+            continue
+        o["projects"] = got
         for p in o["projects"]:  # (a server that does not know libraries says no kind: a plain project)
             if isinstance(p, dict) and p.get("kind") not in ("project", "library"):
                 p["kind"] = "project"
     return orgs
+
+
+def _org_projects(s, o: dict) -> list | None:
+    """An organisation's projects. None: its region could not be asked, which is that organisation's alone when
+    the server has several regions (with one, the failure is the listing's)."""
+    import httpx
+
+    from openswx.collab import auth, regions
+    several = len({r["api_base"] for r in regions.of(auth.server()).listed()}) > 1
+    try:
+        r = s.get(f"/api/orgs/{o['id']}/projects")
+    except httpx.HTTPError:
+        if not several:
+            raise
+        return None
+    if several and (r.status_code in (408, 425, 429) or r.status_code >= 500):
+        return None
+    return _ok(r, "listing projects")
+
+
+def _saved_projects() -> dict:
+    """Organisation id -> its projects as listed last on this computer for this account."""
+    from openswx.collab import store
+    host = _host()
+    kept = (store.cached_listing(host).get("orgs") or {}).get("") if host else None
+    if not isinstance(kept, dict) or kept.get("user") != _me() or not isinstance(kept.get("data"), list):
+        return {}
+    return {o.get("id"): o["projects"] for o in kept["data"]
+            if isinstance(o, dict) and isinstance(o.get("projects"), list)}
 
 
 def _remember(document_id: str, info: dict, url: str | None) -> None:
@@ -346,11 +383,21 @@ def collab_create_project(name: str, org: str | None = None, library: bool = Fal
 
 
 def _project(s, project: str) -> dict:
-    found = []
+    found, unasked = [], None
     for o in _ok(s.get("/api/orgs"), "listing organisations"):
-        for p in _ok(s.get(f"/api/orgs/{o['id']}/projects"), "listing projects"):
+        got = _org_projects(s, o)
+        if got is None:
+            unasked = o.get("name") or o.get("id")
+            continue
+        for p in got:
             if project == p["id"] or project.lower() == p["name"].lower():
                 found.append({**p, "org_name": o["name"]})
+    if unasked is not None and not any(p["id"] == project for p in found):
+        # (not missing, and a name may be another's too: only an id found is sure)
+        import httpx
+        raise DocumentError(f"cannot look for the project {project!r} everywhere: the organisation {unasked} "
+                            f"cannot be reached (give the project's id, or try again)"
+                            ) from httpx.ConnectError("a region cannot be reached")
     if not found:
         raise DocumentError(f"no project {project!r} that you can use (collab_projects lists them)")
     if len(found) > 1:
@@ -1745,7 +1792,10 @@ def _accept(s, link: str, code: str):
             return accept(base)
     r = accept()
     if r.status_code == 404:
+        asked = regions._address(auth.server())
         for base in dict.fromkeys(x["api_base"] for x in _regions(s)):
+            if regions._address(base) == asked:
+                continue
             other = accept(base)
             if other.status_code != 404:
                 return other

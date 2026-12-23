@@ -71,7 +71,8 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
 - **Regions.** On a collaboration server that keeps organisations in several regions, openswx sends each
   organisation's requests to its own region, and `collab_create_org` takes `region` (the New Organisation dialog
   asks when there is more than one). The Team page shows an organisation's region. The sign-in token goes only to
-  the server you signed in to and to the regions that server lists, over https.
+  the server you signed in to and to the regions that server lists, over https. When one region cannot be reached,
+  only its organisations are marked offline, and no part is treated as deleted until every region has been asked.
 
 ### Fixed
 
