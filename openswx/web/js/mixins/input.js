@@ -108,7 +108,6 @@ const MIXIN = {
           const res = await this.run("open_component", { component: c.name });
           if (res.result?.warning) this.toast(res.result.warning, "warn");
         }
-        this.vp.zoomFit(false);
       } finally { this.openingPart = false; }
     }]];
   },
@@ -299,7 +298,7 @@ const MIXIN = {
 
   showAllComponents() { this.hiddenComps.clear(); this.vp.setHiddenComponents([]); this.renderTree(); },
 
-  async switchDocument(name) { if (name !== this.model.name) { await this.run("activate_document", { name }); this.vp.zoomFit(); } },
+  async switchDocument(name) { if (name !== this.model.name) await this.run("activate_document", { name }); },
 
   nextDocument() {
     const docs = (this.docs?.documents || []).map((d) => d.name); if (docs.length < 2) return;
