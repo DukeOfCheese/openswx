@@ -75,23 +75,39 @@ def test_sldasm_native(tmp_path):
     assert "natively" in r["geometry"] and len(r["model"]["components"]) == 2
     assert r["model"]["components"][1]["position"] == pytest.approx([100, 0, 0])
     assert r["model"]["components"][1]["rotation_deg"][2] == pytest.approx(90)
-    # mates: Config-0-MatesList names faces by SOLIDWORKS face ids (FACE_ID_2001 attributes in the part)
+    # The saved configuration selects Config-6-MatesList, which names faces by their FACE_ID_2001 attributes.
     stack = xml.replace(f'swTransform="{rz} 0.1 0 0 1"', 'swTransform="1 0 0 0 0 1 0 0 0 0 1 0 0 0.03 0 1"')
+    stack = stack.replace("</swSolidWorks>", '<swConfigurationList><swConfiguration swID="6" swName="Stack" '
+                          'swMostRecentConfiguration="YES" swModelRef="2"/></swConfigurationList></swSolidWorks>')
     tag = lambda name: b"\xff\xff\x01\x00" + struct.pack("<H", len(name)) + name  # noqa: E731
     u16 = lambda text: b"\x05" + text.encode("utf-16-le") + b"\x01"  # noqa: E731
     mates = (tag(b"moMateCoincident") + u16("Coincident1") + tag(b"moPlaneRef_w") + u16("moEndFaceSurfIdRep_c,32,1,0, ")
-             + u16("cyl-1@asm") + u16("moEndFaceSurfIdRep_c,32,0,0, ") + u16("cyl-2@asm")
+             + u16("cyl-1@asm") + u16("moEndFaceSurfIdRep_c,32,0,0, ") + u16("moEndFaceSurfIdRep_c,99,0,0, ")
+             + u16("cyl-2@asm")
              + u16("Coincident2") + u16("cyl-1@asm") + u16("Front@cyl-1@asm"))  # untagged: plane to assembly
     (tmp_path / "stack.SLDASM").write_bytes(_sw_package({"swXmlContents/COMPINSTANCETREE": stack.encode(),
-                                                         "Contents/Config-0-MatesList": mates}))
+                                                         "Contents/Config-6-MatesList": mates}))
     r = S.open_part(str(tmp_path / "stack.SLDASM"))
     assert r.get("notes", [r])[0] == "2 of 2 mates imported"
+    assert r["model"]["active_config"] == "Stack"
     m = S.get_model()
     # top cap onto bottom cap; cyl-1's Front plane on the assembly's own (the "(assembly)" frame, fixed)
     assert [(x["type"], x["aligned"]) for x in m["mates"]] == [("coincident", False), ("coincident", True)]
     assert m["mates"][1]["b"]["component"] == "(assembly)"
     assert [c["fixed"] for c in m["components"]] == [True, False]  # the mated component is free again
     assert m["components"][1]["position"] == pytest.approx([0, 30, 0])  # and solving keeps it in place
+
+    # Equal-height cylinders with the same axial placement have coincident mid-planes.
+    width = tag(b"moMateWidth") + u16("Width1")
+    for instance in (1, 2):
+        for side in (0, 1):
+            width += u16(f"moEndFaceSurfIdRep_c,32,{side},0, ") + u16(f"cyl-{instance}@asm")
+    pair = xml.replace(rz, "1 0 0 0 0 1 0 0 0 0 1 0")
+    (tmp_path / "width.SLDASM").write_bytes(_sw_package({"swXmlContents/COMPINSTANCETREE": pair.encode(),
+                                                         "Contents/Config-0-MatesList": width}))
+    result = S.call("open_part", {"path": str(tmp_path / "width.SLDASM")})
+    assert [m["type"] for m in result["model"]["mates"]] == ["width"]
+    assert not result["model"]["errors"]
 
 
 def test_sw_feature_tree(tmp_path):

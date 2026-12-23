@@ -250,6 +250,46 @@ def test_reference_and_surface_parts_survive_reopen(tmp_path, monkeypatch):
     assert {f["component"] for f in S.call("get_mesh", {})["faces"]} == {"sheet-1"}
 
 
+def test_nested_mate_paths_and_repeated_component_metadata(tmp_path):
+    from openswx.exchange.sldprt import assembly_mates
+    cls = b"moMateCoincident"
+    raw = b"\xff\xff\x01\x00" + struct.pack("<H", len(cls)) + cls
+    for text in ("Coincident1", "moEndFaceSurfIdRep_c,32,1,0, ", "group-1@top/pin-2@group",
+                 "pin-2", "moDerivedSurfIdRep_c,31,<moEndFaceSurfIdRep_c,32,0,0>, ", "plate-1@top"):
+        raw += b"\x05" + text.encode("utf-16-le") + b"\x01"
+    path = tmp_path / "group.SLDASM"
+    path.write_bytes(_sw_package({"Contents/Config-3-MatesList": raw}))
+    mates = assembly_mates(str(path), 3)
+    assert len(mates) == 1
+    assert mates[0]["refs"][1]["derived"] == 31
+    assert mates[0]["refs"][1]["numbers"] == [32, 0, 0]
+    assert [r["component"] for r in mates[0]["refs"]] == ["group-1/pin-2", "plate-1"]
+
+
+def test_mate_pose_recovers_only_a_unique_sibling(tmp_path):
+    from types import SimpleNamespace
+    import numpy as np
+    from openswx.commands.support import _renamed_component
+    from openswx.exchange.sldprt import assembly_mates
+    axes = (0, 1, 0, -1, 0, 0, 0, 0, 1)
+    cls = b"moMateCoincident"
+    raw = b"\xff\xff\x01\x00" + struct.pack("<H", len(cls)) + cls
+    for text in ("Coincident1", "moEndFaceSurfIdRep_c,2,1,0, ", "group-1@top/old-1@group"):
+        raw += b"\x05" + text.encode("utf-16-le")
+    raw += struct.pack("<IIB13d", 0, 1, 1, *axes, .025, 0, 0, 1)
+    path = tmp_path / "group.SLDASM"
+    path.write_bytes(_sw_package({"Contents/Config-3-MatesList": raw}))
+    ref = assembly_mates(str(path), 3)[0]["refs"][0]
+
+    def component(name):
+        return SimpleNamespace(name=name, matrix=lambda: (np.array(axes).reshape(3, 3).T, np.array([25, 0, 0])))
+
+    parts = [component("other-1/block-1"), component("group-1/new-1")]
+    assert _renamed_component(ref["component"], ref["transform"], parts) == "group-1/new-1"
+    parts.append(component("group-1/block-2"))
+    assert _renamed_component(ref["component"], ref["transform"], parts) is None
+
+
 def test_exclude_from_bom_keeps_geometry_and_survives_save(tmp_path):
     from openswx.exchange.sldprt import read_streams
     from pathlib import Path

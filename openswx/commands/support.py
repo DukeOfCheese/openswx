@@ -241,7 +241,13 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int) -> tuple[list[
         key = placed[ref["component"]]
         if key not in ids_cache:
             ids_cache[key] = part_face_ids(*key, body=asm._local_body(asm.component(ref["component"])))
-        hit = match_face_ref(ids_cache[key], ref["numbers"])
+        faces = ids_cache[key]
+        if "derived" in ref:
+            faces = [f for f in faces if f["ids"][:2] == [55, ref["derived"]]]
+        for numbers in [ref["numbers"], *ref.get("previous", [])]:
+            hit = match_face_ref(faces, numbers)
+            if hit is not None:
+                break
         hit = face_geometry(hit) if hit is not None else None
         if hit is None:
             return None
@@ -266,8 +272,6 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int) -> tuple[list[
     def candidates(ref):
         """(mate entity reference, entity as the solver sees it) for what a SOLIDWORKS reference may name."""
         name = ref["component"]
-        if name not in placed:
-            return []
         comp = asm.component(name)
         if ref["kind"] == "refgeom":
             nm = ref.get("name", "")
@@ -350,9 +354,39 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int) -> tuple[list[
             return None
         return typ, value, aligned, ca, cb, sure
 
+    def select_pair(typ, sides, numbers):
+        best = None
+        for ca, cb in itertools.islice(itertools.product(*sides), 20000):
+            got = fit(typ, ca, cb, numbers)
+            if got and got[5]:
+                best = got
+                break
+            best = best or got
+        return best
+
+    def width_planes(sides):
+        """Two distinct parallel planar faces per component, in the file's pair order."""
+        planes = [next((c for c in side if c[1][1] == "plane"), None) for side in sides]
+        if not all(planes):
+            return None
+        entities = [e for _, e in planes]
+        for first, second in (entities[:2], entities[2:]):
+            if first[0] is not second[0] or abs(np.dot(first[3], second[3])) < 1 - 1e-6:
+                return None
+            if abs(np.dot(first[2] - second[2], first[3])) < 1e-6:
+                return None
+        return planes
+
     mated, anchored = set(), set()
     expanded = []
-    for m in mates:  # a mate on more than two faces (coincident / parallel / concentric): each with the first
+    for m in mates:
+        for ref in m["refs"]:
+            name = ref["component"]
+            if name not in placed and "transform" in ref:
+                resolved = _renamed_component(name, ref["transform"], asm.components)
+                if resolved in placed:
+                    ref["component"] = resolved
+        # A mate on more than two faces (coincident / parallel / concentric): each with the first.
         if m["type"] in ("coincident", "parallel", "concentric") and len(m["refs"]) > 2:
             expanded += [{**m, "name": f"{m['name']}.{k}" if k > 1 else m["name"], "refs": [m["refs"][0], r]}
                          for k, r in enumerate(m["refs"][1:], 1)]
@@ -360,22 +394,34 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int) -> tuple[list[
             expanded.append(m)
     for m in expanded:
         typ = m["type"]
-        if typ not in SUPPORTED or not 1 <= len(m["refs"]) <= 2:
+        width = typ == "width" and len(m["refs"]) == 4
+        if not width and (typ not in SUPPORTED or not 1 <= len(m["refs"]) <= 2):
             notes.append(f"mate {m['name']} ({m['class']}) not imported")
             continue
-        sides = [candidates(r) for r in m["refs"]]
-        if len(sides) == 1:  # the other entity is the assembly's own plane / origin (origin to origin first)
-            sides.append(assembly_side[::-1] if sides[0][0][1][1] == "vertex" else assembly_side)
-        if not sides[0] or not sides[1]:
+        absent = [r["component"] for r in m["refs"] if r["component"] not in placed]
+        if absent:
+            notes.append(f"mate {m['name']}: no placed geometry for {', '.join(absent)}")
+            continue
+        try:
+            sides = [candidates(r) for r in m["refs"]]
+        except Exception as exc:
+            notes.append(f"mate {m['name']}: cannot resolve references ({exc})")
+            continue
+        if not all(sides):
             notes.append(f"mate {m['name']}: a mated face could not be identified")
             continue
-        best = None
-        for ca, cb in itertools.islice(itertools.product(*sides), 20000):
-            got = fit(typ, ca, cb, m.get("numbers", []))
-            if got and got[5]:
-                best = got
-                break
-            best = best or got
+        if len(sides) == 1:  # the other entity is the assembly's own plane / origin (origin to origin first)
+            sides.append(assembly_side[::-1] if sides[0][0][1][1] == "vertex" else assembly_side)
+        a2 = b2 = None
+        if typ == "width":
+            planes = width_planes(sides)
+            if not planes:
+                notes.append(f"mate {m['name']}: cannot identify two pairs of width faces")
+                continue
+            ca, (a2, _), cb, (b2, _) = planes
+            best = (typ, None, False, ca, cb, True)
+        else:
+            best = select_pair(typ, sides, m.get("numbers", []))
         if best is None:
             if len(m["refs"]) == 1:
                 anchored.add(m["refs"][0]["component"])
@@ -385,14 +431,17 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int) -> tuple[list[
             continue
         mtype, value, aligned, (a, ea), (b, eb), _ = best
         try:
-            mate = asm.add_mate(mtype, a, b, value, aligned)
+            mate = asm.add_mate(mtype, a, b, value, aligned, a2=a2, b2=b2)
         except Exception as exc:
             notes.append(f"mate {m['name']}: {exc}")
             continue
         # the saved pose satisfies every SOLIDWORKS mate: one that does not hold there was misread
-        ea, eb = asm._local_entity(a), asm._local_entity(b)
         try:
-            bad = max(abs(v) for v in _mate_residual(mate, ea, eb, ea[0].x, eb[0].x)) > 1e-6
+            ea, eb = asm._local_entity(a), asm._local_entity(b)
+            extra = (asm._local_entity(a2), asm._local_entity(b2)) if width else None
+            poses = tuple(e[0].x for e in extra) if extra else None
+            residual = _mate_residual(mate, ea, eb, ea[0].x, eb[0].x, extra, poses)
+            bad = max(abs(v) for v in residual) > 1e-6
         except Exception:
             bad = True
         if bad:
@@ -420,13 +469,34 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int) -> tuple[list[
             moved = max(pose_change(c) for c in asm.components)
         except Exception:
             moved = float("inf")
-        if moved > 1e-4:  # (mm) the imported mates do not hold the saved positions: keep everything fixed
-            for c in asm.components:
-                c.x[:] = before[c.name]
+        # Keep the file's exact placements even when a trial solve changes them within tolerance.
+        for c in asm.components:
+            c.x[:] = before[c.name]
+            if moved > 1e-4:
                 c.fixed = True
+        asm.evaluate()
+        if moved > 1e-4:
             notes.append("mates imported, components kept fixed (solving them would move parts)")
     notes.insert(0, f"{done} of {len(expanded)} mates imported")
     return notes, len(expanded)
+
+
+def _renamed_component(name, transform, components):
+    """Resolve an obsolete leaf name only for a unique pose in the same subassembly."""
+    import numpy as np
+    parent = name.rpartition("/")[0]
+    rotation = np.array(transform[:9]).reshape(3, 3).T
+    translation = np.array(transform[9:12]) * 1000
+    matches = []
+    for comp in components:
+        if comp.name == name:
+            return None
+        if comp.name.rpartition("/")[0] != parent:
+            continue
+        R, t = comp.matrix()
+        if np.max(np.abs(R - rotation)) < 1e-9 and np.max(np.abs(t - translation)) < 1e-6:
+            matches.append(comp.name)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _recreate_drawing(drw: dict) -> dict:

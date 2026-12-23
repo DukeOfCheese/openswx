@@ -8,6 +8,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Saved mate references resolve through nested paths and matching face records without shifting saved positions.
 - SOLIDWORKS assemblies open the saved configuration and preserve nested placement, visibility and BOM exclusions.
 - Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.

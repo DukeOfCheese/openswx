@@ -286,7 +286,21 @@ SOLIDWORKS' own mass properties as ground truth):
   objects of the class follow untagged): per mate a name, then pairs of a UTF-16 face reference such as
   `moFromSktEntSurfIdRep_c,22,3` / `moEndFaceSurfIdRep_c,22,1,0` and a component `name-1@assembly`. The
   numbers are a feature id and payload that match the `FACE_ID_2001` Parasolid attribute on the part's
-  faces: records of (code, feature id, time stamp, 0, payload...), e.g. 74 = face from sketch entity k,
+  faces. Nested instance paths use `sub-1@root/part-2@sub`. The corresponding flattened
+  component name is `sub-1/part-2`. Both top-level and nested names can be
+  stale after a rename. Some face paths are followed by nine bytes
+  (little-endian integers 0 and 1, then byte 1), then 13 little-endian doubles:
+  three component axes, translation in metres and scale. These agree with the
+  component's composed assembly transform, even for obsolete names. Distinct
+  instances can share a transform. Following a nested path, individual instance
+  names can recur as document metadata, even without another path. A derived face
+  reference can contain a further reference in angle brackets. In a derived face's
+  attribute, code 55 and the derivation feature id precede the generating record.
+  The numbers inside the brackets identify that record. Multiple consecutive face
+  references can precede a single component path. An earlier reference can still match
+  the stored face when the last reference no longer does. A centered width mate can
+  name four planar faces in pairs, two on each component. Face attributes contain
+  records of (code, feature id, time stamp, 0, payload...), e.g. 74 = face from sketch entity k,
   40 = end cap; prefixed records mark later modifying features (a shell's inner copies).
 - Helix forms: type 163 is the SURFACE helix form (axis_pt, axis_dir, hand, turns, pitch, gap, tol) and 184 the
   CURVE form (axis_pt, axis_dir, point, hand, turns, pitch, tol): the reference has the two swapped.

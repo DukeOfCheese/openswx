@@ -376,6 +376,7 @@ def assembly_mates(path: str, config: int = 0) -> list[dict]:
     the mates, so they are measured from the geometry instead."""
     raw = read_streams(path).get(f"Contents/Config-{config}-MatesList", b"")
     pat = re.compile(rb"\xff\xff\x01\x00..([A-Za-z_][A-Za-z0-9_]+)|((?:[\x20-\x7e]\x00){3,})", re.S)
+    instances = set()
     mates, cur, pending, skip, entity = [], None, None, 0, "face"
     for m in pat.finditer(raw):
         if m.group(1):
@@ -398,18 +399,33 @@ def assembly_mates(path: str, config: int = 0) -> list[dict]:
             continue
         if text.startswith("mo") and "," in text:  # face reference; its component follows
             kind, *nums = [x for x in text.split(",") if x.strip()]
+            derived = re.fullmatch(r"moDerivedSurfIdRep_c,(\d+),<\w+,([-\d,]+)>,\s*", text)
             try:
-                pending = {"kind": kind, "numbers": [int(x) for x in nums], "entity": entity}
+                numbers = [int(x) for x in (derived[2].split(",") if derived else nums)]
             except ValueError:
-                pending = None
+                numbers = []  # retain the unresolved side, so it cannot be mistaken for an assembly plane
+            previous = [pending["numbers"], *pending.get("previous", [])] if pending and not derived else []
+            pending = {"kind": kind, "numbers": numbers, "entity": entity, "previous": previous}
+            if derived:
+                pending["derived"] = int(derived[1])
         elif "@" in text:
             parts = text.split("@")
+            segments = [segment.split("@")[0] for segment in text.split("/")]
+            instances.update(segments)
             if pending is not None:
-                cur["refs"].append({**pending, "component": parts[0]})
+                component = "/".join(segments)
+                offset = m.end()
+                if raw.startswith(struct.pack("<IIB", 0, 1, 1), offset) and len(raw) >= offset + 113:
+                    transform = struct.unpack_from("<13d", raw, offset + 9)
+                    if transform[12] == 1.0:
+                        pending["transform"] = transform
+                cur["refs"].append({**pending, "component": component})
                 pending, entity = None, "face"
-            elif len(parts) == 3:  # a component's reference plane / origin: 'Front@block-1@asm'
+            elif len(parts) == 3 and "/" not in text:  # a component's reference plane / origin: 'Front@block-1@asm'
                 cur["refs"].append({"kind": "refgeom", "numbers": [], "name": parts[0], "component": parts[1]})
             # 'comp-1@asm' alone introduces the component of a reference geometry entity that follows
+        elif text in instances:  # instance metadata after a nested path
+            continue
         elif cur["name"] is None:
             cur["name"] = text
         else:  # a class name is written only once: a later mate starts with just its name, so its class is
