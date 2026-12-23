@@ -545,6 +545,81 @@ def _along(c, pts):
     return c
 
 
+def _blend_radius(blend):
+    values = blend.get("range") or ()
+    return max((abs(x) for x in values if x is not None), default=0.) * SCALE
+
+
+def _continuous_arc(curve, points):
+    """Keep a partial sweep on one turn of a closed intersection curve."""
+    from nanocct.Geom import Geom_BSplineCurve
+    if not isinstance(curve, Geom_BSplineCurve) or not curve.IsPeriodic():
+        return curve
+    first, period = curve.FirstParameter(), curve.Period()
+    params = [(_param_on(curve, p) - first) % period for p in points]
+    if not any(a - b > period / 2 for a, b in zip(params, params[1:])):
+        return curve
+    # The chart crosses the seam. Put the origin in the unswept interval.
+    if params[0] - params[-1] <= 2e-9:
+        return curve
+    result = curve.Copy()
+    result.SetOrigin(first + (params[-1] + params[0]) / 2, 1e-9)
+    return result
+
+
+def _move_surface_seam(surface, points):
+    """A periodic support can split one intersection into several lines at its seam."""
+    import math
+    from nanocct.ElSLib import ElSLib
+    from nanocct.Geom import Geom_ConicalSurface, Geom_CylindricalSurface, Geom_ToroidalSurface
+    from nanocct.gp import gp_Ax1
+    if isinstance(surface, Geom_ConicalSurface):
+        primitive = surface.Cone()
+    elif isinstance(surface, Geom_CylindricalSurface):
+        primitive = surface.Cylinder()
+    elif isinstance(surface, Geom_ToroidalSurface):
+        primitive = surface.Torus()
+    else:
+        return surface
+    angles = [ElSLib.Parameters_s(primitive, p)[0] for p in points]
+    if not any(abs(a - b) > math.pi for a, b in zip(angles, angles[1:])):
+        return surface
+    angles.sort()
+    gap, start = max((b - a, a) for a, b in zip(angles, angles[1:] + [angles[0] + math.tau]))
+    result = surface.Copy()
+    axis = gp_Ax1(surface.Position().Location(), surface.Position().Direction())
+    result.Rotate(axis, start + gap / 2)
+    return result
+
+
+def _join_chart(inter, points):
+    """Join segments of a multi-turn intersection split at a support seam."""
+    from nanocct.Geom import Geom_BSplineCurve
+    from nanocct.GeomConvert import GeomConvert_CompCurveToBSplineCurve
+    if not inter.IsDone() or inter.NbLines() < 2:
+        return None
+    lines = [inter.Line(k) for k in range(1, inter.NbLines() + 1)]
+    lines = [line for line in lines if isinstance(line, Geom_BSplineCurve)]
+    spans = []
+    for point in points:
+        matches = [line for line in lines if _dist_on(line, point) < 1e-5]
+        if not matches:
+            return None
+        # A point on the seam itself doesn't establish which segment to take.
+        if len(matches) == 1 and matches[0] not in spans:
+            spans.append(matches[0])
+    if len(spans) < 2:
+        return None
+    builder = GeomConvert_CompCurveToBSplineCurve(spans[0])
+    for span in spans[1:]:
+        if not builder.Add(span, 1e-7, True):
+            return None
+    curve = builder.BSplineCurve()
+    if max(_dist_on(curve, p) for p in points) < 1e-5:
+        return _along(curve, points)
+    return None
+
+
 def _cone_intersection(a, b, points):
     """Equal cones with parallel axes and level apices intersect in a hyperbola
     in the perpendicular bisector plane. OCCT's general intersection can stall
@@ -730,10 +805,20 @@ class _Builder:
             conic = _cone_intersection(s1, s2, check)
             if conic is not None:
                 return conic
-            # Parasolid may have extended a B-surface past its natural range (blend spines often run there),
-            # so retry on extended copies when the plain intersection misses part of the chart
-            for a, b in ((s1, s2), (self._extended(r["surface"][0]), self._extended(r["surface"][1]))):
-                inter = GeomAPI_IntSS(a, b, 1e-7)
+
+            original = GeomAPI_IntSS(s1, s2, 1e-7)
+
+            def intersections():
+                yield original
+                a, b = _move_surface_seam(s1, pts), _move_surface_seam(s2, pts)
+                if a is not s1 or b is not s2:
+                    yield GeomAPI_IntSS(a, b, 1e-7)
+                # A blend spine can continue past a B-surface's natural range.
+                a, b = (self._extended(i) for i in r["surface"])
+                if a is not s1 or b is not s2:
+                    yield GeomAPI_IntSS(a, b, 1e-7)
+
+            for inter in intersections():
                 best, err = None, None
                 if inter.IsDone():
                     for k in range(1, inter.NbLines() + 1):
@@ -743,7 +828,10 @@ class _Builder:
                         if err is None or e < err:
                             best, err = cand, e
                 if best is not None and err < 1e-4:
-                    return _along(best, check)
+                    return _continuous_arc(_along(best, check), pts)
+            joined = _join_chart(original, pts)
+            if joined is not None:
+                return _continuous_arc(joined, pts)
         contact = self._contact_curve(r, check, pts)
         if contact is not None:
             return contact
@@ -775,11 +863,14 @@ class _Builder:
         a, b = min(pars), max(pars)
         pad = 0.1 * (b - a) + 1e-9
         a, b = max(spine.FirstParameter(), a - pad), min(spine.LastParameter(), b + pad)
+        radius = _blend_radius(blend)
         feet = []
         for k in range(samples + 1):
             pr = GeomAPI_ProjectPointOnSurf(spine.Value(a + (b - a) * k / samples), support)
             if pr.NbPoints():
-                feet.append(pr.NearestPoint())
+                # A fold on the extended support may be closer than the true contact.
+                best = min(range(1, pr.NbPoints() + 1), key=lambda i: abs(pr.Distance(i) - radius))
+                feet.append(pr.Point(best))
         if len(feet) < 4:
             return None
         arr = NCollection_HArray1__gp_Pnt(1, len(feet))
@@ -892,7 +983,7 @@ class _Builder:
             s = self._bsurface(r)
         elif t == 56:  # rolling-ball blend: the tube of radius |range| swept by the ball along its spine
             spine = self.curve(r["spine"])
-            rad = max(abs(x) for x in r["range"] if x is not None) * SCALE if r.get("range") else 0.0
+            rad = _blend_radius(r)
             if spine is not None and rad > 0:
                 from nanocct.Geom import Geom_Hyperbola, Geom_TrimmedCurve
                 from nanocct.GeomFill import GeomFill_Pipe
@@ -1051,6 +1142,11 @@ class _Builder:
                         BRep_Builder().UpdateVertex(self.vertex(vertex), tol * SCALE)
         s_idx, e_idx = self._edge_vertices(er)
         if ct == 137:
+            if not s_idx and not e_idx and not er["curve"] and er.get("tolerance"):
+                ring = self._capped_ring(er)
+                if ring is not None:
+                    self.edges[idx] = ring
+                    return ring
             e = self._sp_edge(cr, s_idx, e_idx, sense, trim)
             if not er["curve"] and er.get("tolerance") and s_idx and e_idx and s_idx != e_idx:
                 self._other_pcurve(e, er, cr["surface"], s_idx, e_idx)
@@ -1089,11 +1185,38 @@ class _Builder:
         self.edges[idx] = e
         return e
 
+    def _capped_ring(self, er):
+        """Use the planar trim for the end outline and the wall's own trim for its seam."""
+        first = self.node(er["fin"])[1]
+        fins = [first, self.node(first["other"])[1]]
+        curves = {}
+        for fin in fins:
+            if not fin:
+                return None
+            kind, trim = self.node(fin["curve"])
+            if kind != 133 or trim["parm_1"] is None or trim["parm_2"] is None:
+                return None
+            kind, curve = self.node(trim["basis_curve"])
+            if kind != 137:
+                return None
+            support = self.node(curve["surface"])[0]
+            curves[support] = (fin, curve, (trim["parm_1"], trim["parm_2"]))
+        if curves.keys() != {50, 124}:
+            return None
+        plane, cap, limits = curves[50]
+        _, side, interval = curves[124]
+        edge = self._sp_edge(cap, 0, 0, "+", limits)
+        other = self._sp_edge(side, 0, 0, "+", interval)
+        # No vertices to orient these by. Opposite fins traverse the ring in opposite directions.
+        other.Reverse()
+        self._add_pcurve(edge, other, self.surface(side["surface"]), er["tolerance"])
+        if plane is not first:
+            edge.Reverse()
+        return edge
+
     def _other_pcurve(self, edge, er, surface_id, start, end):
         """Keep both face trims of a tolerant edge. Projecting the first onto the other
         surface can carry it past a vertex, crossing a neighbouring trim."""
-        from nanocct.BRep import BRep_Builder, BRep_Tool
-        from nanocct.TopLoc import TopLoc_Location
         first = self.node(er["fin"])[1]
         other = self.node(first["other"])[1]
         if not first["curve"] or not other:
@@ -1108,13 +1231,19 @@ class _Builder:
         if surface is None:
             return
         second = self._sp_edge(curve, start, end, "+", (trim["parm_1"], trim["parm_2"]))
+        self._add_pcurve(edge, second, surface, er["tolerance"])
+
+    @staticmethod
+    def _add_pcurve(edge, second, surface, tolerance):
+        from nanocct.BRep import BRep_Builder, BRep_Tool
+        from nanocct.TopLoc import TopLoc_Location
         location = TopLoc_Location()
         pcurve, lo, hi = BRep_Tool.CurveOnSurface_s(second, surface, location)
         if second.Orientation() != edge.Orientation():
             lo, hi = pcurve.ReversedParameter(hi), pcurve.ReversedParameter(lo)
             pcurve = pcurve.Reversed()
         builder = BRep_Builder()
-        builder.UpdateEdge(edge, pcurve, surface, location, er["tolerance"] * SCALE)
+        builder.UpdateEdge(edge, pcurve, surface, location, tolerance * SCALE)
         builder.Range(edge, surface, location, lo, hi)
         # ShapeFix reconciles the two parameterizations when the shell is assembled.
         builder.SameRange(edge, False)

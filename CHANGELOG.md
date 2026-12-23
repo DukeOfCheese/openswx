@@ -8,6 +8,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Blend intersections follow the saved chart across periodic seams and preserve the contact radius.
 - Parasolid imports respect surface units, trim direction and tolerant edges on curved faces.
 - Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.

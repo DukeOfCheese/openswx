@@ -249,6 +249,58 @@ def test_reversing_ellipse_across_parameter_seam():
     assert all(_dist_on(curve, p) < 1e-7 for p in points)
 
 
+def test_blend_chart_crosses_support_and_spine_seams():
+    from nanocct.ElSLib import ElSLib
+    from nanocct.Geom import Geom_Circle, Geom_ConicalSurface
+    from nanocct.GeomConvert import GeomConvert
+    from nanocct.gp import gp_Ax2, gp_Ax3
+    from openswx.exchange.parasolid import _continuous_arc, _dist_on, _move_surface_seam, _param_on
+    cone = Geom_ConicalSurface(gp_Ax3(), PI / 4, 2)
+    spine = GeomConvert.CurveToBSplineCurve_s(Geom_Circle(gp_Ax2(), 2))
+    points = [cone.Value(angle, 0) for angle in (-.2, -.1, .1, .2)]
+    support = _move_surface_seam(cone, points)
+    arc = _continuous_arc(spine, points)
+    angles = [ElSLib.Parameters_s(support.Cone(), p)[0] for p in points]
+    assert angles == pytest.approx([PI - .2, PI - .1, PI + .1, PI + .2])
+    assert all(_dist_on(arc, p) < 1e-7 for p in points)
+    params = [_param_on(arc, p) for p in points]
+    assert params == sorted(params)
+    assert _param_on(spine, points[0]) > _param_on(spine, points[-1])
+
+
+def test_intersection_joins_only_contiguous_chart_segments():
+    from types import SimpleNamespace
+    from nanocct.Geom import Geom_Line, Geom_TrimmedCurve
+    from nanocct.GeomConvert import GeomConvert
+    from nanocct.gp import gp_Dir, gp_Pnt
+    from openswx.exchange.parasolid import _join_chart
+    line = Geom_Line(gp_Pnt(), gp_Dir(1, 0, 0))
+    segments = [GeomConvert.CurveToBSplineCurve_s(Geom_TrimmedCurve(line, x, x + 1)) for x in (2, 0, 1)]
+    inter = SimpleNamespace(IsDone=lambda: True, NbLines=lambda: len(segments), Line=lambda i: segments[i - 1])
+    points = [gp_Pnt(x, 0, 0) for x in (.5, 1, 1.5, 2, 2.5)]
+    curve = _join_chart(inter, points)
+    assert curve.Value(curve.FirstParameter()).X() == pytest.approx(0.)
+    assert curve.Value(curve.LastParameter()).X() == pytest.approx(3.)
+    segments.pop()
+    assert _join_chart(inter, [points[0], points[-1]]) is None
+
+
+def test_blend_contact_follows_rolling_radius():
+    from types import SimpleNamespace
+    from nanocct.Geom import Geom_CylindricalSurface, Geom_Line
+    from nanocct.gp import gp_Ax3, gp_Dir, gp_Pnt
+    from openswx.exchange.parasolid import _Builder
+    # From x=2 a rolling ball of radius 3 touches the far side of a unit cylinder.
+    nodes = {1: (59, {"blend": 2, "boundary": 0}),
+             2: (56, {"range": [-.003, None], "surface": [0, 3], "spine": 4})}
+    reader = _Builder(SimpleNamespace(nodes=nodes))
+    reader.surfaces[3] = Geom_CylindricalSurface(gp_Ax3(), 1)
+    reader.curves[4] = Geom_Line(gp_Pnt(2, 0, 0), gp_Dir(0, 0, 1))
+    points = [gp_Pnt(-1, 0, z) for z in (0, 1, 2)]
+    curve = reader._contact_curve({"surface": [1, 3]}, points, points, samples=8)
+    assert curve.Value(curve.FirstParameter()).X() == pytest.approx(-1.)
+
+
 def test_spindle_torus_inner_sheet():
     """A major radius of -2 and tube radius 5 give a 3 mm inner sheet at the equator."""
     from types import SimpleNamespace
@@ -304,6 +356,51 @@ def test_tolerant_edge_keeps_distinct_face_trims():
     edge = builder.edge(1)
     second, _, _ = BRep_Tool.CurveOnSurface_s(edge, builder.surface(13), TopLoc_Location())
     assert second.Value(1.).XY().Coord() == pytest.approx((1., .0002))
+
+
+@pytest.mark.parametrize("first", [2, 3])
+def test_tolerant_ring_uses_planar_outline_and_wall_trim(first):
+    from types import SimpleNamespace
+    from nanocct.BRep import BRep_Tool
+    from nanocct.Geom import Geom_Circle
+    from nanocct.GeomConvert import GeomConvert
+    from nanocct.TopLoc import TopLoc_Location
+    from nanocct.gp import gp_Ax2
+    from openswx.exchange.parasolid import _Builder
+    # The wall radius is 1 micron larger than the planar cap. Opposing fins
+    # traverse the two circles in opposite directions, with no end vertices.
+    circle = GeomConvert.CurveToBSplineCurve_s(Geom_Circle(gp_Ax2(), 1.001))
+    circle.SetNotPeriodic()
+    wall = _Builder._bspline_extrusion(circle, (0, 0, 1), 1.)
+    weight = 2 ** -.5
+    poles = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
+    vertices = []
+    for i, (x, y) in enumerate(poles):
+        w = weight if i % 2 else 1.
+        vertices.extend([.001 * x * w, .001 * y * w, w])
+    nodes = {
+        1: (16, {"curve": 0, "fin": first, "tolerance": 2e-6}),
+        2: (17, {"other": 3, "vertex": 0, "curve": 8}), 3: (17, {"other": 2, "vertex": 0, "curve": 9}),
+        8: (133, {"basis_curve": 10, "parm_1": 0., "parm_2": 4.}),
+        9: (133, {"basis_curve": 11, "parm_1": 1., "parm_2": 0.}),
+        10: (137, {"surface": 12, "b_curve": 14}), 11: (137, {"surface": 13, "b_curve": 15}),
+        12: (50, {"pvec": (0, 0, 0), "normal": (0, 0, 1), "x_axis": (1, 0, 0)}), 13: (124, {}),
+        14: (134, {"nurbs": 16}), 15: (134, {"nurbs": 17}),
+        16: (125, {"bspline_vertices": 18, "vertex_dim": 3, "n_vertices": 9, "degree": 2,
+                   "knots": 20, "knot_mult": 21, "rational": "T"}),
+        17: (125, {"bspline_vertices": 19, "vertex_dim": 2, "n_vertices": 2, "degree": 1,
+                   "knots": 22, "knot_mult": 23, "rational": "F"}),
+        18: (45, {"vertices": vertices}), 19: (45, {"vertices": [0, 0, 2 * PI, 0]}),
+        20: (128, {"knots": [0, 1, 2, 3, 4]}), 21: (127, {"mult": [3, 2, 2, 2, 3]}),
+        22: (128, {"knots": [0, 1]}), 23: (127, {"mult": [2, 2]}),
+    }
+    reader = _Builder(SimpleNamespace(nodes=nodes))
+    reader.surfaces[13] = wall
+    edge = reader.edge(1)
+    assert BRep_Tool.Curve_s(edge)[0].Value(1).XYZ().Coord() == pytest.approx((0., 1., 0.), abs=1e-7)
+    trim, _, _ = BRep_Tool.CurveOnSurface_s(edge, wall, TopLoc_Location())
+    assert trim.Value(.25).XY().Coord() == pytest.approx((PI / 2, 0.))
+    assert edge.Orientation().name == ("TopAbs_FORWARD" if first == 2 else "TopAbs_REVERSED")
 
 
 def test_revolved_half_circle_has_regular_spherical_chart():

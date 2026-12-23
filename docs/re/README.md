@@ -273,6 +273,29 @@ SOLIDWORKS' own mass properties as ground truth):
   in these different units, including closed end rings with no vertices.
 - A rolling-ball blend can have an unbounded hyperbolic intersection as its spine.
   Its intersection chart samples the finite portion used by the blend.
+- A partial blend can use an arc of a closed intersection. The ordered chart points
+  can run across the parameter origin of the reconstructed intersection or the seam
+  of either support. In one fourfold pattern the same cone/cylinder intersection
+  appeared in four orientations. At one orientation the cone seam divided the chart
+  between two intersection curves. Rotating the cone's parameter origin recovered
+  one continuous curve through the same points.
+- On threads the chart can cross a cone seam several times. Consecutive groups
+  of points lie on separate intersection segments with coincident endpoints.
+  Concatenating those segments in chart order reproduces the intervening turns.
+- A blend spine can have several normal projections onto an extended B-surface.
+  The contact point lies one rolling radius from the spine. On a trimmed blend,
+  the nearest projection switched branches near an end while the projection at the
+  specified radius continued through the saved edge endpoints.
+- A tolerant ring edge with no vertices can carry one trimmed surface curve on
+  each fin. On capped sweeps the end plane has a closed quadratic spline and the
+  wall has a straight line across one period of its parameter domain. The two fins
+  traverse the ring in opposite directions. Their 3D traces can differ within the
+  stored tolerance. Native end extrema agree with the planar trace at both ends,
+  independently of which fin the edge lists first.
+  On 0.5 mm and 2 mm swept cables the planar trace enclosed 1.8% and 0.33% more
+  area than the wall's end section, so a volume integrated face by face depends on
+  its reference point by far more than 0.01%. SOLIDWORKS' body and document mass
+  properties of these bodies differed from each other by 0.012% to 0.16%.
 - A spindle torus (type 54) can have a negative major radius. For signed radius
   R and minor radius r, the meridian is (R + r cos(v), r sin(v)). Replacing R
   with its magnitude on that sheet maps (u,v) to (u + pi, pi - v), reversing orientation.
