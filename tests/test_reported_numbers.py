@@ -224,3 +224,11 @@ def test_simulation_report_names_each_components_material(tmp_path):
     assert "AISI 1020" in page and "6061-T6 (SS)" in page and "None" not in page
     kg = sum(5000e-9 * S.APP.documents[n].material["density"] for n in ("Steel", "Alu"))
     assert float(row["Mass"].split()[0]) == pytest.approx(1000 * kg, rel=1e-3)
+
+
+# --- design review and comparison
+
+def test_review_reports_the_faces_without_draft():
+    box("Block", 30, 20, 10)
+    found = [f for f in call("review_model", {"draft_direction": "Z"})["findings"] if f["subject"] == "draft"]
+    assert len(found) == 1 and found[0]["message"].startswith("4 face(s)")  # the four walls

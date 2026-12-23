@@ -339,7 +339,7 @@ def review_model(min_wall: float = 1.0, draft_direction: str | None = None, draf
         if draft_direction:
             try:
                 dr = S.draft_analysis.__wrapped__(direction=draft_direction, angle=draft_angle)
-                need = [k for k, v in (dr.get("faces") or {}).items() if v in ("requires", "requires_draft", "straddle")]
+                need = [k for k, v in (dr.get("faces") or {}).items() if v["class"] in ("requires_draft", "straddle")]
                 if need:
                     add("warning", "draft", f"{len(need)} face(s) have less than {draft_angle:g} deg of draft along "
                         f"{draft_direction}: {', '.join(need[:6])}", "draft")
