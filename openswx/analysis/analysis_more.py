@@ -127,15 +127,27 @@ PRICE_PER_KG = {"Steel": 1.2, "Stainless Steel": 4.5, "Iron": 0.9, "Aluminium Al
                 "Titanium Alloys": 35.0, "Plastics": 3.0, "Rubber": 4.0, "Woods": 1.5, "Other": 2.0}  # generic, USD/kg
 REMOVAL_CM3_MIN = {"Steel": 12.0, "Stainless Steel": 8.0, "Iron": 15.0, "Aluminium Alloys": 50.0, "Copper Alloys": 25.0,
                    "Titanium Alloys": 5.0, "Plastics": 60.0, "Rubber": 30.0, "Woods": 80.0, "Other": 20.0}
-def _hole_faces(body) -> list[tuple]:
-    """The body's round holes: (cylinder, a point on its axis, the axis direction) of every full cylinder that
-    faces inwards, whole or in pieces around one axis (as other programs often write them). Fillets and other
-    partial cylinders are not holes, and neither are bosses."""
+def _covered(arcs: list[tuple[float, float]]) -> float:
+    """The angle (rad) the arcs (start, turn) cover together on one circle."""
+    full, spans = 2 * math.pi, []
+    for start, turn in arcs:
+        lo, hi = start % full, start % full + min(turn, full)
+        spans += [(lo, min(hi, full)), (0.0, hi - full)] if hi > full else [(lo, hi)]
+    total = end = 0.0
+    for lo, hi in sorted(spans):
+        total, end = total + max(0.0, hi - max(lo, end)), max(end, hi)
+    return total
+
+
+def _hole_faces(body, whole: bool = False) -> list[tuple]:
+    """The body's round holes: (cylinder, a point on its axis, the axis direction) of every cylinder that faces
+    inwards and goes more than half way round, whole or in pieces about one axis (a wall split in two, as other
+    programs often write it; a bore with a keyway; a hole that breaks out through an edge). Bosses, fillets and
+    the ends of a slot (half a turn each) are not holes. whole: only the walls that are one full cylinder."""
     from build123d import Vector
     from nanocct.BRepAdaptor import BRepAdaptor_Surface
     from openswx.core.geom import face_normal, geom_name, interior_point
     out, pieces = [], {}
-    full = 2 * math.pi - 1e-3
     for f in body.faces():
         if geom_name(f) != "cylinder":
             continue
@@ -149,15 +161,37 @@ def _hole_faces(body) -> list[tuple]:
         if face_normal(f, q).dot(to_axis) <= 0:
             continue
         turn, centre = ad.LastUParameter() - ad.FirstUParameter(), q + to_axis
-        if turn >= full:
+        if turn >= 2 * math.pi - 1e-3:
             out.append((cyl, centre, a))
-            continue
-        foot = centre - a * centre.dot(a)  # (where the axis line passes the origin: the same for every piece)
-        key = tuple(round(v, 4) for v in (cyl.Radius(), *foot, *(abs(c) for c in a)))
-        turned = pieces.get(key, 0.0)
-        pieces[key] = turned + turn
-        if turned < full <= turned + turn:
-            out.append((cyl, centre, a))
+        elif not whole:
+            sign = next((1 if c > 0 else -1 for c in a if abs(c) > 1e-6), 1)  # (pieces may point either way)
+            foot = centre - a * centre.dot(a)  # (where the axis line passes the origin: the same for every piece)
+            key = tuple(round(v, 4) for v in (cyl.Radius(), *foot, *(a * sign)))
+            pieces.setdefault(key, []).append((ad, cyl, centre, a, a * sign, turn))
+    for group in pieces.values():
+        axis = group[0][4]
+        x = group[0][1].Position().XDirection()
+        x = Vector(x.X(), x.Y(), x.Z())
+        y = axis.cross(x)
+        walls: list[list] = []  # the pieces beside each other along the axis: [end, the first piece, arcs]
+        spans = []
+        for ad, cyl, centre, a, _axis, turn in group:
+            ends = []
+            for u, v in ((ad.FirstUParameter(), ad.FirstVParameter()), (ad.LastUParameter(), ad.LastVParameter())):
+                at = ad.Value(u, v)
+                at = Vector(at.X(), at.Y(), at.Z())
+                r = at - centre
+                ends.append((at.dot(axis), math.atan2(r.dot(y), r.dot(x))))
+            # (the angle grows from the first end to the last about the cylinder's own right-handed axis)
+            first = ends[0][1] if (a.dot(axis) > 0) == cyl.Direct() else ends[1][1]
+            spans.append((min(ends[0][0], ends[1][0]), max(ends[0][0], ends[1][0]), (cyl, centre, a), (first, turn)))
+        for lo, hi, piece, arc in sorted(spans, key=lambda w: w[:2]):
+            if walls and lo < walls[-1][0] - 1e-6:
+                walls[-1][0] = max(walls[-1][0], hi)
+                walls[-1][2].append(arc)
+            else:
+                walls.append([hi, piece, [arc]])
+        out += [piece for _hi, piece, arcs in walls if _covered(arcs) > math.pi + 1e-3]
     return out
 
 
@@ -299,7 +333,7 @@ def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: fl
         pmi.append({"type": "size", "axis": axis, "value": round(size, 4), "text": f"{size:.2f} ±{general_tolerance:g}",
                     "anchor": anchor})
     groups: dict = {}
-    for cyl, centre, a in _hole_faces(body):
+    for cyl, centre, a in _hole_faces(body, whole=True):
         key = (round(2 * cyl.Radius(), 4), tuple(round(abs(v), 3) for v in (a.X, a.Y, a.Z)))
         groups.setdefault(key, []).append(centre)
     refs = " | ".join("ABC"[:len(datums)])

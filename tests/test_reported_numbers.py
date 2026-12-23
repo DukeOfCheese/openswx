@@ -576,3 +576,63 @@ def test_figures_follow_a_part_inside_a_subassembly_that_is_not_open(tmp_path):
     assert _study_key(top) != before  # (what every study, toolpath and harness result is kept under)
     assert call("get_model", {})["volume_mm3"] == pytest.approx(4000)
     assert call("get_mass_properties", {})["mass"] == pytest.approx(4)
+
+
+# --- which cylinders are holes
+
+def _plate(*cut):
+    """A 60 x 40 x 10 plate less the given solids."""
+    from build123d import Solid
+    out = Solid.make_box(60, 40, 10)
+    for c in cut:
+        out = out.cut(c)
+    return out
+
+
+def _cyl(r, x, y):
+    from build123d import Plane, Solid
+    return Solid.make_cylinder(r, 10, Plane((x, y, 0)))
+
+
+def _block(w, d, x, y):
+    from build123d import Plane, Solid
+    return Solid.make_box(w, d, 10, Plane((x, y, 0)))
+
+
+HOLES = {  # the solids cut out of the plate, the holes costing counts, the holes DimXpert gives an H7 to
+    "round": (lambda: [_cyl(5, 30, 20)], 1, 1),
+    "keyway": (lambda: [_cyl(5, 30, 20), _block(3, 7, 28.5, 20)], 1, 0),
+    "two keyways": (lambda: [_cyl(5, 30, 20), _block(3, 14, 28.5, 13)], 1, 0),
+    "break-out left": (lambda: [_cyl(5, 3, 20)], 1, None),
+    "break-out right": (lambda: [_cyl(5, 57, 20)], 1, None),
+    "break-out front": (lambda: [_cyl(5, 30, 3)], 1, None),
+    "break-out back": (lambda: [_cyl(5, 30, 37)], 1, None),
+    "scallop left": (lambda: [_cyl(5, -2, 20)], 0, 0),
+    "scallop right": (lambda: [_cyl(5, 62, 20)], 0, 0),
+    "slot along x": (lambda: [_cyl(5, 20, 20), _cyl(5, 40, 20), _block(20, 10, 20, 15)], 0, 0),
+    "slot along y": (lambda: [_cyl(5, 30, 15), _cyl(5, 30, 25), _block(10, 10, 25, 15)], 0, 0),
+}
+
+
+@pytest.mark.parametrize("name", HOLES)
+def test_costing_counts_a_bore_that_is_more_than_half_round(name):
+    from openswx.analysis.analysis_more import _hole_faces, dimxpert_scheme
+    cut, holes, fits = HOLES[name]
+    body = _plate(*cut())
+    assert len(_hole_faces(body)) == holes
+    if fits is not None:
+        assert sum(p.get("count", 0) for p in dimxpert_scheme(body) if p["type"] == "hole") == fits
+
+
+def test_the_two_layers_of_a_slot_end_are_not_a_hole():
+    """Two half cylinders on one axis, one above the other on opposite sides: 360 degrees in all, but no bore."""
+    from build123d import Plane, Solid
+    from openswx.analysis.analysis_more import _hole_faces
+    low = Solid.make_box(60, 40, 5).cut(Solid.make_cylinder(5, 5, Plane((30, 20, 0)))).cut(Solid.make_box(30, 10, 5, Plane((30, 15, 0))))
+    high = Solid.make_box(60, 40, 5, Plane((0, 0, 5))).cut(Solid.make_cylinder(5, 5, Plane((30, 20, 5)))) \
+        .cut(Solid.make_box(30, 10, 5, Plane((0, 15, 5))))
+
+    class Body:
+        def faces(self):
+            return [*low.faces(), *high.faces()]
+    assert _hole_faces(Body()) == []
