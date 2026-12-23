@@ -392,7 +392,7 @@ Render the active part to a PNG (base64) from a standard view, for visual checks
 get_dimension_tolerances(all_dimensions: bool = False)
 ```
 
-The model dimensions that carry a tolerance, each with its value, deviations, limits and display text (all_dimensions=True also lists the untoleranced ones). A tolerance whose dimension no longer exists is reported under `orphaned`.
+The model dimensions that carry a tolerance, each with its value, unit ("mm" whatever the document's units, "deg" for an angle, "" for a count), deviations, limits and display text (all_dimensions=True also lists the untoleranced ones). A tolerance whose dimension no longer exists is reported under `orphaned`.
 
 ### `fit_calculator` *(read-only)*
 

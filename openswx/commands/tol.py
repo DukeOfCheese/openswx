@@ -5,14 +5,29 @@ from typing import Literal
 
 from openswx.analysis import tolerance as T
 from openswx.core.document import DocumentError
+from openswx.core.equations import feature_param_path
+from openswx.core.sketch import dim_name
 from openswx.session import APP, Vec2, command
 
 __all__ = ["set_dimension_tolerance", "get_dimension_tolerances", "fit_calculator", "drawing_dimension_set"]
 
 
+def _unit(doc, name: str) -> str:
+    """What a model dimension is measured in: "mm", "deg" (an angle) or "" (a count)."""
+    dim, _, owner = name.partition("@")
+    f = next((f for f in doc.features if f["name"] == owner), None)
+    if f is None:
+        return "mm"
+    if f["type"] == "sketch":
+        dims = f["params"].get("sketch", {}).get("dimensions", [])
+        return "deg" if any(dim_name(d) == dim and d.get("type") == "angle" for d in dims) else "mm"
+    path = feature_param_path(f["type"], dim).split(".")[-1]
+    return "" if path == "count" else "deg" if path == "draft" or "angle" in path else "mm"
+
+
 def _entry(doc, name: str, tol: dict | None) -> dict:
     value = doc.dim_values.get(name)
-    out = {"dimension": name, "value": value, "tolerance": tol or {"type": "none"}}
+    out = {"dimension": name, "value": value, "unit": _unit(doc, name), "tolerance": tol or {"type": "none"}}
     if tol and value is not None:
         try:
             lo, hi = T.deviations(value, tol)
@@ -55,7 +70,8 @@ def set_dimension_tolerance(dimension: str, type: Literal["none", "symmetric", "
 
 @command(mutates=False, category="query")
 def get_dimension_tolerances(all_dimensions: bool = False) -> dict:
-    """The model dimensions that carry a tolerance, each with its value, deviations, limits and display text
+    """The model dimensions that carry a tolerance, each with its value, unit ("mm" whatever the document's units,
+    "deg" for an angle, "" for a count), deviations, limits and display text
     (all_dimensions=True also lists the untoleranced ones). A tolerance whose dimension no longer exists is
     reported under `orphaned`."""
     doc = APP.doc

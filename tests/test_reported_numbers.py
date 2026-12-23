@@ -650,3 +650,14 @@ def test_inspection_works_out_the_fit_an_old_note_names():
         hole["text"] = text
         item = next(i for i in inspection.collect(doc, doc.drawing) if i["source"] == hole["id"])
         assert (item["lower"], item["upper"]) == pytest.approx(limits), text
+
+
+def test_a_dimension_says_what_its_tolerance_is_in():
+    S.new_part("P")
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 10])
+    S.extrude(sk, depth=5, draft=3)
+    S.linear_pattern(["Boss-Extrude1"], direction="X", spacing=30, count=2)
+    units = {d["dimension"]: d["unit"] for d in call("get_dimension_tolerances", {"all_dimensions": True})["dimensions"]}
+    assert units["D1@Boss-Extrude1"] == "mm" and units["D3@Boss-Extrude1"] == "deg"
+    assert units["D1@LPattern1"] == "mm" and units["D2@LPattern1"] == ""

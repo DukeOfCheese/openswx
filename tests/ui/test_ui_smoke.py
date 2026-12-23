@@ -123,6 +123,27 @@ def test_tolerance_dialog_saves(page):
     assert texts == ["40 ±0.1"]
 
 
+def test_tolerance_dialog_is_in_the_documents_units(page):
+    """An inch user types 0.01 and means 0.01 in (0.254 mm); an angle stays in degrees, and a tolerance left alone
+    keeps its value although the dialog shows it rounded."""
+    page.evaluate("async () => { await T.run('set_units', {units: 'in'}); await window.app.refresh(); await window.app.toleranceDialog(); }")
+    page.wait_for_function("T.open()")
+    rows = page.evaluate("""() => Object.fromEntries([...document.querySelectorAll('#modal-box tr[data-i]')].map(r =>
+        [r.cells[0].textContent, [r.cells[1].textContent, r.cells[2].textContent, r.querySelector('.tp').value]]))""")
+    sketch = next(n for n in rows if n.endswith("@Sketch1"))
+    assert rows[sketch] == ["1.5748", "in", "0.003937"]  # (40 mm and 0.1 mm)
+    assert rows["D1@Boss-Extrude1"] == ["0.2362", "in", ""] and rows["D3@Boss-Extrude1"][1] == "°"
+    page.evaluate("""() => { for (const r of document.querySelectorAll('#modal-box tr[data-i]')) {
+        const plus = {'D1@Boss-Extrude1': '0.01', 'D3@Boss-Extrude1': '0.5'}[r.cells[0].textContent];
+        if (plus) { r.querySelector('.tt').value = 'symmetric'; r.querySelector('.tp').value = plus; } } T.ok(); }""")
+    page.wait_for_function("!T.open()")
+    kept = page.evaluate("""async () => Object.fromEntries((await T.run('get_dimension_tolerances')).result.dimensions
+        .map(d => [d.dimension, d.tolerance.plus]))""")
+    page.evaluate("async () => { await T.run('set_units', {units: 'mm'}); await window.app.refresh(); }")
+    assert kept[sketch] == 0.1
+    assert kept["D1@Boss-Extrude1"] == pytest.approx(0.254) and kept["D3@Boss-Extrude1"] == 0.5
+
+
 def test_a_study_runs_as_a_job_with_a_progress_toast(page):
     result = page.evaluate("""async () => {
         await T.run('set_material', {name: 'Plain Carbon Steel'});
