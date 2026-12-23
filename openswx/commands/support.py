@@ -648,6 +648,34 @@ def _study_edit(fn):
     return {"study": out if out is not None else st}
 
 
+def _study_body(doc):
+    """The body a study solves: an assembly's as assembled (no envelopes, no exploded view, no alternate position)."""
+    if getattr(doc, "kind", "part") != "assembly":
+        return doc.body
+    from build123d import Compound
+    sols = [s for _, shape in doc.assembled_shapes(shown=False) for s in shape.solids()]
+    return Compound(sols) if sols else None
+
+
+def _where_solved(doc, mesh: dict) -> dict:
+    """The display mesh moved to where the study solved it, to look results up: an assembly may be on screen
+    exploded or in an alternate position. The faces keep their ids."""
+    if getattr(doc, "kind", "part") != "assembly":
+        return mesh
+    import numpy as np
+    faces = []
+    for f in mesh["faces"]:
+        c = doc.component(doc.split_id(f["id"])[0])
+        shown, off = doc.shown_pose(c), doc._explode_offset(c.name)
+        if off.any() or shown is not c.x:
+            R, t = c.matrix(np.asarray(shown, float))
+            local = (np.asarray(f["v"], float).reshape(-1, 3) - off - t) @ R
+            R, t = c.matrix()
+            f = {**f, "v": (local @ R.T + t).ravel().tolist()}
+        faces.append(f)
+    return {**mesh, "faces": faces}
+
+
 def _resolve_study(doc):
     from openswx.core.geom import face_normal, resolve_face
     body = doc.body

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Literal
 
 from openswx.core.document import DocumentError
-from openswx.commands.support import _face
+from openswx.commands.support import _face, _study_body, _where_solved
 from openswx.session import APP, Vec3, command, unlocked
 
 
@@ -136,7 +136,7 @@ def fatigue_results() -> dict:
     static, r = cached[1], cached[2]
     g = dict(static["_grid"], vm=np.log10(np.maximum(r["_life"], 1.0)))
     mesh = refine_mesh(_sim_doc().mesh(), 2 * static["element_size"])
-    out = map_to_mesh({"_grid": g}, mesh)
+    out = map_to_mesh({"_grid": g}, _where_solved(_sim_doc(), mesh))
     return {"faces": mesh["faces"], "log_life": out["stress"], **_public(r)}
 
 
@@ -150,12 +150,13 @@ def flow_simulation(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Lit
     from openswx.analysis.analysis_more import flow_study
     from openswx.commands.support import _sim_doc
     doc = _sim_doc()
-    if doc.body is None:
+    body = _study_body(doc)
+    if body is None:
         raise DocumentError("the document has no body")
     if speed <= 0:
         raise DocumentError("speed must be positive")
     try:
-        r = flow_study(doc.body, direction, speed, fluid, cells_across)
+        r = flow_study(body, direction, speed, fluid, cells_across)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.flow_result = (doc.revision, r)
@@ -171,7 +172,7 @@ def flow_results() -> dict:
     if not cached or cached[0] != _sim_doc().revision:
         raise DocumentError("run the flow simulation first")
     mesh = _sim_doc().mesh()
-    return {"faces": mesh["faces"], "cp": flow_surface_values(cached[1], mesh), **_public(cached[1])}
+    return {"faces": mesh["faces"], "cp": flow_surface_values(cached[1], _where_solved(_sim_doc(), mesh)), **_public(cached[1])}
 
 
 def _cfd_body():
@@ -196,7 +197,7 @@ def cfd_external(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Litera
         raise DocumentError("speed must be positive")
     try:
         with unlocked():
-            r = external_flow(doc.body, direction, speed, fluid, cells_across, budget=max_seconds)
+            r = external_flow(_study_body(doc), direction, speed, fluid, cells_across, budget=max_seconds)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.cfd_result = (doc.revision, r)
@@ -216,7 +217,7 @@ def cfd_internal(axis: Literal["X", "Y", "Z"] = "X", speed: float = 1.0, fluid: 
         raise DocumentError("speed must be positive")
     try:
         with unlocked():
-            r = internal_flow(doc.body, axis, speed, fluid, cells_across, budget=max_seconds)
+            r = internal_flow(_study_body(doc), axis, speed, fluid, cells_across, budget=max_seconds)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.cfd_result = (doc.revision, r)
@@ -236,7 +237,7 @@ def cfd_results() -> dict:
     out = {**_public(r), "slice": r["_slice"]}
     if "_surface" in r:
         mesh = doc.mesh()
-        out.update(faces=mesh["faces"], cp=surface_values(r, mesh))
+        out.update(faces=mesh["faces"], cp=surface_values(r, _where_solved(doc, mesh)))
     return out
 
 

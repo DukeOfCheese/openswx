@@ -123,3 +123,43 @@ def test_clearance_refuses_a_component_that_is_not_there():
     pair()
     with pytest.raises(CommandError, match="nope"):
         call("clearance_verification", {"components": ["A-1", "nope"]})
+
+
+# --- simulation of assemblies
+
+def two_bars():
+    """Steel and aluminium bars end to end. Pulled with 1 kN: stretch = F L / (E A) of each."""
+    bar("Steel", "AISI 1020")
+    bar("Alu", "6061-T6 (SS)")
+    S.new_assembly("Bars")
+    S.insert_component("Steel")
+    S.insert_component("Alu", position=[50, 0, 0], fixed=True)
+    pull(1000, "Steel", "Alu")
+    e = [S.APP.documents[n].material["elastic_modulus"] for n in ("Steel", "Alu")]
+    return sum(1000 * 50 / (m * 100) for m in e)
+
+
+def test_studies_use_the_assembled_position():
+    stretch = two_bars()
+    S.explode_step(["Alu-1"], [0, 1, 0], 40)
+    r = call("simulation_run", {"element_size": 5, "mesh": "voxel"})
+    assert r["max_displacement"] == pytest.approx(stretch, rel=0.03)
+    plot = S.simulation_results()  # the exploded bar's far end still shows the end's displacement
+    ux = [u[0] for k, v in plot["displacement"].items() if k.startswith("Alu") for u in v]
+    assert max(ux) == pytest.approx(stretch, rel=0.03)
+    assert call("frequency_run", {"element_size": 5, "mesh": "voxel", "modes": 1})["frequencies_hz"][0] > 100
+
+
+def test_envelopes_are_not_in_a_study():
+    stretch = two_bars()
+    weakest = min(S.APP.documents[n].material["yield_strength"] for n in ("Steel", "Alu"))
+    bar("Soft", "ABS")
+    S.APP.active = "Bars"
+    S.insert_component("Soft", position=[0, 40, 0])
+    S.set_envelope("Soft-1", True)
+    r = call("simulation_run", {"element_size": 5, "mesh": "voxel"})
+    assert r["bonded_components"] == 2
+    assert r["yield_strength"] == pytest.approx(weakest)
+    assert r["max_displacement"] == pytest.approx(stretch, rel=0.03)
+    kg = call("frequency_run", {"element_size": 5, "mesh": "voxel", "modes": 1})["mass_kg"]
+    assert kg == pytest.approx(call("get_mass_properties", {})["mass"] / 1000, rel=1e-3)

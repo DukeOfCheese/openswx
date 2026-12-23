@@ -14,6 +14,8 @@ from openswx.commands.support import (
     _plane_spec,
     _resolve_study,
     _sim_doc,
+    _study_body,
+    _where_solved,
     _sim_face,
     _study_edit,
     _thermal,
@@ -220,13 +222,14 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()
-    if doc.body is None:
+    body = _study_body(doc)
+    if body is None:
         raise DocumentError("the document has no body")
     fixtures, loads, connectors = _resolve_study(doc)
     material, regions = getattr(doc, "material", None), None
     if getattr(doc, "kind", "part") == "assembly":  # bonded components, each with its own part material
         mats = []
-        for c, shape in doc.world_shapes():
+        for c, shape in doc.assembled_shapes(shown=False):
             m = getattr(c.doc(doc.live_docs), "material", {}) or {}
             if not m.get("elastic_modulus"):
                 raise DocumentError(f"assign a library material to {c.name}'s part first")
@@ -239,10 +242,10 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     try:
         with unlocked():
             if mesh == "tetrahedral":
-                r = fea_tet.solve_static(doc.body, material, fixtures, loads, element_size or doc.study.get("element_size"),
+                r = fea_tet.solve_static(body, material, fixtures, loads, element_size or doc.study.get("element_size"),
                                          regions=regions, connectors=connectors)
             else:
-                r = solve_static(doc.body, material, fixtures, loads, element_size or doc.study.get("element_size"),
+                r = solve_static(body, material, fixtures, loads, element_size or doc.study.get("element_size"),
                                  regions=regions, connectors=connectors)
                 r["mesh"] = "voxel (hexahedral, finite-cell)"
     except ValueError as exc:
@@ -266,7 +269,7 @@ def simulation_results() -> dict:
     mesh = refine_mesh(_sim_doc().mesh(), 2 * r["element_size"])
     for f in mesh["faces"]:
         f["v"] = [round(c, 4) for c in f["v"]]
-    out = map_to_mesh(r, mesh)
+    out = map_to_mesh(r, _where_solved(_sim_doc(), mesh))
     out["faces"] = mesh["faces"]  # the refined display mesh the per-vertex values refer to
     out.update({k: v for k, v in r.items() if not k.startswith("_")})
     return out
@@ -280,13 +283,14 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
     from openswx.analysis import fea_tet
     from openswx.analysis.fea import solve_modal
     doc = _sim_doc()
-    if doc.body is None:
+    body = _study_body(doc)
+    if body is None:
         raise DocumentError("the document has no body")
     fixtures, _loads, _con = _resolve_study(doc)
     material, regions = getattr(doc, "material", None), None
     if getattr(doc, "kind", "part") == "assembly":
         mats = []
-        for c, shape in doc.world_shapes():
+        for c, shape in doc.assembled_shapes(shown=False):
             m = getattr(c.doc(doc.live_docs), "material", {}) or {}
             if not (m.get("elastic_modulus") and m.get("density")):
                 raise DocumentError(f"assign a library material to {c.name}'s part first")
@@ -297,7 +301,7 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
     try:
         with unlocked():
             solver = fea_tet.solve_modal if _mesh_kind(mesh) == "tetrahedral" else solve_modal
-            r = solver(doc.body, material, fixtures, modes, element_size or doc.study.get("element_size"), regions=regions)
+            r = solver(body, material, fixtures, modes, element_size or doc.study.get("element_size"), regions=regions)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.modal_result = (doc.revision, r)
@@ -316,7 +320,7 @@ def frequency_mode_shape(mode: int = 1) -> dict:
         raise DocumentError(f"mode must be 1..{len(r['frequencies_hz'])}")
     g = dict(r["_grid"], U=r["_grid"]["shapes"][mode - 1])
     mesh = refine_mesh(_sim_doc().mesh(), 2 * r["element_size"])
-    out = map_to_mesh({"_grid": g}, mesh)
+    out = map_to_mesh({"_grid": g}, _where_solved(_sim_doc(), mesh))
     return {"faces": mesh["faces"], "displacement": out["displacement"], "frequency_hz": r["frequencies_hz"][mode - 1],
             "mode": mode}
 
