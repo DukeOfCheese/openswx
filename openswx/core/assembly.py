@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import collections
 import copy
+import hashlib
 import json
 import math
 import re
 import time
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -111,6 +113,25 @@ def _usable_config(v) -> bool:
 
 def _json(v) -> str:
     return json.dumps(v, sort_keys=True, default=str)
+
+
+_BUILT: weakref.WeakValueDictionary = weakref.WeakValueDictionary()  # a stored part's content -> a document of it
+_READS_FILES = frozenset({"insert_part"})  # features whose result depends on more than the part's own content
+
+
+def _share_rebuild(doc: PartDocument, part: dict) -> None:
+    """Let `doc`, about to load `part`, use the rebuild steps of a document already made from the same content (each
+    component not linked to an open part has its own document): the part is then built once, not once per
+    component. The steps are kept by content and copied on read, so either document can be edited."""
+    steps = part.get("features")
+    if not isinstance(steps, list) or any(isinstance(f, dict) and f.get("type") in _READS_FILES for f in steps):
+        return  # (nothing to share, or not ours to judge: load_dict reads it, or refuses it, as it is)
+    key = hashlib.sha256(_json(part).encode("utf-8", "surrogatepass")).hexdigest()
+    same = _BUILT.get(key)
+    if same is None:
+        _BUILT[key] = doc
+        same = doc
+    doc._rb_cache = same.__dict__.setdefault("_rb_cache", {})
 
 
 class Component:
@@ -216,6 +237,8 @@ class Component:
             if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
                 self._doc.load_dict(part, solve=False, cloud=True)  # (a cloud state: its links are never followed)
             else:
+                if not self.is_subassembly:
+                    _share_rebuild(self._doc, part)
                 self._doc.load_dict(part)
         return self._doc
 
