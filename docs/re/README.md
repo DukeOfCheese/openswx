@@ -274,6 +274,16 @@ SOLIDWORKS' own mass properties as ground truth):
     with its own records. The name is the filename stem before the caret that introduces
     the owner. A virtual subassembly can contain further virtual documents.
   - A suppressed subassembly suppresses its descendants even when their own flags are clear.
+  - An assembly cut can replace the body of one part occurrence. In two saved configurations
+    of a nested assembly, `Contents/Config-<n>-Attachment` contains the occurrence's
+    `swReference.swID` (little-endian u32), a two-byte class reference and the instance
+    name including its number. The string starts with `ff fe ff`, a one-byte character
+    count and UTF-16LE text. After `moReplaceBodyPosition_c` the same string encoding
+    names `Config-<n>_caBodyPartition_<hex>` under `Attachments/`. The partition
+    precedes a separate delta transmit. Its body is in part coordinates. The face count,
+    area, volume and bounds match the native cut occurrence. Four other occurrences of
+    the same part configuration match the standalone partition. The attachment belongs
+    to the immediate assembly even when the outer file lists all descendants in its XML.
     A component can have a saved transform but no bounding box and an empty partition.
     If the partition has no bodies, the configuration's FeatureBodies/LocalBodies
     can hold the solids and their face attributes in individual body transmit records.

@@ -8,6 +8,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Assembly cuts use the saved body of the affected occurrence in its own configuration.
 - SOLIDWORKS assemblies open the saved configuration and preserve nested placement, visibility and BOM exclusions.
 - Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.

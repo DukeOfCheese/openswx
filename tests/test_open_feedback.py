@@ -7,7 +7,7 @@ import threading
 import zlib
 
 from core_helpers import *  # noqa: F401,F403
-from core_helpers import XT_DATA, _sw_package, _sw_part
+from core_helpers import SW_DATA, XT_DATA, _sw_package, _sw_part
 
 NS = "http://www.solidworks.com/sw2003/schema"
 IDENTITY = "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"
@@ -199,6 +199,68 @@ def test_assembly_active_configuration_nested_virtual_and_suppressed(tmp_path):
     assert [c["name"] for c in opened["model"]["components"]] == ["Group-1/Nested-1/Pin-1", "Base-1"]
     assert opened["model"]["components"][0]["position"] == pytest.approx([20, 0, 0])
     assert "warning" not in opened
+
+
+def test_assembly_cut_is_local_to_one_instance_and_configuration(tmp_path):
+    """The outer XML already lists the parts. Only the child file carries the assembly cut."""
+    _sw_part(tmp_path, "cut_blind8")
+    xml = f"""<swSolidWorks xmlns="{NS}"><swHeader>
+      <swFile id="a" swDocType="ASSEMBLY" swPath="outer.sldasm"/>
+      <swFile id="b" swDocType="ASSEMBLY" swPath="child.sldasm"/>
+      <swFile id="c" swDocType="PART" swPath="cut_blind8.SLDPRT"/>
+    </swHeader><swModelList>
+      <swModel id="pin" swFileRef="c" swConfigurationId="0"/>
+      <swModel id="group" swFileRef="b" swConfigurationId="3" swConfigurationName="Cut">
+        <swReference swName="Block" swID="12" swReferenceNumber="1" swModelRef="pin"/>
+        <swReference swName="Block" swID="15" swReferenceNumber="2" swModelRef="pin"/>
+      </swModel>
+      <swModel id="top" swFileRef="a">
+        <swReference swName="Group" swModelRef="group" swConfigurationName="Cut" swConfigurationId="9"/>
+      </swModel>
+    </swModelList></swSolidWorks>"""
+    path = tmp_path / "outer.sldasm"
+    path.write_bytes(_sw_package({"swXmlContents/COMPINSTANCETREE": xml.encode()}))
+
+    def string(text):
+        return b"\xff\xfe\xff" + bytes([len(text)]) + text.encode("utf-16-le")
+
+    def attachment(number, name, stream):
+        return struct.pack("<IH", number, 0x800f) + string(name) + b"moReplaceBodyPosition_c" + bytes(26) + string(stream)
+
+    stream = "Config-3_caBodyPartition_00000000000ABC12"
+    child = tmp_path / "child.sldasm"
+    streams = {"Contents/Config-3-Attachment": attachment(15, "Block-2", stream),
+               "Attachments/" + stream: (SW_DATA / "cut_thru.partition").read_bytes()}
+    child.write_bytes(_sw_package(streams))
+
+    def volumes():
+        asm = S.APP.asm
+        return [asm._local_body(c).volume for c in asm.components]
+
+    blind = 100 * 60 * 20 - PI * 10**2 * 8
+    through = 100 * 60 * 20 - PI * 10**2 * 20
+    S.call("open_part", {"path": str(path)})
+    assert volumes() == pytest.approx([blind, through])
+    saved = S.call("save_part", {"path": str(tmp_path / "cut.oswasm")})["saved"]
+    S.call("open_part", {"path": saved})
+    assert volumes() == pytest.approx([blind, through])
+
+    # A stale occurrence name, a different id or a different configuration must never override a part.
+    for record in (attachment(12, "Block-2", stream), attachment(15, "Block-1", stream),
+                   attachment(15, "Block-2", stream.replace("Config-3", "Config-9"))):
+        streams["Contents/Config-3-Attachment"] = record
+        child.write_bytes(_sw_package(streams))
+        S.call("open_part", {"path": str(path)})
+        assert volumes() == pytest.approx([blind, blind])
+
+    # A known replacement with no usable partition must be reported, not silently filled
+    # with the larger solid from the part file.
+    streams["Contents/Config-3-Attachment"] = attachment(15, "Block-2", stream)
+    del streams["Attachments/" + stream]
+    child.write_bytes(_sw_package(streams))
+    result = S.call("open_part", {"path": str(path)})
+    assert volumes() == pytest.approx([blind])
+    assert "Group-1/Block-2: missing or damaged assembly body replacement" in result["warning"]
 
 
 def test_assembly_ambiguous_root_never_picks_first_child(tmp_path):

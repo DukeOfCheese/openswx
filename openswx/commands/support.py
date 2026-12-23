@@ -104,11 +104,43 @@ def _open_sldasm_native(p: Path):
     return asm, report, notes
 
 
+def _sldasm_replacements(p: Path, tree: dict, comps: list, document_path) -> dict:
+    """Resolve assembly cuts by full instance path, reading each owner configuration once."""
+    from openswx.exchange.sldprt import assembly_replacements
+
+    # The outer XML can already list all descendants. Consult each immediate owner's
+    # saved configuration even when flattening didn't need to open that file.
+    owners = {group["name"]: group for group in tree["subassemblies"]}
+    owners[""] = {"path": str(p), "virtual_streams": (), "configuration_id": tree["configuration_id"]}
+    children = {}
+    for c in comps:
+        parent, _, instance = c["name"].rpartition("/")
+        owner = owners.get(parent)
+        if c["type"] != "PART" or not c["component_id"] or not owner or not owner["path"]:
+            continue
+        owner_key = (owner["path"], owner["virtual_streams"], owner["configuration_id"])
+        children.setdefault(owner_key, {}).setdefault((c["component_id"], instance), []).append(c["name"])
+    replacements = {}
+    for (path, streams, config), instances in children.items():
+        if config is None:
+            continue
+        try:
+            owner_path = document_path(path, streams)
+            records = assembly_replacements(owner_path, config, instances)
+        except (OSError, ValueError, DocumentError):
+            # An unreadable subassembly may still have usable parts in the outer tree.
+            continue
+        for instance, record in records.items():
+            for name in instances[instance]:
+                replacements[name] = record
+    return replacements
+
+
 def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
     from pathlib import PureWindowsPath
     from scipy.spatial.transform import Rotation
     from openswx.core.assembly import AssemblyDocument, Component
-    from openswx.exchange.sldprt import EmptyPartition, read_info, read_streams
+    from openswx.exchange.sldprt import EmptyPartition, read_info, read_streams, replacement_partition
     from openswx.system import jobs
 
     asm = AssemblyDocument(p.stem)
@@ -118,9 +150,8 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
 
     virtual = {}
 
-    def part_path(c):
-        source = c["path"]
-        for stream in c["virtual_streams"]:
+    def document_path(source, streams):
+        for stream in streams:
             key = (source, stream)
             if key not in virtual:
                 data = read_streams(source).get(stream)
@@ -134,6 +165,7 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
         return source
 
     comps = [c for c in tree["components"] if not c["suppressed"]]
+    replacements = _sldasm_replacements(p, tree, comps, document_path)
     parts, errors, placed = {}, {}, {}
     failed, hidden = [], []
     issues = {"references": [], "surfaces": [], "invalid": []}
@@ -145,13 +177,21 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
             reason = f"file not found: {PureWindowsPath(c['stored_path'] or name).name}" if not c["path"] else "unresolved subassembly"
             failed.append(f"{name}: {c['error'] or reason}")
             continue
-        key = (c["path"], c["virtual_streams"], c["configuration_id"])
+        key = (c["path"], c["virtual_streams"], c["configuration_id"], name if name in replacements else None)
         if key not in parts and key not in errors:
             try:
-                source = part_path(c)
+                source = document_path(c["path"], c["virtual_streams"])
+                geometry = source
                 part = PartDocument(PureWindowsPath(c["stored_path"]).stem)
                 try:
-                    _import_file(part, source, c["configuration_id"], allow_surfaces=True)
+                    if name in replacements:
+                        target = scratch / f"replacement-{i}.x_b"
+                        target.write_bytes(replacement_partition(replacements[name]))
+                        geometry = str(target)
+                        shape, notes = _read_foreign(geometry)
+                        _import_shape(part, shape, notes, Path(source).name, allow_surfaces=True)
+                    else:
+                        _import_file(part, source, c["configuration_id"], allow_surfaces=True)
                 except EmptyPartition:
                     # A saved occurrence with an empty partition still belongs in the tree and BOM.
                     issue = "references"
@@ -165,7 +205,7 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
                     else:
                         issue = None
                 _sw_properties(part, read_info(source))
-                parts[key] = (source, part.to_dict(), issue)
+                parts[key] = (geometry, part.to_dict(), issue)
             except jobs.Cancelled:
                 raise
             except Exception as exc:
@@ -173,7 +213,7 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
         if key in errors:
             failed.append(f"{name}: {errors[key]}")
             continue
-        source, data, issue = parts[key]
+        geometry, data, issue = parts[key]
         if c["hidden"]:
             hidden.append(name)
         # Load the saved poses together. Interactive insert checkpoints and solves after every addition.
@@ -188,7 +228,7 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
             issues[issue].append(name)
             comp.raw["import_issue"] = labels[issue]
         if issue != "references":
-            placed[name] = (source, c["configuration_id"])
+            placed[name] = (geometry, c["configuration_id"])
     if not placed:
         raise DocumentError("no component could be read" + (f" ({'; '.join(failed[:3])})" if failed else ""))
     jobs.progress(1.0, "reading the mates")
@@ -647,10 +687,14 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None, *, all
             raise DocumentError(str(exc)) from exc
     else:
         shape = import_step(str(p)) if ext in (".step", ".stp") else import_brep(str(p))
+    return _import_shape(doc, shape, notes, p.name, allow_surfaces=allow_surfaces)
+
+
+def _import_shape(doc, shape, notes, source, *, allow_surfaces):
     surface_only = not shape.solids()
     if surface_only and not (allow_surfaces and shape.faces()):
         raise DocumentError("file contains no solid bodies")
-    params = {"brep": encode_shape(shape), "source": p.name}
+    params = {"brep": encode_shape(shape), "source": source}
     if surface_only:
         params["op"] = "replace"
     elif allow_surfaces and len(shape.faces()) > sum(len(s.faces()) for s in shape.solids()):

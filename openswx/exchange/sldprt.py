@@ -291,9 +291,13 @@ def part_face_ids(path: str, config: int | None = None, *, body=None) -> list[di
     mate references resolve against. The geometry of an entry (centre, normal, surface type in part
     coordinates, mm) is worked out on demand by face_geometry(), since mates name only a few faces."""
     from openswx.exchange.parasolid import _Builder, face_attributes, read_xt_bytes
-    streams = read_streams(path)
+    # Assembly replacements are extracted as individual XT partitions for the isolated reader.
+    if Path(path).suffix.lower() == ".x_b":
+        blocks = [{"stream": "", "offset": 0, "data": Path(path).read_bytes()}]
+    else:
+        blocks = _body_blocks(read_streams(path), config)
     entries = []
-    for blk in _body_blocks(streams, config):
+    for blk in blocks:
         if body is None:
             model, builder, built = _build(path, blk["stream"], blk)
         else:
@@ -495,6 +499,50 @@ def _assembly_root(root, models, files, here, configuration):
     return model, model.get("swConfigurationName"), int(model.get("swConfigurationId") or 0)
 
 
+def assembly_replacements(path: str, config: int, instances: dict) -> dict:
+    """Map (component id, instance name) to the saved replacement partition in this assembly."""
+    streams = read_streams(path)
+    raw = streams.get(f"Contents/Config-{config}-Attachment", b"")
+    first_position = raw.find(b"moReplaceBodyPosition_c")
+    if first_position < 0:
+        return {}
+
+    # Each partition name ends a reference. Require a single occurrence in its record.
+    replacements = {}
+    occurrences = []
+    for match in re.finditer(rb"\xff\xfe\xff(.)", raw, re.S):
+        start = match.start()
+        end = match.end() + 2 * match[1][0]
+        if end > len(raw):
+            continue
+        text = raw[match.end():end].decode("utf-16-le", "replace")
+        if re.fullmatch(r"Config-\d+_caBodyPartition_[0-9a-fA-F]+", text):
+            if start > first_position and len(occurrences) == 1 and text.startswith(f"Config-{config}_"):
+                key = occurrences[0]
+                stream = "Attachments/" + text
+                # Conflicting records cannot establish which shape to use.
+                replacements[key] = (stream, streams.get(stream)) if key not in replacements else None
+            occurrences.clear()
+        elif start >= 6 and raw[start - 1] == 0x80:
+            component_id = struct.unpack_from("<I", raw, start - 6)[0]
+            key = (str(component_id), text)
+            if key in instances:
+                occurrences.append(key)
+    return replacements
+
+
+def replacement_partition(replacement) -> bytes:
+    """Extract the full XT snapshot, excluding the separate delta transmit."""
+    if replacement is None:
+        raise ValueError("ambiguous assembly body replacement")
+    stream, raw = replacement
+    blocks = parasolid_blocks({stream: raw}) if raw else []
+    for block in blocks:
+        if block["kind"] == "partition":
+            return block["data"]
+    raise ValueError("missing or damaged assembly body replacement")
+
+
 def assembly_tree(path: str, _depth: int = 0, *, configuration: str | None = None) -> dict:
     """Flatten the saved or requested assembly configuration into world coordinates (mm).
     Embedded parts identify their owning file and the chain of virtual document streams."""
@@ -560,6 +608,8 @@ def assembly_tree(path: str, _depth: int = 0, *, configuration: str | None = Non
                     cfg = cfg or model_name
             if kind == "ASSEMBLY":
                 subassemblies.append({"name": name, "configuration": cfg, "suppressed": skip,
+                                      "path": source, "virtual_streams": streams,
+                                      "configuration_id": int(cfg_id) if cfg_id else None,
                                       "rotation": Rw.tolist(), "translation": tw.tolist()})
             if sub is not None and sub.find("./{*}swReference") is not None:
                 walk(sub, Rw, tw, name + "/", source, streams, skip, hide, ancestors | {model})
@@ -571,6 +621,7 @@ def assembly_tree(path: str, _depth: int = 0, *, configuration: str | None = Non
                 except (OSError, ValueError, ET.ParseError) as exc:
                     error = str(exc)
                 else:
+                    subassemblies[-1]["configuration_id"] = nested["configuration_id"]
                     for key, destination in (("components", out), ("subassemblies", subassemblies)):
                         for c in nested[key]:
                             Rc, tc = np.array(c["rotation"]), np.array(c["translation"])
@@ -578,6 +629,7 @@ def assembly_tree(path: str, _depth: int = 0, *, configuration: str | None = Non
                                                 "rotation": (Rw @ Rc).tolist(), "translation": (Rw @ tc + tw).tolist()})
                     continue
             out.append({"name": name, "suppressed": skip, "hidden": hide,
+                        "component_id": ref.get("swID"),
                         "exclude_from_bom": ref.get("swExcludeFromBOM") == "YES",
                         "configuration": cfg, "configuration_id": int(cfg_id) if cfg_id else None, "stored_path": stored,
                         "path": source, "virtual_streams": streams, "type": kind, "error": error,
