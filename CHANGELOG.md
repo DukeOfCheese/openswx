@@ -44,6 +44,8 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
   assembly's actual folder, so they still resolve when the folder is moved.
 - Selecting a component in the assembly tree highlights it in the view. Picking a face or edge highlights
   the same component and brings its tree row into view.
+- Component Pattern, Mirror Components, Explode Step and Smart Fasteners now use all highlighted
+  components, including those selected by a face or edge in the view.
 - Saving no longer risks the file you already had: a part, assembly or drawing is written beside it and put in its
   place when complete, so a full disk or a crash halfway leaves the old file whole.
 - A name with a dot in it keeps it: "Bracket v1.5" and "Bracket v1.6" were both saved as `Bracket v1.oswprt`, the
