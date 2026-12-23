@@ -15,6 +15,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- The desktop app opens its Save As dialog again, so a new part or assembly can be saved. Since 0.5.0 it showed
+  "not a valid file filter" instead, as did exporting 3MF and GLB and importing DXF/DWG.
 - Closing a part's tab after saving it no longer puts the part back, in an open assembly, to how it was when the
   assembly was last saved.
 - After a part is edited in its own tab, the assembly's mates and volume follow when you go back to it.
