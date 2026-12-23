@@ -17,7 +17,7 @@
 
 #define AppName "openswx"
 #ifndef AppVersion
-  #define AppVersion "0.7.0"
+  #define AppVersion "0.7.1"
 #endif
 #define SourceDir "..\dist\openswx"
 #define LauncherDir "..\build-new\launcher"

@@ -6,6 +6,11 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+## 0.7.1 (2026-12-23)
+
+Point an agent at a spot on the model with Mark for Agent, get parts, print advice and assembly steps from Build it, and
+sketch over a photo at real size. Many fixes for failures that lost work, changed the document or went unseen.
+
 ### Added
 
 - **Mark for Agent.** Circle a spot on the model (M, the toolbar over the model, or Tools > Mark for Agent) and
