@@ -155,6 +155,12 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
     def state():
         return {"version": S.APP.version, "model": S.get_model(), "documents": S.list_documents()}
 
+    def collab_module():
+        # Home can be importing the optional client on another thread when
+        # the first event stream starts. Its status API is defined last.
+        mod = sys.modules.get("openswx.collab.doc")
+        return mod if hasattr(mod, "status") else None
+
     @app.get("/api/collab")
     def collab():
         """Live collaboration state for the UI, without waiting for a running command: {"revision", "documents":
@@ -162,7 +168,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         broken, conflicts, recent, ...]}.
         `revision` goes up whenever any of it changes (the event stream carries it as "collab", and the fields
         that changed since it last said as "collab_status": see collab_changes)."""
-        mod = sys.modules.get("openswx.collab.doc")  # (loaded only once a collab_* command ran)
+        mod = collab_module()
         return mod.status() if mod is not None else {"revision": 0, "documents": []}
 
     @app.post("/api/collab/presence")
@@ -198,16 +204,12 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return Response(encode_mesh(S.get_mesh()), media_type="application/octet-stream")
 
     def collab_revision() -> int:
-        mod = sys.modules.get("openswx.collab.doc")
+        mod = collab_module()
         return mod.REVISION[0] if mod is not None else 0
-
-    def collab_state() -> dict:
-        mod = sys.modules.get("openswx.collab.doc")
-        return mod.status() if mod is not None else {"revision": 0, "documents": []}
 
     def collab_live() -> bool:
         """Is a cloud document open (others' pointers may move)?"""
-        mod = sys.modules.get("openswx.collab.doc")
+        mod = collab_module()
         return mod is not None and any(not c.closed for c in list(mod.CLIENTS.values()))
 
     pages: dict[str, int] = {}  # a page's id -> its open event streams
@@ -223,7 +225,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         await asyncio.sleep(max(0.0, grace))
         if pages.get(page, 0) == 0:
             pages.pop(page, None)
-            mod = sys.modules.get("openswx.collab.doc")
+            mod = collab_module()
             if mod is not None:
                 await asyncio.to_thread(mod.release_owner, page)
 
@@ -246,7 +248,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                         entry = S.APP.log[-1] if S.APP.log else None
                         event = {"version": S.APP.version, "last": entry}
                         if rev != last_collab:  # (collaboration: only what changed since this stream last said)
-                            st = await asyncio.to_thread(collab_state)
+                            st = await asyncio.to_thread(collab)
                             event["collab"] = st.get("revision", rev)
                             event["collab_status"] = collab_changes(sent, st, first)
                             first = False

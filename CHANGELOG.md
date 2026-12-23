@@ -6,6 +6,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
+
 ## 0.7.3 (2026-12-24)
 
 Save As works again in the desktop app, which could not save a new document since 0.5.0. Open Part opens a part of an

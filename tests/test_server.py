@@ -34,6 +34,34 @@ def test_mcp_tools_and_calls():
     assert abs(S.get_mass_properties()["volume"] - 3.141592653589793 * 100 * 5) < 1e-6
 
 
+def test_first_viewport_event_during_collaboration_import(monkeypatch):
+    import sys
+    from types import ModuleType
+    from unittest.mock import AsyncMock
+
+    app = create_app(mount_mcp=False, token=None)
+    mod = ModuleType("openswx.collab.doc")
+    monkeypatch.setitem(sys.modules, "openswx.collab.doc", mod)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api/collab").json() == {"revision": 0, "documents": []}
+
+    async def first_event():
+        events = next(r.endpoint for r in app.routes if r.path == "/api/events")
+        request = AsyncMock()
+        request.is_disconnected.return_value = False
+        stream = (await events(request)).body_iterator
+        message = await anext(stream)
+        assert json.loads(message.removeprefix("data: "))["version"] == S.APP.version
+        mod.CLIENTS = {}
+        mod.REVISION = [1]
+        mod.status = lambda: {"revision": 1, "documents": []}
+        message = await asyncio.wait_for(anext(stream), timeout=2)
+        assert json.loads(message.removeprefix("data: "))["collab"] == 1
+        await stream.aclose()
+
+    asyncio.run(first_event())
+
+
 def test_rest_api_and_origin_tagging():
     with TestClient(create_app(mount_mcp=False, token=None), base_url="http://127.0.0.1:8765") as c:
         assert c.get("/").status_code == 200
