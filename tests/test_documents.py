@@ -410,6 +410,26 @@ def test_desktop_save_as_uses_the_native_dialog(tmp_path, monkeypatch):
     assert r["ok"] is False and r["error"]
 
 
+def test_desktop_saves_the_rendered_png(tmp_path, monkeypatch):
+    import base64
+    from openswx.shell.desktop import DesktopApi
+
+    api = DesktopApi()
+    target = tmp_path / "render.png"
+    png = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+    url = "data:image/png;base64," + base64.b64encode(png).decode()
+    monkeypatch.setattr(api, "_dialog", lambda *args: None)
+    assert api.save_render(url) == {"cancelled": True}
+    monkeypatch.setattr(api, "_dialog", lambda *args: str(target))
+    assert api.save_render(url) == {"ok": True, "result": {"saved": str(target)}}
+    assert target.read_bytes() == png
+    for bad in ("data:,", "data:image/png;base64,!", "data:image/png;base64,YWJj"):
+        assert not api.save_render(bad)["ok"]
+        assert target.read_bytes() == png
+    monkeypatch.setattr(api, "_dialog", lambda *args: str(tmp_path / "missing" / "render.png"))
+    assert not api.save_render(url)["ok"]
+
+
 def test_suppress_with_int_survives_undo_and_reopen(tmp_path):
     import json
     S.new_part("Suppressed")

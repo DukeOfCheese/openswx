@@ -28,6 +28,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - On Linux without GTK or Qt for Python, as in the packed Linux build, `openswx` opens in the default browser instead
   of ending with an error. Its tray icon, where the desktop shows one, opens the page again and quits openswx.
 - The packed Linux build no longer passes its own library path to the browser and file manager it starts.
+- Path tracing waits for the GPU between passes so the window stays responsive while finishing the image.
+  Render Tools saves the resulting PNG through the desktop app's Save dialog.
 - Home stays open when you go back to it while a recent file is still opening.
 - Document Recovery closes on OK and shows progress while opening autosaves. If a restore fails, the failed
   copy and any unchecked copies are kept for another attempt.

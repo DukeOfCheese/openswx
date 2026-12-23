@@ -227,6 +227,27 @@ class DesktopApi:
         except S.CommandError as exc:
             return {"ok": False, "error": str(exc)}
 
+    def save_render(self, url: str):
+        """Save the PNG from Render Tools through the native dialog. The window has no downloads."""
+        import base64
+        from openswx.system import safefile
+
+        header, _, data = url.partition(",")
+        try:
+            png = base64.b64decode(data, validate=True)
+        except ValueError:
+            png = b""
+        if header != "data:image/png;base64" or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            return {"ok": False, "error": "Render Tools did not produce a PNG image."}
+        path = self._dialog("save", f"{S.APP.active_doc.name}-render.png", ("PNG image (*.png)",))
+        if not path:
+            return {"cancelled": True}
+        try:
+            safefile.write_bytes(path, png)
+        except OSError as exc:
+            return {"ok": False, "error": safefile.why(exc)}
+        return {"ok": True, "result": {"saved": path}}
+
     def save_image(self):
         import base64
         d = S.APP.active_doc

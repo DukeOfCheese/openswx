@@ -582,6 +582,49 @@ def test_no_script_errors(page):
     assert page.errors == []
 
 
+def test_render_tools_hands_the_finished_picture_to_the_desktop(page):
+    saved = page.evaluate("""async () => {
+        const render = Object.create(app);
+        let saved;
+        Object.defineProperty(render, "desk", {value: {
+            save_render: async url => { saved = url; return {cancelled: true}; }
+        }});
+        render.run = async () => {};
+        render.renderPathTracedWithProgress = async () => "data:image/png;base64,abcd";
+        render.renderDialog();
+        await document.querySelector("#modal-box .primary").onclick();
+        return saved;
+    }""")
+    assert saved == "data:image/png;base64,abcd"
+
+
+def test_path_tracer_waits_for_the_last_tile_and_can_still_cancel(page):
+    """Simulate a GPU that is still busy when the last tile has been queued."""
+    result = page.evaluate("""async () => {
+        const render = Object.create(app);
+        async function trace(cancel) {
+            const events = [];
+            const gl = {
+                TIMEOUT_EXPIRED: 1, CONDITION_SATISFIED: 2, WAIT_FAILED: 3,
+                fenceSync: () => ({}), flush() {}, isContextLost: () => false,
+                clientWaitSync() {
+                    events.push("poll");
+                    return events.length === 1 ? this.TIMEOUT_EXPIRED : this.CONDITION_SATISFIED;
+                },
+                deleteSync() { events.push("release"); }
+            };
+            const r = {setSize() {}, getContext: () => gl, domElement: {toDataURL() { events.push("read"); }}};
+            const pt = {samples: 0, setScene() {}, reset() {}, renderSample() { this.samples += 0.25; }};
+            render._pathTracer = {r, pt};
+            await render.renderPathTraced({scene: "studio"}, 1, 1,
+                n => { if (n === 1) events.push("done"); }, () => cancel && events.length > 0);
+            return events;
+        }
+        return [await trace(false), await trace(true)];
+    }""")
+    assert result == [["poll", "poll", "release", "done", "read"], ["poll", "release"]]
+
+
 def test_path_traced_render(page):
     """Render Tools' path tracer (vendored three-gpu-pathtracer) on the current part: a few samples at a
     quarter of the screen size, then checked to be a picture of something, not the background alone.
