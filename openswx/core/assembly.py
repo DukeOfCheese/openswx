@@ -744,9 +744,11 @@ class AssemblyDocument:
         return missing
 
     def _followed(self) -> dict:
-        """The open documents the components show, each as edited so far: changes when one is edited in its tab."""
+        """The open documents the components show, each as edited so far: changes when one is edited in its tab
+        (a subassembly's own components too, however deep)."""
         live = {c.link: self.live_docs[c.link] for c in self.components if c.link in self.live_docs}
-        return {n: (id(d), getattr(d, "revision", 0)) for n, d in live.items()}
+        return {n: (id(d), getattr(d, "revision", 0), d._followed() if isinstance(d, AssemblyDocument) else None)
+                for n, d in live.items()}
 
     def follow_edits(self) -> None:
         """Solve again when a part it shows was edited in its own tab since the last solve: its mates may have moved."""
@@ -1656,7 +1658,7 @@ class AssemblyDocument:
             from nanocct.GProp import GProp_GProps
             vol, nb = 0.0, 0
             for c in self.components:
-                body = self._local_body(c)
+                body = None if c.envelope else self._local_body(c)  # (envelopes are reference only)
                 if body is not None:
                     for sol in body.solids():
                         g = GProp_GProps()
