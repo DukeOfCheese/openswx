@@ -636,3 +636,17 @@ def test_the_two_layers_of_a_slot_end_are_not_a_hole():
         def faces(self):
             return [*low.faces(), *high.faces()]
     assert _hole_faces(Body()) == []
+
+
+def test_inspection_works_out_the_fit_an_old_note_names():
+    """A scheme saved before the H7 table was right: ISO 286 gives H7 at 200 mm as +0.046/0."""
+    from openswx.analysis import inspection
+    box("Ring", 300, 300, 20)
+    S.hole(faces((0, 0, 1))[0], [[150, 150]], diameter=200, depth=20)
+    call("dimxpert_auto", {})
+    doc = S.APP.doc
+    hole = next(p for p in doc.pmi if p["type"] == "hole")
+    for text, limits in (("⌀200 H7 (+0.040/0)", (0, 0.046)), ("⌀200 (+0.040/0)", (0, 0.04)), ("4X ⌀200 H8 (+0.060/0)", (0, 0.072))):
+        hole["text"] = text
+        item = next(i for i in inspection.collect(doc, doc.drawing) if i["source"] == hole["id"])
+        assert (item["lower"], item["upper"]) == pytest.approx(limits), text
