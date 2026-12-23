@@ -441,7 +441,7 @@ def edit_in_context(component: str) -> dict:
         return edit_cloud_in_context(asm, c)
     if not (c.link and c.link in APP.documents):  # inserted from a file: open its part as a linked document
         doc = c.doc(asm.live_docs)
-        name = c.link or c.name.rsplit("-", 1)[0]
+        name = c.source_name
         while name in APP.documents and APP.documents[name] is not doc:
             name += "_1"
         APP.documents[name] = doc
@@ -540,7 +540,7 @@ def assembly_bom() -> dict:
     rows = bom_rows(asm, {})
     for r in rows:
         if not r["description"]:
-            comp = next(c for c in asm.components if (c.link or c.name.rsplit("-", 1)[0]) == r["part"])
+            comp = next(c for c in asm.components if c.source_name == r["part"])
             props = {k.lower(): v for k, v in getattr(comp.doc(asm.live_docs), "properties", {}).items()}
             r["description"] = props.get("description", "")
     return {"bom": rows}

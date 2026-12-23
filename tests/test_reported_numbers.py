@@ -298,3 +298,35 @@ def test_a_hole_in_two_halves_is_one_hole():
         def faces(self):
             return [f for s in halves for f in s.faces()]
     assert len(halves) == 2 and len(_hole_faces(Body())) == 1
+
+
+# --- the bill of materials
+
+def bom():
+    return {r["part_number"]: r["qty"] for r in call("assembly_bom", {})["bom"]}
+
+
+def test_bom_counts_a_replaced_component_as_its_new_part(tmp_path):
+    box("New", 5, 5, 5)
+    S.save_part(str(tmp_path / "New.oswprt"))
+    S.close_document("New")
+    box("Old", 10, 10, 10)
+    S.new_assembly("Asm")
+    S.insert_component("Old")
+    S.insert_component("Old", position=[50, 0, 0])
+    S.replace_component("Old-2", str(tmp_path / "New.oswprt"))
+    assert bom() == {"Old": 1, "New": 1}
+
+
+def test_automatic_drawing_leaves_envelopes_out_of_its_bom():
+    pair()
+    S.insert_component("B", position=[100, 0, 0])
+    S.set_envelope("B-2", True)
+    box("Room", 200, 200, 200)
+    S.APP.active = "Pair"
+    S.insert_component("Room", position=[-50, -50, -50])
+    S.set_envelope("Room-1", True)
+    shown = texts(call("create_drawing", {})["svg"])
+    assert "Room" not in shown
+    assert ["2", "B", "1"] in [shown[i:i + 3] for i in range(len(shown))]  # item 2, B, one of
+    assert "3" not in shown  # (no third item, and no balloon for one)

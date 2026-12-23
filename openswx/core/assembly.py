@@ -143,6 +143,19 @@ class Component:
         self.follows = None
 
     @property
+    def source_name(self) -> str:
+        """The part this component is of, as the BOM counts it: its open document, else its name without the
+        instance number - but Replace Components keeps the name, so then the part it now holds."""
+        if self.link:
+            return self.link
+        base = self.name.rsplit("-", 1)[0]
+        if self.ref is not None:
+            return base
+        own = [self.part.get("name"), Path(self.file).stem if isinstance(self.file, str) else None]
+        own = [n for n in own if isinstance(n, str) and n]
+        return own[0] if own and base.rsplit("/", 1)[-1] not in own else base
+
+    @property
     def name(self) -> str:
         return self._name
 

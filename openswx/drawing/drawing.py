@@ -364,9 +364,9 @@ def _detail_view(front_vis, t_front, box, scale, W, margin) -> list[str]:
 
 
 def _bom(doc, margin) -> list[str]:
-    """Bill of materials for assemblies: item, part number, quantity (grouped by source part)."""
-    from collections import Counter
-    counts = Counter((c.link or c.name.rsplit("-", 1)[0]) for c in doc.components)
+    """Bill of materials for assemblies: item, part number, quantity (as assembly_bom counts them)."""
+    from openswx.drawing.drawing_sheets import bom_rows
+    counts = {r["part"]: r["qty"] for r in bom_rows(doc, {})}
     x0, y0, rh, cw = margin + 4, margin + 4, 5.5, (17, 60, 14)
     out = [f'<rect x="{x0}" y="{y0}" width="{sum(cw)}" height="{rh * (len(counts) + 1)}" fill="none" stroke="#000" stroke-width="0.35"/>']
     for i, (label, x) in enumerate(zip(("ITEM NO.", "PART NUMBER", "QTY."), (x0, x0 + cw[0], x0 + cw[0] + cw[1]))):
@@ -391,7 +391,9 @@ def _balloons(doc, t_iso, body) -> list[str]:
     c0 = body.bounding_box().center()
     items, out, seen = {}, [], set()
     for c in doc.components:
-        key = c.link or c.name.rsplit("-", 1)[0]
+        if c.envelope:  # (not an item of the BOM)
+            continue
+        key = c.source_name
         items.setdefault(key, len(items) + 1)
         if key in seen:
             continue
