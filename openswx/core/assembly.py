@@ -307,6 +307,73 @@ def plane_ref(name: str) -> dict | None:
     return None if n is None else {"point": [0.0, 0.0, 0.0], "normal": list(n)}
 
 
+class _Equations:
+    """The mates' residuals in the free components' poses X (6 numbers each, concatenated). A term is
+    (owner, fn(X) -> list, the numbers of the free components it depends on): moving one component changes only its
+    own terms, so a derivative evaluates those and not every mate of the assembly."""
+
+    def __init__(self, terms: list, free: int):
+        self.terms, self.n = terms, 6 * free
+        self.of: list[list[int]] = [[] for _ in range(free)]  # free component -> the terms that depend on it
+        for k, (_owner, _fn, deps) in enumerate(terms):
+            for i in deps:
+                self.of[i].append(k)
+
+    def _parts(self, X) -> list:
+        return [fn(X) for _owner, fn, _deps in self.terms]
+
+    def __call__(self, X):
+        out, owners = [], []
+        for (owner, _fn, _deps), r in zip(self.terms, self._parts(X)):
+            out += r
+            owners += [owner] * len(r)
+        return np.array(out, float), owners
+
+    def difference(self, X, h, dx) -> np.ndarray:
+        """Forward differences (r(X + h_j) - r(X)) / dx_j, one column per variable: the numbers a full evaluation per
+        column gives (a term that does not depend on the variable differs by exactly 0)."""
+        parts = self._parts(X)
+        ends = np.cumsum([0] + [len(r) for r in parts])
+        base = [np.array(r, float) for r in parts]
+        JT = np.zeros((self.n, int(ends[-1])))  # (transposed: SciPy's own differences have this memory layout)
+        X1 = np.array(X, float)
+        for i, mine in enumerate(self.of):
+            for j in range(6 * i, 6 * i + 6) if mine else ():
+                X1[j] = X[j] + h[j]
+                for k in mine:
+                    JT[j, ends[k]:ends[k + 1]] = np.array(self.terms[k][1](X1), float) - base[k]
+                X1[j] = X[j]
+        return (JT / np.asarray(dx, float)[:, None]).T
+
+    def jacobian(self, X) -> np.ndarray:
+        """The derivative least_squares would estimate itself (SciPy's "2-point" steps)."""
+        h = np.finfo(float).eps ** 0.5 * np.where(X >= 0, 1.0, -1.0) * np.maximum(1.0, np.abs(X))
+        return self.difference(X, h, (X + h) - X)
+
+    def islands(self) -> list[tuple[list[int], list[int]]]:
+        """Groups of free components that share mates, each with its terms: [(components, terms)]. Components no term
+        depends on are in none."""
+        root = list(range(len(self.of)))
+
+        def find(i: int) -> int:
+            while root[i] != i:
+                root[i] = root[root[i]]
+                i = root[i]
+            return i
+
+        for _owner, _fn, deps in self.terms:
+            for i in deps[1:]:
+                root[find(i)] = find(deps[0])
+        groups: dict[int, tuple[list[int], list[int]]] = {}
+        for i, mine in enumerate(self.of):
+            if mine:
+                groups.setdefault(find(i), ([], []))[0].append(i)
+        for k, (_owner, _fn, deps) in enumerate(self.terms):
+            if deps:
+                groups[find(deps[0])][1].append(k)
+        return list(groups.values())
+
+
 class AssemblyDocument:
     kind = "assembly"
 
@@ -1425,7 +1492,7 @@ class AssemblyDocument:
         if hit is not None and hit[0] is body:
             return (comp,) + hit[1]
         out = self._resolve_entity(comp, ref)
-        if len(cache) > 512:
+        if len(cache) > max(512, 8 * len(self.mates)):  # (room for every mate: a smaller cache never hits)
             cache.clear()
         cache[key] = (body, out[1:])
         return out
@@ -1488,25 +1555,23 @@ class AssemblyDocument:
         def comp_x(comp, X):
             return X[6 * idx[comp.name]: 6 * idx[comp.name] + 6] if comp.name in idx else comp.x
 
-        def residuals(X):
-            out, owners = [], []
-            for m, ea, eb, extra in ents:
-                if ea is None:
-                    continue
-                r = _mate_residual(m, ea, eb, comp_x(ea[0], X), comp_x(eb[0], X), extra,
-                                   (comp_x(extra[0][0], X), comp_x(extra[1][0], X) if extra[1] else None) if extra else None)
-                out += r
-                owners += [m["name"]] * len(r)
-            for name, rv in hold.items():
-                if name in idx:
-                    out += list((comp_x(self.component(name), X)[:3] - np.asarray(rv, float)) * 100.0)
-                    owners += ["(held)"] * 3
-            for name, xp in hold_pose.items():
-                if name in idx:
-                    out += list((comp_x(self.component(name), X) - np.asarray(xp, float)) * 100.0)
-                    owners += ["(held)"] * 6
-            return np.array(out, float), owners
+        def mate_term(m, ea, eb, extra):
+            def value(X):
+                return _mate_residual(m, ea, eb, comp_x(ea[0], X), comp_x(eb[0], X), extra,
+                                      (comp_x(extra[0][0], X), comp_x(extra[1][0], X) if extra[1] else None) if extra else None)
+            on = [ea[0], eb[0], *(e[0] for e in extra or () if e)]
+            return m["name"], value, tuple(dict.fromkeys(idx[c.name] for c in on if c.name in idx))
 
+        terms = [mate_term(m, ea, eb, extra) for m, ea, eb, extra in ents if ea is not None]
+        for name, rv in hold.items():
+            if name in idx:
+                terms.append(("(held)", lambda X, c=self.component(name), rv=np.asarray(rv, float):
+                              list((comp_x(c, X)[:3] - rv) * 100.0), (idx[name],)))
+        for name, xp in hold_pose.items():
+            if name in idx:
+                terms.append(("(held)", lambda X, c=self.component(name), xp=np.asarray(xp, float):
+                              list((comp_x(c, X) - xp) * 100.0), (idx[name],)))
+        residuals = _Equations(terms, len(free))
         return free, idx, x0, ents, comp_x, residuals
 
     def _mate_status(self, X, free, idx, ents, residuals) -> dict:
@@ -1514,22 +1579,21 @@ class AssemblyDocument:
         and commits no unwrapped angle."""
         res, owners = residuals(X)
         # degrees of freedom per component (6 minus constrained directions)
-        dof = {}
-        if len(X):
-            J = np.zeros((len(res), len(X)))
-            for j in range(len(X)):
-                Xp = X.copy(); Xp[j] += 1e-7
-                J[:, j] = (residuals(Xp)[0] - res) / 1e-7
-            if len(res):
-                s = np.linalg.svd(J, compute_uv=False)
-                rank = int((s > 1e-6 * max(1.0, s[0])).sum())
-                _, _, vt = np.linalg.svd(J)
-                null = vt[rank:]
-            else:
-                null = np.eye(len(X))
-            for c in free:
-                cols = slice(6 * idx[c.name], 6 * idx[c.name] + 6)
-                dof[c.name] = int(np.linalg.matrix_rank(null[:, cols], tol=1e-6)) if null.size else 0
+        dof = {c.name: 6 for c in free}  # (a component no mate holds keeps all six)
+        if len(X) and len(res):
+            J = residuals.difference(X, np.full(len(X), 1e-7), np.full(len(X), 1e-7))
+            rows = np.cumsum([0] + [len(r) for r in residuals._parts(X)])
+            split = []  # mates that share no component are independent: one decomposition for each group of them
+            for comps, terms in residuals.islands():
+                at = [r for k in terms for r in range(rows[k], rows[k + 1])]
+                if at:
+                    part = J[np.ix_(at, [6 * i + k for i in comps for k in range(6)])]
+                    split.append((comps, *np.linalg.svd(part)[1:]))
+            top = max((s[0] for _, s, _ in split), default=0.0)  # (the largest singular value of the whole system)
+            for comps, s, vt in split:
+                null = vt[int((s > 1e-6 * max(1.0, top)).sum()):]
+                for n, i in enumerate(comps):
+                    dof[free[i].name] = int(np.linalg.matrix_rank(null[:, 6 * n:6 * n + 6], tol=1e-6)) if null.size else 0
         for m in self.mates:  # (trial evaluations: nothing to commit)
             m.pop("_pending", None)
         failing = sorted({owners[i] for i, r in enumerate(res) if abs(r) > 1e-6 and owners[i] != "(held)"})
@@ -1555,7 +1619,7 @@ class AssemblyDocument:
         res0, owners = residuals(x0)
 
         def run(start):
-            s = least_squares(lambda X: residuals(X)[0], start, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
+            s = least_squares(lambda X: residuals(X)[0], start, jac=residuals.jacobian, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
                               max_nfev=200 * (len(start) + 1))
             return s.x, float(np.abs(residuals(s.x)[0]).max(initial=0.0))
 
