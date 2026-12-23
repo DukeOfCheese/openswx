@@ -190,3 +190,183 @@ def test_parasolid_band_of_ring_loops_on_closed_bspline():
     assert band(surf) < 1e-6  # (as read before: one loop dropped, a zero-area face)
     # (OCC's default area integration is ~0.3 % off on rational B-spline faces)
     assert band(_Builder._periodic(surf)) == pytest.approx(2 * PI * 10 * 5, rel=1e-2)
+
+
+@pytest.mark.parametrize("branch", [-1, 1])
+def test_equal_cones_intersect_on_the_chart_branch(branch):
+    """At x=0 the 45 degree cones centred at x=±3 meet at z² = y² + 9."""
+    import math
+    from nanocct.Geom import Geom_ConicalSurface
+    from nanocct.gp import gp_Ax3, gp_Dir, gp_Pnt
+    from openswx.exchange.parasolid import _cone_intersection, _param_on
+    cones = [Geom_ConicalSurface(gp_Ax3(gp_Pnt(x, 0, 0), gp_Dir(0, 0, 1)), math.pi / 4, 0) for x in (-3, 3)]
+    points = [gp_Pnt(0, y, branch * 5) for y in (4, -4)]
+    curve = _cone_intersection(*cones, points)
+    assert curve.Value(0).XYZ().Coord() == pytest.approx((0, 0, branch * 3))
+    assert _param_on(curve, points[0]) < _param_on(curve, points[1])
+    assert _cone_intersection(*cones, [points[0], gp_Pnt(0, 0, 0)]) is None
+
+
+@pytest.mark.parametrize("kind, uv, expected", [
+    (50, (0.003, 0.004), (3, 4, 0)),  # plane
+    (51, (PI / 2, 0.004), (0, 2, 4)),  # cylinder
+    (52, (PI / 2, 0.004), (0, 5, 4)),  # cone with tan(angle) = 3/4
+    (53, (PI / 2, 0), (0, 2, 0)),  # sphere
+    (68, (0.0, PI / 2), (0, 3, 0)),  # profile point (3, 0, 0) rotated around Z
+])
+def test_surface_curve_parameters_use_the_support_units(kind, uv, expected):
+    from types import SimpleNamespace
+    from build123d import Edge
+    from openswx.exchange.parasolid import _Builder
+    origin, z, x = (0, 0, 0), (0, 0, 1), (1, 0, 0)
+    surface = {"pvec": origin, "centre": origin, "normal": z, "axis": z, "x_axis": x, "radius": .002,
+               "sin_half_angle": .6, "cos_half_angle": .8, "base": origin, "profile": 7}
+    nodes = {
+        1: (kind, surface), 2: (134, {"nurbs": 3}),
+        3: (125, {"bspline_vertices": 4, "vertex_dim": 2, "n_vertices": 2, "degree": 1,
+                  "knots": 5, "knot_mult": 6, "rational": "F"}),
+        4: (45, {"vertices": [*uv, uv[0] + .001, uv[1]]}),
+        5: (128, {"knots": [0, 1]}), 6: (127, {"mult": [2, 2]}),
+        7: (31, {"centre": (.002, 0, 0), "normal": (0, 1, 0), "x_axis": x, "radius": .001}),
+    }
+    reader = _Builder(SimpleNamespace(nodes=nodes))
+    edge = reader._sp_edge({"surface": 1, "b_curve": 2}, 0, 0, "+")
+    assert tuple(Edge(edge).position_at(0)) == pytest.approx(expected, abs=1e-6)
+    if kind == 51:
+        # One complete turn on the cylinder, described in decreasing order.
+        nodes[4][1]["vertices"] = [0., 0., 2 * PI, 0.]
+        ring = reader._sp_edge({"surface": 1, "b_curve": 2}, 0, 0, "+", (0., -1.))
+        assert Edge(ring).tangent_at(0).Y < -.999
+
+
+def test_reversing_ellipse_across_parameter_seam():
+    from nanocct.Geom import Geom_Ellipse, Geom_TrimmedCurve
+    from nanocct.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from openswx.exchange.parasolid import _along, _dist_on
+    ellipse = Geom_Ellipse(gp_Ax2(gp_Pnt(), gp_Dir(0, 0, 1)), 100, 2)
+    points = [ellipse.Value(t) for t in (0.2, 0.1, 0, -0.1)]
+    curve = _along(Geom_TrimmedCurve(ellipse, 5.5, 7), points)
+    assert all(_dist_on(curve, p) < 1e-7 for p in points)
+
+
+def test_spindle_torus_inner_sheet():
+    """A major radius of -2 and tube radius 5 give a 3 mm inner sheet at the equator."""
+    from types import SimpleNamespace
+    from openswx.exchange.parasolid import _Builder
+    surface = {"centre": (0, 0, 0), "axis": (0, 0, 1), "x_axis": (1, 0, 0),
+               "major_radius": -.002, "minor_radius": .005}
+    reader = _Builder(SimpleNamespace(nodes={1: (54, surface)}))
+    torus = reader.surface(1)
+    assert torus.Value(PI, PI).XYZ().Coord() == pytest.approx((3, 0, 0))
+    assert 1 in reader.flipped
+
+
+def test_trimmed_circle_decreasing_parameters_use_short_arc():
+    from types import SimpleNamespace
+    from build123d import Edge
+    from openswx.exchange.parasolid import _Builder
+    nodes = {
+        1: (16, {"curve": 2, "fin": 4}),
+        2: (133, {"basis_curve": 3, "parm_1": PI / 2, "parm_2": 0.}),
+        3: (31, {"centre": (0, 0, 0), "radius": .002, "normal": (0, 0, 1), "x_axis": (1, 0, 0), "sense": "-"}),
+        4: (17, {"other": 5, "vertex": 6}), 5: (17, {"other": 4, "vertex": 7}),
+        6: (18, {"point": 8}), 7: (18, {"point": 9}),
+        8: (29, {"pvec": (.002, 0, 0)}), 9: (29, {"pvec": (0, .002, 0)}),
+    }
+    edge = Edge(_Builder(SimpleNamespace(nodes=nodes)).edge(1))
+    assert edge.length == pytest.approx(PI)
+
+
+def test_tolerant_edge_keeps_distinct_face_trims():
+    from types import SimpleNamespace
+    from nanocct.BRep import BRep_Tool
+    from nanocct.TopLoc import TopLoc_Location
+    from openswx.exchange.parasolid import _Builder
+    # A 1 mm edge on two planes. The second trim runs backwards and ends 0.2 microns high.
+    nodes = {
+        1: (16, {"curve": 0, "fin": 2, "tolerance": 5e-7}),
+        2: (17, {"other": 3, "vertex": 4, "curve": 8}), 3: (17, {"other": 2, "vertex": 5, "curve": 9}),
+        4: (18, {"point": 6}), 5: (18, {"point": 7}),
+        6: (29, {"pvec": (.001, 0, 0)}), 7: (29, {"pvec": (0, 0, 0)}),
+        8: (133, {"basis_curve": 10, "parm_1": 0., "parm_2": 1.}),
+        9: (133, {"basis_curve": 11, "parm_1": 0., "parm_2": 1.}),
+        10: (137, {"surface": 12, "b_curve": 14}), 11: (137, {"surface": 13, "b_curve": 15}),
+        12: (50, {"pvec": (0, 0, 0), "normal": (0, 0, 1), "x_axis": (1, 0, 0)}),
+        13: (50, {"pvec": (0, 0, 0), "normal": (0, -1, 0), "x_axis": (1, 0, 0)}),
+        14: (134, {"nurbs": 16}), 15: (134, {"nurbs": 17}),
+        18: (45, {"vertices": [0, 0, .001, 0]}), 19: (45, {"vertices": [.001, 2e-7, 0, 0]}),
+        20: (128, {"knots": [0, 1]}), 21: (127, {"mult": [2, 2]}),
+    }
+    for i in (16, 17):
+        nodes[i] = (125, {"bspline_vertices": i + 2, "vertex_dim": 2, "n_vertices": 2, "degree": 1,
+                          "knots": 20, "knot_mult": 21, "rational": "F"})
+    builder = _Builder(SimpleNamespace(nodes=nodes))
+    edge = builder.edge(1)
+    second, _, _ = BRep_Tool.CurveOnSurface_s(edge, builder.surface(13), TopLoc_Location())
+    assert second.Value(1.).XY().Coord() == pytest.approx((1., .0002))
+
+
+def test_revolved_half_circle_has_regular_spherical_chart():
+    from types import SimpleNamespace
+    from openswx.exchange.parasolid import _Builder
+    nodes = {1: (68, {"base": (0, 0, 0), "axis": (0, 0, 1), "x_axis": (1, 0, 0), "profile": 2}),
+             2: (31, {"centre": (0, 0, 0), "normal": (0, 1, 0), "x_axis": (0, 0, 1), "radius": .003})}
+    reader = _Builder(SimpleNamespace(nodes=nodes))
+    surface = reader.surface(1)
+    assert reader._spherical_revolution(1, surface, []).Radius() == pytest.approx(3.)
+    nodes[2][1]["centre"] = (.001, 0, 0)
+    assert reader._spherical_revolution(1, surface, []) is None
+
+
+def test_trimmed_arc_endpoint_beats_distant_stationary_point():
+    from nanocct.Geom import Geom_Circle, Geom_TrimmedCurve
+    from nanocct.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from openswx.exchange.parasolid import _param_on
+    circle = Geom_Circle(gp_Ax2(gp_Pnt(), gp_Dir(0, 0, 1)), 2)
+    arc = Geom_TrimmedCurve(circle, 0., 1.5 * PI)
+    assert _param_on(arc, circle.Value(-.01)) == pytest.approx(0.)
+
+
+def test_cone_apex_closes_full_turn():
+    from math import sqrt
+    from nanocct.BRep import BRep_Builder
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from nanocct.Geom import Geom_ConicalSurface
+    from nanocct.TopoDS import TopoDS_Face
+    from nanocct.gp import gp_Ax3
+    from build123d import Face
+    from openswx.exchange.parasolid import _Builder
+    surface = Geom_ConicalSurface(gp_Ax3(), PI / 4, 2)
+    vertex = BRepBuilderAPI_MakeVertex(surface.Apex()).Vertex()
+    face = TopoDS_Face()
+    BRep_Builder().MakeFace(face, surface, 1e-7)
+    _Builder._cone_apex(face, surface, vertex)
+    from nanocct.BRepTools import BRepTools
+    assert len(Face(face).wires()) == 1
+    assert BRepTools.UVBounds_s(face) == pytest.approx((0, 2 * PI, -2 * sqrt(2), -2 * sqrt(2)))
+
+
+def test_spherical_zone_strips_retraced_seam_and_preserves_rings():
+    from math import sqrt
+    from nanocct.BRep import BRep_Builder
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from nanocct.Geom import Geom_SphericalSurface
+    from nanocct.TopoDS import TopoDS_Wire
+    from nanocct.gp import gp_Ax2, gp_Ax3, gp_Circ, gp_Dir, gp_Pnt
+    from build123d import Wire
+    from openswx.exchange.parasolid import _Builder
+    sphere = Geom_SphericalSurface(gp_Ax3(), 5.)
+    builder = BRep_Builder()
+    rings = []
+    for x in (-3., 3.):
+        wire = TopoDS_Wire()
+        builder.MakeWire(wire)
+        circle = gp_Circ(gp_Ax2(gp_Pnt(x, 0, 0), gp_Dir(1, 0, 0)), sqrt(25 - x * x))
+        builder.Add(wire, BRepBuilderAPI_MakeEdge(circle).Edge())
+        seam = BRepBuilderAPI_MakeEdge(gp_Pnt(x, 0, 4), gp_Pnt(0, 0, 5)).Edge()
+        builder.Add(wire, seam)
+        builder.Add(wire, seam.Reversed())
+        rings.append(wire)
+    surface, cleaned = _Builder._spherical_zone(sphere, rings)
+    assert surface.Position().Direction().Coord() == pytest.approx((1, 0, 0))
+    assert [Wire(w).length for w in cleaned] == pytest.approx([8 * PI, 8 * PI])

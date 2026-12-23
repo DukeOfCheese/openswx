@@ -497,13 +497,16 @@ def _fix_negative_faces(shape):
 
 
 def _param_on(curve, pnt) -> float:
-    """Parameter of the point of `curve` nearest to `pnt`. An orthogonal projection can find no solution when
-    the point lies just past an end of a bounded curve: then the nearer end (or nearest sample) is used."""
+    """Projection finds stationary points. A bounded curve's endpoint can be
+    closer than all of them, especially at a cusp of an intersection."""
     from nanocct.GeomAPI import GeomAPI_ProjectPointOnCurve
     pr = GeomAPI_ProjectPointOnCurve(pnt, curve)
-    if pr.NbPoints():
-        return pr.LowerDistanceParameter()
     t0, t1 = curve.FirstParameter(), curve.LastParameter()
+    if pr.NbPoints():
+        best = pr.LowerDistanceParameter()
+        if abs(t0) > 1e50 or abs(t1) > 1e50:
+            return best
+        return min((best, t0, t1), key=lambda t: curve.Value(t).Distance(pnt))
     if abs(t0) > 1e50 or abs(t1) > 1e50:  # unbounded (a line): nothing better than its origin
         return 0.0
     ts = [t0 + (t1 - t0) * k / 400 for k in range(401)]
@@ -519,7 +522,7 @@ def _along(c, pts):
     """The curve, reversed if needed so that it runs the way the ordered chart points do (an XT intersection
     curve runs in its chart order); judged by the tangent at the first point, which also works on closed
     curves. A closed B-spline is made periodic so that edges on it can wrap past its start."""
-    from nanocct.Geom import Geom_BSplineCurve
+    from nanocct.Geom import Geom_BSplineCurve, Geom_Ellipse, Geom_TrimmedCurve
     from nanocct.gp import gp_Pnt, gp_Vec
     if len(pts) >= 2:
         k = 1
@@ -528,6 +531,10 @@ def _along(c, pts):
         p, v = gp_Pnt(), gp_Vec()
         c.D1(_param_on(c, pts[0]), p, v)
         if v.Dot(gp_Vec(pts[0], pts[k])) < 0:
+            # Reversing a trimmed ellipse spanning the parameter seam can leave the
+            # projected endpoints on the wrong turn. The edge is trimmed by its vertices.
+            if isinstance(c, Geom_TrimmedCurve) and isinstance(c.BasisCurve(), Geom_Ellipse):
+                c = c.BasisCurve()
             c = c.Reversed()
     if isinstance(c, Geom_BSplineCurve) and c.IsClosed() and not c.IsPeriodic():
         try:
@@ -536,6 +543,33 @@ def _along(c, pts):
         except Exception:
             pass
     return c
+
+
+def _cone_intersection(a, b, points):
+    """Equal cones with parallel axes and level apices intersect in a hyperbola
+    in the perpendicular bisector plane. OCCT's general intersection can stall
+    on these faces. Choose the branch and direction from the saved chart."""
+    import math
+    from nanocct.Geom import Geom_ConicalSurface, Geom_Hyperbola
+    from nanocct.gp import gp_Ax2, gp_Dir, gp_Vec
+
+    if not (isinstance(a, Geom_ConicalSurface) and isinstance(b, Geom_ConicalSurface) and len(points) >= 2):
+        return None
+    axis = a.Axis().Direction()
+    if not axis.IsParallel(b.Axis().Direction(), 1e-12) or abs(abs(a.SemiAngle()) - abs(b.SemiAngle())) > 1e-12:
+        return None
+    across = gp_Vec(a.Apex(), b.Apex())
+    half = across.Magnitude() / 2
+    if half < 1e-7 or abs(across.Dot(gp_Vec(axis))) > 1e-8:
+        return None
+    center = a.Apex().Translated(across.Multiplied(0.5))
+    if gp_Vec(center, points[0]).Dot(gp_Vec(axis)) < 0:
+        axis.Reverse()
+    # In the bisector plane (z tan(angle))² = half² + y².
+    curve = Geom_Hyperbola(gp_Ax2(center, gp_Dir(across), axis), half / abs(math.tan(a.SemiAngle())), half)
+    if all(_dist_on(curve, p) < 1e-4 for p in points):
+        return _along(curve, points)
+    return None
 
 
 def _extend_natural(s, frac: float):
@@ -683,15 +717,19 @@ class _Builder:
         from nanocct.GeomAPI import GeomAPI_IntSS, GeomAPI_Interpolate, GeomAPI_ProjectPointOnCurve
         from nanocct.NCollection import NCollection_HArray1__gp_Pnt
         pts = [self._pnt(h) for h in self.node(r["chart"])[1]["hvec"] if h]
-        # an 'L' limit is an artificial end of an otherwise unbounded branch, far out on the (extended)
-        # surfaces: it says nothing about the part, so it is left out of the branch test
+        # A limit on an edge can be an actual vertex. Dropping it can select a
+        # disjoint arc on a periodic surface and inflate the vertex tolerance.
         check = list(pts)
-        if (self.node(r.get("end"))[1] or {}).get("type") == "L" and len(check) > 2:
-            check = check[:-1]
-        if (self.node(r.get("start"))[1] or {}).get("type") == "L" and len(check) > 2:
-            check = check[1:]
+        if self.node(r.get("owner"))[0] != 16:
+            if (self.node(r.get("end"))[1] or {}).get("type") == "L" and len(check) > 2:
+                check = check[:-1]
+            if (self.node(r.get("start"))[1] or {}).get("type") == "L" and len(check) > 2:
+                check = check[1:]
         s1, s2 = (self.surface(i) for i in r["surface"])
         if s1 is not None and s2 is not None:
+            conic = _cone_intersection(s1, s2, check)
+            if conic is not None:
+                return conic
             # Parasolid may have extended a B-surface past its natural range (blend spines often run there),
             # so retry on extended copies when the plain intersection misses part of the chart
             for a, b in ((s1, s2), (self._extended(r["surface"][0]), self._extended(r["surface"][1]))):
@@ -828,7 +866,10 @@ class _Builder:
         elif t == 53:
             s = Geom_SphericalSurface(self._ax3(r["centre"], r["axis"], r["x_axis"]), r["radius"] * SCALE)
         elif t == 54:
-            s = Geom_ToroidalSurface(self._ax3(r["centre"], r["axis"], r["x_axis"]), r["major_radius"] * SCALE,
+            major = r["major_radius"]
+            if major < 0:
+                self.flipped.add(idx)  # spindle torus: u + pi, pi - v
+            s = Geom_ToroidalSurface(self._ax3(r["centre"], r["axis"], r["x_axis"]), abs(major) * SCALE,
                                      r["minor_radius"] * SCALE)
         elif t == 67:
             base = self.curve(r["section"])
@@ -853,8 +894,18 @@ class _Builder:
             spine = self.curve(r["spine"])
             rad = max(abs(x) for x in r["range"] if x is not None) * SCALE if r.get("range") else 0.0
             if spine is not None and rad > 0:
+                from nanocct.Geom import Geom_Hyperbola, Geom_TrimmedCurve
                 from nanocct.GeomFill import GeomFill_Pipe
                 from nanocct.GeomAbs import GeomAbs_C2
+                if isinstance(spine, Geom_Hyperbola) and self.node(r["spine"])[0] == 38:
+                    # Sweeping the entire hyperbola gives the pipe an effectively infinite
+                    # parameter range. Keep a margin beyond the blend's chart at both ends.
+                    chart = self.node(r["spine"])[1]["chart"]
+                    params = [_param_on(spine, self._pnt(h)) for h in self.node(chart)[1]["hvec"] if h]
+                    lo, hi = min(params), max(params)
+                    pad = 0.1 * (hi - lo)
+                    if hi > lo:
+                        spine = Geom_TrimmedCurve(spine, lo - pad, hi + pad)
                 pipe = GeomFill_Pipe(spine, rad)
                 try:
                     pipe.Perform(1e-7, False, GeomAbs_C2, 11, 1000)  # many segments: the default 30 misses by ~0.2 mm
@@ -991,9 +1042,18 @@ class _Builder:
             if bt == 137:
                 trim = (cr.get("parm_1"), cr.get("parm_2"))
                 ct, cr = bt, br
+            elif bt in (31, 32) and cr["parm_1"] is not None and cr["parm_2"] is not None:
+                # A decreasing angular interval traverses the basis in reverse.
+                sense = "-" if cr["parm_2"] < cr["parm_1"] else "+"
+                from nanocct.BRep import BRep_Builder
+                for vertex in self._edge_vertices(er):
+                    if vertex and (tol := self.node(vertex)[1].get("tolerance")):
+                        BRep_Builder().UpdateVertex(self.vertex(vertex), tol * SCALE)
         s_idx, e_idx = self._edge_vertices(er)
         if ct == 137:
             e = self._sp_edge(cr, s_idx, e_idx, sense, trim)
+            if not er["curve"] and er.get("tolerance") and s_idx and e_idx and s_idx != e_idx:
+                self._other_pcurve(e, er, cr["surface"], s_idx, e_idx)
             self.edges[idx] = e
             return e
         curve = self.curve(cidx)
@@ -1028,6 +1088,37 @@ class _Builder:
             e.Reverse()
         self.edges[idx] = e
         return e
+
+    def _other_pcurve(self, edge, er, surface_id, start, end):
+        """Keep both face trims of a tolerant edge. Projecting the first onto the other
+        surface can carry it past a vertex, crossing a neighbouring trim."""
+        from nanocct.BRep import BRep_Builder, BRep_Tool
+        from nanocct.TopLoc import TopLoc_Location
+        first = self.node(er["fin"])[1]
+        other = self.node(first["other"])[1]
+        if not first["curve"] or not other:
+            return
+        kind, trim = self.node(other["curve"])
+        if kind != 133 or trim.get("parm_1") is None or trim.get("parm_2") is None:
+            return
+        kind, curve = self.node(trim["basis_curve"])
+        if kind != 137 or curve["surface"] == surface_id:
+            return
+        surface = self.surface(curve["surface"])
+        if surface is None:
+            return
+        second = self._sp_edge(curve, start, end, "+", (trim["parm_1"], trim["parm_2"]))
+        location = TopLoc_Location()
+        pcurve, lo, hi = BRep_Tool.CurveOnSurface_s(second, surface, location)
+        if second.Orientation() != edge.Orientation():
+            lo, hi = pcurve.ReversedParameter(hi), pcurve.ReversedParameter(lo)
+            pcurve = pcurve.Reversed()
+        builder = BRep_Builder()
+        builder.UpdateEdge(edge, pcurve, surface, location, er["tolerance"] * SCALE)
+        builder.Range(edge, surface, location, lo, hi)
+        # ShapeFix reconciles the two parameterizations when the shell is assembled.
+        builder.SameRange(edge, False)
+        builder.SameParameter(edge, False)
 
     @staticmethod
     def _trim_sp(c2, surf, va, vb, trim, sense="+"):
@@ -1076,8 +1167,19 @@ class _Builder:
         nb = self.node(self.node(cr["b_curve"])[1]["nurbs"])[1]
         pts, w, rational = self._poles(nb)
         poles, wts = TColgp_Array1OfPnt2d(1, len(pts)), TColStd_Array1OfReal(1, len(pts))
-        for i, (p, wi) in enumerate(zip(pts, w), 1):
-            poles.SetValue(i, gp_Pnt2d(p[0], p[1]))
+        # Convert lengths to mm, leaving angles and B-spline knot domains alone.
+        kind, surface = self.node(cr["surface"])
+        for i, (point, wi) in enumerate(zip(pts, w), 1):
+            u, v = point[:2]
+            if kind == 50:
+                u, v = u * SCALE, v * SCALE
+            elif kind in (51, 67):
+                v *= SCALE
+            elif kind == 52:  # axial distance to slant distance
+                v *= SCALE / surface["cos_half_angle"]
+            elif kind == 68:  # OCCT revolves in u
+                u, v = v, u
+            poles.SetValue(i, gp_Pnt2d(u, v))
             wts.SetValue(i, wi)
         k, m = self._knots(nb["knots"], nb["knot_mult"])
         c2 = Geom2d_BSplineCurve(poles, wts, k, m, nb["degree"]) if rational else \
@@ -1088,7 +1190,7 @@ class _Builder:
             return e
         e = BRepBuilderAPI_MakeEdge(c2, surf).Edge()
         BRepLib.BuildCurves3d_s(e)
-        if sense == "-":
+        if sense == "-" or (trim and None not in trim and trim[1] < trim[0]):
             e.Reverse()
         return e
 
@@ -1099,6 +1201,7 @@ class _Builder:
         b = BRep_Builder()
         fr = self.node(idx)[1]
         wires = []
+        apex = None
         lp, guard = fr["loop"], 0
         while lp and guard < 100000:
             lr = self.node(lp)[1]
@@ -1112,6 +1215,8 @@ class _Builder:
                     e = self.edge(finr["edge"])
                     b.Add(w, TopoDS.Edge(e.Reversed()) if finr["sense"] == "-" else e)
                     count += 1
+                elif finr["vertex"] and finr["forward"] == f0 and f == f0:
+                    apex = self.vertex(finr["vertex"])
                 f = finr["forward"]
                 if f == f0 or count > 100000:
                     break
@@ -1122,18 +1227,126 @@ class _Builder:
         surf = self.surface(sidx) if sidx else None
         if surf is None:
             return self._filled_face(wires)
+        if self.node(sidx)[0] == 53 and len(wires) == 2:
+            surf, wires = self._spherical_zone(surf, wires)
+        reversed_axes = sidx in self.flipped
+        if self.node(sidx)[0] == 68:
+            sphere = self._spherical_revolution(sidx, surf, wires)
+            if sphere is not None:
+                surf, reversed_axes = sphere, False
         if any(self._ring(w) for w in wires):
             surf = self._periodic(surf)
         # XT loops keep the face on their left seen from the face normal; OCC reads wires against the
         # surface's natural normal, so build on the natural side and flip the whole face afterwards
-        flip = (fr["sense"] != self.node(sidx)[1].get("sense", "+")) != (sidx in self.flipped)
+        flip = (fr["sense"] != self.node(sidx)[1].get("sense", "+")) != reversed_axes
         face = TopoDS_Face()
         b.MakeFace(face, surf, 1e-7)
         for w in wires:
             b.Add(face, TopoDS.Wire(w.Reversed()) if flip else w)
+        if apex is not None and self.node(sidx)[0] == 52:
+            self._cone_apex(face, surf, apex)
         if flip:
             face.Reverse()
         return face
+
+    @staticmethod
+    def _cone_apex(face, surface, vertex):
+        """The zero-radius loop closes the cone in parameter space."""
+        import math
+        from nanocct.BRep import BRep_Builder, BRep_Tool
+        from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from nanocct.Geom2d import Geom2d_Line
+        from nanocct.gp import gp_Dir2d, gp_Pnt2d
+        from nanocct.TopoDS import TopoDS_Wire
+        if surface.Apex().Distance(BRep_Tool.Pnt_s(vertex)) > BRep_Tool.Tolerance_s(vertex):
+            return
+        height = -surface.RefRadius() / math.sin(surface.SemiAngle())
+        line = Geom2d_Line(gp_Pnt2d(0, height), gp_Dir2d(1, 0))
+        edge = BRepBuilderAPI_MakeEdge(line, surface, vertex, vertex, 0., math.tau).Edge()
+        builder = BRep_Builder()
+        builder.Degenerated(edge, True)
+        wire = TopoDS_Wire()
+        builder.MakeWire(wire)
+        builder.Add(wire, edge)
+        builder.Add(face, wire)
+
+    def _spherical_revolution(self, idx, surface, wires):
+        """A circular meridian revolved about its diameter is a sphere. Use a
+        regular chart across the old pole when the trims are spatial curves."""
+        from nanocct.BRep import BRep_Tool
+        from nanocct.Geom import Geom_SphericalSurface
+        from nanocct.TopAbs import TopAbs_EDGE
+        from nanocct.TopExp import TopExp_Explorer
+        from nanocct.TopLoc import TopLoc_Location
+        from nanocct import TopoDS
+        from nanocct.gp import gp_Lin
+        record = self.node(idx)[1]
+        kind, profile = self.node(record["profile"])
+        if kind != 31 or not record.get("x_axis"):
+            return None
+        axis = self._dir(record["axis"])
+        centre = self._pnt(profile["centre"])
+        if (not axis.IsNormal(self._dir(profile["normal"]), 1e-9)
+                or gp_Lin(self._pnt(record["base"]), axis).Distance(centre) > 1e-7):
+            return None
+        for wire in wires:
+            ex = TopExp_Explorer(wire, TopAbs_EDGE)
+            while ex.More():
+                edge = TopoDS.Edge(ex.Current())
+                if BRep_Tool.CurveOnSurface_s(edge, surface, TopLoc_Location())[0] is not None:
+                    return None
+                ex.Next()
+        return Geom_SphericalSurface(self._ax3(profile["centre"], record["x_axis"], record["axis"]),
+                                     profile["radius"] * SCALE)
+
+    @staticmethod
+    def _spherical_zone(surface, wires):
+        """Put the poles outside a band bounded by two coaxial circles. The seam
+        ending at an old pole can occur twice in a row in opposite directions."""
+        from math import tau
+        from nanocct.BRep import BRep_Builder, BRep_Tool
+        from nanocct.Geom import Geom_Circle, Geom_SphericalSurface
+        from nanocct.TopAbs import TopAbs_EDGE
+        from nanocct.TopExp import TopExp_Explorer
+        from nanocct import TopoDS
+        from nanocct.TopoDS import TopoDS_Wire
+        from nanocct.gp import gp_Ax3, gp_Dir, gp_Vec
+
+        builder = BRep_Builder()
+        rings, axes = [], []
+        retraced = False
+        for wire in wires:
+            ex, edges = TopExp_Explorer(wire, TopAbs_EDGE), []
+            while ex.More():
+                edges.append(TopoDS.Edge(ex.Current()))
+                ex.Next()
+            ring = TopoDS_Wire()
+            builder.MakeWire(ring)
+            angle = 0.
+            axis = None
+            for i, edge in enumerate(edges):
+                if edge.Reversed().IsEqual(edges[i - 1]) or edge.Reversed().IsEqual(edges[(i + 1) % len(edges)]):
+                    retraced = True
+                    continue
+                curve, lo, hi = BRep_Tool.Curve_s(edge)
+                if not isinstance(curve, Geom_Circle):
+                    return surface, wires
+                if axis is None:
+                    axis = curve.Axis()
+                    radial = gp_Dir(gp_Vec(axis.Location(), curve.Value(lo)))
+                if (not axis.Direction().IsParallel(curve.Axis().Direction(), 1e-9)
+                        or axis.Location().Distance(curve.Location()) > 1e-7):
+                    return surface, wires
+                angle += hi - lo
+                builder.Add(ring, edge)
+            if axis is None or abs(angle - tau) > 1e-7:
+                return surface, wires
+            axes.append(axis)
+            rings.append(ring)
+        if not retraced or not axes[0].IsCoaxial(axes[1], 1e-9, 1e-7):
+            return surface, wires
+        position = gp_Ax3(surface.Location(), axes[0].Direction(), radial)
+        return Geom_SphericalSurface(position, surface.Radius()), rings
 
     @staticmethod
     def _ring(wire) -> bool:

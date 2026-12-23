@@ -262,6 +262,20 @@ SOLIDWORKS' own mass properties as ground truth):
 - `.sldasm`: `swXmlContents/COMPINSTANCETREE` (plain XML) lists swFile (doc type, absolute path), swModel
   (configuration id, bounding box in m) and per-component swReference (swTransform: row-major 4x4 in m:
   three rows of [component axis, 0], then [translation, 1]; nested swModels for subassemblies).
+- A surface-parameter curve (type 137) on a plane stores both coordinates as
+  lengths in metres. A cylinder and a cone store angle and axial distance
+  (radians, metres). OCCT uses slant distance on a cone, requiring division
+  by the cosine of its half angle. Extrusions use section parameter and length,
+  revolutions use profile parameter then angle, and a sphere uses two angles.
+  These mappings reproduce the stored 3D endpoints of trimmed parameter curves.
+  On a swept B-spline the corresponding ring uses the
+  surface's native parameter interval. The two fins can describe the same edge
+  in these different units, including closed end rings with no vertices.
+- A rolling-ball blend can have an unbounded hyperbolic intersection as its spine.
+  Its intersection chart samples the finite portion used by the blend.
+- A spindle torus (type 54) can have a negative major radius. For signed radius
+  R and minor radius r, the meridian is (R + r cos(v), r sin(v)). Replacing R
+  with its magnitude on that sheet maps (u,v) to (u + pi, pi - v), reversing orientation.
 - Mates (`Contents/Config-<n>-MatesList`, MFC-style serialisation: a class name is written once, later
   objects of the class follow untagged): per mate a name, then pairs of a UTF-16 face reference such as
   `moFromSktEntSurfIdRep_c,22,3` / `moEndFaceSurfIdRep_c,22,1,0` and a component `name-1@assembly`. The
@@ -370,6 +384,30 @@ SOLIDWORKS' own mass properties as ground truth):
 - `.sldprt`: `Contents/Config-<n>-Partition` holds a *partition* transmit (root WORLD, type 101) whose BODY
 
   nodes are the part's bodies; the second zlib stream in that record is a *deltas* transmit (rollback).
+
+- On a tolerant XT edge with no 3D curve, both fins can carry a TRIMMED_CURVE over an
+  SP_CURVE. The trims can have different parameterizations and opposite directions.
+  Their endpoints can differ within the edge tolerance. On a threaded cylinder one
+  trim ends exactly at both topological vertices while the other runs past the end
+  plane by a fraction of a micron. The positive fin need not be the closer one.
+
+- A spherical zone can have two circular boundary loops whose common axis differs
+  from the stored sphere's polar axis. A loop can visit a pole and immediately
+  retrace the same edge using the opposite fin. Such an excursion contributes
+  no boundary to the zone. The area between parallel cuts separated by h is
+  2πrh, independent of the sphere's parameterization.
+- A trimmed circle can have positive trim sense, negative basis sense and
+  decreasing parameters. Its arc follows the decreasing parameters. The shared
+  vertex can differ from the end of the arc by the stored vertex tolerance
+  (in metres), particularly at a cylinder intersection.
+  Decreasing parameters on a trimmed SP curve also reverse a closed ring
+  without vertices. This distinguishes complementary bands of a revolution.
+- A type 68 revolution can describe a spherical patch: the circular profile
+  is centred on the rotation axis and its plane contains that axis. The saved
+  profile can run through a pole interior to a boundary arc.
+- A cone can have a one-fin loop naming only the vertex at the apex, with
+  no edge. This is a full turn at zero radius in the surface chart. It can
+  coexist with an outer trimming loop and a separate internal cutout.
 
 - Result: 16/16 parts (planes, cylinders, cones, spheres, tori, B-spline extrusions and revolutions, a drafted
 
