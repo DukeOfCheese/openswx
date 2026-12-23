@@ -313,6 +313,24 @@ def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
     return out
 
 
+def near_pairs(shapes: list):
+    """The pairs (i, j), i < j, whose bounding boxes meet: the only ones that can have a volume in common. The boxes
+    are never smaller than the shapes (OCC's own, with their tolerances)."""
+    import numpy as np
+    from nanocct.Bnd import Bnd_Box
+    from nanocct.BRepBndLib import BRepBndLib
+    lo, hi = np.full((len(shapes), 3), np.inf), np.full((len(shapes), 3), -np.inf)
+    for i, s in enumerate(shapes):
+        box = Bnd_Box()
+        BRepBndLib.Add_s(s.wrapped, box, False)  # (from the geometry, not a display mesh, which cuts corners)
+        if not box.IsVoid():
+            a, b = box.CornerMin(), box.CornerMax()
+            lo[i], hi[i] = (a.X(), a.Y(), a.Z()), (b.X(), b.Y(), b.Z())
+    for i in range(len(shapes)):
+        for j in np.flatnonzero(np.all((lo[i] <= hi[i + 1:]) & (lo[i + 1:] <= hi[i]), axis=1)):
+            yield i, i + 1 + int(j)
+
+
 def angle_deg(a, b) -> float:
     a, b = vec(a).normalized(), vec(b).normalized()
     return math.degrees(math.acos(max(-1.0, min(1.0, a.dot(b)))))
