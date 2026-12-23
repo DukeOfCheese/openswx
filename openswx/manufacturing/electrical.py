@@ -166,7 +166,7 @@ def route(connectors: dict, wires: list[dict], routes: list, slack: float = 0.05
         totals[(w["gauge"], w["color"])] = totals.get((w["gauge"], w["color"]), 0.0) + w["length"]
     bom = [{"gauge": g, "color": c, "length_m": round(L / 1000, 3)} for (g, c), L in sorted(totals.items())]
     return {"wires": out_w, "segments": segments, "connectors": conns, "bom": bom,
-            "total_wire_m": round(sum(w["length"] for w in out_w) / 1000, 3), "warnings": warnings, "_net": net}
+            "total_wire_m": round(sum(w["length"] for w in out_w) / 1000, 3), "warnings": warnings, "current_A": current_A, "_net": net}
 
 
 def public(r: dict) -> dict:
@@ -235,7 +235,7 @@ def formboard_svg(r: dict, title: str = "Harness") -> str:
                        f'<text x="{cx + 5.5:.2f}" y="{cy:.2f}" font-size="3" text-anchor="middle" font-weight="600">{escape(c["name"])}</text>'
                        f'<text x="{cx + 13:.2f}" y="{cy:.2f}" font-size="2.4" fill="#555">+{d:.0f} mm</text>')
     y0 = H * 0.64 + margin
-    cols = [("Wire", 18), ("From", 26), ("To", 26), ("Gauge", 22), ("Colour", 16), ("Length (mm)", 24), ("Drop V @1 A", 24)]
+    cols = [("Wire", 18), ("From", 26), ("To", 26), ("Gauge", 22), ("Colour", 16), ("Length (mm)", 24), (f"Drop V @{r['current_A']:g} A", 24)]
     x = margin + 6
     out.append(f'<text x="{x}" y="{y0 - 3}" font-size="3.5" font-weight="600">Wire list</text>')
     for k, (h, _w) in enumerate(cols):

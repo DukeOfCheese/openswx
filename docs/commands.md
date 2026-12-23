@@ -2458,7 +2458,7 @@ Delete a saved display state.
 electrical_connector(name: str, component: str, pins: int | None = None, point: Vec3 | None = None)
 ```
 
-Electrical: make a component a connector `name` (e.g. 'J1') with `pins` pins. Wires attach at `point` (assembly coordinates), else at the component's first connection point, else its centre.
+Electrical: make a component a connector `name` (e.g. 'J1') with `pins` pins. Wires attach at `point` (assembly coordinates, fixed there), else at the component's first connection point, else its centre: these two move with the component.
 
 ### `electrical_route_segment`
 

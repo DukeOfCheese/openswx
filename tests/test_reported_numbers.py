@@ -455,3 +455,38 @@ def test_viewer_measures_in_the_unit_it_names(tmp_path):
     call("export_edrawing", {"path": str(tmp_path / "v.html")})
     page = (tmp_path / "v.html").read_text(encoding="utf-8")
     assert re.search(r'"unit_mm": ?25\.4', page) and "1 / M.unit_mm" in page
+
+
+# --- toolpaths and harnesses belong to what they were made from
+
+def test_toolpaths_are_not_given_to_a_new_part_of_the_same_name(tmp_path):
+    box("Block", 20, 20, 10)
+    call("cam_generate", {"tolerance": 0.25})
+    call("cam_gcode", {"path": str(tmp_path / "a.nc")})
+    S.close_document("Block")
+    box("Block", 40, 30, 10)
+    with pytest.raises(CommandError, match="generate the toolpaths first"):
+        call("cam_gcode", {"path": str(tmp_path / "b.nc")})
+
+
+def test_harness_lengths_follow_the_connectors(tmp_path):
+    """Two 10 mm cubes joined by a straight wire: length = distance x 1.05 + 25 mm at each end."""
+    box("Con", 10, 10, 10)
+    S.new_assembly("Rig")
+    S.insert_component("Con")
+    S.insert_component("Con", position=[200, 0, 0], fixed=True)
+    S.explode_step(["Con-2"], [1, 0, 0], 500)  # (only the picture)
+    S.electrical_connector("J1", "Con-1")
+    S.electrical_connector("J2", "Con-2")
+    S.electrical_wires([{"id": "W1", "from": "J1-1", "to": "J2-1", "gauge": "20 AWG"}])
+    r = call("electrical_harness", {"build": False, "current": 2.0})
+    assert r["wires"][0]["length"] == pytest.approx(200 * 1.05 + 50)
+    board = tmp_path / "board.svg"
+    call("electrical_formboard", {"path": str(board)})
+    assert "Drop V @2 A" in board.read_text(encoding="utf-8")
+    S.delete_component("Con-2")
+    S.insert_component("Con", position=[300, 0, 0], fixed=True)
+    assert S.APP.asm.components[-1].name == "Con-2"
+    with pytest.raises(CommandError, match="route the harness first"):
+        call("electrical_formboard", {"path": str(board)})  # the old lengths
+    assert call("electrical_harness", {"build": False})["wires"][0]["length"] == pytest.approx(300 * 1.05 + 50)
