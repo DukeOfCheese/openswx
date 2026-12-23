@@ -418,6 +418,11 @@ def confirm_close(window, message: str) -> bool:
     return bool(window.create_confirmation_dialog("openswx", message))
 
 
+# How the macOS window names itself to the server, which lets pywebview's bridge run on its page only (web_server.py).
+# "Mac" has to stay in it: the page reads the user agent to say Finder (js/files.js).
+MAC_USER_AGENT = "openswx (Macintosh)"
+
+
 class NoWebView(RuntimeError):
     """This computer has nothing to show the window with (on Linux: neither GTK nor Qt for Python)."""
 
@@ -447,7 +452,7 @@ def run(port: int = 8765, file: str | None = None) -> int:
 
     api = DesktopApi()
     mac = sys.platform == "darwin"  # (there the content goes under a transparent title bar; see integrate_title_bar)
-    user_agent = "openswx-mac" if mac else None
+    user_agent = MAC_USER_AGENT if mac else None
     if mac:
         webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True  # (the bar itself drags; its menus and buttons do not)
     window = webview.create_window("openswx", html=SPLASH, js_api=api, width=1600, height=960, frameless=mac,
