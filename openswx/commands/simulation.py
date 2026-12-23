@@ -71,9 +71,16 @@ def undercut_analysis(direction: str | Vec3 = "Y") -> dict:
 @command(mutates=False, category="evaluate")
 def clearance_verification(min_clearance: float = 1.0, components: list[str] | None = None) -> dict:
     """Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those
-    listed); pairs closer than min_clearance mm - touching or interfering included - are reported."""
+    listed); pairs closer than min_clearance mm - touching or interfering included - are reported. Envelopes
+    are left out unless listed, and an exploded view is ignored."""
     from openswx.analysis.evaluate import clearance_verification as cv
-    shapes = [(c.name, s) for c, s in APP.asm.world_shapes() if not components or c.name in components]
+    asm = APP.asm
+    if components:
+        listed = [asm.component(n) for n in dict.fromkeys(components)]  # (a name that is not there is refused)
+        shapes = [(c.name, b.moved(c.location(asm.shown_pose(c)))) for c in listed
+                  if (b := asm._local_body(c, shown=True)) is not None]
+    else:
+        shapes = [(c.name, s) for c, s in asm.assembled_shapes()]
     return cv(shapes, min_clearance)
 
 

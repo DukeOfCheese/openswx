@@ -1239,7 +1239,10 @@ class AssemblyDocument:
         """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity;
         shown: of the seed where it is shown, see shown_pose - for display only, never for mates)."""
         doc, mirror = self._source_and_mirror(c, shown)
-        return self._modified_body(c, doc.body, mirror) if doc is not None else None
+        if doc is None:
+            return None
+        # (a subassembly comes assembled: its exploded view is a picture of its own, not where its parts are)
+        return self._modified_body(c, doc.assembled_body if isinstance(doc, AssemblyDocument) else doc.body, mirror)
 
     def _modified_body(self, c, body, mirror):
         if mirror and body is not None:
@@ -1605,7 +1608,24 @@ class AssemblyDocument:
                 return np.array(p, float)
         return c.x
 
+    def assembled_shapes(self, shown: bool = True) -> list:
+        """(component, placed shape) of what the assembly is made of: no envelopes, and no exploded view (it only
+        moves the picture). shown: where the active alternate position has them, else where the mates do."""
+        out = []
+        for c in self.components:
+            body = None if c.envelope else self._local_body(c, shown)
+            if body is not None:
+                out.append((c, body.moved(c.location(self.shown_pose(c) if shown else None))))
+        return out
+
+    @property
+    def assembled_body(self):
+        """`body` without the exploded view."""
+        shapes = [s for _, s in self.assembled_shapes()]
+        return Compound([sol for s in shapes for sol in s.solids()]) if shapes else None
+
     def world_shapes(self):
+        """(component, shape) as they are on screen: exploded, envelopes included."""
         out = []
         for c in self.components:
             body = self._local_body(c, shown=True)

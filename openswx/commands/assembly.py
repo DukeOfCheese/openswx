@@ -631,8 +631,9 @@ def smart_fasteners(component: str, kind: Literal["hex_bolt", "socket_cap_screw"
 
 @command(mutates=False, category="assembly")
 def check_interference() -> dict:
-    """Interference Detection: volumes where components overlap (envelopes are left out)."""
-    shapes = [x for x in APP.asm.world_shapes() if not getattr(x[0], "envelope", False)]
+    """Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded
+    view is ignored: the components are checked where they are assembled."""
+    shapes = APP.asm.assembled_shapes()
     hits = []
     for i in range(len(shapes)):
         for j in range(i + 1, len(shapes)):

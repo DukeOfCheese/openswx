@@ -81,3 +81,45 @@ def test_model_volume_follows_a_part_edited_two_levels_down():
     S.APP.active = "Top"
     assert call("get_mass_properties", {})["volume"] == pytest.approx(2 * 3000)
     assert call("get_model", {})["volume_mm3"] == pytest.approx(2 * 3000)
+
+
+# --- an exploded view only moves the picture
+
+def test_interference_is_found_while_the_view_is_exploded():
+    pair()
+    S.add_requirement("no clash", "interferences", "==", 0)
+    S.explode_step(["B-1"], [1, 0, 0], 50)
+    hits = call("check_interference", {})["interferences"]
+    assert [h["volume"] for h in hits] == [pytest.approx(500)]
+    assert call("check_requirements", {})["requirements"][0]["current"] == 1
+
+
+def test_an_exploded_subassembly_is_whole_in_its_parent():
+    pair()
+    S.explode_step(["B-1"], [1, 0, 0], 50)
+    box("C", 10, 10, 10)
+    S.new_assembly("Top")
+    S.insert_component("Pair")
+    S.insert_component("C", position=[12, 0, 0])  # B reaches x = 15: 3 x 10 x 10 shared
+    assert [h["volume"] for h in call("check_interference", {})["interferences"]] == [pytest.approx(300)]
+    xs = [f["point"][0] for f in call("get_topology", {})["faces"] if f["id"].startswith("Pair-1/")]
+    assert max(xs) == pytest.approx(15)
+
+
+def test_clearance_is_measured_assembled_without_envelopes():
+    box("A", 10, 10, 10)
+    S.new_assembly("Gap")
+    S.insert_component("A")
+    S.insert_component("A", position=[12, 0, 0])  # 2 mm apart
+    S.insert_component("A", position=[23, 0, 0])  # an envelope, 1 mm from the second
+    S.set_envelope("A-3", True)
+    S.explode_step(["A-2"], [1, 0, 0], 50)
+    r = call("clearance_verification", {"min_clearance": 5})
+    assert r["closest"] == {"components": ["A-1", "A-2"], "distance": pytest.approx(2)}
+    assert len(r["violations"]) == 1
+
+
+def test_clearance_refuses_a_component_that_is_not_there():
+    pair()
+    with pytest.raises(CommandError, match="nope"):
+        call("clearance_verification", {"components": ["A-1", "nope"]})
