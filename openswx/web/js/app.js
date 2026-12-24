@@ -207,7 +207,10 @@ class App {
         const st = await this.api("/api/command", { name: "job_status", args: { id } });
         if (!st.ok) return st;
         const j = st.result;
-        if (j.state === "done") return { ok: true, result: j.result };
+        if (j.state === "done") {
+          if (j.cancel_too_late) this.toast(`${title}: ${j.message}`, "warn");
+          return { ok: true, result: j.result };
+        }
         if (j.state !== "running") return { ok: false, error: j.state === "cancelled" ? `${LONG_JOBS.get(name)} cancelled` : j.error };
         if (!t.isConnected && performance.now() - t0 >= delay) $("#toasts").append(t);
         t.querySelector(".jb-bar").style.width = `${Math.round((j.progress ?? 0) * 100)}%`;

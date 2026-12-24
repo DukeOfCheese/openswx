@@ -311,24 +311,27 @@ class DocStore:
         try:
             if not (ids.folder() / "docs" / _safe_host(host) / _safe_doc_id(doc_id) / "meta.json").exists():
                 return False  # (never kept: no store is taken, so none is created)
-            with store_gate(host, doc_id):  # (nothing is waited for under it: the read and an open take it briefly)
-                st = DocStore(host, doc_id)
-        except (StoreInUse, OSError, ValueError):
+        except (OSError, ValueError):
             return False
-        try:
+        with store_gate(host, doc_id):  # (nothing is waited for under it: the read and an open take it briefly)
             try:
-                meta = st.read_meta()
-            except (OSError, RecursionError):  # (unreadable, a folder, nested without end)
-                return False
-            if not isinstance(meta, dict):
+                st = DocStore(host, doc_id)
+            except (StoreInUse, OSError, ValueError):
                 return False
             try:
-                st.write_meta(**edit(meta))
-            except OSError:
-                return False
-            return True
-        finally:
-            st.close()
+                try:
+                    meta = st.read_meta()
+                except (OSError, RecursionError):  # (unreadable, a folder, nested without end)
+                    return False
+                if not isinstance(meta, dict):
+                    return False
+                try:
+                    st.write_meta(**edit(meta))
+                except OSError:
+                    return False
+                return True
+            finally:
+                st.close()
 
     def write_meta(self, **fields) -> dict:
         """Merge `fields` (name, project_id, project_name, role, client_id, held_reason, kind, tree, references,
@@ -582,6 +585,35 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
     take it out of every saved listing. Changes in the store never sent are kept first as a copy in Sync copies
     (copies.keep_unsent), and its Sync issues go (issues.forget; copy files stay). When the part is open here, or what waits in its store cannot be read or kept, nothing
     is removed (unsent work is never deleted without a copy, and the part stays listed so it can be opened)."""
+    from openswx.collab.states import store_gate  # (states imports this module)
+    with store_gate(host, doc_id):  # (an open of it meanwhile waits until the store is gone, or left as it is)
+        got = _remove_store(host, doc_id)
+    if got.outcome != REMOVED:
+        return got
+    from openswx.collab import issues
+    try:
+        issues.forget(host, doc_id)  # (its Sync issues go with it; copy files stay)
+    except OSError:
+        log.warning("could not remove the Sync issues of %s", doc_id, exc_info=True)
+    with _LISTING_MU:
+        d = cached_listing(host)
+        changed = False
+        for kind in ("documents", "contents"):
+            for key, kept in (d.get(kind) or {}).items():
+                if isinstance(kept, dict) and "data" in kept:
+                    new = _without(kept["data"], doc_id)
+                    if new != kept["data"]:
+                        kept["data"], changed = new, True
+        if changed:
+            try:
+                _write_listings(host, d)
+            except OSError:  # (the store is gone already: a stale row only asks the server again, and 404s)
+                log.warning("could not take %s out of the saved listings", doc_id, exc_info=True)
+    return got
+
+
+def _remove_store(host: str, doc_id: str) -> Forgotten:
+    """The store's part of `forget_document`, called with its gate held."""
     try:
         st = DocStore(host, doc_id)
     except StoreInUse:
@@ -618,23 +650,4 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
     with _PEEK_MU:
         _KEPT.pop(key, None)
     _peek_forget(str(st.dir))
-    from openswx.collab import issues
-    try:
-        issues.forget(host, doc_id)  # (its Sync issues go with it; copy files stay)
-    except OSError:
-        log.warning("could not remove the Sync issues of %s", doc_id, exc_info=True)
-    with _LISTING_MU:
-        d = cached_listing(host)
-        changed = False
-        for kind in ("documents", "contents"):
-            for key, kept in (d.get(kind) or {}).items():
-                if isinstance(kept, dict) and "data" in kept:
-                    new = _without(kept["data"], doc_id)
-                    if new != kept["data"]:
-                        kept["data"], changed = new, True
-        if changed:
-            try:
-                _write_listings(host, d)
-            except OSError:  # (the store is gone already: a stale row only asks the server again, and 404s)
-                log.warning("could not take %s out of the saved listings", doc_id, exc_info=True)
     return Forgotten(REMOVED, copy)

@@ -26,6 +26,10 @@ between reading the document and diffing it. The applier also stays away while a
 command may run and end meanwhile), and a preview holds `APP.lock` for as long as its clone is in `APP.documents`,
 so a remote change never lands on the clone.
 
+Whoever opens or shares a cloud document holds its opening (commands_collab.py: `_OPENING`), so there is never a
+second client of a document while the first one is being opened. It is an event, not a lock: it is taken with
+`APP.lock` held for a moment, and waited for only with `APP.lock` let go.
+
 `DocClient.mu` guards every engine call (calls must not overlap) and the client's own state; it is taken
 inside `APP.lock`, never the other way round, and is never held during a rebuild. The network thread takes
 only `mu`, briefly (`hello`, `on_disconnected`, soft frames), never `APP.lock`.
@@ -61,6 +65,7 @@ issue (`_give_up_newer`).
 from __future__ import annotations
 
 import collections
+import contextlib
 import copy
 import itertools
 import json
@@ -342,6 +347,8 @@ class DocClient:
         self.cond = threading.Condition(self.mu)  # (answers to requests: locks)
         self._in_cond = threading.Condition()  # (frames waiting, while the part opens)
         self.engine: Engine | None = None
+        self.loaded = False  # (the engine has the document: until then it is an empty stand-in for the welcome)
+        self._stop_check = None  # (called while the document opens: raises to stop it, a cancelled job's does)
         self.store: DocStore | None = None
         self.store_note: str | None = None  # (why there is no offline queue, or what happened to it)
         self.blobs: B.Blobs | None = None  # (the part's blobs: in the store's folder, else a temporary one)
@@ -413,25 +420,33 @@ class DocClient:
 
     @classmethod
     def open(cls, server: str, doc_id: str, meta: dict, network: Network | None = None, timeout: float = 30.0,
-             doc=None, content: dict | None = None, seq: int = 0, blobs: dict[str, bytes] | None = None):
+             doc=None, content: dict | None = None, seq: int = 0, blobs: dict[str, bytes] | None = None,
+             stop_check=None):
         """Open a cloud document and return the document that shows it (the caller puts it in APP.documents): a
         PartDocument, or for `meta["kind"]` "assembly" an AssemblyDocument (`client_class`).
 
         From its store when there is one (offline too: changes queue up); otherwise after the server's welcome
         (waiting at most `timeout` seconds, with the command lock let go). `content` and `doc`: a part just
         shared (collab_enable): the engine starts from `content` at `seq` (externalized, as it was sent), and
-        `doc`, which shows it, stays; `blobs` (sha -> bytes) are the blobs `content` refers to."""
+        `doc`, which shows it, stays; `blobs` (sha -> bytes) are the blobs `content` refers to. `stop_check()` is
+        called while the server is waited for: what it raises ends the open, leaving nothing behind.
+
+        One open of a document at a time: the caller holds its opening (commands_collab._claim), so a client found
+        here is one whose tab was closed."""
         if cls is DocClient:
             cls = client_class((meta or {}).get("kind") or "part")
         old = CLIENTS.get(doc_id)
-        if old is not None:
-            old.close()  # (its store is let go before this one opens it)
+        if old is not None:  # (its store is let go before this one opens it; a share never lets go of the lock here)
+            with S.unlocked() if content is None else contextlib.nullcontext():
+                old.close()
         c = cls(server, doc_id, meta, network)
+        c._stop_check = stop_check
         try:
             c._start(timeout, doc, content, seq, blobs or {})
         except BaseException:
             c._abort()
             raise
+        c._stop_check = None
         return c.doc
 
     def _start(self, timeout: float, doc, content: dict | None, seq: int, blobs: dict[str, bytes]) -> None:
@@ -452,6 +467,7 @@ class DocClient:
                 self.blobs.put(sha, data)
             content = self.blobs.externalize(content)  # (long strings, if the caller left any)
             self.engine = Engine(want, content, seq)
+            self.loaded = True
             self._snapshot()  # (the initial snapshot: the store can take records from now on)
             self.doc = doc
         elif self.store is not None:
@@ -544,6 +560,7 @@ class DocClient:
             self.store_note = (f"the saved state of this {self.NOUN} could not be read (it was left as it is); here it "
                                "is online only")
             return None
+        self.loaded = True
         if eng.client_id != want and not eng.has_pending:  # (nothing queued under the old id: use ours)
             eng = Engine(want, eng.confirmed(), eng.seq)
             self.engine = eng
@@ -594,6 +611,8 @@ class DocClient:
             while not self.welcomed:
                 if self.closed:  # (stopped meanwhile: signed out, or the part closed)
                     raise DocumentError(f"could not open the cloud {self.NOUN}: it was stopped (signed out?)")
+                if self._stop_check is not None:
+                    self._stop_check()
                 if self.state in FATAL:
                     raise DocumentError(f"could not open the cloud {self.NOUN}: {self.error or self.state}")
                 left = end - time.monotonic()
@@ -630,7 +649,9 @@ class DocClient:
 
     def _abort(self) -> None:
         with self._close_mu:
-            self.closed = True
+            self.closed, closing = True, self._closer is not None
+        if closing:  # (a sign-out is closing it: that close ends first, never beside this)
+            self.wait_closed()
         try:
             self._abort_body()
         finally:
@@ -639,7 +660,7 @@ class DocClient:
     def _abort_body(self) -> None:
         if self.network is not None:
             try:
-                self.network.detach(self.doc_id)
+                self.network.detach(self.doc_id, self)
             except Exception:  # noqa: BLE001
                 log.exception("detach failed")
         if self.store is not None:
@@ -887,6 +908,7 @@ class DocClient:
         for ev in events:
             kind = ev["kind"]
             if kind == "welcome":
+                self.loaded = True
                 self.welcomed, self.read_only = True, bool(ev["read_only"])
                 self.state, self.error = "online", None
                 self.report_due = True
@@ -1760,8 +1782,9 @@ class DocClient:
         self._unsaved_at = time.monotonic()
 
     def _snapshot(self) -> bool:
-        """Write the snapshot (call with mu held). True when it is on disk (or there is no store)."""
-        if self.store is None or self.engine is None:
+        """Write the snapshot (call with mu held). True when it is on disk (or there is no store, or no document yet:
+        the empty stand-in is never written, or the next open would show an empty document)."""
+        if self.store is None or self.engine is None or not self.loaded:
             return True
         try:
             state = self.engine.save()
@@ -2211,7 +2234,7 @@ class DocClient:
     @property
     def seq(self) -> int | None:
         with self.mu:
-            return self.engine.seq if self.engine is not None else None
+            return self.engine.seq if self.engine is not None and self.loaded else None
 
     @property
     def cloud_name(self) -> str:
@@ -2278,7 +2301,7 @@ class DocClient:
             eng = self.engine
             sync = self.sync_status()
             pending, online = sync["pending"], sync["online"]
-            seq = eng.seq if eng is not None else None
+            seq = self.seq
             held = pending if self.read_only or self.held_reason else 0
             view_only = self.view_only()
             try:  # (the engine's: an entry whose inverse still applies, whatever came in since)

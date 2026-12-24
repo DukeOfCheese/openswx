@@ -978,7 +978,10 @@ const MIXIN = {
         const s = await this.api("/api/command", { name: "job_status", args: { id: fb.job.id } }).catch((e) => ({ ok: false, error: String(e) }));
         if (!s.ok) return s;
         const j = s.result;
-        if (j.state === "done") return { ok: true, result: j.result };
+        if (j.state === "done") {
+          if (j.cancel_too_late) this.toast(`${title}: ${j.message}`, "warn");
+          return { ok: true, result: j.result };
+        }
         if (j.state !== "running") return { ok: false, error: j.state === "cancelled" ? `${title}: cancelled` : j.error };
         if (fb.job.msg !== "cancelling…") fb.job.msg = j.message || "";
         fb.job.frac = j.progress ?? 0;
