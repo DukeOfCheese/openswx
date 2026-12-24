@@ -98,7 +98,7 @@ def _client(document: str | None = None):
     _, client = _need()
     if document:  # (a cloud document by id, active or not)
         c = client.CLIENTS.get(document)
-        if c is None or c.closed:
+        if c is None or c.closed or c.doc is None:  # (without a document: still opening)
             raise DocumentError(f"no cloud document {document!r} is open")
         return c
     c = client.client_for(APP.active_doc)
@@ -519,7 +519,10 @@ def collab_enable(project: str, name: str | None = None,
     connection is back); changes from others appear in the model as they come. Undo takes back only your own
     changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name:
     the cloud document's name (default: the part's or assembly's). A part made with a newer openswx is refused
-    (this version would change it). A part returns the document id and status.
+    (this version would change it). A part returns the document id and status; or opened_meanwhile: true and a
+    message when someone here (another agent, the Cloud list) opened the new cloud document before this part had
+    switched over to it: that one is then the cloud document, and this part stays local, as it was; or
+    closed_meanwhile: true when this part was closed before then (it is in the Cloud all the same).
 
     An assembly is copied into the project with every part and subassembly it uses, each once, in cloud folders
     that keep the local layout, each component pinned to the document it became; it goes as it is on screen,
@@ -544,6 +547,9 @@ def collab_enable(project: str, name: str | None = None,
         p = _project(s, project)
     info, c = share_part(doc, p, name=name)
     out = {"document_id": info["id"], "name": info["name"], "project": p["name"]}
+    if c is None and any(d is doc for d in APP.documents.values()):  # (opened from the Cloud before it switched over)
+        return {**out, "opened_meanwhile": True, "message": f"{info['name']} was opened from the Cloud while it was "
+                f"being shared: that one is the cloud document, and {doc.name} stays a local part"}
     if c is None:
         return {**out, "closed_meanwhile": True}
     return {**out, **_brief(c)}
@@ -648,8 +654,10 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
     taken under the lock, uploaded without it (other commands, edits of this part included, run meanwhile), and
     the open part becomes the cloud part with the lock taken again; edits made meanwhile are diffed into its first
     change. before_create(content): called with the content to be sent, before the upload; on_created(info):
-    called as soon as the server has made the document, before anything else that can fail. Returns (the server's document row, the part's client; None when the part was closed meanwhile: the
-    cloud document then holds the part as it was when the share began). An assembly is refused: it goes into the
+    called as soon as the server has made the document, before anything else that can fail. Returns (the server's
+    document row, the part's client; None when the part was closed meanwhile, or someone here opened the new cloud
+    document first, which then keeps its tab and its connection: the cloud document then holds the part as it was when
+    the share began, and an open part stays local). An assembly is refused: it goes into the
     Cloud with the parts it uses (collab_enable on the open assembly, or files_move)."""
     auth, client = _need()
     with APP.lock:
@@ -671,8 +679,16 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
         if on_created is not None:
             on_created(info)
         info = {**info, "project_id": info.get("project_id") or project["id"]}
+        try:
+            opening = _claim(info["id"], _not_cancelled)
+        except DocumentError:  # (someone here is opening it, and that is not waited for: it is theirs)
+            opening = None
+    except BaseException:
+        _SHARING.discard(id(doc))
+        raise
+    try:
         with APP.lock:  # (the open part switches over: between commands)
-            if not any(d is doc for d in APP.documents.values()) or client.client_for(doc) is not None:
+            if opening is None or not any(d is doc for d in APP.documents.values()) or client.client_for(doc) is not None:
                 _remember(info["id"], info, url)
                 return info, None
             meta = {**info, "project_name": project.get("name")}
@@ -686,6 +702,73 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
             return info, c
     finally:
         _SHARING.discard(id(doc))
+        if opening is not None:
+            opening.end()
+
+
+class _Opening:
+    """One cloud document being opened (or shared) by one thread; the others that want it wait for `done`."""
+
+    def __init__(self, document_id: str, sign_in: tuple):
+        self.document_id, self.sign_in = document_id, sign_in
+        self.done = threading.Event()
+        self.error: DocumentError | None = None  # (why it was not opened, for those who asked for the same thing)
+
+    def end(self, error: BaseException | None = None) -> None:
+        self.error = error if isinstance(error, DocumentError) else None
+        _OPENING.pop(self.document_id, None)  # (before `done`: whoever wakes may open it themselves)
+        self.done.set()
+
+
+# cloud document id -> who is opening it here. One at a time each, so a document never gets a second client (which would
+# close the first one's connection) or a second tab; different documents open side by side.
+#
+# The order of the locks: APP.lock, then DocClient.mu, a store's gate or _MEMO_MU. An _Opening is none of them: it is
+# taken under APP.lock, in one hold with the look at what is open, and its holder needs APP.lock again to finish. So it
+# is waited for only with APP.lock let go (`_claim` refuses where that cannot be done), and it is given back by
+# `end()`, which takes no lock and runs in a `finally`.
+_OPENING: dict[str, _Opening] = {}
+
+
+def _shown_client(document_id: str):
+    """The client of a cloud document that is open in a tab here, or None (call with the command lock held)."""
+    _, client = _need()
+    c = client.CLIENTS.get(document_id)
+    return c if c is not None and not c.closed and c._shown_here() else None
+
+
+def _claim(document_id: str, check=None, together: bool = False) -> _Opening | None:
+    """The right to open cloud document `document_id`: an _Opening (call its `end()` whatever happens), or None when it
+    is open in a tab here. While someone else opens it, that is waited for with the command lock let go; `check()` is
+    called meanwhile and may raise to stop waiting. together: this caller asked for the same open, so a refusal of it
+    is the answer here too (unless the other was only cancelled, or signed in otherwise: then it is tried again)."""
+    from openswx.collab import auth
+    sign_in = (auth.server(), auth.token())
+    while True:
+        with APP.lock:
+            if _shown_client(document_id) is not None:
+                return None
+            other = _OPENING.get(document_id)
+            if other is None:
+                mine = _OPENING[document_id] = _Opening(document_id, sign_in)
+                return mine
+        with unlocked():
+            if lock_held():  # (inside a batch: the other one needs the command lock to finish)
+                raise DocumentError("that cloud document is being opened just now: try again in a moment")
+            while not other.done.wait(0.1):
+                if check is not None:
+                    check()
+        if together and other.error is not None and other.sign_in == sign_in:
+            raise DocumentError(str(other.error)) from (other.error.__cause__ or other.error)
+
+
+def _not_cancelled() -> None:
+    """`_claim`'s check for a command that has changed something already (the document is on the server): its cancelled
+    job stops waiting and says where the document is, never that nothing happened."""
+    from openswx.system import jobs
+    if jobs.cancelled():
+        raise DocumentError("cancelled while the cloud document was being opened here by something else: it is in the "
+                            "Cloud (collab_open opens it)")
 
 
 def _brief(c) -> dict:
@@ -714,9 +797,10 @@ def _online(url: str | None):
         raise
 
 
-def _open(document_id: str, info: dict | None = None) -> dict:
+def _open(document_id: str, info: dict | None = None, check=None) -> dict:
     """Open a cloud document as a new part or assembly (by its kind; from its local store when it has one: offline
-    too), or fail leaving nothing behind."""
+    too), or fail leaving nothing behind. The caller holds its opening (`_open_once`). check(): called while the server
+    is waited for; what it raises ends the open."""
     auth, client = _need()
     document_id = _id(document_id, "document")
     url, tok = auth.server(), auth.token()
@@ -737,40 +821,52 @@ def _open(document_id: str, info: dict | None = None) -> dict:
             if info is None:
                 raise _offline(url) from exc
     same_sign_in()
+    if check is not None:
+        check()
     if not isinstance(info, dict):
         raise DocumentError("opening the cloud document: the server's answer is not a document")
     info = {**info, "kind": info.get("kind") or "part"}  # (an unknown kind: client_class refuses it)
-    doc = client.DocClient.open(url, document_id, info, network=client.network())  # (waits for the welcome without the command lock)
-    try:
-        same_sign_in()
-    except DocumentError:
-        c = client.client_for(doc)
-        if c is not None:
-            c.close()
-        raise
-    APP.drop_throwaway()
-    name, n = info.get("name") or doc.name, 2
-    key = name
-    while key in APP.documents:
-        key, n = f"{name} ({n})", n + 1
-    doc.name = key
-    APP.documents[key] = doc
-    opened = client.client_for(doc)
-    if opened is not None:
+    # (waits for the welcome without the command lock)
+    doc = client.DocClient.open(url, document_id, info, network=client.network(), stop_check=check)
+    with APP.lock:  # (its tab, in one hold with the last look at the sign-in: a move opens it with the lock let go)
+        opened = client.client_for(doc)
+        try:
+            same_sign_in()
+            if opened is None:  # (closed at the last moment: never shown half open)
+                raise DocumentError("the cloud document was closed while it opened: nothing was opened")
+        except DocumentError:
+            if opened is not None:
+                opened.close()
+            raise
+        APP.drop_throwaway()
+        name, n = info.get("name") or doc.name, 2
+        key = name
+        while key in APP.documents:
+            key, n = f"{name} ({n})", n + 1
+        doc.name = key
+        APP.documents[key] = doc
         opened.shown = True  # (its tab was there: closing the tab before the first pump now closes the part)
-    APP.active = key
-    doc.dirty = False
+        APP.active = key
+        doc.dirty = False
+        out = {"document_id": document_id, "name": info.get("name") or key, **_brief(opened)}
     _remember(document_id, info, url)
-    return {"document_id": document_id, "name": info.get("name") or key, **_brief(client.client_for(doc))}
+    return out
 
 
 def _stored_meta(url: str | None, document_id: str) -> dict | None:
     """The name, project and kind of a cloud document kept on this computer (its store), for opening it offline."""
     from openswx.collab import ids, store
+    from openswx.collab.states import store_gate
     try:
-        st = store.DocStore(ids.host_of(url or ""), document_id)
+        host = ids.host_of(url or "")
+        with store_gate(host, document_id):  # (an open of it meanwhile waits for this short read)
+            return _read_stored_meta(store, host, document_id)
     except (ValueError, store.StoreInUse):
         return None
+
+
+def _read_stored_meta(store, host: str, document_id: str) -> dict | None:
+    st = store.DocStore(host, document_id)
     try:
         meta = st.read_meta()
         return {"id": document_id, **meta} if meta and (st.dir / "snapshot.bin").exists() else None
@@ -790,18 +886,45 @@ def collab_open(document_id: str) -> dict:
     return open_cloud_document(document_id)
 
 
+# the commands a cancelled job may stop while the server is waited for: they have changed nothing by then (the others,
+# a move or a new part, have: they go on, and say what they did)
+_STOPPABLE = frozenset({"collab_open", "files_open", "collab_issue_open"})
+
+
+def _open_once(document_id: str, info: dict | None = None) -> tuple[dict, bool]:
+    """Open a cloud document, or make it active when it is open: one connection and one tab for it, however many ask at
+    once. Returns (what collab_open returns, whether this call opened it)."""
+    from openswx.system import jobs
+    document_id = _id(document_id, "document")
+    running = APP.running.get(threading.get_ident())
+    check = jobs.progress if running is not None and running[0] in _STOPPABLE else None
+    while True:
+        opening = _claim(document_id, check or _not_cancelled, together=True)
+        if opening is None:
+            with APP.lock:
+                c = _shown_client(document_id)
+                if c is None:
+                    continue  # (its tab was closed again meanwhile)
+                for n, d in APP.documents.items():
+                    if d is c.doc:
+                        APP.active = n
+                return {"document_id": document_id, **_brief(c)}, False
+        error: BaseException | None = None
+        try:
+            return _open(document_id, info, check), True
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            opening.end(error)
+
+
 def open_cloud_document(document_id: str) -> dict:
     """What collab_open does, for callers that are commands themselves (files_open): a command called by a command
     runs with the command lock held throughout, so they call this from their own context instead, where the
     server is waited for without the lock."""
-    _, client = _need()
-    c = client.CLIENTS.get(document_id)
-    if c is not None and not c.closed and c._shown_here():
-        for n, d in APP.documents.items():
-            if d is c.doc:
-                APP.active = n
-        return {"document_id": document_id, **_brief(c)}
-    return _open(document_id)  # (a client whose tab just closed, before the applier closed it, is replaced)
+    _need()
+    return _open_once(document_id)[0]
 
 
 @command(category="collab")
@@ -818,7 +941,7 @@ def collab_new_part(project: str, name: str = "Part") -> dict:
         info = _ok(s.post(f"/api/projects/{p['id']}/documents",
                           json={"name": name, "content": client.plain(PartDocument(name).to_dict())}),
                    "creating the cloud part")
-    return {**_open(info["id"], info), "project": p["name"]}
+    return {**_open_once(info["id"], info)[0], "project": p["name"]}
 
 
 @command(category="collab")
@@ -839,7 +962,7 @@ def collab_new_assembly(project: str, name: str = "Assem1", folder: str | None =
     with _online(url):
         info = create_document(p["id"], name, content, {}, folder_id=folder, url=url, kind="assembly")
     info = {**info, "kind": "assembly", "project_id": info.get("project_id") or p["id"]}
-    return {**_open(info["id"], info), "project": p["name"]}
+    return {**_open_once(info["id"], info)[0], "project": p["name"]}
 
 
 # ------------------------------------------------------------------------------- states of other documents
@@ -1234,14 +1357,13 @@ def edit_cloud_in_context(asm, comp) -> dict:
     kinds = ac.resolved.kinds if ac.resolved is not None else {}
     if kinds.get(document) == "assembly":  # (the server's word, before anything opens; any other value is unknown)
         raise DocumentError(not_part)
-    open_before = {id(d) for d in APP.documents.values()}
-    open_cloud_document(document)
+    _, opened_here = _open_once(document)
     if not any(d is asm for d in APP.documents.values()) or not asm.cloud or client.client_for(asm) is not ac:
         raise DocumentError(f"{asm.name} was closed meanwhile: nothing is edited in its context")
     pc = client.CLIENTS.get(document)
     part_name = next((n for n, d in APP.documents.items() if pc is not None and d is pc.doc), None)
     if pc is None or pc.closed or pc.KIND != "part" or part_name is None:
-        if pc is not None and part_name is not None and id(pc.doc) not in open_before:
+        if pc is not None and part_name is not None and opened_here:
             from openswx.commands.document import close_document
             close_document.__wrapped__(part_name)  # (a tab this call opened goes again; one open before stays)
         APP.active = asm_name

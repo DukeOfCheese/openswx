@@ -43,6 +43,7 @@ from openswx.core.assembly import FORMAT as ASM_FORMAT
 from openswx.core.assembly import AssemblyDocument
 from openswx.core.document import DocumentError
 from openswx.exchange import migrate
+from openswx.system import jobs
 
 log = logging.getLogger("openswx.collab")
 
@@ -364,6 +365,8 @@ class AsmClient(D.DocClient):
         D.changed()
 
         def progress(done: int, total: int) -> None:
+            if self._stop_check is not None:  # (while it opens: a cancelled job stops it between two levels)
+                self._stop_check()
             self.loading = {"done": done, "total": total}
             D.changed()
 
@@ -378,6 +381,8 @@ class AsmClient(D.DocClient):
                     return inner(doc, seq)
 
             res = R.resolve(refs, self.cache, fetch, keep_deleted=frozenset(self.deleted), on_progress=progress)
+        except jobs.Cancelled:
+            raise
         except Exception:  # noqa: BLE001 - what the cache has is shown; the rest are placeholders
             log.exception("could not resolve the parts of %s", self.doc_id)
             res = None
