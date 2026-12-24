@@ -57,6 +57,9 @@ formats or commands; files are migrated automatically and the change is listed h
 - Sharing a part, or making a cloud document, can be cancelled while it waits for the document to open elsewhere.
 - A part shared while someone here opens the new cloud document stays local, and says so.
 - A cloud part opened while its copy on this computer is read, edited or removed keeps its offline queue.
+- A mate that cannot be met leaves the assembly exactly as it was: no part moves or turns, and Undo and Redo are kept.
+- Mates that contradict each other no longer move, turn or mark as failing components that have nothing to do with them.
+- A motion study no longer changes how far screws and gears count as turned.
 - CAM cuts away the stock around the part whatever the tool and margin, and warns with the amount and reason when
   material is left. It no longer drills through the part to a hole on the far side or moves at rapid into uncut stock,
   and it keeps outside round shapes and leaves thin walls standing.
