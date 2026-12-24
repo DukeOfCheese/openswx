@@ -204,6 +204,32 @@ def test_the_warning_after_a_3d_finish_names_what_is_left_to_do():
     assert "the 3 mm flat end mill does not fit" in r["warnings"][0]
 
 
+@pytest.mark.parametrize("tool, direction, tolerance", [("ball", "x", 0.2), ("ball", "y", 0.2), ("flat", "x", 0.2), ("flat", "x", 0.1)])
+def test_the_3d_finish_says_how_far_it_can_cut_into_a_wall(tool, direction, tolerance):
+    """The path crosses a wall on the raster and cut 0.31 mm into this one, under a text that said it could not. How deep
+    the tool's side is in the wall follows from the block's own flat sides, along the path."""
+    x0, x1, y0, y1 = 21.137, 41.137, 12.579, 29.879  # the block on the plate; its top is at -1, the plate's at -13
+    part = Box(50, 50, 8, align=LOW) + Pos((x0 + x1) / 2 - 26, (y0 + y1) / 2 - 26, 8) * Box(x1 - x0, y1 - y0, 12, align=LOW)
+    r = cam.generate(part, tolerance=tolerance)
+    assert not [w for w in r["warnings"] if "can cut up to" in w]
+    cam.finish_3d(r, 6, tool, direction=direction)
+    q = along(cuts(r, "finish3d"))
+    away = np.hypot(np.maximum(np.maximum(x0 - q[:, 0], q[:, 0] - x1), 0), np.maximum(np.maximum(y0 - q[:, 1], q[:, 1] - y1), 0))
+    under = -1 - q[:, 2]  # the block's top over the tool's tip: a ball is its full width from 3 mm up
+    wide = np.full(len(q), 3.0) if tool == "flat" else np.sqrt(9 - (3 - np.clip(under, 0, 3)) ** 2)
+    into = np.where((under > 1e-6) & (away > 0), wide - away, 0.0).max()
+    (said,) = [float(re.search(r"up to ([\d.]+) mm", w).group(1)) for w in r["warnings"] if "can cut up to" in w]
+    assert 0.5 * tolerance < into <= said == pytest.approx(2 * tolerance)
+
+
+def test_the_3d_finish_of_a_gentle_slope_has_no_warning_about_walls():
+    """A cone at 45 degrees on a plate: nothing steep."""
+    from build123d import Cone
+    r = cam.generate(Box(50, 50, 8, align=LOW) + Pos(0, 0, 8) * Cone(14, 4, 10, align=LOW))
+    cam.finish_3d(r, 6, "ball")
+    assert not [w for w in r["warnings"] if "can cut up to" in w]
+
+
 def test_roughing_reaches_round_the_part_with_the_stock_it_leaves():
     """3 mm of stock around the block and 2 to leave: the 6 mm tool's centre goes 5 mm from the block, 2 mm outside
     the stock, all the way round and down to the last level."""

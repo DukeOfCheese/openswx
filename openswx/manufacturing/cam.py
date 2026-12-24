@@ -646,6 +646,10 @@ def _verify(result: dict) -> None:
     if vol:
         warnings.append(f"{_mm3(vol)} mm3 lies under other material and cannot be reached from {result['setup']}: "
                         "it needs another setup")
+    into = max((op.get("wall_error_mm", 0.0) for op in result["operations"]), default=0.0)
+    if into:
+        warnings.append(f"the 3D finish can cut up to {into:g} mm (two raster cells) into walls and other steep faces, which the "
+                        "stock-removal check does not see: a smaller tolerance in cam_generate makes that smaller")
     result["warnings"] = warnings
 
 
@@ -822,7 +826,8 @@ def tool_profile(kind: str, radius: float, corner_radius: float, d: np.ndarray) 
 def drop_cutter(H: np.ndarray, cell: float, kind: str, radius: float, corner_radius: float = 0.0) -> np.ndarray:
     """Tool-tip height that just touches the height map H at every cell: the highest of (surface under the
     tool - the tool's own profile there), over the tool's footprint. The tool can go no lower without cutting
-    into the part, so a path on this surface cannot gouge (to within the raster)."""
+    into the part, so a path on this surface does not gouge, except at a wall: there the surface jumps from one
+    cell to the next, and a straight move between the two is inside the wall by up to two cells."""
     k = int(math.floor(radius / cell))
     out = np.full(H.shape, -np.inf)
     nx, ny = H.shape
@@ -856,6 +861,9 @@ def _thin(points: list[tuple], tol: float) -> list[tuple]:
         i += 1
     out.append(points[-1])
     return out
+
+
+STEEP = 4  # a path that climbs more than this many cells over one crosses a wall (76 degrees and up)
 
 
 def finish_3d(result: dict, tool_diameter: float = 6.0, tool: str = "ball", corner_radius: float | None = None,
@@ -926,6 +934,9 @@ def finish_3d(result: dict, tool_diameter: float = 6.0, tool: str = "ball", corn
               (c - math.sqrt(max(c * c - min(actual / 2, c) ** 2, 0.0))) if tool == "bull" else 0.0
     op = {"name": f"Finish 3D parallel ({t['type']} D{tool_diameter:g}, stepover {actual:.3g} mm)", "kind": "finish3d",
           "tool": number, "moves": moves, "stepover": round(actual, 4), "scallop_mm": round(scallop, 5), "leave": leave}
+    passes = Z[i0:i1 + 1, j0:j1 + 1]
+    if max((float(np.abs(np.diff(passes, axis=k)).max()) for k in (0, 1) if passes.shape[k] > 1), default=0.0) > STEEP * cell:
+        op["wall_error_mm"] = round(2 * cell, 4)  # one cell in finding the wall, one in climbing it
     length, tmin = _op_time(op, t)
     op["length_mm"], op["time_min"] = round(length, 1), round(tmin, 3)
     result["operations"].append(op)
