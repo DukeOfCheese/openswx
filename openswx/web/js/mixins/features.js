@@ -128,8 +128,13 @@ const MIXIN = {
     if (f.type === "sketch") return this.enterSketch(name);
     const key = FEATURE_TO_SPEC[f.type];
     if (!key) return this.toast(`${f.type} features cannot be edited in the UI yet`, "err");
+    const still = this.stillThere(f);
     if (!(await this.collabLock(name, "pm"))) return; // (a cloud document: the panel is yours alone while open)
     const res = await this.api("/api/command", { name: "get_feature", args: { name } });
+    if (!still()) { // (another document meanwhile: its feature of that name is not this one)
+      if (!this.pm.active) this.collabRelease("pm", name);
+      return;
+    }
     if (!res.ok) { this.collabRelease("pm"); return this.toast(res.error, "err"); }
     const spec = SPECS[key];
     this.openPM(spec, { initial: spec.fromParams(res.result.params), edit: name });
@@ -168,6 +173,10 @@ const MIXIN = {
 
   async createSketch(plane) {
     if (this.editBlocked()) return; // (view only: ui.js)
+    return this.once("sketch", () => this.startSketch(plane));
+  },
+
+  async startSketch(plane) {
     try {
       const res = await this.run("create_sketch", { plane });
       this.newSketch = res.result.sketch;
@@ -185,7 +194,9 @@ const MIXIN = {
     if (this.sk.active && this.sk.name !== name) await this.exitSketch(true);
     this.sk.enter(name); this.tab = "Sketch"; this.setSelection([]);
     this.vp.setHover(null); this.vp.showPlanes([]);
+    const visit = this.sk.visit;
     await this.loadSketch();
+    if (this.sk.visit !== visit) return; // (left while it loaded)
     this.vp.setMesh(this.mesh);
     const ov = (this.mesh.sketches || []).find((s) => s.name === name);
     if (ov) this.vp.normalTo(ov.z, ov.x);

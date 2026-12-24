@@ -24,7 +24,11 @@ from pathlib import Path
 HEARTBEAT = "alive"
 STALE = 180.0  # a session whose heartbeat is older than this is over, whatever its process id says now
 
-_state = {"dir": None, "thread": None, "written": {}, "version": -1, "stop": threading.Event()}
+_state = {"dir": None, "thread": None, "written": {}, "version": -1, "stop": threading.Event(), "taken": 0, "kept": 0}
+# The recovery folder and the state above change under this lock: a normal exit waits for a copy being written and
+# then removes it, and none is written after. The command lock is never taken while it is held (a caller may hold
+# the command lock already, as the tray's Quit does), so the two cannot deadlock.
+_MU = threading.RLock()
 
 
 def home() -> Path:
@@ -76,13 +80,14 @@ def _slug(name: str) -> str:
 
 
 def session_dir() -> Path:
-    if _state["dir"] is None:
-        d = root() / f"{os.getpid()}-{int(time.time())}"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / HEARTBEAT).write_text(str(os.getpid()), encoding="ascii")
-        _state["dir"] = d
-        atexit.register(clean_exit)
-    return _state["dir"]
+    with _MU:
+        if _state["dir"] is None:
+            d = root() / f"{os.getpid()}-{int(time.time())}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / HEARTBEAT).write_text(str(os.getpid()), encoding="ascii")
+            _state["dir"] = d
+            atexit.register(clean_exit)
+        return _state["dir"]
 
 
 def _write(path: Path, text: str) -> None:
@@ -91,13 +96,12 @@ def _write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def save_now(app) -> list[str]:
+def save_now(app, stop: threading.Event | None = None) -> list[str]:
     """Write every document with unsaved changes that differs from its last recovery copy; drop the copies of
-    documents that were saved or closed since. Returns the names written."""
-    d = session_dir()
-    (d / HEARTBEAT).write_text(str(os.getpid()), encoding="ascii")
-    written, seen = [], set()
+    documents that were saved or closed since. Returns the names written. stop: the recovery thread's own signal;
+    once it is set nothing is written any more (the session has ended)."""
     with app.lock:
+        taken = _state["taken"] = _state["taken"] + 1
         docs = [(n, doc) for n, doc in app.documents.items() if getattr(doc, "dirty", False)]
         snaps = []
         for name, doc in docs:
@@ -111,30 +115,39 @@ def save_now(app) -> list[str]:
                         except Exception:  # noqa: BLE001 - a component that cannot be read keeps its last state
                             pass
             snaps.append((name, kind, getattr(doc, "path", None), json.dumps(doc.to_dict())))
-    for name, kind, path, text in snaps:
-        slug = _slug(name)
-        seen.add(slug)
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if _state["written"].get(slug) == digest:
-            continue
-        _write(d / f"{slug}.{'oswasm' if kind == 'assembly' else 'oswprt'}", text)
-        _write(d / f"{slug}.json", json.dumps({"name": name, "kind": kind, "path": path, "saved": time.time()}))
-        _state["written"][slug] = digest
-        written.append(name)
-    for slug in [s for s in _state["written"] if s not in seen]:  # saved or closed: nothing to recover
-        for f in d.glob(slug + ".*"):
-            f.unlink(missing_ok=True)
-        del _state["written"][slug]
+    written, seen = [], set()
+    with _MU:
+        if (stop is not None and stop.is_set()) or taken < _state["kept"]:
+            return []  # (the session ended, or a later state than this one is written already)
+        _state["kept"] = taken
+        d = session_dir()
+        (d / HEARTBEAT).write_text(str(os.getpid()), encoding="ascii")
+        for name, kind, path, text in snaps:
+            slug = _slug(name)
+            seen.add(slug)
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if _state["written"].get(slug) == digest:
+                continue
+            _write(d / f"{slug}.{'oswasm' if kind == 'assembly' else 'oswprt'}", text)
+            _write(d / f"{slug}.json", json.dumps({"name": name, "kind": kind, "path": path, "saved": time.time()}))
+            _state["written"][slug] = digest
+            written.append(name)
+        for slug in [s for s in _state["written"] if s not in seen]:  # saved or closed: nothing to recover
+            for f in d.glob(slug + ".*"):
+                f.unlink(missing_ok=True)
+            del _state["written"][slug]
     return written
 
 
-def _loop(app) -> None:
-    while not _state["stop"].wait(max(1.0, min(interval(), 15.0))):
+def _loop(app, stop: threading.Event) -> None:
+    while not stop.wait(max(1.0, min(interval(), 15.0))):
         try:
             due = time.time() - _state.get("last", 0.0) >= interval()
-            if app.version != _state["version"] and due:
-                _state["version"], _state["last"] = app.version, time.time()
-                save_now(app)
+            version = app.version
+            if version != _state["version"] and due:
+                _state["last"] = time.time()
+                save_now(app, stop)
+                _state["version"] = version  # (only now: a copy that could not be written is tried again)
             elif _state["dir"] is not None:
                 os.utime(_state["dir"] / HEARTBEAT)
         except Exception:  # noqa: BLE001 - autosave must never take the application down
@@ -143,21 +156,25 @@ def _loop(app) -> None:
 
 def start(app) -> None:
     """Start the autosave thread (once; no-op when autosave is off)."""
-    if _state["thread"] is None and interval() > 0:
-        _state["stop"].clear()
-        t = threading.Thread(target=_loop, args=(app,), name="openswx-autosave", daemon=True)
-        _state["thread"] = t
-        t.start()
+    if _state["thread"] is not None or interval() <= 0:
+        return
+    with _MU:
+        if _state["thread"] is None:  # (two first changes at once: one thread)
+            _state["stop"] = threading.Event()  # (its own: a thread told to stop stays stopped)
+            t = threading.Thread(target=_loop, args=(app, _state["stop"]), name="openswx-autosave", daemon=True)
+            _state["thread"] = t
+            t.start()
 
 
 def clean_exit() -> None:
     """The session ended normally: nothing of it needs recovering."""
     _state["stop"].set()
-    d, _state["dir"] = _state["dir"], None
-    _state["written"].clear()
-    _state["thread"] = None
-    if d is not None:
-        shutil.rmtree(d, ignore_errors=True)
+    with _MU:
+        d, _state["dir"] = _state["dir"], None
+        _state["written"].clear()
+        _state["thread"] = None
+        if d is not None:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def recovered() -> list[dict]:

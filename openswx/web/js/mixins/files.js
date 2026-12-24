@@ -10,7 +10,15 @@ const MIXIN = {
   // New Part: a chooser registered in newPartChoosers (e.g. local or cloud) may take it over by returning true
   async newPart() {
     for (const choose of this.newPartChoosers) if (await choose.call(this) === true) return;
-    await this.run("new_part"); this.vp.setView("trimetric"); this.vp.zoomFit();
+    await this.once("new_part", () => this.run("new_part")); this.vp.setView("trimetric"); this.vp.zoomFit();
+  },
+
+  // Runs fn unless the last one asked for under `key` is still at work: a double-click gets that one's result
+  // instead of making a second document or sketch.
+  once(key, fn) {
+    const at = (this.atWork ||= new Map());
+    if (!at.has(key)) at.set(key, fn().finally(() => at.delete(key)));
+    return at.get(key);
   },
 
   bindFileInput() {
