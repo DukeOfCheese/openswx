@@ -115,6 +115,26 @@ def test_an_unknown_unit_is_refused_before_it_is_stored(unit):
     assert shown(g["id"]) == "0.005"
 
 
+def test_a_document_that_already_holds_an_unknown_unit_still_works(tmp_path):
+    """Its drawing could not be made at all. The number is shown as it is, as for a frame that stored no unit."""
+    plate("in")
+    gid = add(0.005)["id"]
+    call("drawing_add_weld_symbol", {"x": 150, "y": 60, "leader": [140, 80], "size": 0.25})
+    sheet = S.APP.active_doc.drawing["sheets"][0]
+    sheet["gdt"][0]["unit"] = sheet["welds"][0]["unit"] = "inch"
+    path = str(tmp_path / "plate.oswprt")
+    call("save_part", {"path": path})
+    call("close_document", {"name": S.APP.active_doc.name})
+    call("open_part", {"path": path})
+    assert frames()[0]["unit"] == "inch"
+    assert shown(gid) == "0.005" and ">0.25<" in call("create_drawing", {})["svg"]
+    call("export_drawing", {"path": str(tmp_path / "plate.pdf")})
+    c = inspected(gid)
+    assert c["upper"] == 0.005 and c["requirement"] == "Flatness 0.005 (no stored unit: read as mm)"
+    a = call("drawing_edit_annotation", {"id": gid, "tolerance": 0.002})["annotation"]
+    assert (a["tolerance"], a["unit"]) == (0.002, "in")
+
+
 @pytest.mark.parametrize("tolerance", [-0.1, float("nan"), float("inf"), None])
 def test_a_tolerance_that_is_no_size_is_refused(tolerance):
     plate("mm")

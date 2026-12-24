@@ -152,7 +152,8 @@ def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
         for g in sh.get("gdt", []):
             name = _GDT_NAMES.get(g["characteristic"], g["characteristic"])
             ref = " | ".join(g.get("datums") or [])
-            unit = g.get("unit")  # (this report is in mm; a frame saved before units were stored is read as mm)
+            # (this report is in mm; a frame saved before units were stored, or with one not known, is read as mm)
+            unit = g.get("unit") if g.get("unit") in UNIT_FACTORS else None
             req = (f"{name} {'⌀' if g.get('diameter') else ''}{unit_text(g['tolerance'], unit, 'mm')}"
                    f"{(' ' + g['modifier']) if g.get('modifier') else ''}{(' | ' + ref) if ref else ''}"
                    f"{'' if unit else ' (no stored unit: read as mm)'}")

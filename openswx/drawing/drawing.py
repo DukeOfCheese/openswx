@@ -520,12 +520,12 @@ def _as_given(v: float) -> str:
 
 def unit_text(v: float, unit: str | None, to: str | None = None) -> str:
     """A number stored with its unit, written in `to` (default the drawing's unit): in its own unit exactly as typed,
-    and as it is when no unit was stored. Converted, every place that is exact is kept (0.005 in is 0.127 mm);
-    a number that has no end in the other unit is rounded one significant digit finer than it was typed, and to no
+    and as it is when no unit was stored, or one that is not known. Converted, every place that is exact is kept
+    (0.005 in is 0.127 mm); a number that has no end in the other unit is rounded one significant digit finer than it was typed, and to no
     fewer than four (0.1 mm is 0.003937 in)."""
     from decimal import Context, Decimal
     to = to or _UNIT["name"]
-    if unit is None or unit == to:
+    if unit not in UNIT_FACTORS or unit == to:
         return _as_given(v)
     typed = Decimal(str(v))
     q = Context(prec=28).divide(typed * Decimal(str(UNIT_FACTORS[unit])), Decimal(str(UNIT_FACTORS[to]))).normalize()

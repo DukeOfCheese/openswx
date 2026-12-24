@@ -173,6 +173,7 @@ def drawing_edit_annotation(id: str, x: float | None = None, y: float | None = N
         _tolerance_value(tolerance)
     if unit is not None:
         _drawing_unit(unit)
+    from openswx.drawing.drawing import UNIT_FACTORS
 
     def f(st):
         for k in ("notes", "datums", "gdt", "finishes", "welds", "balloons"):
@@ -188,7 +189,7 @@ def drawing_edit_annotation(id: str, x: float | None = None, y: float | None = N
                         if k != "gdt":
                             raise DocumentError(f"{id} is not a GD&T frame: it has no tolerance or unit to change")
                         a["tolerance"] = a["tolerance"] if tolerance is None else tolerance
-                        a["unit"] = unit or a.get("unit") or _drawing_unit()
+                        a["unit"] = unit or (a.get("unit") if a.get("unit") in UNIT_FACTORS else _drawing_unit())
                     return a
         raise DocumentError(f"no annotation {id!r}")
     return {"annotation": _drawing_edit(f, annotations=True)}
