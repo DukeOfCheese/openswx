@@ -20,6 +20,7 @@ How the client uses them (doc.py, net.py):
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import hashlib
 import logging
@@ -444,20 +445,21 @@ class Http:
         self.transport, self.timeout = transport, timeout
         self._mismatches: dict[str, int] = {}  # sha -> downloads in a row whose bytes did not match it
 
-    def _client(self, server: str, token: str, project: str):
+    async def _client(self, server: str, token: str, project: str):
         """A client at the address of the project's region (regions.py; no redirect is followed)."""
         import httpx
 
         from openswx.collab import regions
         kw = {"transport": self.transport} if self.transport is not None else {}
-        return httpx.AsyncClient(base_url=regions.of(server).base_for(f"/api/projects/{_q(project)}/blobs"),
+        base = await asyncio.to_thread(lambda: regions.of(server).base_for(f"/api/projects/{_q(project)}/blobs"))
+        return httpx.AsyncClient(base_url=base,
                                  headers={"Authorization": f"Bearer {token}"}, timeout=self.timeout, **kw)
 
     async def missing(self, server: str, token: str, project: str, shas: list[str]) -> list[str]:
         import httpx
         out: list[str] = []
         try:
-            async with self._client(server, token, project) as c:
+            async with await self._client(server, token, project) as c:
                 for i in range(0, len(shas), MISSING_BATCH):
                     r = await c.post(f"/api/projects/{_q(project)}/blobs/missing", json=shas[i:i + MISSING_BATCH])
                     _check(r, "asking which blobs the server lacks")
@@ -470,7 +472,7 @@ class Http:
     async def put(self, server: str, token: str, project: str, sha: str, data: bytes) -> None:
         import httpx
         try:
-            async with self._client(server, token, project) as c:
+            async with await self._client(server, token, project) as c:
                 r = await c.put(f"/api/projects/{_q(project)}/blobs/{_q(sha)}", content=data,
                                 headers={"Content-Type": "application/octet-stream"})
         except httpx.HTTPError as exc:
@@ -481,7 +483,7 @@ class Http:
         """The blob's bytes, read as they come and cut off past `limit` (a final error: never stored)."""
         import httpx
         try:
-            async with self._client(server, token, project) as c:
+            async with await self._client(server, token, project) as c:
                 async with c.stream("GET", f"/api/projects/{_q(project)}/blobs/{_q(sha)}") as r:
                     if r.status_code >= 300:
                         await r.aread()

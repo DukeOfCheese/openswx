@@ -94,8 +94,14 @@ def _json(response):
         return None
 
 
-def _own_404(response) -> bool:
-    """Is a 404 the collaboration server's own (every one of its errors is JSON with `detail`), and not a proxy's?"""
+def unlisted(org: dict) -> bool:
+    """Is an organisation, as GET /api/orgs gives it, in a region that the server's list lacks? (It then has a
+    `region` and a null `api_base`; with one database both are null.)"""
+    return bool(org.get("region")) and not org.get("api_base")
+
+
+def _own_error(response) -> bool:
+    """Is an error the collaboration server's own (each is JSON with `detail`), and not a proxy's?"""
     body = _json(response)
     return isinstance(body, dict) and "detail" in body
 
@@ -137,6 +143,7 @@ class Regions:
         self.unread = False  # (the list just read is not all of it: an entry dropped, or not a list)
         self._asked, self._retried = 0.0, float("-inf")
         self._missing: list[str] = []  # (addresses listed before that the list now lacks)
+        self._unlisted: list[str] = []  # (organisations whose region the list lacks, as the server says)
         self._held, self._dirty = 0, False
         self._mu = threading.RLock()
         self._listed: list[dict] = []
@@ -165,6 +172,7 @@ class Regions:
 
     def _clear(self) -> None:
         self._listed, self.fresh, self.stale, self.unread, self._missing = [], False, False, False, []
+        self._unlisted = []
         for m in self._maps.values():
             m.clear()
 
@@ -187,6 +195,8 @@ class Regions:
         self._listed = self._entries(d.get("listed"))
         missing = d.get("missing")
         self._missing = [a for a in missing if isinstance(a, str)] if isinstance(missing, list) else []
+        got = d.get("unlisted")
+        self._unlisted = [i for i in got if isinstance(i, str)] if isinstance(got, list) else []
         for k in _KINDS:
             got = d.get(k)
             if isinstance(got, dict):
@@ -201,7 +211,8 @@ class Regions:
                 if not self.sync() or not self._user:  # (never written back after a sign-out)
                     return
             mine = None if forget else {
-                "user": self._user, "listed": self._listed, "missing": self._missing, **self._maps}
+                "user": self._user, "listed": self._listed, "missing": self._missing,
+                "unlisted": self._unlisted, **self._maps}
             d = self._read()
             if mine is None:
                 if d.pop(self._key(), None) is None:
@@ -267,19 +278,27 @@ class Regions:
     def had(self) -> bool:
         """Has this server regions, or had it?"""
         with self._mu:
-            return bool(self._listed or self._missing or self.unread)
+            return bool(self._listed or self._missing or self._unlisted or self.unread)
 
     def several(self) -> bool:
+        """Can one organisation fail by itself: more than one region, or one that is not in the list."""
         with self._mu:
-            return len({_address(a) for a in [*(r["api_base"] for r in self._listed), *self._missing]}) > 1
+            addresses = {_address(a) for a in [*(r["api_base"] for r in self._listed), *self._missing]}
+            return len(addresses) > 1 or bool(self._unlisted)
+
+    def name_of(self, address: str) -> str | None:
+        """The name of the region at an address."""
+        want = _address(address)
+        return next((r["name"] for r in self.listed() if _address(r["api_base"]) == want), None)
 
     def proves_gone(self, path: str) -> bool:
         """Every listed region said 404 for `path`: is that proof it is gone? Not when the list is not all of it,
         or lacks the address that `path` was learned to be at; with no address learned, not when the list lacks
-        any address that this account has seen."""
+        any address that this account has seen. Never while the server says an organisation is in a region that its
+        list lacks."""
         k = _owner(path)
         with self._mu:
-            if self.unread:
+            if self.unread or self._unlisted:
                 return False
             known = {_address(self.server), *(_address(r["api_base"]) for r in self._listed)}
             orgs, direct = self._maps["orgs"], self._maps["direct"]
@@ -354,10 +373,19 @@ class Regions:
                 self._save()
 
     def learn_orgs(self, orgs: list[dict]) -> None:
-        """GET /api/orgs: each organisation's id and api_base."""
-        rows = [o for o in orgs if isinstance(o, dict)] if isinstance(orgs, list) else []
-        self._put("orgs", [(o.get("id"), o.get("api_base") if isinstance(o.get("api_base"), str) else None)
-                           for o in rows])
+        """GET /api/orgs: each organisation's id and api_base. One in a region the list lacks keeps the address it
+        was at."""
+        rows = [o for o in orgs if isinstance(o, dict) and isinstance(o.get("id"), str)] if isinstance(orgs, list) else []
+        lost = [o["id"] for o in rows if unlisted(o)]
+        found = {o["id"] for o in rows if not unlisted(o)}
+        with self._mu:
+            self.sync()
+            now = [i for i in dict.fromkeys([*self._unlisted, *lost]) if i not in found]
+            if now != self._unlisted:
+                self._unlisted = now
+                self._save()
+            self._put("orgs", [(o["id"], o.get("api_base") if isinstance(o.get("api_base"), str) else None)
+                               for o in rows if not unlisted(o)])
 
     def learn_project(self, project: str, org: str) -> None:
         self._put("projects", [(project, org)])
@@ -386,17 +414,23 @@ class Regions:
 
     def listing(self, every: list[dict]) -> None:
         """A complete listing of the account's organisations (GET /api/orgs or /api/me). An address the list of
-        regions lacks, and that no organisation names any more, is forgotten: that region is removed."""
+        regions lacks, and that no organisation names any more, is forgotten: that region is removed. Not while one is
+        in a region the list lacks, which has no address to name."""
         said = {_address(o.get("api_base")) for o in every} - {None}
+        lost = [o["id"] for o in every if unlisted(o)]
         with self.batch():
-            missing = [a for a in self._missing if _address(a) in said]
+            if lost != self._unlisted:
+                self._unlisted = lost
+                self._save()
+            missing = [a for a in self._missing if lost or _address(a) in said]
             if missing != self._missing:
                 self._missing = missing
                 self._save()
             self.learn_orgs(every)
             self.keep_orgs({o["id"] for o in every})
             known = said | {_address(r["api_base"]) for r in self._listed}
-            self._put("direct", [(k, None) for k, v in self._maps["direct"].items() if _address(v) not in known])
+            if not lost:
+                self._put("direct", [(k, None) for k, v in self._maps["direct"].items() if _address(v) not in known])
 
     def _org_of(self, kind: str, ident: str) -> str | None:
         """The organisation of what a path names, when known."""
@@ -466,17 +500,17 @@ class Regions:
         return status is not None and (status < 300 or status in (401, 403, 404))
 
     def confirm_gone(self, document: str, token: str) -> bool:
-        """A WebSocket closed as "gone": is it, or did it move? True only when there are no regions, or every
-        one was asked (the transport's search on a 404) and none has it."""
+        """A WebSocket closed as "gone": is it, or did it move? True only for a 404 over HTTP (the transport's
+        search gives one only when every region was asked), or when there are no regions."""
         self.sync()
         if not self.had() and self._no_regions():
             return True
-        return self._status(f"/api/documents/{quote(document, safe='')}", token) in (403, 404)
+        return self._status(f"/api/documents/{quote(document, safe='')}", token) == 404
 
     def _no_regions(self) -> bool:
         """With nothing listed: is there nothing to ask about (the list was read, or not the signed-in server)?"""
         from openswx.collab import auth
-        return self.fresh or self.server != (auth.server() or "").rstrip("/")
+        return self.fresh or _address(self.server) != _address(auth.server())
 
     def _status(self, path: str, token: str) -> int | None:
         """The status of a GET through the transport (which learns from it), or None: not reached."""
@@ -544,7 +578,11 @@ class RegionTransport(httpx.BaseTransport):
         if _origin(request.url) != _origin(base) or not raw.startswith(prefix + b"/"):
             if not regions.trusted(request.url):
                 request.headers.pop("authorization", None)
-            return self.inner.handle_request(request)
+            try:
+                return self.inner.handle_request(request)
+            except httpx.TransportError as exc:
+                exc.address = str(request.url.copy_with(path="/", query=None)).rstrip("/")
+                raise
         rest = raw[len(prefix):]
         path = rest.split(b"?", 1)[0].decode("ascii")
         body = request.read()  # (whole, before anything is sent: it may have to go a second time)
@@ -563,7 +601,8 @@ class RegionTransport(httpx.BaseTransport):
                 return self.inner.handle_request(httpx.Request(
                     request.method if probe is None else "GET", url, headers=headers,
                     stream=httpx.ByteStream(body if probe is None else b""), extensions=request.extensions))
-            except httpx.TransportError:
+            except httpx.TransportError as exc:
+                exc.address = address  # (which one could not be reached: the caller's request names the server)
                 if _address(address) != _address(self.server):
                     regions.stale = True
                 raise
@@ -636,12 +675,14 @@ class RegionTransport(httpx.BaseTransport):
         def not_here(r) -> bool | None:
             """True: this region has not got it. None: it could not be asked. False: it answered."""
             if r.status_code == 404:
-                return True if not regions.had() or _own_404(r) else None
+                return True if not regions.had() or _own_error(r) else None
             if r.status_code == 421:  # (not here; but a region it names that is not listed cannot be asked)
                 named = _api_base(r)
                 elsewhere = named and regions.listed_address(named) is None \
                     and _address(named) not in (_address(asked), _address(self.server))
                 return None if elsewhere else True
+            if r.status_code == 403 and regions.had() and not _own_error(r):
+                return None  # (a proxy's)
             return None if _unasked(r.status_code) else False
 
         failed = None if not_here(response) else unknown("a \"not found\" that is not the collaboration server's")
@@ -701,7 +742,7 @@ class RegionTransport(httpx.BaseTransport):
             if (said or regions.listed()) and (not regions.fresh
                                                or any(regions.listed_address(u) is None for u in said)):
                 self._refresh(regions, request)
-            if regions.had():
+            if regions.had() or any(unlisted(o) for o in every):
                 if method == "GET" and isinstance(got, list) and len(every) == len(got) \
                         and all(isinstance(o.get("id"), str) for o in every):
                     regions.listing(every)
@@ -712,18 +753,25 @@ class RegionTransport(httpx.BaseTransport):
             return
         if not regions.listed():  # (no regions: nothing else to know)
             return
+        kind, n, last = seg[1], len(seg), seg[-1]
+        reads = kind == "documents" and n == 3 or n == 4 and (kind, last) in (
+            ("orgs", "projects"), ("projects", "documents"), ("projects", "folders"), ("projects", "copy"),
+            ("documents", "used-in"), ("documents", "content"))
+        if last == "content" and regions.resolved(f"/api/documents/{seg[2]}") is not None:
+            reads = False  # (a large answer: read only if needed)
+        got = _json(response) if reads else None  # (from the network: before the lock is taken)
         with regions.batch():
-            self._learn_owned(regions, seg, address, response)
+            self._learn_owned(regions, seg, address, got)
 
-    def _learn_owned(self, regions: Regions, seg: list[str], address: str, response) -> None:
+    def _learn_owned(self, regions: Regions, seg: list[str], address: str, got) -> None:
         """What the answer about an organisation's things (/api/<kind>/...) says."""
         path = "/" + "/".join(quote(s, safe="") for s in seg)
         if _address(address) != _address(self.server):
             regions.found(path, address)
 
-        def rows(got):
-            got = got if isinstance(got, list) else [got]
-            return [d for d in got if isinstance(d, dict) and isinstance(d.get("id"), str)]
+        def rows(value):
+            value = value if isinstance(value, list) else [value]
+            return [d for d in value if isinstance(d, dict) and isinstance(d.get("id"), str)]
 
         def document(ident, project):
             if not isinstance(project, str) or not project:
@@ -734,32 +782,27 @@ class RegionTransport(httpx.BaseTransport):
 
         kind, last = seg[1], seg[-1]
         if kind == "orgs" and len(seg) == 4 and last == "projects":
-            for p in rows(_json(response)):
+            for p in rows(got):
                 regions.learn_project(p["id"], seg[2])
         elif kind == "projects" and len(seg) == 4 and last == "documents":
-            for d in rows(_json(response)):
+            for d in rows(got):
                 regions.learn_document(d["id"], seg[2])
         elif kind == "projects" and len(seg) == 4 and last == "folders":
-            for f in rows(_json(response)):
+            for f in rows(got):
                 regions.learn_folder(f["id"], seg[2])
         elif kind == "projects" and len(seg) == 4 and last == "copy":
-            got = _json(response)
             made = got.get("project") if isinstance(got, dict) else None
             if isinstance(made, dict) and isinstance(made.get("id"), str):
                 regions.learn_project(made["id"], made.get("org_id"))
                 regions.found(f"/api/projects/{made['id']}", address)
         elif kind == "documents" and len(seg) == 3:
-            got = _json(response)
             if isinstance(got, dict):
                 document(seg[2], got.get("project_id"))
-        elif kind == "documents" and len(seg) == 4 and last == "content" \
-                and regions.resolved(f"/api/documents/{seg[2]}") is None:  # (a large answer: read only if needed)
-            got = _json(response)
+        elif kind == "documents" and len(seg) == 4 and last == "content":
             info = got.get("document") if isinstance(got, dict) else None
             if isinstance(info, dict):
                 document(seg[2], info.get("project_id"))
         elif kind == "documents" and len(seg) == 4 and last == "used-in":
-            got = _json(response)
             used = [r.get("document") for r in got if isinstance(r, dict)] if isinstance(got, list) else []
             for d in rows(used):
                 document(d["id"], d.get("project_id"))

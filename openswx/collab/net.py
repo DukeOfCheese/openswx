@@ -429,7 +429,8 @@ class Network:
         home = await asyncio.to_thread(regions.of, client.server)
         if not await asyncio.to_thread(home.locate, conn.doc_id, token):
             return None, "could not reach the collaboration server", False, None
-        address = home.base_for(f"/api/documents/{urllib.parse.quote(conn.doc_id, safe='')}/ws")
+        address = await asyncio.to_thread(home.base_for,
+                                          f"/api/documents/{urllib.parse.quote(conn.doc_id, safe='')}/ws")
 
         class Connect(connect):
             def process_redirect(self, exc):  # (the hello carries the token: only to an allowed address)
