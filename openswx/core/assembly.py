@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import collections
 import copy
+import hashlib
 import json
 import math
 import re
 import time
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -111,6 +113,25 @@ def _usable_config(v) -> bool:
 
 def _json(v) -> str:
     return json.dumps(v, sort_keys=True, default=str)
+
+
+_BUILT: weakref.WeakValueDictionary = weakref.WeakValueDictionary()  # a stored part's content -> a document of it
+_READS_FILES = frozenset({"insert_part"})  # features whose result depends on more than the part's own content
+
+
+def _share_rebuild(doc: PartDocument, part: dict) -> None:
+    """Let `doc`, about to load `part`, use the rebuild steps of a document already made from the same content (each
+    component not linked to an open part has its own document): the part is then built once, not once per
+    component. The steps are kept by content and copied on read, so either document can be edited."""
+    steps = part.get("features")
+    if not isinstance(steps, list) or any(isinstance(f, dict) and f.get("type") in _READS_FILES for f in steps):
+        return  # (nothing to share, or not ours to judge: load_dict reads it, or refuses it, as it is)
+    key = hashlib.sha256(_json(part).encode("utf-8", "surrogatepass")).hexdigest()
+    same = _BUILT.get(key)
+    if same is None:
+        _BUILT[key] = doc
+        same = doc
+    doc._rb_cache = same.__dict__.setdefault("_rb_cache", {})
 
 
 class Component:
@@ -229,6 +250,8 @@ class Component:
             if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
                 self._doc.load_dict(part, solve=False, cloud=True)  # (a cloud state: its links are never followed)
             else:
+                if not self.is_subassembly:
+                    _share_rebuild(self._doc, part)
                 self._doc.load_dict(part)
         return self._doc
 
@@ -318,6 +341,73 @@ def plane_ref(name: str) -> dict | None:
     """A component's standard reference plane by name ('Front', 'Top Plane', ...) as a local point + normal."""
     n = {"front": (0, 0, 1), "top": (0, 1, 0), "right": (1, 0, 0)}.get(name.lower().replace(" plane", "").strip())
     return None if n is None else {"point": [0.0, 0.0, 0.0], "normal": list(n)}
+
+
+class _Equations:
+    """The mates' residuals in the free components' poses X (6 numbers each, concatenated). A term is
+    (owner, fn(X) -> list, the numbers of the free components it depends on): moving one component changes only its
+    own terms, so a derivative evaluates those and not every mate of the assembly."""
+
+    def __init__(self, terms: list, free: int):
+        self.terms, self.n = terms, 6 * free
+        self.of: list[list[int]] = [[] for _ in range(free)]  # free component -> the terms that depend on it
+        for k, (_owner, _fn, deps) in enumerate(terms):
+            for i in deps:
+                self.of[i].append(k)
+
+    def _parts(self, X) -> list:
+        return [fn(X) for _owner, fn, _deps in self.terms]
+
+    def __call__(self, X):
+        out, owners = [], []
+        for (owner, _fn, _deps), r in zip(self.terms, self._parts(X)):
+            out += r
+            owners += [owner] * len(r)
+        return np.array(out, float), owners
+
+    def difference(self, X, h, dx) -> np.ndarray:
+        """Forward differences (r(X + h_j) - r(X)) / dx_j, one column per variable: the numbers a full evaluation per
+        column gives (a term that does not depend on the variable differs by exactly 0)."""
+        parts = self._parts(X)
+        ends = np.cumsum([0] + [len(r) for r in parts])
+        base = [np.array(r, float) for r in parts]
+        JT = np.zeros((self.n, int(ends[-1])))  # (transposed: SciPy's own differences have this memory layout)
+        X1 = np.array(X, float)
+        for i, mine in enumerate(self.of):
+            for j in range(6 * i, 6 * i + 6) if mine else ():
+                X1[j] = X[j] + h[j]
+                for k in mine:
+                    JT[j, ends[k]:ends[k + 1]] = np.array(self.terms[k][1](X1), float) - base[k]
+                X1[j] = X[j]
+        return (JT / np.asarray(dx, float)[:, None]).T
+
+    def jacobian(self, X) -> np.ndarray:
+        """The derivative least_squares would estimate itself (SciPy's "2-point" steps)."""
+        h = np.finfo(float).eps ** 0.5 * np.where(X >= 0, 1.0, -1.0) * np.maximum(1.0, np.abs(X))
+        return self.difference(X, h, (X + h) - X)
+
+    def islands(self) -> list[tuple[list[int], list[int]]]:
+        """Groups of free components that share mates, each with its terms: [(components, terms)]. Components no term
+        depends on are in none."""
+        root = list(range(len(self.of)))
+
+        def find(i: int) -> int:
+            while root[i] != i:
+                root[i] = root[root[i]]
+                i = root[i]
+            return i
+
+        for _owner, _fn, deps in self.terms:
+            for i in deps[1:]:
+                root[find(i)] = find(deps[0])
+        groups: dict[int, tuple[list[int], list[int]]] = {}
+        for i, mine in enumerate(self.of):
+            if mine:
+                groups.setdefault(find(i), ([], []))[0].append(i)
+        for k, (_owner, _fn, deps) in enumerate(self.terms):
+            if deps:
+                groups[find(deps[0])][1].append(k)
+        return list(groups.values())
 
 
 class AssemblyDocument:
@@ -520,18 +610,20 @@ class AssemblyDocument:
             c.raw["ref"] = cd["ref"]
         return c
 
-    def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None, cloud: bool = False) -> None:
+    def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None, cloud: bool = False,
+                  owned: bool = False) -> None:
         """Read the assembly from its file or cloud form. solve=False: positions stay as given (a cloud assembly
         shows what the change that wrote them solved) and the mate status is evaluated at them. docs: documents
         already made for pinned states, by (document, seq), that the components pinned to them use instead of
         loading their state again (`share_state_docs`). cloud: the cloud form, as peers wrote it (`_component_from`).
         Either form: a mate openswx cannot use (`usable_mate`) and a configuration that is not a map of the right
         shape (or configurations that are not a map) are kept as they came and written back unchanged; such a mate
-        shows failing and is never solved."""
+        shows failing and is never solved. owned: `d` was made for this call and nobody else holds it (undo), so it is
+        not copied first."""
         from openswx.exchange import migrate
         newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         try:
-            d = migrate.migrate(copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
+            d = migrate.migrate(d if owned else copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
         except migrate.FormatError as exc:
             raise DocumentError(str(exc)) from exc
         self._extra = migrate.extras(d, {"format", "version", "name", "mate_counter", "components", "mates", "features",
@@ -971,13 +1063,13 @@ class AssemblyDocument:
         if not self._undo:
             raise DocumentError("nothing to undo")
         self._redo.append(snapshots.pack(self.to_dict()))
-        self.load_dict(snapshots.unpack(self._undo.pop()))
+        self.load_dict(snapshots.unpack(self._undo.pop()), owned=True)
 
     def redo(self):
         if not self._redo:
             raise DocumentError("nothing to redo")
         self._undo.append(snapshots.pack(self.to_dict()))
-        self.load_dict(snapshots.unpack(self._redo.pop()))
+        self.load_dict(snapshots.unpack(self._redo.pop()), owned=True)
 
     def duplicate_names(self) -> frozenset[str]:
         """Names (as shown) that more than one component has: a peer of a cloud assembly can write them (two equal
@@ -1258,7 +1350,8 @@ class AssemblyDocument:
         except DocumentError:
             return None, None
         seed_at = seed.location(self.shown_pose(seed) if shown else None)
-        return seed.doc(self.live_docs), (seed_at, Plane(origin=feature["origin"], z_dir=feature["normal"]))
+        key = (tuple(self.shown_pose(seed) if shown else seed.x), tuple(feature["origin"]), tuple(feature["normal"]))
+        return seed.doc(self.live_docs), (seed_at, Plane(origin=feature["origin"], z_dir=feature["normal"]), key)
 
     def _local_body(self, c: Component, shown: bool = False):
         """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity;
@@ -1270,9 +1363,15 @@ class AssemblyDocument:
         return self._modified_body(c, doc.assembled_body if isinstance(doc, AssemblyDocument) else doc.body, mirror)
 
     def _modified_body(self, c, body, mirror):
-        if mirror and body is not None:
-            seed_at, plane = mirror
-            body = body.moved(seed_at).mirror(plane)
+        if mirror and body is not None:  # (kept while the seed's body, its place and the plane are the same)
+            seed_at, plane, at = mirror
+            cache = self.__dict__.setdefault("_mirror_cache", {})
+            hit = cache.get((c.name, id(body), at))
+            if hit is None or hit[0] is not body:
+                if len(cache) > max(64, 4 * len(self.components)):
+                    cache.clear()
+                hit = cache[(c.name, id(body), at)] = (body, body.moved(seed_at).mirror(plane))
+            body = hit[1]
         return self._apply_cuts(c, body)
 
     def _apply_cuts(self, c: Component, body):
@@ -1291,7 +1390,7 @@ class AssemblyDocument:
         for f in cuts:
             res = out.cut(_cut_tool(f, self).moved(inv))
             out = Compound(list(res.solids())) if res is not None else out
-        if len(cache) > 64:
+        if len(cache) > max(64, 4 * len(self.components)):
             cache.clear()
         cache[key] = (body, out)
         return out
@@ -1455,7 +1554,7 @@ class AssemblyDocument:
         if hit is not None and hit[0] is body:
             return (comp,) + hit[1]
         out = self._resolve_entity(comp, ref)
-        if len(cache) > 512:
+        if len(cache) > max(512, 8 * len(self.mates)):  # (room for every mate: a smaller cache never hits)
             cache.clear()
         cache[key] = (body, out[1:])
         return out
@@ -1518,25 +1617,23 @@ class AssemblyDocument:
         def comp_x(comp, X):
             return X[6 * idx[comp.name]: 6 * idx[comp.name] + 6] if comp.name in idx else comp.x
 
-        def residuals(X):
-            out, owners = [], []
-            for m, ea, eb, extra in ents:
-                if ea is None:
-                    continue
-                r = _mate_residual(m, ea, eb, comp_x(ea[0], X), comp_x(eb[0], X), extra,
-                                   (comp_x(extra[0][0], X), comp_x(extra[1][0], X) if extra[1] else None) if extra else None)
-                out += r
-                owners += [m["name"]] * len(r)
-            for name, rv in hold.items():
-                if name in idx:
-                    out += list((comp_x(self.component(name), X)[:3] - np.asarray(rv, float)) * 100.0)
-                    owners += ["(held)"] * 3
-            for name, xp in hold_pose.items():
-                if name in idx:
-                    out += list((comp_x(self.component(name), X) - np.asarray(xp, float)) * 100.0)
-                    owners += ["(held)"] * 6
-            return np.array(out, float), owners
+        def mate_term(m, ea, eb, extra):
+            def value(X):
+                return _mate_residual(m, ea, eb, comp_x(ea[0], X), comp_x(eb[0], X), extra,
+                                      (comp_x(extra[0][0], X), comp_x(extra[1][0], X) if extra[1] else None) if extra else None)
+            on = [ea[0], eb[0], *(e[0] for e in extra or () if e)]
+            return m["name"], value, tuple(dict.fromkeys(idx[c.name] for c in on if c.name in idx))
 
+        terms = [mate_term(m, ea, eb, extra) for m, ea, eb, extra in ents if ea is not None]
+        for name, rv in hold.items():
+            if name in idx:
+                terms.append(("(held)", lambda X, c=self.component(name), rv=np.asarray(rv, float):
+                              list((comp_x(c, X)[:3] - rv) * 100.0), (idx[name],)))
+        for name, xp in hold_pose.items():
+            if name in idx:
+                terms.append(("(held)", lambda X, c=self.component(name), xp=np.asarray(xp, float):
+                              list((comp_x(c, X) - xp) * 100.0), (idx[name],)))
+        residuals = _Equations(terms, len(free))
         return free, idx, x0, ents, comp_x, residuals
 
     def _mate_status(self, X, free, idx, ents, residuals) -> dict:
@@ -1544,22 +1641,26 @@ class AssemblyDocument:
         and commits no unwrapped angle."""
         res, owners = residuals(X)
         # degrees of freedom per component (6 minus constrained directions)
-        dof = {}
-        if len(X):
-            J = np.zeros((len(res), len(X)))
-            for j in range(len(X)):
-                Xp = X.copy(); Xp[j] += 1e-7
-                J[:, j] = (residuals(Xp)[0] - res) / 1e-7
-            if len(res):
-                s = np.linalg.svd(J, compute_uv=False)
-                rank = int((s > 1e-6 * max(1.0, s[0])).sum())
-                _, _, vt = np.linalg.svd(J)
-                null = vt[rank:]
-            else:
-                null = np.eye(len(X))
-            for c in free:
-                cols = slice(6 * idx[c.name], 6 * idx[c.name] + 6)
-                dof[c.name] = int(np.linalg.matrix_rank(null[:, cols], tol=1e-6)) if null.size else 0
+        dof = {c.name: 6 for c in free}  # (a component no mate holds keeps all six)
+        if len(X) and len(res):
+            # Each orientation as its shortest rotation vector: at a whole number of turns (where the solver can end) the
+            # vector's direction turns nothing, and a constrained rotation would count as free.
+            X = np.array(X, float)
+            for k in range(0, len(X), 6):
+                X[k:k + 3] = Rotation.from_rotvec(X[k:k + 3]).as_rotvec()
+            J = residuals.difference(X, np.full(len(X), 1e-7), np.full(len(X), 1e-7))
+            rows = np.cumsum([0] + [len(r) for r in residuals._parts(X)])
+            split = []  # mates that share no component are independent: one decomposition for each group of them
+            for comps, terms in residuals.islands():
+                at = [r for k in terms for r in range(rows[k], rows[k + 1])]
+                if at:
+                    part = J[np.ix_(at, [6 * i + k for i in comps for k in range(6)])]
+                    split.append((comps, *np.linalg.svd(part)[1:]))
+            top = max((s[0] for _, s, _ in split), default=0.0)  # (the largest singular value of the whole system)
+            for comps, s, vt in split:
+                null = vt[int((s > 1e-6 * max(1.0, top)).sum()):]
+                for n, i in enumerate(comps):
+                    dof[free[i].name] = int(np.linalg.matrix_rank(null[:, 6 * n:6 * n + 6], tol=1e-6)) if null.size else 0
         for m in self.mates:  # (trial evaluations: nothing to commit)
             m.pop("_pending", None)
         failing = sorted({owners[i] for i, r in enumerate(res) if abs(r) > 1e-6 and owners[i] != "(held)"})
@@ -1585,7 +1686,7 @@ class AssemblyDocument:
         res0, owners = residuals(x0)
 
         def run(start):
-            s = least_squares(lambda X: residuals(X)[0], start, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
+            s = least_squares(lambda X: residuals(X)[0], start, jac=residuals.jacobian, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
                               max_nfev=200 * (len(start) + 1))
             return s.x, float(np.abs(residuals(s.x)[0]).max(initial=0.0))
 
@@ -1636,37 +1737,51 @@ class AssemblyDocument:
     def assembled_shapes(self, shown: bool = True) -> list:
         """(component, placed shape) of what the assembly is made of: no envelopes, and no exploded view (it only
         moves the picture). shown: where the active alternate position has them, else where the mates do."""
-        out = []
-        for c in self.components:
-            body = None if c.envelope else self._local_body(c, shown)
-            if body is not None:
-                out.append((c, body.moved(c.location(self.shown_pose(c) if shown else None))))
-        return out
+        return self._placed_shapes("shown" if shown else "mated", shown, False, [c for c in self.components if not c.envelope])
 
     @property
     def assembled_body(self):
         """`body` without the exploded view."""
-        shapes = [s for _, s in self.assembled_shapes()]
-        return Compound([sol for s in shapes for sol in s.solids()]) if shapes else None
+        return self._one_body("_assembled_body", [s for _, s in self.assembled_shapes()])
 
     def world_shapes(self):
         """(component, shape) as they are on screen: exploded, envelopes included."""
-        out = []
-        for c in self.components:
-            body = self._local_body(c, shown=True)
+        return self._placed_shapes("screen", True, True, self.components)
+
+    def _placed_shapes(self, use: str, shown: bool, exploded: bool, components: list) -> list:
+        """[(component, its body placed)]. A component whose body and place did not change since the last call for
+        the same `use` gives the same shape object again, so what is kept per shape (its display mesh) is still found."""
+        kept = self.__dict__.setdefault("_placed", {})
+        out, placed, before = [], {}, kept.get(use, {})
+        for c in components:
+            body = self._local_body(c, shown)
             if body is None:
                 continue
-            shape = body.moved(c.location(self.shown_pose(c)))
-            off = self._explode_offset(c.name)
-            if off.any():
-                shape = shape.moved(Location(Vector(*off)))
-            out.append((c, shape))
+            pose, off = self.shown_pose(c) if shown else c.x, self._explode_offset(c.name) if exploded else np.zeros(3)
+            at = (tuple(pose), tuple(off))
+            hit = before.get(c.name)
+            if hit is None or hit[0] is not body or hit[1] != at:
+                shape = body.moved(c.location(pose))
+                if off.any():
+                    shape = shape.moved(Location(Vector(*off)))
+                hit = (body, at, shape)
+            placed[c.name] = hit
+            out.append((c, hit[2]))
+        kept[use] = placed
         return out
 
     @property
     def body(self):
-        shapes = [s for c, s in self.world_shapes() if not c.envelope]  # (envelopes are reference only)
-        return Compound([sol for s in shapes for sol in s.solids()]) if shapes else None
+        return self._one_body("_body", [s for c, s in self.world_shapes() if not c.envelope])  # (envelopes are reference only)
+
+    def _one_body(self, use: str, shapes: list):
+        """The shapes as one body: the same one while nothing in it changed, as a part has between rebuilds."""
+        if not shapes:
+            return None
+        kept = self.__dict__.get(use)
+        if kept is None or len(kept[0]) != len(shapes) or any(a is not b for a, b in zip(kept[0], shapes)):
+            kept = self.__dict__[use] = (shapes, Compound([sol for s in shapes for sol in s.solids()]))
+        return kept[1]
 
     def _mass_shapes(self):
         """Keep each leaf's density through nested placements, mirrors and assembly cuts."""
@@ -1702,13 +1817,22 @@ class AssemblyDocument:
             from nanocct.BRepGProp import BRepGProp
             from nanocct.GProp import GProp_GProps
             vol, nb = 0.0, 0
+            before, volumes = self.__dict__.get("_volumes", {}), {}  # id(body) -> (body, volume of each solid)
             for c in self.components:
                 body = None if c.envelope else self._local_body(c)  # (envelopes are reference only)
-                if body is not None:
+                if body is None:
+                    continue
+                hit = volumes.get(id(body)) or before.get(id(body))
+                if hit is None or hit[0] is not body:
+                    hit = (body, [])
                     for sol in body.solids():
                         g = GProp_GProps()
                         BRepGProp.VolumeProperties_s(sol.wrapped, g)
-                        vol, nb = vol + g.Mass(), nb + 1
+                        hit[1].append(g.Mass())
+                volumes[id(body)] = hit
+                for v in hit[1]:
+                    vol, nb = vol + v, nb + 1
+            self._volumes = volumes
             mp = {"volume": vol, "bodies": nb}
             self._mp_cache = (key, mp)
         coll = getattr(self, "_collab", None) if self.cloud else None
@@ -1814,8 +1938,6 @@ class AssemblyDocument:
         Local part bodies are immutable and replaced on rebuild. Keep the actual
         shapes in the key so a recycled Python id cannot match an older frame.
         """
-        if any(c.is_subassembly or (c.derived and c.derived.get("mirror")) for c in self.components):
-            return None  # these construct a fresh compound or reflected body on every call
         parts = []
         for c in self.components:
             body = self._local_body(c, shown=True)
