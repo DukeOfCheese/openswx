@@ -257,17 +257,29 @@ SOLIDWORKS' own mass properties as ground truth):
 - Rolling-ball fillets (BLENDED_EDGE, type 56): `range` = [-r, +r] metres; the spine is an INTERSECTION of
   the two supports offset by the range, and its chart often runs past a support's knot range: Parasolid
   evaluates B-surfaces there by continuing the end polynomials ("implicit extension", SURFACE_DATA unchanged).
-  Contact edges are INTERSECTIONs with BLEND_BOUND (59) surfaces; LIMITs of type `L` at chart ends are real
-  vertices for edges but artificial ends for spines.
+  Contact edges are INTERSECTIONs with BLEND_BOUND (59) surfaces; LIMITs of type `L` at chart ends are
+  artificial ends for spines. On the edges of the installed samples about 4170 of 6690 lie on a vertex (within
+  0.1 microns) and 730 more within a micron; the rest lie 1 micron to over 100 mm away and can be off the true curve.
 - A surface-parameter curve (type 137) on a plane stores both coordinates as
   lengths in metres. A cylinder and a cone store angle and axial distance
   (radians, metres). OCCT uses slant distance on a cone, requiring division
   by the cosine of its half angle. Extrusions use section parameter and length,
   revolutions use profile parameter then angle, and a sphere uses two angles.
-  These mappings reproduce the stored 3D endpoints of trimmed parameter curves.
-  On a swept B-spline the corresponding ring uses the
-  surface's native parameter interval. The two fins can describe the same edge
-  in these different units, including closed end rings with no vertices.
+  A torus uses two angles as well (for a negative major radius see below).
+  On a B-surface (type 124) both coordinates are values in the surface's own
+  U and V knot ranges, with no unit and no scaling. The wall side of a sweep's
+  end ring is a straight line: one parameter stays at an end of its range (0 or 1
+  on the elbow, bottle, bolt and bike frame samples), the other runs across one
+  whole period, which can lie a period outside the knot range. These mappings
+  reproduce the stored 3D endpoints of trimmed parameter curves. The two fins can describe the same edge in these different
+  units, including closed end rings with no vertices.
+  An offset (type 60) of a B-surface has the parameters of its base: on 236
+  tolerant edges of the installed samples the trim on the offset meets the other
+  trim at both ends within the edge tolerance, and 206 follow it that closely all
+  along. Not covered: offsets of any other surface (none seen), and rolling-ball
+  blends (56), which are rebuilt here as a tube with parameters of its own. The
+  second trim of an edge on one of these is not used; the edge is projected onto
+  the surface instead.
 - A rolling-ball blend can have an unbounded hyperbolic intersection as its spine.
   Its intersection chart samples the finite portion used by the blend.
 - A partial blend can use an arc of a closed intersection. The ordered chart points
@@ -413,6 +425,9 @@ SOLIDWORKS' own mass properties as ground truth):
   Their endpoints can differ within the edge tolerance. On a threaded cylinder one
   trim ends exactly at both topological vertices while the other runs past the end
   plane by a fraction of a micron. The positive fin need not be the closer one.
+  The reader builds the edge from the first trim it finds and attaches the other
+  one only when its 3D trace follows the edge from end to end within the edge's
+  tolerance (metres, like all lengths).
 
 - A spherical zone can have two circular boundary loops whose common axis differs
   from the stored sphere's polar axis. A loop can visit a pole and immediately
@@ -427,7 +442,12 @@ SOLIDWORKS' own mass properties as ground truth):
   without vertices. This distinguishes complementary bands of a revolution.
 - A type 68 revolution can describe a spherical patch: the circular profile
   is centred on the rotation axis and its plane contains that axis. The saved
-  profile can run through a pole interior to a boundary arc.
+  profile can run through a pole interior to a boundary arc. Each half of the
+  full circle sweeps the whole sphere. The surface normal is profile direction x
+  rotation: outward on the half where the profile runs against the axis, inward
+  on the other. The start and end parameters bound the half in use. Where they are
+  null, the x axis points from the rotation axis to the profile's side (so on
+  every off-axis circular profile with an x axis in the installed samples).
 - A cone can have a one-fin loop naming only the vertex at the apex, with
   no edge. This is a full turn at zero radius in the surface chart. It can
   coexist with an outer trimming loop and a separate internal cutout.
