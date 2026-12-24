@@ -114,6 +114,8 @@ touching the real document, the undo stack or the journal.
   raises `jobs.Cancelled` after a cancel) and `jobs.start` / `get` / `cancel` / `wait`. The commands
   `start_job`, `job_status` and `cancel_job` (`openswx/commands/app.py`) expose them; `app.js`'s
   `commandOrJob` shows a progress toast for the commands listed in `web/js/lib/constants.js` (`LONG_JOBS`).
+  A command that finished before the cancel reached it ends as `done` with `cancel_too_late`, except the few
+  calculations that leave nothing behind (`jobs._LEAVES_NOTHING`), which end as `cancelled`.
 - **Autosave.** `openswx/system/recovery.py` starts a daemon thread when the first change bumps the
   application version. It writes dirty documents to `<home>/recovery/<pid>-<time>/` with a heartbeat, so a
   later start can offer them back; a clean exit removes the folder.
