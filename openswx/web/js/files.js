@@ -333,6 +333,8 @@ const MIXIN = {
     };
     const empty = res.unreadable ? "This folder cannot be read." : unavailable ? "This organisation cannot be reached, so what is in it cannot be listed." : kind === "" ? "Your account is not in any organisation on this server yet. Ask its owner for an invitation (and join below), or start one."
       : kind === "org" ? "No projects in this organisation that you can open yet." : "Nothing here yet.";
+    const typed = body.querySelector("#cl-code"); // (a code being typed outlives a new listing)
+    const keep = typed?.value ? { value: typed.value, focus: document.activeElement === typed, at: [typed.selectionStart, typed.selectionEnd] } : null;
     body.innerHTML = `${kind === "" && cloud ? this.fbAccountHtml() : ""}
       ${list.length ? `<table class="hm-files fb-list${cloud ? " cloud" : ""}"><thead><tr>${head}</tr></thead><tbody>${list.map(rowHtml).join("")}</tbody></table>` : `<p class="hm-empty fb-empty">${empty}</p>`}
       ${kind === "" && cloud ? `<h2>Join with an invitation</h2><div class="cl-accept"><input id="cl-code" placeholder="Invitation code or link" autocomplete="off" spellcheck="false"><button class="btn" id="cl-join">Join</button></div>` : ""}
@@ -350,6 +352,11 @@ const MIXIN = {
     this.fbDropTarget(body, () => here, (e) => !e.target.closest(".fb-row"));
     body.oncontextmenu = (e) => { if (e.target.closest(".fb-row") || e.target.closest(".cl-team, .cl-acct, .cl-accept")) return; e.preventDefault(); this.fbMenu(e, null); };
     if (kind === "" && cloud) this.fbAccountWire(body);
+    const code = keep && kind === "" && cloud ? body.querySelector("#cl-code") : null;
+    if (code) {
+      code.value = keep.value;
+      if (keep.focus) { code.focus(); code.setSelectionRange(...keep.at); }
+    }
     if (cloud && (kind === "org" || kind === "project")) {
       const org = kind === "org" ? here : fb.trail.find((e) => (e.key || "").startsWith("org:"));
       const proj = kind === "project" ? here : null;
@@ -386,19 +393,25 @@ const MIXIN = {
       const j = await this.collabCmd("collab_accept_invite", { code });
       if (!j) return;
       this.toast(`You joined <b>${esc(j.org?.name)}</b> as ${esc(j.role)}`);
+      body.querySelector("#cl-code").value = ""; // (used)
       this.fbCloudChanged(false);
       this.fbAwaitOrg(j.org?.id); // (not waited for: the page stays usable)
     };
   },
 
-  // an organisation joined in another region is in the server's list about a second later: the Cloud's top is listed
-  // again until it is there, for about five seconds
+  // an organisation joined in another region is in the server's list about a second later: while the Cloud's top is
+  // shown, it is listed again until the organisation is there, for about five seconds
   async fbAwaitOrg(id) {
     for (const wait of [500, 1000, 1500, 2000]) {
       await new Promise((r) => setTimeout(r, wait));
-      const fb = this.fbState(), cur = fb.trail?.[fb.trail.length - 1];
-      if (!id || !this.homeOpen || cur?.key || (cur && cur.root !== "cloud") || fb.listing?.entries?.some((x) => x.key === `org:${id}`)) return;
-      this.fbCloudChanged(false);
+      const fb = this.fbState();
+      if (!id || !this.homeOpen || fb.view !== "cloud|") return;
+      if (!$("#home .fb-body #cl-code")) continue; // (still loading, or the sign-in form: nothing to draw over)
+      await this.fbLoad(false);
+      if (fb.listing?.entries?.some((x) => x.key === `org:${id}`)) {
+        for (const k of [...fb.kids.keys()]) if (k.startsWith("cloud|")) fb.kids.delete(k);
+        return this.fbDrawTree();
+      }
     }
   },
 
