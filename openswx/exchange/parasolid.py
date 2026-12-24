@@ -1149,7 +1149,7 @@ class _Builder:
                     return ring
             e = self._sp_edge(cr, s_idx, e_idx, sense, trim)
             if not er["curve"] and er.get("tolerance") and s_idx and e_idx and s_idx != e_idx:
-                self._other_pcurve(e, er, cr["surface"], s_idx, e_idx)
+                self._other_pcurve(e, er, cr["surface"])
             self.edges[idx] = e
             return e
         curve = self.curve(cidx)
@@ -1185,69 +1185,103 @@ class _Builder:
         self.edges[idx] = e
         return e
 
-    def _capped_ring(self, er):
-        """Use the planar trim for the end outline and the wall's own trim for its seam."""
-        first = self.node(er["fin"])[1]
-        fins = [first, self.node(first["other"])[1]]
-        curves = {}
-        for fin in fins:
-            if not fin:
-                return None
-            kind, trim = self.node(fin["curve"])
-            if kind != 133 or trim["parm_1"] is None or trim["parm_2"] is None:
-                return None
-            kind, curve = self.node(trim["basis_curve"])
-            if kind != 137:
-                return None
-            support = self.node(curve["surface"])[0]
-            curves[support] = (fin, curve, (trim["parm_1"], trim["parm_2"]))
-        if curves.keys() != {50, 124}:
+    # Supports whose saved parameters are known to map onto OCCT's (_sp_curve). An offset (60) has not been checked,
+    # and a blend (56) is rebuilt here as a tube with parameters of its own.
+    _MAPPED = frozenset({50, 51, 52, 53, 54, 67, 68, 124})
+
+    def _fin_trim(self, fin):
+        """(SP-curve record, (parm_1, parm_2)) of a fin that carries its own trim on a mapped support, else None."""
+        if not fin:
             return None
-        plane, cap, limits = curves[50]
-        _, side, interval = curves[124]
+        kind, trim = self.node(fin["curve"])
+        if kind != 133 or trim.get("parm_1") is None or trim.get("parm_2") is None:
+            return None
+        kind, curve = self.node(trim["basis_curve"])
+        if kind != 137 or self.node(curve["surface"])[0] not in self._MAPPED:
+            return None
+        return curve, (trim["parm_1"], trim["parm_2"])
+
+    def _capped_ring(self, er):
+        """Use the planar trim for the end outline and the wall's own trim for its seam. None when the two
+        cannot be used together: the edge is then built from one of them, like any other."""
+        first = self.node(er["fin"])[1]
+        trims = {}
+        for fin in (first, self.node(first["other"])[1]):
+            found = self._fin_trim(fin)
+            if found is None:
+                return None
+            trims[self.node(found[0]["surface"])[0]] = (fin, *found)
+        if trims.keys() != {50, 124}:
+            return None
+        plane, cap, limits = trims[50]
+        _, side, interval = trims[124]
         edge = self._sp_edge(cap, 0, 0, "+", limits)
-        other = self._sp_edge(side, 0, 0, "+", interval)
-        # No vertices to orient these by. Opposite fins traverse the ring in opposite directions.
-        other.Reverse()
-        self._add_pcurve(edge, other, self.surface(side["surface"]), er["tolerance"])
+        if not self._add_trim(edge, side, interval, er["tolerance"]):
+            return None
         if plane is not first:
             edge.Reverse()
         return edge
 
-    def _other_pcurve(self, edge, er, surface_id, start, end):
+    def _other_pcurve(self, edge, er, surface_id):
         """Keep both face trims of a tolerant edge. Projecting the first onto the other
         surface can carry it past a vertex, crossing a neighbouring trim."""
         first = self.node(er["fin"])[1]
-        other = self.node(first["other"])[1]
-        if not first["curve"] or not other:
-            return
-        kind, trim = self.node(other["curve"])
-        if kind != 133 or trim.get("parm_1") is None or trim.get("parm_2") is None:
-            return
-        kind, curve = self.node(trim["basis_curve"])
-        if kind != 137 or curve["surface"] == surface_id:
-            return
-        surface = self.surface(curve["surface"])
-        if surface is None:
-            return
-        second = self._sp_edge(curve, start, end, "+", (trim["parm_1"], trim["parm_2"]))
-        self._add_pcurve(edge, second, surface, er["tolerance"])
+        found = self._fin_trim(self.node(first["other"])[1])
+        if first["curve"] and found and found[0]["surface"] != surface_id:
+            self._add_trim(edge, *found, er["tolerance"])
 
-    @staticmethod
-    def _add_pcurve(edge, second, surface, tolerance):
+    def _add_trim(self, edge, sp_curve, limits, tolerance) -> bool:
+        """Attach the second face's own trim to a tolerant edge built from the first one's. It has to follow the edge
+        from end to end within the stored tolerance; otherwise nothing is changed, and ShapeFix projects the edge
+        onto the second face."""
         from nanocct.BRep import BRep_Builder, BRep_Tool
+        from nanocct.gp import gp_Pnt, gp_Vec
+        from nanocct.TopAbs import TopAbs_VERTEX
+        from nanocct.TopExp import TopExp_Explorer
         from nanocct.TopLoc import TopLoc_Location
-        location = TopLoc_Location()
-        pcurve, lo, hi = BRep_Tool.CurveOnSurface_s(second, surface, location)
-        if second.Orientation() != edge.Orientation():
+        from nanocct import TopoDS
+        lo, hi = sorted(limits)
+        pcurve, surface = self._sp_curve(sp_curve)
+        slack = 1e-9 * max(1.0, abs(lo), abs(hi))
+        if hi - lo < 1e-12 or lo < pcurve.FirstParameter() - slack or hi > pcurve.LastParameter() + slack:
+            raise XTError("trim limits outside the curve")
+        trace = []
+        for k in range(self._TRACE + 1):
+            q = pcurve.Value(lo + (hi - lo) * k / self._TRACE)
+            trace.append(surface.Value(q.X(), q.Y()))
+        curve, first, last = BRep_Tool.Curve_s(edge)
+        reach = tolerance * SCALE + 1e-5  # (the 3D curve is itself approximated, to 1e-5 mm)
+        start, end = curve.Value(first), curve.Value(last)
+        if start.Distance(end) <= 2 * reach:  # closed: the ends do not tell the direction, the tangent does
+            p, tangent = gp_Pnt(), gp_Vec()
+            curve.D1(_param_on(curve, trace[1]), p, tangent)
+            backwards = tangent.Dot(gp_Vec(trace[0], trace[2])) < 0
+        else:
+            backwards = trace[0].Distance(end) < trace[0].Distance(start)
+        if backwards:
+            trace.reverse()
+        if (trace[0].Distance(start) > reach or trace[-1].Distance(end) > reach
+                or any(_dist_on(curve, p) > reach for p in trace[1:-1])):
+            return False
+        if backwards:
             lo, hi = pcurve.ReversedParameter(hi), pcurve.ReversedParameter(lo)
             pcurve = pcurve.Reversed()
-        builder = BRep_Builder()
+        builder, location = BRep_Builder(), TopLoc_Location()
         builder.UpdateEdge(edge, pcurve, surface, location, tolerance * SCALE)
         builder.Range(edge, surface, location, lo, hi)
         # ShapeFix reconciles the two parameterizations when the shell is assembled.
         builder.SameRange(edge, False)
         builder.SameParameter(edge, False)
+        ex = TopExp_Explorer(edge, TopAbs_VERTEX)
+        while ex.More():  # a vertex has to cover the end of both trims
+            vertex = TopoDS.Vertex(ex.Current())
+            gap = min(BRep_Tool.Pnt_s(vertex).Distance(p) for p in (trace[0], trace[-1]))
+            if gap > BRep_Tool.Tolerance_s(vertex):
+                builder.UpdateVertex(vertex, 1.5 * gap + 1e-7)
+            ex.Next()
+        return True
+
+    _TRACE = 24  # spans of a second trim checked against its edge
 
     @staticmethod
     def _trim_sp(c2, surf, va, vb, trim, sense="+"):
@@ -1282,11 +1316,9 @@ class _Builder:
             e.Reverse()
         return e
 
-    def _sp_edge(self, cr, s_idx, e_idx, sense, trim=None):
-        """Edge from an SP-curve: a 2D B-curve in a surface's parameter space; OCC rebuilds the 3D curve."""
+    def _sp_curve(self, cr):
+        """(2D curve, surface) of an SP-curve: a B-curve in a surface's parameter space, in OCCT's parameters."""
         import math
-        from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-        from nanocct.BRepLib import BRepLib
         from nanocct.Geom2d import Geom2d_BSplineCurve
         from nanocct.gp import gp_Pnt2d
         from nanocct.NCollection import NCollection_Array1__gp_Pnt2d as TColgp_Array1OfPnt2d
@@ -1316,6 +1348,13 @@ class _Builder:
         k, m = self._knots(nb["knots"], nb["knot_mult"])
         c2 = Geom2d_BSplineCurve(poles, wts, k, m, nb["degree"]) if rational else \
             Geom2d_BSplineCurve(poles, k, m, nb["degree"])
+        return c2, surf
+
+    def _sp_edge(self, cr, s_idx, e_idx, sense, trim=None):
+        """Edge from an SP-curve; OCC rebuilds the 3D curve."""
+        from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from nanocct.BRepLib import BRepLib
+        c2, surf = self._sp_curve(cr)
         if s_idx:  # oriented start -> end by _trim_sp
             e = self._trim_sp(c2, surf, self.vertex(s_idx), self.vertex(e_idx), trim, sense)
             BRepLib.BuildCurves3d_s(e)

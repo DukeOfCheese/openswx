@@ -590,3 +590,72 @@ def test_spherical_cap_on_either_half_of_the_profile(profile_z, half, stated):
     face = Face(fix.Face())
     assert face.area == pytest.approx(6 * PI, rel=1e-6)
     assert face.normal_at((3, 0, 0)).X == pytest.approx(1., abs=1e-6)
+
+
+def _tolerant_edge(support, uv, limits, tolerance=5e-7):
+    """A 10 mm edge along x with no curve of its own: its first face is the plane z = 0, the second is node 13."""
+    plane = (50, {"pvec": (0, 0, 0), "normal": (0, 0, 1), "x_axis": (1, 0, 0)})
+    return _xt_reader({
+        1: (16, {"curve": 0, "fin": 2, "tolerance": tolerance}),
+        2: (17, {"other": 3, "vertex": 4, "curve": 8}), 3: (17, {"other": 2, "vertex": 5, "curve": 9}),
+        4: (18, {"point": 6}), 5: (18, {"point": 7}), 6: (29, {"pvec": (.010, 0, 0)}), 7: (29, {"pvec": (0, 0, 0)}),
+        8: (133, {"basis_curve": 10, "parm_1": 0., "parm_2": 1.}),
+        9: (133, {"basis_curve": 11, "parm_1": limits[0], "parm_2": limits[1]}),
+        10: (137, {"surface": 12, "b_curve": 100}), 11: (137, {"surface": 13, "b_curve": 110}), 12: plane, 13: support,
+        14: (67, {"section": 40, "sweep": (0, 0, 1), "sense": "+"}),
+        40: (134, {"nurbs": 41}), 41: (136, {"bspline_vertices": 42, "vertex_dim": 3, "n_vertices": 2, "degree": 1,
+                                             "knots": 43, "knot_mult": 44, "rational": "F"}),
+        42: (45, {"vertices": [0, 0, 0, .010, 0, 0]}), 43: (128, {"knots": [0, 1]}), 44: (127, {"mult": [2, 2]}),
+        **_spline_2d(100, [0, 0, .010, 0]), **_spline_2d(110, uv)})
+
+
+def _stored_trim(reader, edge):
+    from nanocct.BRep import BRep_Tool
+    from nanocct.TopLoc import TopLoc_Location
+    return BRep_Tool.CurveOnSurface_s(edge, reader.surface(13), TopLoc_Location())
+
+
+_WALL = (67, {"section": 40, "sweep": (0, 0, 1), "sense": "+"})  # the wall y = 0; parameters (x / 10 mm, height in m)
+
+
+@pytest.mark.parametrize("support, uv", [
+    ((60, {"surface": 14, "offset": 0., "sense": "+"}), (1, 0, 0, 0)),  # an offset: no parameter mapping is known
+    ((56, {}), (1, 0, 0, 0)),  # a blend: the tube built here has parameters of its own
+    (_WALL, (1, .015, 0, .015)),  # 15 mm above the edge
+    (_WALL, (1, 6e-7, 0, 6e-7)),  # just outside the edge tolerance of 0.5 microns
+    (_WALL, (1, 0, .5, 0)),  # half of the edge
+])
+def test_second_trim_off_the_edge_or_on_an_unmapped_support_is_left_out(support, uv):
+    from build123d import Edge
+    from nanocct.BRep import BRep_Tool
+    from openswx.exchange.parasolid import _Builder
+    reader = _tolerant_edge(support, uv, (0., 1.))
+    if support[0] == 56:
+        reader.surfaces[13] = _Builder._bspline_extrusion(reader.curve(40), (0, 0, 1), 20.)
+    edge = reader.edge(1)
+    assert _stored_trim(reader, edge)[0] is None
+    assert Edge(edge).length == pytest.approx(10.)
+    assert max(BRep_Tool.Tolerance_s(reader.vertex(i)) for i in (4, 5)) <= 1e-7
+
+
+@pytest.mark.parametrize("uv, limits", [
+    ((1, 4e-7, 0, 0), (0., 1.)), ((0, 0, 1, 4e-7), (1., 0.)), ((0, 0, 1, 4e-7), (0., 1.))])
+def test_second_trim_within_the_edge_tolerance_is_kept(uv, limits):
+    """Whichever way it is stored, the attached trim runs with the edge (from x = 0) and ends 0.4 microns high."""
+    from nanocct.BRep import BRep_Tool
+    reader = _tolerant_edge(_WALL, uv, limits)
+    edge = reader.edge(1)
+    trim, lo, hi = _stored_trim(reader, edge)
+    assert trim.Value(lo).XY().Coord() == pytest.approx((0., 0.), abs=1e-9)
+    assert trim.Value(hi).XY().Coord() == pytest.approx((1., 4e-4), abs=1e-9)
+    assert BRep_Tool.Tolerance_s(reader.vertex(4)) < 1e-3
+
+
+def test_ring_wall_trim_off_the_cap_outline_is_left_out():
+    from build123d import Edge
+    from nanocct.BRep import BRep_Tool
+    from nanocct.TopLoc import TopLoc_Location
+    reader, wall = _capped_wall(2, wall_radius=1.01)  # 10 microns out, on an edge tolerance of 2
+    edge = reader.edge(1)
+    assert BRep_Tool.CurveOnSurface_s(edge, wall, TopLoc_Location())[0] is None
+    assert Edge(edge).length == pytest.approx(2 * PI, rel=1e-6)
