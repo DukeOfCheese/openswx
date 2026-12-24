@@ -89,6 +89,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - Contact holds a part only where the two faces lie over each other. A beam that hangs too far over an edge is refused
   as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
   away is refused too. The order in which the faces are picked no longer changes the answer.
+- Two loose parts joined by a spring or bolt that would tip over together are refused. The joint held them up as if it
+  was tied to the ground.
 - Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
   such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
 - In voxel studies with springs, bolts or contact a load acts at the middle of its face. It acted at the middle of the
