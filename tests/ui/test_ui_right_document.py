@@ -801,6 +801,7 @@ def cloud_page(browser, tmp_path, monkeypatch):
     import uvicorn
     from openswx.collab import auth
     from openswx.collab import doc as D
+    from openswx.collab import ids
     from openswx.server import web_server
     from test_files_asm_move import serve
     from test_files_transfer import SERVER, FakeNet, Server
@@ -814,6 +815,7 @@ def cloud_page(browser, tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "user", lambda: {"id": "u1", "name": "Ada"})
     monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(httpx.Client(base_url=u or SERVER, transport=mock)))
     D.set_network(net)
+    ids._forget()  # (an earlier test's "no one is signed in" is remembered for the whole process)
     serve(fake, net)
     app = uvicorn.Server(uvicorn.Config(web_server.create_app(False, token=TOKEN), host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=app.run, daemon=True)
@@ -836,6 +838,7 @@ def cloud_page(browser, tmp_path, monkeypatch):
         app.should_exit = app.force_exit = True
         thread.join(10)
         D.set_network(None)
+        ids._forget()  # (nor may a later test go on as this one's user)
 
 
 def test_the_drawing_pane_goes_on_when_its_assembly_becomes_the_cloud_one(cloud_page):
@@ -843,7 +846,7 @@ def test_the_drawing_pane_goes_on_when_its_assembly_becomes_the_cloud_one(cloud_
     page.evaluate("""async () => { await T.block('Plate', 5); await T.run('new_assembly', {name: 'Rig'}); await T.run('insert_component', {source: 'Plate'});
         await app.refresh(); await app.dwg.open(); T.was = app.dwg.doc; }""")
     out = page.evaluate("app.run('collab_enable', {project: 'p1'}).then((r) => r.result)")
-    assert out["shared"] is True
+    assert out["shared"] is True and all(i["state"] == "ok" for i in out["items"]), out
     page.wait_for_function("!app.refreshing")
     assert page.evaluate("[app.model.name, !!app.model.cloud_document_id, app.dwg.doc !== T.was, app.dwg.doc === app.model.open_id]") == ["Rig", True, True, True]
     assert page.evaluate("app.api('/api/command', {name: 'get_model', args: {}, document: app.docId()}).then((r) => r.ok)")
