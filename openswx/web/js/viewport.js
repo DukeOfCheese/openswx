@@ -80,6 +80,7 @@ export class Viewport {
       this.groups[g] = new THREE.Group(); this.scene.add(this.groups[g]);
     }
     this.faces = new Map(); this.edges = new Map(); this.sketchEnts = []; this.planeObjs = new Map(); this.refObjs = new Map();
+    this.pickRuns = { faces: [], edges: [] };
     this.style = "shaded_edges";
     this.hover = null; this.selection = []; this.selectedParts = new Set();
     this.shownPlanes = new Set(); this.planesOff = false; this.activeSketch = null; this.hiddenSketches = new Set();
@@ -141,6 +142,7 @@ export class Viewport {
       line.userData = { kind: "edge", id: e.id, pts: e.p };
       this.groups.edges.add(line); this.edges.set(e.id, line);
     }
+    this._indexPicks();
     for (const s of mesh.sketches || []) {
       // (s.hidden already covers an absorbed sketch: hidden unless it was shown on purpose)
       const visible = s.name === this.activeSketch || (!s.hidden && !this.hiddenSketches.has(s.name));
@@ -295,6 +297,7 @@ export class Viewport {
       } else if (m.userData.origGeo) { if (m.geometry !== m.userData.origGeo) m.geometry.dispose(); m.geometry = m.userData.origGeo; delete m.userData.origGeo; }
       delete m.userData.rest;
     }
+    this._indexPicks();
     this.dirty = true;
   }
 
@@ -309,7 +312,9 @@ export class Viewport {
         pos.setXYZ(i, m.userData.rest[3 * i] + scale * o[0], m.userData.rest[3 * i + 1] + scale * o[1], m.userData.rest[3 * i + 2] + scale * o[2]);
       }
       pos.needsUpdate = true; m.geometry.computeVertexNormals();
+      m.geometry.computeBoundingBox(); m.geometry.computeBoundingSphere();
     }
+    this._indexPicks();
     this.groups.edges.visible = !disp; // edges are not deformed: hide them while showing the deformed shape
     this.dirty = true;
   }
@@ -348,8 +353,9 @@ export class Viewport {
     for (const obj of [...this.faces.values(), ...this.edges.values()]) {
       const comp = componentOf(obj.userData.id), d = delta[comp];
       obj.matrixAutoUpdate = !d; if (d) obj.matrix.copy(d); else obj.matrix.identity();
-      obj.matrixWorldNeedsUpdate = true;
+      obj.updateMatrixWorld(true);
     }
+    this._indexPicks();
     this.dirty = true;
   }
 
@@ -706,6 +712,66 @@ export class Viewport {
     return [(p.x + 1) / 2 * this.w, (1 - p.y) / 2 * this.h, p.z];
   }
 
+  // Keep consecutive runs so coincident picks still break ties in mesh order.
+  // The assembly mesh already includes placements and explode offsets. Only
+  // motion playback adds an object transform on top of those coordinates.
+  _indexPicks() {
+    this.pickRuns = { faces: [], edges: [] };
+    const edgeBox = new THREE.Box3();
+    for (const kind of ["faces", "edges"]) {
+      let run;
+      for (const [id, obj] of this[kind]) {
+        const name = id.includes("/") ? componentOf(id) : null;
+        if (!run || run.name !== name) {
+          run = { name, objects: [], box: new THREE.Box3() };
+          this.pickRuns[kind].push(run);
+        }
+        run.objects.push(obj);
+        if (!name) continue;
+        if (kind === "edges") {
+          run.box.union(edgeBox.setFromArray(obj.userData.pts));
+        } else {
+          if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
+          run.box.union(obj.geometry.boundingBox);
+        }
+      }
+      for (const { box, objects } of this.pickRuns[kind]) {
+        if (!objects[0].matrixAutoUpdate) box.applyMatrix4(objects[0].matrixWorld);
+      }
+    }
+  }
+
+  *_candidates(kind, region) {
+    for (const { name, box, objects } of this.pickRuns[kind]) {
+      if (name && !region.intersectsBox(box)) continue;
+      for (const obj of objects) if (obj.visible) yield obj;
+    }
+  }
+
+  _edgePoints(line) {
+    const pts = line.userData.pts;
+    if (line.matrixAutoUpdate) return pts;
+    const world = [], point = new THREE.Vector3();
+    for (let i = 0; i < pts.length; i += 3) {
+      point.fromArray(pts, i).applyMatrix4(line.matrixWorld).toArray(world, i);
+    }
+    return world;
+  }
+
+  // Restrict edge tests to the pick aperture, including in perspective. The final
+  // distance test still uses the original screen-space polyline.
+  _edgeAperture(sx, sy, radius) {
+    const center = this.ndc(sx, sy);
+    const x = this.w / (2 * radius), y = this.h / (2 * radius);
+    const crop = new THREE.Matrix4().makeScale(x, y, 1).setPosition(-center.x * x, -center.y * y, 0);
+    crop.multiply(this.camera.projectionMatrix).multiply(this.camera.matrixWorldInverse);
+    return new THREE.Frustum().setFromProjectionMatrix(crop);
+  }
+
+  _faceHits(ray) {
+    return ray.intersectObjects([...this._candidates("faces", ray.ray)], false);
+  }
+
   pick(sx, sy, opts = {}) {
     const { sketchOnly = false, kinds = null } = opts;
     const want = (k) => !kinds || kinds.includes(k);
@@ -734,9 +800,12 @@ export class Viewport {
     }
     if (best) return best;
     // vertices (edge end points), only when a command asks for them
-    if (kinds && kinds.includes("vertex")) {
-      for (const l of this.edges.values()) {
-        const p = l.userData.pts;
+    const vertices = kinds?.includes("vertex");
+    const edges = want("edge") && this.groups.edges.visible;
+    const aperture = (vertices || edges) && this._edgeAperture(sx, sy, vertices ? 8 : 5);
+    if (vertices) {
+      for (const l of this._candidates("edges", aperture)) {
+        const p = this._edgePoints(l);
         for (const k of [0, p.length - 3]) {
           const w = [p[k], p[k + 1], p[k + 2]], s = this.toScreen(w), d = Math.hypot(s[0] - sx, s[1] - sy);
           if (d < 8 && d < bestD) { best = { kind: "vertex", id: w.map((c) => c.toFixed(4)).join(","), point: w }; bestD = d; }
@@ -745,39 +814,47 @@ export class Viewport {
       if (best) return best;
     }
     // 3) edges
-    if (want("edge") && this.groups.edges.visible) {
-      for (const [id, l] of this.edges) {
-        const d = this._polyDist(l.userData.pts, sx, sy, true);
-        if (d < 5 && d < bestD) { best = { kind: "edge", id }; bestD = d; }
+    // Occlusion of every nearby edge uses the very same ray as face picking.
+    const ray = this.ray(sx, sy);
+    let hits;
+    const front = () => (hits ??= this._faceHits(ray))[0];
+    if (edges) {
+      for (const l of this._candidates("edges", aperture)) {
+        const d = this._polyDist(this._edgePoints(l), sx, sy, front);
+        if (d < 5 && d < bestD) { best = { kind: "edge", id: l.userData.id }; bestD = d; }
       }
       if (best) return best;
     }
     // 3) faces
-    const ray = this.ray(sx, sy);
     if (want("face")) {
-      const hits = ray.intersectObjects([...this.faces.values()].filter((m) => m.visible), false);
-      if (hits.length) return { kind: "face", id: hits[0].object.userData.id, point: hits[0].point.toArray(), normal: hits[0].face?.normal?.toArray() };
+      const hit = front();
+      if (hit) return { kind: "face", id: hit.object.userData.id, point: hit.point.toArray(), normal: hit.face?.normal?.toArray() };
     }
     // 4) visible planes
     if (want("plane")) {
       const quads = [...this.planeObjs.values()].filter((g) => g.visible).map((g) => g.children[0]);
-      const hits = ray.intersectObjects(quads, false);
-      if (hits.length) return { kind: "plane", id: hits[0].object.userData.id };
+      if (quads.length) {
+        const hit = ray.intersectObjects(quads, false)[0];
+        if (hit) return { kind: "plane", id: hit.object.userData.id };
+      }
     }
     return null;
   }
 
   pickAll(sx, sy) {
     const out = [], seen = new Set();
-    for (const [id, l] of this.edges) if (l.visible && this.groups.edges.visible && this._polyDist(l.userData.pts, sx, sy) < 6) out.push({ kind: "edge", id });
-    for (const h of this.ray(sx, sy).intersectObjects([...this.faces.values()].filter((m) => m.visible), false)) {
+    const aperture = this._edgeAperture(sx, sy, 6);
+    for (const l of this._candidates("edges", aperture)) {
+      if (this.groups.edges.visible && this._polyDist(this._edgePoints(l), sx, sy) < 6) out.push({ kind: "edge", id: l.userData.id });
+    }
+    for (const h of this._faceHits(this.ray(sx, sy))) {
       const id = h.object.userData.id; if (seen.has(id)) continue; seen.add(id);
       out.push({ kind: "face", id, point: h.point.toArray(), normal: h.face?.normal?.toArray() });
     }
     return out;
   }
 
-  _polyDist(pts, sx, sy, occlusion = false) {
+  _polyDist(pts, sx, sy, front = null) {
     let best = 1e9, bestP = null;
     let prev = null, prevW = null;
     for (let i = 0; i < pts.length; i += 3) {
@@ -789,12 +866,12 @@ export class Viewport {
       }
       prev = s; prevW = w;
     }
-    if (occlusion && best < 6 && bestP) { // ignore edges hidden behind faces (depth at the picked point)
-      const hits = this.ray(sx, sy).intersectObjects([...this.faces.values()].filter((m) => m.visible), false);
-      if (hits.length) {
+    if (front && best < 5 && bestP) { // ignore edges hidden behind faces (depth at the picked point)
+      const hit = front();
+      if (hit) {
         const camDir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
         const depthEdge = bestP.clone().sub(this.camera.position).dot(camDir);
-        const depthHit = hits[0].point.clone().sub(this.camera.position).dot(camDir);
+        const depthHit = hit.point.clone().sub(this.camera.position).dot(camDir);
         if (depthEdge > depthHit + this.viewHeight * 0.01) return 1e9;
       }
     }
