@@ -2063,7 +2063,7 @@ class AssemblyDocument:
         for c in self.components:
             body = self._local_body(c, shown=True)
             parts.append((c.name, body.wrapped if body is not None else None, c.envelope, c.speedpak,
-                          tuple(self.shown_pose(c)), tuple(self._explode_offset(c.name))))
+                          c.doc(self.live_docs).revision, tuple(self.shown_pose(c)), tuple(self._explode_offset(c.name))))
         return self.revision, getattr(self, "large_assembly_mode", False), parts
 
     def mesh(self) -> dict:
@@ -2075,7 +2075,15 @@ class AssemblyDocument:
                 shape = self.speedpak_body(c, shown=True).moved(c.location(self.shown_pose(c)))
             # Large Assembly Mode: a coarser tessellation and no edges, for speed
             m = tessellate(shape, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2)
-            for f in m["faces"]:
+            doc = c.doc(self.live_docs)
+            if c.speedpak:
+                base = None if c.is_subassembly else doc.appearance.get("part") or doc.material.get("color")
+                colors = [base] * len(m["faces"])
+            else:
+                colors = _display_colors(doc, self._local_body(c, shown=True))
+            for i, f in enumerate(m["faces"]):
+                if len(colors) == len(m["faces"]) and colors[i]:
+                    f["color"] = colors[i]
                 f["id"] = f"{c.name}/{f['id']}"
                 f["component"] = c.name
                 if c.envelope:
@@ -2093,6 +2101,23 @@ class AssemblyDocument:
         if cache.get(c.name, (None,))[0] is not body:
             cache[c.name] = (body, defeature_shape(body, max_hole=None, max_fillet=None))
         return cache[c.name][1]
+
+
+def _display_colors(doc, body):
+    if isinstance(doc, AssemblyDocument):
+        colors = []
+        for child in doc.components:
+            if child.envelope:
+                continue
+            local = doc._local_body(child, shown=True)
+            if local is not None and local.solids():
+                colors.extend(_display_colors(child.doc(doc.live_docs), local))
+        count = len(body.faces())
+        return colors if len(colors) == count else [None] * count
+    base = doc.appearance.get("part") or doc.material.get("color")
+    if body is doc.body and (doc.appearance.get("faces") or doc.appearance.get("features")):
+        return [color or base for color in doc.face_colors()]
+    return [base] * len(body.faces())
 
 
 def _mate_residual(m, ea, eb, xa, xb, extra=None, xextra=None) -> list[float]:
