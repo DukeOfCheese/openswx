@@ -532,3 +532,33 @@ def test_surface_curve_parameters_on_a_torus(major):
         ring = 1000 * (major + minor * math.cos(v))
         expected = (ring * math.cos(angle), ring * math.sin(angle), 1000 * minor * math.sin(v))
         assert tuple(edge.position_at(k)) == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize("profile_z", [1, -1])
+@pytest.mark.parametrize("half", [1, -1])
+@pytest.mark.parametrize("stated", [True, False])
+def test_spherical_cap_on_either_half_of_the_profile(profile_z, half, stated):
+    """A cap of height 1 on a sphere of radius 3 has area 2 pi 3 1. The sphere is a full circle revolved about its
+    diameter; the half in use is given by the start and end parameters, or else by the side of the x axis. The normal
+    of a revolution is profile direction x rotation, so it points outward where the profile runs against the axis."""
+    import math
+    from build123d import Face
+    from nanocct.ShapeFix import ShapeFix_Face
+    # the profile is z cos t + x sin t (profile_z = 1) or its negative: t in (0, pi) is the +x or the -x half
+    first = 0. if profile_z == half else PI
+    against_axis = first == 0. if profile_z == 1 else first == PI
+    surface = {"base": (0, 0, 0), "axis": (0, 0, 1), "x_axis": (half, 0, 0), "profile": 2, "sense": "+",
+               "start_param": first if stated else None, "end_param": first + PI if stated else None}
+    reader = _xt_reader({
+        1: (68, surface),
+        2: (31, {"centre": (0, 0, 0), "normal": (0, 1, 0), "x_axis": (0, 0, profile_z), "radius": .003, "sense": "+"}),
+        10: (14, {"loop": 11, "surface": 1, "sense": "+" if against_axis else "-"}), 11: (15, {"fin": 12, "next": 0}),
+        12: (17, {"edge": 13, "vertex": 0, "other": 0, "forward": 12, "sense": "+", "curve": 0}),
+        13: (16, {"curve": 14, "fin": 12, "tolerance": None}),
+        14: (31, {"centre": (.002, 0, 0), "normal": (1, 0, 0), "x_axis": (0, 1, 0), "radius": math.sqrt(5) / 1000,
+                  "sense": "+"})})
+    fix = ShapeFix_Face(reader.face(10))
+    fix.Perform()
+    face = Face(fix.Face())
+    assert face.area == pytest.approx(6 * PI, rel=1e-6)
+    assert face.normal_at((3, 0, 0)).X == pytest.approx(1., abs=1e-6)

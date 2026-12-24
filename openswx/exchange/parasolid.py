@@ -1365,7 +1365,7 @@ class _Builder:
         if self.node(sidx)[0] == 68:
             sphere = self._spherical_revolution(sidx, surf, wires)
             if sphere is not None:
-                surf, reversed_axes = sphere, False
+                surf, reversed_axes = sphere, not self._outward_profile(self.node(sidx)[1])
         if any(self._ring(w) for w in wires):
             surf = self._periodic(surf)
         # XT loops keep the face on their left seen from the face normal; OCC reads wires against the
@@ -1428,8 +1428,29 @@ class _Builder:
                 if BRep_Tool.CurveOnSurface_s(edge, surface, TopLoc_Location())[0] is not None:
                     return None
                 ex.Next()
+        if self._outward_profile(record) is None:
+            return None
         return Geom_SphericalSurface(self._ax3(profile["centre"], record["x_axis"], record["axis"]),
                                      profile["radius"] * SCALE)
+
+    def _outward_profile(self, record):
+        """Does the normal of a revolved circle centred on the axis point away from the centre? Each half of the
+        circle sweeps the whole sphere, one with the normal outward and the other inward. The half in use lies
+        between the start and end parameters, or without them on the side of the x axis. The normal is profile
+        direction x rotation, so it points outward where the profile runs against the axis."""
+        import math
+        from nanocct.gp import gp_Vec
+        profile = self.node(record["profile"])[1]
+        x, normal = gp_Vec(self._dir(profile["x_axis"])), gp_Vec(self._dir(profile["normal"]))
+        y = normal.Crossed(x)
+        start, end = record.get("start_param"), record.get("end_param")
+        if start is None or end is None:
+            side = gp_Vec(self._dir(record["x_axis"]))
+            middle = math.atan2(side.Dot(y), side.Dot(x))
+        else:
+            middle = (start + end) / 2
+        along = (y * math.cos(middle) - x * math.sin(middle)).Dot(gp_Vec(self._dir(record["axis"])))
+        return along < 0 if abs(along) > 1e-6 else None  # None: the middle is on the axis, so on neither half
 
     @staticmethod
     def _spherical_zone(surface, wires):
