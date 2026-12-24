@@ -563,7 +563,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
-    from openswx.analysis.fea import at_rest, body_names, check_held, settled, strength
+    from openswx.analysis.fea import at_rest, body_names, check_held, settled, strength, unit_ties
     contacts = [c for c in connectors or [] if c.get("contact")]
     springs = [c for c in connectors or [] if not c.get("contact")]
     model = Model(body, element_size, target_elements, regions, separate=bool(connectors))
@@ -572,9 +572,9 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     for face, force in loads:
         nodes, w = model.face_shares(face)
         F.reshape(-1, 3)[nodes] += np.outer(w, np.asarray(force, float))
-    springs_K = _connector_matrix(model, springs, F) if springs else None
     if springs:
-        K = K + springs_K
+        K = K + _connector_matrix(model, springs, F)
+    ties = unit_ties(springs, lambda c: _connector_matrix(model, [c], F)) if model.solids else []
     fdofs = model.fixed_dofs(fixtures)
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
 
@@ -584,7 +584,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         body, at = np.zeros(model.nn, int), np.full(model.nn, -1)
         body[model.T] = model.dom[:, None] - 1
         at[model.T] = model.region[:, None]
-        return check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), springs_K, pairs, F)
+        return check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), ties, pairs, F)
     if contacts:
         K, U = _solve_contact(model, K, F, free, contacts, E, held, fdofs)
     else:

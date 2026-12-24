@@ -159,13 +159,14 @@ def material_stresses(vm: np.ndarray, region: np.ndarray, yields: list | None) -
     return [(name, np.nonzero(region == k)[0], vm[region == k]) for k, (name, _ys) in enumerate(yields or [])]
 
 
-def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pairs: list, F: np.ndarray) -> np.ndarray:
+def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, pairs: list, F: np.ndarray) -> np.ndarray:
     """Refuse a study of bodies that touch only through connectors and contact when a load can move one of them
-    freely. What holds each body as a rigid one is collected: the fixed nodes, the connectors' stiffness K (None
-    without any) and the closed contact pairs, along their normal only. A motion nothing resists has no answer
-    (the solver's would be round-off, 1e11 mm say) if the loads push that way. The ones they do not push are returned,
-    as the columns of (3 nodes, motions): the solver has to choose among them, see settled(). body: the body of each
-    node, numbered as names."""
+    freely. What holds each body as a rigid one is collected: the fixed nodes, the connectors and the closed contact
+    pairs, along their normal only. A motion nothing resists has no answer (the solver's would be round-off, 1e11 mm
+    say) if the loads push that way. The ones they do not push are returned, as the columns of (3 nodes, motions):
+    the solver has to choose among them, see settled(). body: the body of each node, numbered as names. ties: the
+    matrix of each connector at a stiffness of 1 N/mm, one for each way it holds (unit_ties): a soft spring holds a
+    body as surely as a stiff one, it only gives more."""
     n = len(names)
     x = coords - coords.mean(axis=0)
     size = float(np.abs(x).max()) or 1.0
@@ -180,9 +181,9 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pair
         R[own, 0, c + 5], R[own, 1, c + 5] = -Y, X
     f = R[np.asarray(sorted(fixed), int)].reshape(-1, 6 * n)
     Q = f.T @ f / max(1, len(f) // 3)
-    if K is not None and K.nnz:
-        flat = R.reshape(-1, 6 * n)
-        Q += flat.T @ (K @ flat) / abs(K).max() / len(coords)
+    flat = R.reshape(-1, 6 * n)
+    for K in ties:
+        Q += flat.T @ (K @ flat)
     if pairs:
         g = np.array([ax @ (R[j] - R[i]) for i, j, ax, _gap in pairs])
         Q += g.T @ g / len(g)
@@ -191,7 +192,7 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pair
     P = F.reshape(-1, 3)
     push = free.T @ np.einsum("nik,ni->k", R, P)
     if not free.shape[1] or np.linalg.norm(push) <= 1e-6 * np.linalg.norm(P, axis=1).sum():
-        return R.reshape(-1, 6 * n) @ free
+        return flat @ free
     way = (free @ push).reshape(n, 6)
     q = int(np.argmax(np.linalg.norm(way, axis=1)))
     t, turn = way[q, :3], way[q, 3:]
@@ -199,6 +200,13 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pair
            "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(t / np.linalg.norm(t), 6)) + "]")
     raise ValueError(f"{names[q]} is not held: the loads make it {how}, and no fixture, connector or closed contact stops "
                      "that (contact is frictionless and only pushes): add a fixture or a connector")
+
+
+def unit_ties(connectors: list, matrix) -> list:
+    """The connectors for check_held: matrix(connector) of each at 1 N/mm along its axis, and across it, where it has
+    any stiffness that way."""
+    return [matrix({**c, "kn": along, "kt": across, "preload": 0.0}) for c in connectors
+            for along, across, k in ((1.0, 0.0, c["kn"]), (0.0, 1.0, c["kt"])) if k > 0]
 
 
 def settled(free: np.ndarray, loose: np.ndarray) -> np.ndarray:
@@ -449,7 +457,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         w = adj[nodes] / adj[nodes].sum()
         for c, wc in zip(nodes, w):
             F[3 * c: 3 * c + 3] += np.asarray(force, float) * wc
-    bodies_K = Kg
+    ties = []
     contact_pairs = []  # (i, j, normal, gap): compression-only, handled by the active-set loop below
     for con in connectors or []:  # spring / bolt connectors between faces of separate bodies
         na, nb = nodes_near(con["a"]), nodes_near(con["b"])
@@ -471,18 +479,16 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         ax = ax / np.linalg.norm(ax)
         Pp = np.eye(3) - np.outer(ax, ax)
         cb = coords[nb]
-        rows_c, cols_c, vals_c = [], [], []
+        tied = []
         for i in na:  # pair with the nearest node of b measured across the axis (bolts: same radial position)
             dvec = cb - coords[i]
-            j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
-            kc = (con["kn"] * np.outer(ax, ax) + con["kt"] * Pp) / len(na)
-            for (r_, c_, sg) in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
-                for d1 in range(3):
-                    for d2 in range(3):
-                        rows_c.append(3 * r_ + d1)
-                        cols_c.append(3 * c_ + d2)
-                        vals_c.append(sg * kc[d1, d2])
-        Kg = Kg + coo_matrix((vals_c, (rows_c, cols_c)), shape=Kg.shape).tocsr()
+            tied.append((i, nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]))
+
+        def matrix(c, tied=tied, along=np.outer(ax, ax), across=Pp):
+            return _tie_matrix(tied, (c["kn"] * along + c["kt"] * across) / len(tied), nn)
+        Kg = Kg + matrix(con)
+        if m.get("parts"):
+            ties += unit_ties([con], matrix)
         if con.get("preload"):  # bolt pretension: equal and opposite clamping forces along the axis
             wa, wb = adj[na] / adj[na].sum(), adj[nb] / adj[nb].sum()
             sgn = np.sign(np.dot(coords[nb].mean(0) - coords[na].mean(0), ax)) or 1.0
@@ -493,7 +499,6 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     fdofs = np.array(sorted(3 * c + d for c in fixed for d in range(3)))
     free = np.setdiff1d(np.arange(3 * nn), fdofs)
     U = np.zeros(3 * nn)
-    springs_K = Kg - bodies_K
 
     def held(pairs):
         if not m.get("parts"):
@@ -501,7 +506,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         body = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]])
         at = np.full(nn, -1)
         at[conn] = m["region"][:, None]
-        return check_held(coords, body, body_names(body, at, yields), fixed, springs_K, pairs, F)
+        return check_held(coords, body, body_names(body, at, yields), fixed, ties, pairs, F)
     loose = held(contact_pairs)  # (with every contact closed, the most that can hold it)
     if contact_pairs:
         return _solve_contact(m, Kg, F, free, fdofs, contact_pairs, E, nu, material, fixed, held, loose, yields=yields)
@@ -537,11 +542,17 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
 
 
 def _pair_matrix(pairs, k_each, nn):
+    """The stiffness of springs along the normal of node pairs (i, j, normal, gap)."""
+    return _tie_matrix([(i, j) for i, j, _ax, _g in pairs], [k * np.outer(ax, ax) for (_i, _j, ax, _g), k in zip(pairs, k_each)], nn)
+
+
+def _tie_matrix(tied, k3, nn):
+    """The stiffness of springs between node pairs (i, j); k3: the 3 x 3 stiffness of all, or of each."""
     rows, cols, vals = [], [], []
-    for (i, j, ax, _g), k in zip(pairs, k_each):
-        if k == 0:
+    k3 = np.broadcast_to(np.asarray(k3, float), (len(tied), 3, 3))
+    for (i, j), kc in zip(tied, k3):
+        if not kc.any():
             continue
-        kc = k * np.outer(ax, ax)
         for r_, c_, sg in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
             for d1 in range(3):
                 for d2 in range(3):

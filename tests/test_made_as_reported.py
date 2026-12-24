@@ -781,6 +781,40 @@ def test_a_block_the_load_can_push_away_is_refused(mesh, force, how):
         stacked(mesh, force)
 
 
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("stiff, soft", [(1e7, 0.5), (1e10, 0.01)])
+def test_a_soft_spring_holds_beside_a_stiff_one(mesh, stiff, soft):
+    """Springs in a row under 10 N: 10 / stiff + 10 / soft (the blocks give 1e-4 mm). The soft one was lost beside the
+    stiff one, and its block refused as not held."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    row = [Pos(0, 0, 20 * k) * Box(10, 10, 10, align=LOW) for k in range(3)]
+
+    def end(sol, sgn):
+        return max(sol.faces(), key=lambda f: sgn * f.center().Z)
+    springs = [{"a": end(row[k], 1), "b": end(row[k + 1], -1), "axis": [0, 0, 1], "kn": kn, "kt": kn} for k, kn in enumerate((stiff, soft))]
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    material = {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}
+    r = solve(Compound(row), material, [end(row[0], -1)], [(end(row[2], 1), (0, 0, -10))], 5.0, connectors=springs)
+    assert r["max_displacement"] == pytest.approx(10 / stiff + 10 / soft, rel=1e-4)
+    assert r["reaction"] == pytest.approx([0, 0, 10], abs=1e-4)
+    springs[1]["kt"] = 0  # nothing across: a push that way is refused, and one along it is not
+    r = solve(Compound(row), material, [end(row[0], -1)], [(end(row[2], 1), (0, 0, -10))], 5.0, connectors=springs)
+    assert r["max_displacement"] == pytest.approx(10 / stiff + 10 / soft, rel=1e-4)
+    with pytest.raises(ValueError, match=r"body 3 is not held: the loads make it slide along \[1, 0, 0\]"):
+        solve(Compound(row), material, [end(row[0], -1)], [(end(row[2], 1), (10, 0, 0))], 5.0, connectors=springs)
+
+
+@pytest.mark.parametrize("command", ["simulation_run", "frequency_run"])
+def test_a_component_whose_material_has_no_poisson_ratio_is_named(command):
+    pulled_bars(("Steel", "AISI 1020", 5, 2000), ("Odd", "6061-T6 (SS)", 10, 1000))
+    S.APP.documents["Odd"].material["poisson"] = None
+    with pytest.raises(Exception, match="Poisson ratio.* to Odd-1's part first"):
+        call(command, {"mesh": "voxel", "element_size": 5})
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])
