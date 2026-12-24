@@ -8,6 +8,7 @@ import asyncio
 import json
 import socket
 import threading
+import time
 
 import pytest
 
@@ -207,7 +208,7 @@ def test_the_new_address_has_its_own_host_header_and_query(world, monkeypatch):
 
 
 def test_a_server_under_a_path_keeps_region_paths_right(world):
-    world.directory = A
+    world.answer = lambda method, host, path, body: httpx.Response(200, json=[])
     r = regions.of(A + "/collab")
     r.allow([{"id": "us", "api_base": B + "/eu/"}])
     r.learn_orgs([{"id": "ob", "api_base": B + "/eu"}])
@@ -1368,10 +1369,8 @@ def test_a_removed_region_ends_once_no_organisation_names_it(world, monkeypatch)
     world.listed = [HOME]
     world.orgs = {"oa": A, "ob": A}
     restart()
-    with pytest.raises(httpx.ConnectError):
-        get("/api/documents/dz")
-    get("/api/orgs")
-    assert get("/api/documents/dz").status_code == 404
+    assert get("/api/documents/dz").status_code == 404  # (the organisations are read first, and none is in US)
+    assert [p for _m, _h, p, *_ in world.seen if p == "/api/orgs"][-1:] == ["/api/orgs"]
     restart()
     assert get("/api/documents/dz").status_code == 404
 
@@ -1665,11 +1664,73 @@ def test_a_stalled_answer_from_one_region_holds_nobody_else_up(monkeypatch):
         reader.join(20)
 
 
-@pytest.mark.parametrize("module", [net, blobs], ids=["net", "blobs"])
-def test_the_route_is_not_read_on_the_event_loop(module):
-    import inspect
-    text = inspect.getsource(module)
-    assert "to_thread(home.base_for" in text or "to_thread(lambda: regions.of(server).base_for" in text
+def held(lock):
+    """A thread takes `lock` and keeps it until the event returned is set."""
+    taken, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            taken.set()
+            release.wait(10)
+    threading.Thread(target=hold, daemon=True).start()
+    assert taken.wait(5)
+    return release
+
+
+def test_a_blob_request_does_not_wait_for_the_lock_on_the_event_loop():
+    sign_in()
+
+    async def answer(request):
+        return httpx.Response(200, json=[])
+    http = blobs.Http(httpx.MockTransport(answer))
+    release = held(regions.of(A)._mu)
+
+    async def run():
+        task = asyncio.create_task(http.missing(A, TOKEN, "pa", ["x"]))
+        ticks, start = 0, time.monotonic()
+        while time.monotonic() - start < 0.5:
+            await asyncio.sleep(0.02)
+            ticks += 1
+        release.set()
+        return ticks, await asyncio.wait_for(task, 10)
+    ticks, got = asyncio.run(run())
+    assert ticks >= 5 and got == []
+
+
+def test_connecting_a_part_does_not_wait_for_the_lock_on_the_event_loop(two, monkeypatch):
+    a, b = two
+    sign_in(a.url)
+    with auth.shared(a.url) as c:
+        for path in ("/api/orgs", "/api/orgs/ob/projects", "/api/projects/pb/documents"):
+            assert c.get(path).status_code == 200
+    locate, holding = regions.Regions.locate, []
+
+    def located(self, document, token):
+        got = locate(self, document, token)
+        if not holding:
+            holding.append(held(self._mu))  # (taken before the address is asked for)
+        return got
+    monkeypatch.setattr(regions.Regions, "locate", located)
+    n = connect(Part(a.url))
+    try:
+        wait_for(lambda: holding)
+        ticks = []
+
+        async def tick():
+            while len(ticks) < 1000:
+                await asyncio.sleep(0.02)
+                ticks.append(1)
+        ticking = asyncio.run_coroutine_threadsafe(tick(), n._loop)
+        threading.Event().wait(0.5)
+        ran = len(ticks)
+        holding[0].set()
+        wait_for(lambda: any(s[0] == "WS" for s in b.seen))
+        ticking.cancel()
+    finally:
+        for release in holding:
+            release.set()
+        n.stop()
+    assert ran >= 5
 
 
 # ---------------------------------------------------------------------------------- 502, 503, 504 on listings
@@ -1815,3 +1876,95 @@ def test_a_busy_region_is_named_too(world):
     world.status[B] = 503
     with pytest.raises(cloud.OfflineError, match="us-1.example.com"):
         cloud.root().project_documents("pb")
+
+
+# ---------------------------------------------------------------- a new sign-in, a region left off the list
+
+
+def test_a_404_before_the_organisations_were_read_is_checked_against_them(world, monkeypatch):
+    from openswx.files import cloud
+    forgotten = keep_in_recent(monkeypatch)
+    world.listed = [HOME]
+    sign_in()
+    with pytest.raises(cloud.OfflineError):
+        stat("db")  # (a kept part opened first)
+    assert regions.of(A).confirm_gone("db", TOKEN) is False
+    assert not forgotten
+    asked = [a for _m, h, p, a, _b in world.seen if h == A and p == "/api/orgs"]
+    assert asked and set(asked) == {f"Bearer {TOKEN}"}
+
+
+def test_a_404_is_believed_once_the_organisations_were_read(world):
+    sign_in()
+    for _ in range(2):
+        assert get("/api/documents/dz").status_code == 404
+    assert [p for _m, _h, p, *_ in world.seen].count("/api/orgs") == 1
+
+
+@pytest.mark.parametrize("failure", [500, "down"])
+def test_a_404_is_not_believed_when_the_organisations_cannot_be_read(world, failure):
+    w = world.answer
+
+    def answer(method, host, path, body):
+        if path == "/api/orgs":
+            if failure == "down":
+                raise httpx.ConnectError("down")
+            return httpx.Response(failure, json={"detail": "x"})
+        return w(method, host, path, body)
+    world.answer = answer
+    sign_in()
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/dz")
+
+
+def test_an_ordinary_servers_404_asks_nothing_more(world):
+    world.server_body, world.split, world.listed = {"protocol": 2}, False, []
+    world.orgs = {"oa": A}
+    sign_in()
+    assert get("/api/documents/dz").status_code == 404
+    assert [p for _m, _h, p, *_ in world.seen if p.startswith("/api/orgs")] == []
+
+
+# -------------------------------------------------------------- an answer that arrives after another signs in
+
+
+def bob_takes_over_during(world, path, then):
+    """While Ada's request for `path` is in flight, she signs out, Bob signs in and `then` runs."""
+    w, done = world.answer, []
+
+    def answer(method, host, got, body):
+        out = w(method, host, got, body)
+        if got == path and not done:
+            done.append(1)
+            auth.forget()
+            auth._remember(A, {"token": "bob", "user": {"id": "u2", "name": "Bob"}})
+            then()
+        return out
+    world.answer = answer
+
+
+def saved():
+    return next(iter(json.loads((auth.folder() / "regions.json").read_text(encoding="utf-8")).values()))
+
+
+def test_a_late_answer_is_not_learned_for_the_next_account(world):
+    sign_in()
+    get("/api/orgs")
+    bob_takes_over_during(world, "/api/orgs/ob/projects", lambda: get("/api/orgs"))
+    get("/api/orgs/ob/projects")
+    assert saved()["user"] == "u2" and saved()["projects"] == {}
+    assert regions.of(A)._maps["projects"] == {}
+
+
+def test_a_late_listing_does_not_drop_what_the_next_account_has(world):
+    sign_in()
+    get("/api/orgs")
+
+    def bob():
+        world.orgs, world.listed = {"oc": B}, [HOME]
+        restart()  # (Bob's run reads the list as it now is)
+        get("/api/orgs")
+    bob_takes_over_during(world, "/api/orgs", bob)
+    get("/api/orgs")
+    assert saved()["user"] == "u2" and saved()["unlisted"] == ["oc"]
+    assert "ob" not in saved()["orgs"]

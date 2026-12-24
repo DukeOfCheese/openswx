@@ -145,6 +145,7 @@ class Regions:
         self._missing: list[str] = []  # (addresses listed before that the list now lacks)
         self._unlisted: list[str] = []  # (organisations whose region the list lacks, as the server says)
         self._held, self._dirty = 0, False
+        self.orgs_read = False  # (every organisation was listed in this run)
         self._mu = threading.RLock()
         self._listed: list[dict] = []
         self._maps: dict[str, dict[str, str]] = {k: {} for k in _KINDS}
@@ -172,7 +173,7 @@ class Regions:
 
     def _clear(self) -> None:
         self._listed, self.fresh, self.stale, self.unread, self._missing = [], False, False, False, []
-        self._unlisted = []
+        self._unlisted, self.orgs_read = [], False
         for m in self._maps.values():
             m.clear()
 
@@ -241,6 +242,13 @@ class Regions:
                 if not self._held and self._dirty:
                     self._dirty = False
                     self._save()
+
+    @contextlib.contextmanager
+    def learning(self, who: str):
+        """batch(), for the answer to a request made while `who` was signed in: yields False when another account has
+        taken over since, and then nothing is to be learned."""
+        with self.batch():
+            yield who == self._user
 
     def forget(self) -> None:
         with self._mu:
@@ -431,6 +439,7 @@ class Regions:
             known = said | {_address(r["api_base"]) for r in self._listed}
             if not lost:
                 self._put("direct", [(k, None) for k, v in self._maps["direct"].items() if _address(v) not in known])
+            self.orgs_read = True
 
     def _org_of(self, kind: str, ident: str) -> str | None:
         """The organisation of what a path names, when known."""
@@ -572,6 +581,7 @@ class RegionTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         regions = of(self.server)
+        who = regions._account()  # (what the answer says is for this account only)
         base = httpx.URL(self.server)
         prefix = base.raw_path.rstrip(b"/")
         raw = request.url.raw_path
@@ -614,15 +624,15 @@ class RegionTransport(httpx.BaseTransport):
         address = regions.base_for(path)
         response = send(address)
         if response.status_code == 421:
-            new = self._elsewhere(regions, path, address, response, request)
+            new = self._elsewhere(regions, path, address, response, request, who)
             if new is not None:
                 response.close()
                 address, response = new, send(new)
         if response.status_code == 404 and _owner(path) is not None:
-            address, response = self._search(regions, path, address, response, request, send)
+            address, response = self._search(regions, path, address, response, request, send, who)
         if response.status_code < 300:
             try:
-                self._learn(regions, request, path, address, response)
+                self._learn(regions, request, path, address, response, who)
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 log.exception("could not learn the region of %s", path)
         return response
@@ -646,7 +656,28 @@ class RegionTransport(httpx.BaseTransport):
         regions.allow(info.get("regions", []))
         return True
 
-    def _elsewhere(self, regions: Regions, path: str, asked: str, response, request) -> str | None:
+    def _read_orgs(self, regions: Regions, request: httpx.Request, who: str) -> bool:
+        """GET /api/orgs with the request's token, to learn which organisations are in a region the list lacks.
+        False: they could not be read."""
+        headers = {k: v for k in ("authorization",) if (v := request.headers.get(k)) is not None}
+        timeout = request.extensions.get("timeout") or httpx.Timeout(_TIMEOUT).as_dict()
+        try:
+            r = self.inner.handle_request(httpx.Request("GET", self.server + "/api/orgs", headers=headers,
+                                                        extensions={"timeout": timeout}))
+            try:
+                got = _json(r) if r.status_code == 200 else None
+            finally:
+                r.close()
+        except httpx.HTTPError:
+            return False
+        if not isinstance(got, list) or not all(isinstance(o, dict) and isinstance(o.get("id"), str) for o in got):
+            return False
+        with regions.learning(who) as same:
+            if same:
+                regions.listing(got)
+        return same
+
+    def _elsewhere(self, regions: Regions, path: str, asked: str, response, request, who: str) -> str | None:
         """The address a 421 names, when the request may be repeated there."""
         api_base = _api_base(response)
         if api_base is None:
@@ -656,9 +687,10 @@ class RegionTransport(httpx.BaseTransport):
         new = regions.listed_address(api_base)
         if new is None or _address(new) == _address(asked):
             return None
-        return new if regions.moved(path, api_base) or new == regions.base_for(path) else None
+        with regions.learning(who) as same:
+            return new if same and (regions.moved(path, api_base) or new == regions.base_for(path)) else None
 
-    def _search(self, regions: Regions, path: str, asked: str, response, request, send):
+    def _search(self, regions: Regions, path: str, asked: str, response, request, send, who: str):
         """A 404 for something of an organisation: (address, answer) of the region that has it, else the 404. The
         404 stands only when the list was read in this run, every listed region said it has not got it, and that
         proves it (Regions.proves_gone); else it is an error, as then "not found" is not known."""
@@ -708,11 +740,15 @@ class RegionTransport(httpx.BaseTransport):
             if said is False:
                 response.close()
                 if other.status_code < 300 or other.status_code == 403:
-                    regions.found(path, address)
+                    with regions.learning(who) as same:
+                        if same:
+                            regions.found(path, address)
                 return address, other
             if said is None:
                 failed = unknown(f"a region answered HTTP {other.status_code}")
             other.close()
+        if failed is None and regions.had() and not regions.orgs_read and not self._read_orgs(regions, request, who):
+            failed = unknown("the organisations could not be listed, so \"not found\" is not certain")
         if failed is None and not regions.proves_gone(path):
             failed = unknown("the server's list of regions lacks one, so \"not found\" is not certain")
         if failed is not None:
@@ -722,7 +758,7 @@ class RegionTransport(httpx.BaseTransport):
 
     # ------------------------------------------------------------------------------------- learning from answers
 
-    def _learn(self, regions: Regions, request, path: str, address: str, response) -> None:
+    def _learn(self, regions: Regions, request, path: str, address: str, response, who: str) -> None:
         seg = [unquote(s) for s in path.split("/")[1:]]
         if len(seg) < 2 or seg[0] != "api":
             return
@@ -744,14 +780,17 @@ class RegionTransport(httpx.BaseTransport):
             if (said or regions.listed()) and (not regions.fresh
                                                or any(regions.listed_address(u) is None for u in said)):
                 self._refresh(regions, request)
-            if regions.had() or any(unlisted(o) for o in every):
-                if method == "GET" and isinstance(got, list) and len(every) == len(got) \
-                        and all(isinstance(o.get("id"), str) for o in every):
-                    regions.listing(every)
-                else:
-                    regions.learn_orgs(rows)
-            elif every and not said:
-                regions.allow([])  # (no api_base: a server without regions)
+            with regions.learning(who) as same:
+                if not same:
+                    return
+                if regions.had() or any(unlisted(o) for o in every):
+                    if method == "GET" and isinstance(got, list) and len(every) == len(got) \
+                            and all(isinstance(o.get("id"), str) for o in every):
+                        regions.listing(every)
+                    else:
+                        regions.learn_orgs(rows)
+                elif every and not said:
+                    regions.allow([])  # (no api_base: a server without regions)
             return
         if not regions.listed():  # (no regions: nothing else to know)
             return
@@ -762,8 +801,9 @@ class RegionTransport(httpx.BaseTransport):
         if last == "content" and regions.resolved(f"/api/documents/{seg[2]}") is not None:
             reads = False  # (a large answer: read only if needed)
         got = _json(response) if reads else None  # (from the network: before the lock is taken)
-        with regions.batch():
-            self._learn_owned(regions, seg, address, got)
+        with regions.learning(who) as same:
+            if same:
+                self._learn_owned(regions, seg, address, got)
 
     def _learn_owned(self, regions: Regions, seg: list[str], address: str, got) -> None:
         """What the answer about an organisation's things (/api/<kind>/...) says."""
