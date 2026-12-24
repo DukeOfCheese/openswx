@@ -12,6 +12,10 @@ from openswx.core import assembly as asm_mod
 from openswx.system import snapshots
 
 STOPPED = "stopped by the test"
+# A mate counts as met when each of its residuals is within MET (1e-6: the gap in mm, each component of a face's
+# direction). A corner up to 18 mm (half a plate's diagonal) from the middle of its face is then this close to its place:
+# 1e-6 + 18 * sqrt(2) * 1e-6 = 2.6e-5.
+PLACED = 3e-5  # mm
 # Where contradictory mates settle is known less well than where mates are met. The solver stops once a step lowers the sum
 # of squares by less than 1e-12 of it (ftol). For gaps of 0 and v mm that sum is 2 (v/2)^2 + 2 d^2 at d mm from halfway,
 # so for v = 8 a last step can be sqrt(1e-12 * 32 / 2) = 4e-6 mm, and several such steps can be left. 25 of them:
@@ -116,7 +120,7 @@ def busy(asm) -> None:
     screw["unwrap"] = {"a": 0.0, "b": 2.5 * math.pi * axis[1]}
     placed = block.x.copy()
     assert not asm.solve()["failing"]
-    np.testing.assert_allclose(block.x, placed, atol=1e-6)
+    np.testing.assert_allclose(block.x, placed, atol=PLACED)
     assert abs(screw["unwrap"]["b"]) == pytest.approx(2.5 * math.pi)
     S.call("component_pattern", {"components": ["Block-3"], "kind": "linear", "count": 2, "spacing": 40, "direction": [0, 1, 0]})
     S.call("save_alternate_position", {"name": "Then"})
@@ -300,7 +304,7 @@ def test_a_motion_study_leaves_the_turns_as_they_were(asm):
     name = mate(asm, "distance", ("Plate-1", (0, 1, 0)), ("Plate-2", (0, -1, 0)), value=5)
     before = everything(asm)
     frames = asm.motion(name, 5, 9, 3)
-    assert [f["poses"]["Plate-2"][4] for f in frames] == pytest.approx([6 + 5, 6 + 7, 6 + 9], abs=1e-6)
+    assert [f["poses"]["Plate-2"][4] for f in frames] == pytest.approx([6 + 5, 6 + 7, 6 + 9], abs=PLACED)
     assert everything(asm) == before
 
 
@@ -321,7 +325,7 @@ def test_a_solve_that_meets_every_mate_moves_no_other_component(asm, monkeypatch
     monkeypatch.setattr(asm_mod, "_run", drifts)
     assert not asm.solve()["failing"]
     after = poses(asm)
-    assert block.to_world([0, 0, 0])[0] == pytest.approx(30, abs=1e-6) and after["Block-1"] != before["Block-1"]
+    assert block.to_world([0, 0, 0])[0] == pytest.approx(30, abs=PLACED) and after["Block-1"] != before["Block-1"]
     assert {n: x for n, x in after.items() if n != "Block-1"} == {n: x for n, x in before.items() if n != "Block-1"}
 
 
@@ -333,7 +337,7 @@ def test_a_kept_contradiction_moves_no_other_component(asm):
     after = poses(asm)
     assert after["Block-3"] == before["Block-3"]
     for name in ("Block-2", "Plate-2"):  # (their own mate was met already)
-        np.testing.assert_allclose(after[name], before[name], atol=1e-6)
+        np.testing.assert_allclose(after[name], before[name], atol=PLACED)
     assert status["failing"] == ["Coincident1", "Kept"] and status["state"] == "over_defined"
     assert status["dof"]["Block-3"] == 6
     # least squares between 0 and 5 mm off the 30 mm plate: 2.5
@@ -386,7 +390,7 @@ def test_a_group_that_can_be_met_is_met_beside_one_that_cannot(asm):
     contradict(asm)
     mate(asm, "distance", ("Plate-1", (0, 0, 1)), ("Block-2", (0, 0, -1)), value=11)
     p, q = (asm._local_entity(asm.face_ref_for(face(asm, c, n))) for c, n in (("Plate-1", (0, 0, 1)), ("Block-2", (0, 0, -1))))
-    assert q[0].to_world(q[2])[2] - p[0].to_world(p[2])[2] == pytest.approx(11, abs=1e-6)
+    assert q[0].to_world(q[2])[2] - p[0].to_world(p[2])[2] == pytest.approx(11, abs=PLACED)
     assert asm.status["failing"] == ["Coincident1", "Kept"]
 
 
@@ -421,8 +425,8 @@ def test_a_retry_turns_only_the_group_that_fails(asm, locked):
     mate(asm, "coincident", ("Plate-1", (1, 0, 0)), ("Block-1", (1, 0, 0)))
     assert not asm.status["failing"]
     b = asm.component("Block-1")
-    np.testing.assert_allclose(b.dir_to_world([1, 0, 0]), [-1, 0, 0], atol=1e-6)  # turned to face the plate
-    assert b.to_world([14, 0, 0])[0] == pytest.approx(30, abs=1e-6)
+    np.testing.assert_allclose(b.dir_to_world([1, 0, 0]), [-1, 0, 0], atol=asm_mod.MET)  # turned to face the plate
+    assert b.to_world([14, 0, 0])[0] == pytest.approx(30, abs=PLACED)
     for name in ("Block-2", "Block-3", "Plate-2"):
         np.testing.assert_allclose(poses(asm)[name], before[name], atol=asm_mod.MET if locked else 0)
 
@@ -431,7 +435,7 @@ def test_a_turn_that_meets_nothing_is_not_kept(asm):
     """Two gaps for one pair of faces: turned over or not, 2.5 mm is missing on each side."""
     contradict(asm)
     S.call("move_component", {"name": "Block-1", "position": [32.5, 0, 0], "rotation_deg": [0, 0, 0]})
-    np.testing.assert_allclose(asm.component("Block-1").x, [0, 0, 0, 32.5, 0, 0], atol=1e-6)
+    np.testing.assert_allclose(asm.component("Block-1").x, [0, 0, 0, 32.5, 0, 0], atol=HALFWAY)
 
 
 # --- what the solver leaves alone can still be moved
