@@ -2,12 +2,17 @@
 
 The part is seen from the tool side as a height map (the highest material over each point, from the
 tessellated body). Z-level roughing clears every level down to the part's bottom with a zig-zag and a
-contour pass that keep `leave` mm of stock on walls and floors; finishing then takes the walls (a contour
-pass at each level) and the flat floors (found from the B-rep's upward planar faces) to size. The tool
-centre is kept `tool radius + leave + one cell` from the nearest material cell, so the raster never lets the
-tool into the part: the cell size (`tolerance`) is the precision. Holes along the tool axis (B-rep cylinders,
+contour pass that keep `leave` mm of stock on walls and floors, going around the outside of the part however
+thin the stock is there; finishing then takes the walls (a contour
+pass at each level) and the flat floors (found from the B-rep's upward planar faces) to size. The raster only
+finds the way: the distance from the tool centre to the part is measured to the part's own outline above the
+cutting level (_Outline), so walls thinner than a cell count too. The tool keeps the tool radius, `leave` and a
+margin of about a quarter of a cell (_slack: the tessellation, the straight chords of the path and the
+interpolation between cells) away, so what is not exact leaves material and never cuts into the part. Only a
+3D finish (finish_3d) works on the height map alone, and beside a steep wall is exact to within a cell. Holes along the tool axis (B-rep cylinders,
 grouped by axis and radius, reachable from above) are drilled with canned cycles and left out of the
-milling. A stock-removal simulation on the same raster reports gouges (none expected) and the material left.
+milling. A stock-removal simulation on the same raster reports gouges (none expected) and the material left,
+with a warning that gives the amount and the reason where it is more than the raster's precision.
 """
 
 from __future__ import annotations
@@ -50,10 +55,39 @@ def setup_rotation(setup: str) -> np.ndarray:
     return R[s]
 
 
+def _mesh(body, tolerance: float):
+    """The body's triangles, at most `tolerance` mm off its faces. On a copy: the body may carry a coarser mesh for
+    the display, and build123d's own tolerance is relative to the size of each edge."""
+    from build123d import Compound
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from nanocct.BRepMesh import BRepMesh_IncrementalMesh
+    copy = BRepBuilderAPI_Copy(body.wrapped, False, False).Shape()
+    BRepMesh_IncrementalMesh(copy, tolerance, False, 0.5, True)
+    return Compound(copy).tessellate(1e9)  # (only reads the mesh that is there)
+
+
 def heightmap(V: np.ndarray, T: np.ndarray, x0: float, y0: float, cell: float, n: tuple) -> np.ndarray:
     """Highest triangle over each cell centre (machine coordinates); -inf where there is none."""
+    H = np.full(n, -np.inf)
+    for at, m, z, _up in _triangles(V, T, x0, y0, cell, n, 1e-9):
+        sub = H[at]
+        np.maximum(sub, np.where(m, z, -np.inf), out=sub)
+    return H
+
+
+def thickness(V: np.ndarray, T: np.ndarray, grid) -> np.ndarray:
+    """Solid material along the tool axis through each cell (upward triangles less downward ones). Sampled a
+    hair off the cell centres, so that a line never runs along an edge two triangles share."""
+    out = np.zeros(grid.n)
+    dx, dy = grid.cell * 1.234e-4, grid.cell * 2.718e-4
+    for at, m, z, up in _triangles(V, T, grid.x0 + dx, grid.y0 + dy, grid.cell, grid.n, 0.0):
+        out[at] += np.where(m, z if up else -z, 0.0)
+    return out
+
+
+def _triangles(V, T, x0, y0, cell, n, tol):
+    """The cells under each triangle: (index of the block, mask in it, height there, faces up)."""
     nx, ny = n
-    H = np.full((nx, ny), -np.inf)
     P = V[T]  # (m, 3, 3)
     a, b, c = P[:, 0], P[:, 1], P[:, 2]
     area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
@@ -70,13 +104,10 @@ def heightmap(V: np.ndarray, T: np.ndarray, x0: float, y0: float, cell: float, n
         w0 = ((pb[0] - X) * (pc[1] - Y) - (pc[0] - X) * (pb[1] - Y)) / ar
         w1 = ((pc[0] - X) * (pa[1] - Y) - (pa[0] - X) * (pc[1] - Y)) / ar
         w2 = 1 - w0 - w1
-        m = (w0 >= -1e-9) & (w1 >= -1e-9) & (w2 >= -1e-9)
+        m = (w0 >= -tol) & (w1 >= -tol) & (w2 >= -tol)
         if not m.any():
             continue
-        z = w0 * pa[2] + w1 * pb[2] + w2 * pc[2]
-        sub = H[i0:i1 + 1, j0:j1 + 1]
-        np.maximum(sub, np.where(m, z, -np.inf), out=sub)
-    return H
+        yield (slice(i0, i1 + 1), slice(j0, j1 + 1)), m, w0 * pa[2] + w1 * pb[2] + w2 * pc[2], ar > 0
 
 
 # marching squares: corners b0 (i, j), b1 (i+1, j), b2 (i+1, j+1), b3 (i, j+1); edges B, R, T, L
@@ -233,6 +264,64 @@ def _runs(row: np.ndarray, xs: np.ndarray) -> list[tuple[float, float]]:
     return out
 
 
+def _along(A: np.ndarray, B: np.ndarray, step: float) -> np.ndarray:
+    """Points on the segments A-B (k, 3), ends included, at most `step` apart in plan."""
+    n = np.ceil(np.hypot(*(B - A)[:, :2].T) / step).astype(int) + 2
+    first = np.repeat(np.cumsum(n) - n, n)
+    t = (np.arange(n.sum()) - first) / np.repeat(n - 1, n)
+    return np.repeat(A, n, axis=0) + np.repeat(B - A, n, axis=0) * t[:, None]
+
+
+def _lifted(z: np.ndarray, by: float, floors: list) -> np.ndarray:
+    """Heights raised by what a curved face can be above its mesh, but never past a flat floor: what ends at the
+    floor's height does not stand above it."""
+    out = z + by
+    for f in floors:
+        out = np.where((z <= f + 1e-6) & (out > f), np.maximum(z, f), out)
+    return out
+
+
+class _Outline:
+    """The edge, in plan, of the part's material above any height: points at most half a cell apart on the mesh
+    edges above it and on the section there. Unlike the height map it misses nothing between cell centres. V is
+    lifted (_lifted)."""
+
+    def __init__(self, V, T, grid):
+        self.grid, self.P = grid, V[T]
+        e = np.unique(np.sort(np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]), axis=1), axis=0)
+        self.edges = _along(V[e[:, 0]], V[e[:, 1]], grid.cell / 2)
+
+    def add_circle(self, x, y, radius, z):
+        a = np.linspace(0, 2 * math.pi, int(4 * math.pi * radius / self.grid.cell) + 8)
+        self.edges = np.vstack([self.edges, np.stack([x + radius * np.cos(a), y + radius * np.sin(a), np.full(len(a), z)], 1)])
+
+    def at(self, z, over):
+        """The points (k, 2) for the material above z; over: the cells it covers (what lies well inside them is
+        left out)."""
+        from scipy.ndimage import binary_erosion
+        up = self.P[:, :, 2] > z
+        cut = up.any(axis=1) & ~up.all(axis=1)
+        ends = []
+        if cut.any():
+            P, up = self.P[cut], up[cut]
+            odd = np.argmax(up == (up.sum(axis=1) == 1)[:, None], axis=1)  # the corner alone on its side of z
+            k = np.arange(len(P))
+            for j in (1, 2):
+                a, b = P[k, odd], P[k, (odd + j) % 3]
+                ends.append(a + (b - a) * ((z - a[:, 2]) / (b[:, 2] - a[:, 2]))[:, None])
+        Q = np.vstack([self.edges[self.edges[:, 2] > z]] + ([_along(*ends, self.grid.cell / 2)] if ends else []))[:, :2]
+        return Q[~binary_erosion(over, np.ones((3, 3), bool))[self.grid.idx(Q[:, 0], Q[:, 1])]]
+
+    def missed(self, H):
+        """H with the heights of what lies between its cell centres, such as a wall thinner than a cell."""
+        from scipy.ndimage import maximum_filter
+        at = self.grid.idx(self.edges[:, 0], self.edges[:, 1])
+        new = self.edges[:, 2] > maximum_filter(H, 3)[at] + 0.05 * self.grid.cell
+        out = H.copy()
+        np.maximum.at(out, (at[0][new], at[1][new]), self.edges[new, 2])
+        return out
+
+
 class _Grid:
     def __init__(self, x0, y0, cell, n):
         self.x0, self.y0, self.cell, self.n = x0, y0, cell, n
@@ -246,13 +335,32 @@ class _Grid:
         return i, j
 
 
-def _clear_field(H, grid, z, clearance, box):
-    """>= 0 where the tool centre may go at level z: away from material above z, inside the box."""
+CHORD = 0.1  # how far the path's straight chords may be off its contour, in cells
+MESH = 0.125  # how far the tessellation may be off the part's faces, in cells
+LINK = 0.02  # how far a move between passes may be inside the limit, in cells
+
+
+def _slack(cell: float, r: float) -> float:
+    """What the tool stays away beyond its radius, for all that is not exact: the above, and the distance to the
+    part taken straight between points a cell apart (it is off by at most cell squared / 8 r along each axis)."""
+    return (CHORD + MESH + LINK) * cell + cell * cell / (2 * r)
+
+
+def _clear_field(H, outline, grid, z, clearance, box):
+    """>= 0 where the tool centre may go at level z: `clearance` away from material above z, inside the box. The
+    distance is exact near the limit, and to the nearest cell elsewhere."""
     from scipy.ndimage import distance_transform_edt
-    forbidden = H > z + 1e-6
-    D = distance_transform_edt(~forbidden) * grid.cell if forbidden.any() else np.full(H.shape, 1e9)
-    out = np.minimum.reduce([grid.X - box[0], box[2] - grid.X, grid.Y - box[1], box[3] - grid.Y])
-    return np.minimum(D - clearance, out)
+    from scipy.spatial import cKDTree
+    z += 1e-6  # (a floor at z is not above it)
+    over = H > z
+    P = outline.at(z, over)
+    near = over.copy()
+    near[grid.idx(P[:, 0], P[:, 1])] = True
+    F = (distance_transform_edt(~near) * grid.cell if near.any() else np.full(H.shape, 1e9)) - clearance
+    band = (np.abs(F) <= 2.5 * grid.cell) & ~over
+    if band.any():
+        F[band] = cKDTree(P).query(np.stack([grid.X[band], grid.Y[band]], 1))[0] - clearance
+    return np.minimum.reduce([F, grid.X - box[0], box[2] - grid.X, grid.Y - box[1], box[3] - grid.Y])
 
 
 def _passes_zigzag(F, grid, z, stepover, restrict=None):
@@ -273,16 +381,16 @@ def _passes_zigzag(F, grid, z, stepover, restrict=None):
     return passes
 
 
-def _passes_contour(F, grid, z, tol, restrict=None):
+def _passes_contour(F, grid, z, r, stock):
     """Contour passes on F = 0 at level z, oriented with the cleared side on the left (the material wall
-    on the right: climb milling with an M3 spindle)."""
+    on the right: climb milling with an M3 spindle). A loop that keeps a tool of radius r off the stock box cuts
+    nothing and is left out."""
     out = []
     for P in contours(F, grid.x0, grid.y0, grid.cell):
-        if restrict is not None:
-            i, j = grid.idx(P[:, 0], P[:, 1])
-            if not restrict[i, j].any():
-                continue
-        P = simplify(P, tol)
+        outside = np.maximum(np.maximum(stock[:2] - P, P - stock[2:]), 0.0)
+        if np.hypot(*outside.T).min() >= r - 1e-6:
+            continue
+        P = simplify(P, CHORD * grid.cell)
         if len(P) < 3:
             continue
         d = P[1] - P[0]
@@ -318,11 +426,13 @@ def _link(passes, ok, safe_z):
 
 
 def _segment_ok(F, grid):
+    from scipy.ndimage import map_coordinates
+
     def ok(a, b):
         n = max(2, int(math.dist(a[:2], b[:2]) / (grid.cell * 0.5)) + 1)
         t = np.linspace(0, 1, n)
-        i, j = grid.idx(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-        return bool((F[i, j] >= -1e-9).all())
+        at = [(a[k] + (b[k] - a[k]) * t - o) / grid.cell - 0.5 for k, o in ((0, grid.x0), (1, grid.y0))]
+        return bool((map_coordinates(F, at, order=1, mode="nearest") >= -LINK * grid.cell).all())
     return ok
 
 
@@ -331,18 +441,11 @@ MAX_CELLS = 40_000_000
 
 
 def _levels(top, bottom, step, floors):
-    lv = list(np.arange(top - step, bottom - 1e-9, -step))
-    if not lv or lv[-1] > bottom + 1e-6:
-        lv.append(bottom)
-    lv += [f for f in floors if bottom - 1e-9 <= f < top]
-    lv = sorted(set(round(float(v), 6) for v in lv), reverse=True)
-    out = []
-    for v in lv:  # merge levels closer than 0.05 mm (keep the lower: floors come out exact)
-        if out and out[-1] - v < 0.05:
-            out[-1] = v
-        else:
-            out.append(v)
-    return out
+    """Cutting levels from the top down: every floor and the bottom exactly, and steps of `step` between them
+    (a step closer than 0.05 mm to a floor is dropped, never the floor)."""
+    exact = {round(float(v), 6) for v in [bottom, *(f for f in floors if bottom - 1e-9 <= f < top)]}
+    steps = (round(float(v), 6) for v in np.arange(top - step, bottom - 1e-9, -step))
+    return sorted(exact | {v for v in steps if all(abs(v - f) >= 0.05 for f in exact)}, reverse=True)
 
 
 def _dilate(mask, dist, cell):
@@ -375,7 +478,7 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
     if stepover > tool_diameter * 0.95:
         raise ValueError("the stepover must be under the tool diameter")
     cell = float(tolerance or min(0.25, max(0.05, tool_diameter / 30)))
-    verts, tris = body.tessellate(cell / 4, 0.2)
+    verts, tris = _mesh(body, MESH * cell)
     V = np.array([(v.X, v.Y, v.Z) for v in verts]) @ R.T
     T = np.array(tris, dtype=int)
     plo, phi = V.min(axis=0), V.max(axis=0)
@@ -392,7 +495,11 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
     V = V + shift
     stock = stock + [shift[0], shift[1], shift[0], shift[1]]
     top_z, bottom_z = 0.0, float(plo[2] + shift[2])
-    pad = r + 3 * cell
+    # the tool centre may go this far outside the stock: enough to pass around the part where it is widest (and
+    # then clear of the stock, where the loop around the limit itself cuts nothing)
+    around = r + leave + 3 * cell - stock_margin
+    reach_out = max(r, around) if around > r * 0.5 else r * 0.5
+    pad = max(r, reach_out) + 3 * cell
     x0, y0 = stock[0] - pad, stock[1] - pad
     n = (int(math.ceil((stock[2] - stock[0] + 2 * pad) / cell)), int(math.ceil((stock[3] - stock[1] + 2 * pad) / cell)))
     if n[0] * n[1] > 6e6:
@@ -400,9 +507,8 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
     grid = _Grid(x0, y0, cell, n)
     H = heightmap(V, T, x0, y0, cell, n)
     part_H = H.copy()
-    box = (stock[0] - r * 0.5, stock[1] - r * 0.5, stock[2] + r * 0.5, stock[3] + r * 0.5)
+    box = (stock[0] - reach_out, stock[1] - reach_out, stock[2] + reach_out, stock[3] + reach_out)
     safe_z = top_z + safe_height
-    warnings = []
 
     from nanocct.BRepAdaptor import BRepAdaptor_Surface
     from nanocct.GeomAbs import GeomAbs_Plane
@@ -414,15 +520,24 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
         if (R @ np.array(tuple(f.normal_at(c))))[2] > 0.9999:
             floors.append(float((R @ np.array([c.X, c.Y, c.Z]))[2] + shift[2]))
 
+    H = _lifted(H, MESH * cell, floors)
+    outline = _Outline(np.column_stack([V[:, :2], _lifted(V[:, 2], MESH * cell, floors)]), T, grid)
+    seen = outline.missed(H)
+    whole_H = np.where(seen > H, seen, part_H)  # the part with what lies between the cell centres
     holes = []
     if drill:
         for h in find_holes(body, R, max_drill_diameter):
             h = {**h, "x": h["x"] + shift[0], "y": h["y"] + shift[1], "top": h["top"] + shift[2], "bottom": h["bottom"] + shift[2]}
-            i, j = grid.idx(h["x"], h["y"])
-            if H[i, j] > h["top"] + 1e-3:
+            away = (grid.X - h["x"]) ** 2 + (grid.Y - h["y"]) ** 2
+            core = away <= (h["diameter"] / 2 - 2 * cell) ** 2 if h["diameter"] > 4 * cell else np.zeros(n, bool)
+            core[grid.idx(h["x"], h["y"])] = True
+            solid = float(part_H[core].max())  # the highest material the drill would meet
+            if solid > h["top"] - 1e-3:
                 continue  # something above the hole: not reachable from this side
-            inside = (grid.X - h["x"]) ** 2 + (grid.Y - h["y"]) ** 2 <= (h["diameter"] / 2 + cell) ** 2
+            h["bottom"] = max(h["bottom"], solid)  # (a second hole behind a web shares the axis: stop at the web)
+            inside = away <= (h["diameter"] / 2 + cell) ** 2
             H[inside] = np.maximum(H[inside], h["top"])  # the mill leaves the hole to the drill
+            outline.add_circle(h["x"], h["y"], h["diameter"] / 2, h["top"])
             holes.append({"x": round(float(h["x"]), 4), "y": round(float(h["y"]), 4), "diameter": round(float(h["diameter"]), 4),
                           "top": round(float(h["top"]), 4), "bottom": round(float(h["bottom"]), 4),
                           "through": bool(h["bottom"] <= bottom_z + 1e-3), "depth": round(float(h["top"] - h["bottom"]), 4)})
@@ -432,19 +547,25 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
     levels = _levels(top_z, bottom_z, stepdown, floors)
     rough = []
     for z in _levels(top_z, bottom_z, stepdown, [f + leave for f in floors]):  # roughing stops `leave` above floors
-        F = _clear_field(H, grid, z - leave, r + leave + cell, box)
+        F = _clear_field(H, outline, grid, z - leave, r + leave + _slack(cell, r), box)
         if (F >= 0).any():
-            rough += _link(_passes_zigzag(F, grid, z, stepover) + _passes_contour(F, grid, z, cell * 0.3), _segment_ok(F, grid), safe_z)
+            rough += _link(_passes_zigzag(F, grid, z, stepover) + _passes_contour(F, grid, z, r, stock), _segment_ok(F, grid), safe_z)
     ops.append({"name": f"Rough (Z-level, leave {leave:g} mm)", "kind": "rough", "tool": 1, "moves": rough})
     if leave > 0:
         fin = []
         for z in levels:
-            F = _clear_field(H, grid, z, r + cell, box)
+            F = _clear_field(H, outline, grid, z, r + _slack(cell, r), box)
             passes = []
             if any(abs(z - f) < 1e-6 for f in floors):
                 passes = _passes_zigzag(F, grid, z, stepover, restrict=_dilate(np.abs(H - z) < 1e-3, r + stepover, cell))
-            fin += _link(passes + _passes_contour(F, grid, z, cell * 0.3), _segment_ok(F, grid), safe_z)
+            fin += _link(passes + _passes_contour(F, grid, z, r, stock), _segment_ok(F, grid), safe_z)
         ops.append({"name": "Finish walls and floors", "kind": "finish", "tool": 1, "moves": fin})
+
+    # stock-removal check on the raster
+    in_stock = (grid.X >= stock[0]) & (grid.X <= stock[2]) & (grid.Y >= stock[1]) & (grid.Y <= stock[3])
+    S = np.where(in_stock, top_z, -np.inf)
+    for op in ops:
+        _sweep(S, grid, op["moves"], r)
     for d in sorted({h["diameter"] for h in holes}):
         t = {"number": len(tools) + 1, "type": "drill", "diameter": d, "flutes": 2, **feeds(material, d, 2, drill=True)}
         tools.append(t)
@@ -452,48 +573,90 @@ def generate(body, setup: str = "+Z", tool_diameter: float = 6.0, flutes: int = 
         cycles = []
         for h in hs:
             depth = h["bottom"] - (1.0 + 0.3 * d if h["through"] else 0.0)  # through: the drill point breaks out
-            cycles.append({"x": h["x"], "y": h["y"], "r": round(h["top"] + 1.0, 4), "z": round(depth, 4),
-                           "peck": round(d, 3) if (h["top"] - depth) > 3 * d else None})
+            away = (grid.X - h["x"]) ** 2 + (grid.Y - h["y"]) ** 2
+            # the drill comes down at rapid to R: above whatever the mill had to leave over the hole
+            start = max(h["top"], float(S[away <= (d / 2 + cell) ** 2].max()))
+            cycles.append({"x": h["x"], "y": h["y"], "r": round(start + 1.0, 4), "z": round(depth, 4),
+                           "peck": round(d, 3) if (start - depth) > 3 * d else None})
+            S[away <= (d / 2 - cell) ** 2] = np.minimum(S[away <= (d / 2 - cell) ** 2], depth)  # the faceted wall
         ops.append({"name": f"Drill Ø{d:g} ({len(hs)} hole{'s' if len(hs) > 1 else ''})", "kind": "drill",
                     "tool": t["number"], "cycles": cycles})
 
-    # stock-removal check on the raster
-    in_stock = (grid.X >= stock[0]) & (grid.X <= stock[2]) & (grid.Y >= stock[1]) & (grid.Y <= stock[3])
-    S = np.where(in_stock, top_z, -np.inf)
-    for op in ops:
-        if op["kind"] == "drill":
-            d = tools[op["tool"] - 1]["diameter"]
-            for c in op["cycles"]:
-                inside = (grid.X - c["x"]) ** 2 + (grid.Y - c["y"]) ** 2 <= (d / 2 - cell) ** 2  # the faceted wall
-                S[inside] = np.minimum(S[inside], c["z"])
-        else:
-            _sweep(S, grid, op["moves"], r)
-    part = np.isfinite(part_H) & in_stock
-    Hp, Sp = np.where(part, part_H, 0.0), np.where(in_stock, S, 0.0)
-    gouge = float(np.max(np.where(part, Hp - Sp, -np.inf))) if part.any() else 0.0
-    left = np.where(part, Sp - Hp, 0.0)
-    left_outside = np.where(in_stock & ~part, np.maximum(Sp - bottom_z, 0.0), 0.0)
-    verify = {"gouge_mm": round(max(gouge, 0.0), 4), "max_left_mm": round(float(left.max()), 4),
-              "material_left_mm3": round(float((left.sum() + left_outside.sum()) * cell * cell), 2),
-              "area_over_0.1mm_pct": round(100.0 * float((left > 0.1).sum()) / max(1, int(part.sum())), 2)}
-    if verify["gouge_mm"] > 2 * cell:
-        warnings.append("the stock-removal check found the tool inside the part")
     total = TOOL_CHANGE_S / 60 * len(tools)
     for op in ops:
         length, tmin = _op_time(op, tools[op["tool"] - 1])
         op["length_mm"], op["time_min"] = round(length, 1), round(tmin, 3)
         total += tmin
-    return {"setup": setup.upper(), "material": material, "cell": cell, "tool_diameter": tool_diameter, "leave": leave,
+    result = {"setup": setup.upper(), "material": material, "cell": cell, "tool_diameter": tool_diameter, "leave": leave,
             "stock": {"size": [round(float(stock[2] - stock[0]), 3), round(float(stock[3] - stock[1]), 3),
                                round(float(phi[2] - plo[2] + stock_top), 3)], "margin": stock_margin, "top": stock_top},
             "tools": tools, "holes": holes, "levels": [round(z, 4) for z in levels], "operations": ops,
-            "verification": verify, "cycle_time_min": round(float(total), 2), "warnings": warnings,
-            "_R": R, "_shift": shift, "safe_z": safe_z, "_raster": (grid, part_H, S)}
+            "cycle_time_min": round(float(total), 2),
+            "_R": R, "_shift": shift, "safe_z": safe_z, "_raster": (grid, part_H, S), "_whole": whole_H, "_bottom": bottom_z,
+            "_hidden": np.where(np.isfinite(part_H), np.maximum(part_H - bottom_z - thickness(V, T, grid), 0.0), 0.0)}
+    _verify(result)
+    return result
+
+
+def _mm3(v: float) -> str:
+    return f"{v:.0f}" if v >= 100 else f"{v:.3g}"
+
+
+def _verify(result: dict) -> None:
+    """Compare the simulated stock with the part: sets `verification` and the `warnings`, which say what is
+    left and why. A strip up to two cells wide along a wall is the raster's own precision, not a warning."""
+    from scipy.ndimage import binary_opening
+    grid, part_H, S = result["_raster"]
+    cell, bottom = grid.cell, result["_bottom"]
+    in_stock, part = np.isfinite(S), np.isfinite(part_H)
+    part &= in_stock
+    H = np.where(part, part_H, bottom)
+    left = np.where(in_stock, S, bottom) - H  # negative where a drill breaks out below the part
+    gouge = float(-left[part].min()) if part.any() else 0.0
+    H = np.maximum(H, np.where(in_stock, result["_whole"], bottom))  # (what is there, but at no cell centre)
+    left = np.maximum(np.where(in_stock, S, bottom) - H, 0.0)
+    result["verification"] = {
+        "gouge_mm": round(max(gouge, 0.0), 4), "max_left_mm": round(float(left[part].max()), 4) if part.any() else 0.0,
+        "material_left_mm3": round(float(left.sum() * cell * cell), 2),
+        "area_over_0.1mm_pct": round(100.0 * float((left[part] > 0.1).sum()) / max(1, int(part.sum())), 2)}
+
+    def amount(height):  # (volume, greatest height) of what is more than the raster's precision
+        seen = binary_opening(height > max(0.1, cell), np.ones((3, 3), bool))
+        return (float(height[seen].sum() * cell * cell), float(height[seen].max())) if seen.any() else (0.0, 0.0)
+
+    # the level the milling should have reached over each cell: the lowest one that is not below the part
+    lv = np.array(sorted([*result["levels"], 0.0]))  # (0: the top of the stock)
+    target = lv[np.searchsorted(lv, np.minimum(H - 1e-3, 0.0))]
+    target = np.maximum(target, H)
+    mill = min((t for t in result["tools"] if t["type"] != "drill"), key=lambda t: t["diameter"])
+    finished = any(op["kind"] == "finish3d" for op in result["operations"])
+    warnings = []
+    if result["verification"]["gouge_mm"] > 2 * cell:
+        warnings.append("the stock-removal check found the tool inside the part")
+    vol, high = amount(np.maximum(H + left - target, 0.0))
+    if vol:
+        warnings.append(f"{_mm3(vol)} mm3 is left (up to {high:.3g} mm high) where the {mill['diameter']:g} mm {mill['type']} does "
+                        "not fit, such as inside corners, narrow gaps and small holes: use a smaller tool there")
+    vol, high = amount(np.minimum(H + left, target) - H)
+    if vol:
+        warnings.append(f"{_mm3(vol)} mm3 is left on sloped or curved faces (up to {high:.3g} mm high)"
+                        + (" after the 3D finish: a smaller stepover or tool there, or less stock to leave, takes it down"
+                           if finished else ": cam_finish_3d or a smaller stepdown takes it down"))
+    vol, _ = amount(result["_hidden"])
+    if vol:
+        warnings.append(f"{_mm3(vol)} mm3 lies under other material and cannot be reached from {result['setup']}: "
+                        "it needs another setup")
+    into = max((op.get("wall_error_mm", 0.0) for op in result["operations"]), default=0.0)
+    if into:
+        warnings.append(f"the 3D finish can cut up to {into:g} mm (two raster cells) into walls and other steep faces, which the "
+                        "stock-removal check does not see: a smaller tolerance in cam_generate makes that smaller")
+    result["warnings"] = warnings
 
 
 def _sweep(S, grid, moves, r):
     """Lower the stock height map to every feed / plunge position of a flat end mill of radius r."""
     from scipy.ndimage import distance_transform_edt
+    from scipy.spatial import cKDTree
     pts, prev = [], None
     for kind, p in moves:
         if kind != "rapid" and prev is not None:
@@ -509,7 +672,10 @@ def _sweep(S, grid, moves, r):
         i, j = grid.idx(Q[:, 0], Q[:, 1])
         mark = np.zeros(S.shape, bool)
         mark[i, j] = True
-        reach = distance_transform_edt(~mark) * grid.cell <= r
+        D = distance_transform_edt(~mark) * grid.cell
+        band = np.abs(D - r) <= 1.5 * grid.cell  # (the tool's own edge: from where the tool is, not from its cell)
+        D[band] = cKDTree(Q[:, :2]).query(np.stack([grid.X[band], grid.Y[band]], 1))[0]
+        reach = D <= r
         np.minimum(S, np.where(reach, z, np.inf), out=S)
 
 
@@ -660,7 +826,8 @@ def tool_profile(kind: str, radius: float, corner_radius: float, d: np.ndarray) 
 def drop_cutter(H: np.ndarray, cell: float, kind: str, radius: float, corner_radius: float = 0.0) -> np.ndarray:
     """Tool-tip height that just touches the height map H at every cell: the highest of (surface under the
     tool - the tool's own profile there), over the tool's footprint. The tool can go no lower without cutting
-    into the part, so a path on this surface cannot gouge (to within the raster)."""
+    into the part, so a path on this surface does not gouge, except at a wall: there the surface jumps from one
+    cell to the next, and a straight move between the two is inside the wall by up to two cells."""
     k = int(math.floor(radius / cell))
     out = np.full(H.shape, -np.inf)
     nx, ny = H.shape
@@ -696,6 +863,9 @@ def _thin(points: list[tuple], tol: float) -> list[tuple]:
     return out
 
 
+STEEP = 4  # a path that climbs more than this many cells over one crosses a wall (76 degrees and up)
+
+
 def finish_3d(result: dict, tool_diameter: float = 6.0, tool: str = "ball", corner_radius: float | None = None,
               stepover: float | None = None, direction: str = "x", leave: float = 0.0, flutes: int = 2) -> dict:
     """Add a 3D parallel finishing operation to a generate() result: straight passes `stepover` apart, the
@@ -712,7 +882,8 @@ def finish_3d(result: dict, tool_diameter: float = 6.0, tool: str = "ball", corn
         c = float(corner_radius if corner_radius is not None else r / 4)
         if not 0 < c < r:
             raise ValueError("a bull-nose corner radius must be between 0 and the tool radius")
-    grid, part_H, _S = result["_raster"]
+    grid, _, stock = result["_raster"]
+    part_H = result["_whole"]
     cell = grid.cell
     if r < 2 * cell:
         raise ValueError(f"the tool is too small for this raster ({cell:g} mm cells): regenerate with a finer tolerance")
@@ -738,12 +909,15 @@ def finish_3d(result: dict, tool_diameter: float = 6.0, tool: str = "ball", corn
     step = max(1, int(round(stepover / cell)))
     safe = result["safe_z"]
     moves, flip, tol = [], False, cell * 0.05
+    tip = np.full(Z.shape, -np.inf)  # minus the height of the tool's tip where it passes, for the check
     for j in range(j0, j1 + 1, step):
         idx = range(i1, i0 - 1, -1) if flip else range(i0, i1 + 1)
         line = [(float(xs[i]), float(ys[j]), float(Z[i, j])) for i in idx]
+        line = _thin(line, tol)
+        run = np.array(line[::-1] if flip else line)
+        tip[i0:i1 + 1, j] = -np.interp(xs[i0:i1 + 1], run[:, 0], run[:, 2])
         if direction == "y":
             line = [(p[1], p[0], p[2]) for p in line]
-        line = _thin(line, tol)
         moves.append(("rapid", (line[0][0], line[0][1], safe)))
         moves.append(("plunge", line[0]))
         moves += [("feed", p) for p in line[1:]]
@@ -760,8 +934,13 @@ def finish_3d(result: dict, tool_diameter: float = 6.0, tool: str = "ball", corn
               (c - math.sqrt(max(c * c - min(actual / 2, c) ** 2, 0.0))) if tool == "bull" else 0.0
     op = {"name": f"Finish 3D parallel ({t['type']} D{tool_diameter:g}, stepover {actual:.3g} mm)", "kind": "finish3d",
           "tool": number, "moves": moves, "stepover": round(actual, 4), "scallop_mm": round(scallop, 5), "leave": leave}
+    passes = Z[i0:i1 + 1, j0:j1 + 1]
+    if max((float(np.abs(np.diff(passes, axis=k)).max()) for k in (0, 1) if passes.shape[k] > 1), default=0.0) > STEEP * cell:
+        op["wall_error_mm"] = round(2 * cell, 4)  # one cell in finding the wall, one in climbing it
     length, tmin = _op_time(op, t)
     op["length_mm"], op["time_min"] = round(length, 1), round(tmin, 3)
     result["operations"].append(op)
+    np.minimum(stock, -drop_cutter(tip.T if direction == "y" else tip, cell, tool, r, c), out=stock)
+    _verify(result)
     result["cycle_time_min"] = round(float(result["cycle_time_min"] + tmin + TOOL_CHANGE_S / 60), 2)
     return op

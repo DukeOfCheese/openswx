@@ -471,6 +471,9 @@ export class DrawingEditor {
       const id = ann.getAttribute("data-ann"), a = this.findAnn(id);
       const items = [];
       if (id.startsWith("Note")) items.push(["edit", "Edit Text...", () => this.noteDialog(null, a)]);
+      if (id.startsWith("GTol")) items.push(["edit", "Edit Tolerance...", () => this.app.modal(`Edit ${id}`, this.toleranceField(a?.tolerance, a?.unit)
+        + (a?.unit ? "" : `<p>This frame was saved without a unit. OK stores the one chosen here.</p>`),
+        () => this.cmd("drawing_edit_annotation", { id, tolerance: parseFloat(document.getElementById("dwt").value), unit: document.getElementById("dwtu").value }), "gdt")]);
       if (id.startsWith("Balloon")) items.push(["edit", "Balloon Text...", () => this.app.modal(id, `<div class="field"><label>Text (blank: the item number)</label><input id="dwbt" value="${escapeHtml(a?.text || "")}"></div>`,
         () => this.cmd("drawing_edit_annotation", { id, text: document.getElementById("dwbt").value }), "note")]);
       items.push(["trash", "Delete", () => this.cmd("drawing_delete_annotation", { id })]);
@@ -529,6 +532,13 @@ export class DrawingEditor {
     }, "properties", { document: doc });
   }
 
+  // A GD&T tolerance with the unit its number is in: the document's unit unless the frame has its own.
+  toleranceField(value, unit) {
+    const own = unit || this.app.model?.units || "mm";
+    return `<div class="field"><label>Tolerance</label><input id="dwt" type="number" step="any" min="0" value="${value ?? (own === "in" ? 0.005 : 0.1)}"></div>
+      <div class="field"><label>Unit</label><select id="dwtu">${["mm", "cm", "m", "in", "ft"].map((u) => `<option${u === own ? " selected" : ""}>${u}</option>`).join("")}</select></div>`;
+  }
+
   place(tool, at) {
     const leader = this.leader || null; this.leader = null;
     if (tool === "note") this.noteDialog(at, null, leader);
@@ -538,12 +548,12 @@ export class DrawingEditor {
         () => this.cmd("drawing_add_datum", { label: document.getElementById("dwlab").value || next, x: at[0], y: at[1], leader }), "datum");
     } else if (tool === "gdt") {
       this.app.modal("Geometric Tolerance", `<div class="field"><label>Characteristic</label><select id="dwc">${GDT.map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></div>
-        <div class="field"><label>Tolerance</label><input id="dwt" type="number" step="0.01" value="0.1"></div>
+        ${this.toleranceField()}
         <label class="pm-check"><input id="dwd" type="checkbox" checked> Diameter zone (⌀)</label>
         <div class="field"><label>Material condition</label><select id="dwm"><option value="">None (RFS)</option><option>MMC</option><option>LMC</option></select></div>
         <div class="field"><label>Datums (primary, secondary, tertiary)</label><input id="dwr" value="A, B, C"></div>`, () => {
         const q = (id) => document.getElementById(id);
-        return this.cmd("drawing_add_gdt", { characteristic: q("dwc").value, tolerance: parseFloat(q("dwt").value), x: at[0], y: at[1], leader,
+        return this.cmd("drawing_add_gdt", { characteristic: q("dwc").value, tolerance: parseFloat(q("dwt").value), unit: q("dwtu").value, x: at[0], y: at[1], leader,
           diameter: q("dwd").checked, modifier: q("dwm").value || null, datums: q("dwr").value.split(",").map((s) => s.trim()).filter(Boolean) });
       }, "gdt");
     } else if (tool === "finish") {

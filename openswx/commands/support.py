@@ -424,8 +424,10 @@ def _recreate_drawing(drw: dict) -> dict:
                 notes += 1
         for g in drw.get("gdt", []):  # feature control frames
             if g["sheet"] == name:
-                drawing_add_gdt(g["characteristic"], g["tolerance"], g["position"][0], height - g["position"][1],
-                                datums=g["datums"], diameter=g["diameter"])
+                f = drawing_add_gdt(g["characteristic"], g["tolerance"], g["position"][0], height - g["position"][1],
+                                    datums=g["datums"], diameter=g["diameter"], unit=g.get("unit"))["gdt"]
+                if not g.get("unit"):  # (the file does not say: not a guess)
+                    del f["unit"]
                 gdt += 1
     return {"sheets": sheets, "views": made, "scale": scale, "notes": notes, "gdt": gdt}
 
@@ -710,10 +712,16 @@ def _resolve_study(doc):
     for c in doc.study.get("connectors", []):
         fa, fb = rf(c["a"]), rf(c["b"])
         if c["type"] == "contact":
-            axis = face_normal(fa, fa.center())  # from face a towards face b
-            if (fb.center() - fa.center()).dot(axis) < 0:
+            na, nb = face_normal(fa, fa.center()), face_normal(fb, fb.center())
+            # from face a towards face b: out of a when they look at each other, also where they touch or overlap a little
+            axis = -nb if fb.geom_type.name == "PLANE" != fa.geom_type.name else na  # (a round face's middle looks anywhere)
+            opposed = nb.dot(axis) < -0.5
+            if not opposed and (fb.center() - fa.center()).dot(axis) < -1e-6:
                 axis = -axis
-            connectors.append({"a": fa, "b": fb, "contact": True, "axis": list(axis)})
+            name = f"contact {sum(bool(x.get('contact')) for x in connectors) + 1}"
+            if "component" in c["a"]:
+                name += f" ({c['a']['component']} to {c['b']['component']})"
+            connectors.append({"a": fa, "b": fb, "contact": True, "axis": list(axis), "name": name})
         elif c["type"] == "spring":
             axis = fb.center() - fa.center()
             connectors.append({"a": fa, "b": fb, "kn": c["kn"], "kt": c["kt"],
@@ -823,6 +831,25 @@ def _drawing_edit(fn, annotations: bool = False):
     d.revision += 1
     d.dirty = True
     return out
+
+
+def _drawing_unit(given: str | None = None) -> str:
+    """The unit to store with an annotation's number: the one given, which has to be one we know (a drawing with
+    another could not be made any more), else the active drawing's."""
+    from openswx.drawing.drawing import UNIT_FACTORS
+    if given is not None:
+        if given not in UNIT_FACTORS:
+            raise DocumentError(f"unknown unit {given!r}: use mm, cm, m, in or ft")
+        return given
+    units = getattr(APP.active_doc, "units", None)
+    return units if units in UNIT_FACTORS else "mm"
+
+
+def _tolerance_value(v) -> float:
+    """A geometric tolerance: the size of a zone, so zero (as in zero at MMC) or more."""
+    if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        raise DocumentError(f"a geometric tolerance is a size of zero or more, not {v}")
+    return v
 
 
 def _next_ann(st: dict, prefix: str) -> str:

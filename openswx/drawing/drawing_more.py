@@ -125,15 +125,18 @@ def weld_svg(w: dict) -> list[str]:
         lx, ly = (float(v) for v in w["leader"])
         out.append(f'<line x1="{x:.3f}" y1="{y:.3f}" x2="{lx:.3f}" y2="{ly:.3f}" {THIN}/>')
         out.append(_arrow(lx, ly, math.atan2(ly - y, lx - x)))
+    from openswx.drawing.drawing import unit_text
+    size, length = (unit_text(v, w["unit"]) if w.get("unit") and isinstance(v, (int, float)) else v
+                    for v in (w.get("size"), w.get("length")))
     sx = x + 9
     side = w.get("side", "arrow")
     for sgn in ((1.0,) if side == "arrow" else (-1.0,) if side == "other" else (1.0, -1.0)):
         out += _weld_glyph(w.get("type", "fillet"), sx, y, sgn)
         ty = y + 3.2 if sgn > 0 else y - 1.0
-        if w.get("size") not in (None, ""):
-            out.append(f'<text x="{sx - 1.2:.3f}" y="{ty:.3f}" font-size="2.6" text-anchor="end">{escape(str(w["size"]))}</text>')
-        if w.get("length") not in (None, ""):
-            out.append(f'<text x="{sx + 4.2:.3f}" y="{ty:.3f}" font-size="2.6">{escape(str(w["length"]))}</text>')
+        if size not in (None, ""):
+            out.append(f'<text x="{sx - 1.2:.3f}" y="{ty:.3f}" font-size="2.6" text-anchor="end">{escape(str(size))}</text>')
+        if length not in (None, ""):
+            out.append(f'<text x="{sx + 4.2:.3f}" y="{ty:.3f}" font-size="2.6">{escape(str(length))}</text>')
     if w.get("all_around"):
         out.append(f'<circle cx="{x:.3f}" cy="{y:.3f}" r="1.4" fill="none" {THIN}/>')
     if w.get("field"):

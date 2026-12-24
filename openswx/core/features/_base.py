@@ -68,6 +68,7 @@ class Ctx:
     csys: dict = field(default_factory=dict)  # coordinate system name -> Plane (x_dir, z_dir, origin)
     curves: dict = field(default_factory=dict)  # 3D sketch / helix name -> list[Edge]
     unfold: dict = field(default_factory=dict)  # sheet metal: bend feature -> the Unfold that lays it flat
+    hollow: dict = field(default_factory=dict)  # structural member feature -> [(member with its hollow filled, axis)]
 
 
 def end_condition_name(v) -> str:

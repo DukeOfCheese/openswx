@@ -462,16 +462,36 @@ def structural_member(sketch: str, profile: Literal["square_tube", "rect_tube", 
 
 @command(mutates=False, category="weldments")
 def weldment_cut_list() -> dict:
-    """Weldment Cut List: every structural member grouped by profile description and length, with quantities."""
-    from collections import Counter
+    """Weldment Cut List: the pieces of the structural members grouped by profile description and shape, with
+    quantities. `length` (mm) is the bar to order for one piece: tip to tip along the member as it is after its
+    miters and trims, so a mitered member is longer than its sketch line. `end_angles` are the two cuts in
+    degrees from square (0 = cut square, 45 = a miter for a right-angled corner; null = shaped to fit another
+    member, not one flat cut). `turn` is how far the second angled cut is turned about the bar from the first,
+    clockwise in degrees looking along the bar from either end: 0 = both long points on the same side (a picture
+    frame), 180 = on opposite sides (parallel cuts, a Z), 90 and 270 = left and right hand; null when an end is
+    square or shaped. Pieces share a row only when one can be turned into the other, so two rows with the same
+    numbers are cut across different sides of the profile, or are left and right hand of a shaped end. A member
+    that trimming cut in two is listed as two pieces. Changes made to the members by later features (cuts,
+    holes, moved faces) are not included."""
+    from openswx.core.features.weldments import same_cut
     doc = APP.doc
-    groups = Counter()
+    groups = []  # [description, piece, quantity]
     for f in doc.features:
         st = doc.state.get(f["name"], {})
         for item in st.get("cut_list", []):
-            groups[(st["description"], item["length"])] += 1
-    items = [{"item": i + 1, "description": d, "length": L, "qty": q} for i, ((d, L), q) in enumerate(sorted(groups.items()))]
-    return {"items": items, "total_members": sum(groups.values())}
+            for g in groups:
+                if g[0] == st["description"] and same_cut(item, g[1], st["symmetry"]):
+                    g[2] += 1
+                    break
+            else:
+                groups.append([st["description"], item, 1])
+    rows = []
+    for d, item, q in groups:
+        ends = sorted(item["end_angles"], key=lambda a: (a is None, a or 0.0))  # (a piece can be turned round)
+        rows.append({"description": d, "length": item["length"], "qty": q, "end_angles": ends, "turn": item["turn"]})
+    rows.sort(key=lambda g: (g["description"], g["length"], [(a is None, a or 0.0) for a in g["end_angles"]], g["turn"] or 0.0))
+    items = [{"item": i + 1, **g} for i, g in enumerate(rows)]
+    return {"items": items, "total_members": sum(g[2] for g in groups)}
 
 
 @command(category="surfaces")
@@ -774,8 +794,9 @@ def fold(bends: list[str] | None = None) -> dict:
 
 @command(mutates=False, category="sheet_metal")
 def sheet_metal_info() -> dict:
-    """Sheet metal parameters, bends (angle, radius, bend allowance BA = angle*(r + K*t)) and flat-pattern
-    bounding box of the active part."""
+    """Sheet metal parameters, bends (angle, inside radius, bend allowance BA = angle*(r + K*t) and, for edge
+    flanges and hems, `length`: the straight part beyond the bend, not the width along the edge) and flat-pattern
+    bounding box of the active part, in mm and degrees."""
     doc = APP.doc
     sheet = doc.ctx.sheet
     if sheet is None:

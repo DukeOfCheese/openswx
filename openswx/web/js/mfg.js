@@ -24,6 +24,8 @@ const MIXIN = {
       ["direction", "Passes along", "select", "x", [["x", "X"], ["y", "Y"]]], ["leave", "Stock to leave (mm)", "number", 0]],
     { ic: "cut_extrude", note: "Adds to the generated toolpaths: the tool follows curved and sloped faces instead of stepping down them." });
     if (!r) return;
+    if (r.warnings.length) return this.showResult("CAM - 3D Parallel Finishing", { operation: r.operation.name, length_mm: r.operation.length_mm,
+      time_min: r.operation.time_min, scallop_mm: r.operation.scallop_mm }, warnings(r.warnings), "cut_extrude", () => this.camShow());
     this.toast(`${escapeHtml(r.operation.name)}: ${r.operation.length_mm} mm, ${r.operation.time_min} min${r.operation.scallop_mm ? `, scallop ${r.operation.scallop_mm} mm` : ""}.`);
     if (this.camShow) this.camShow();
   },

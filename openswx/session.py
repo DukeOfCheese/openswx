@@ -26,6 +26,7 @@ from openswx.core.sketch import SketchError
 SheetSize = Literal["A4", "A3", "A2", "A1", "A0", "A4 portrait", "ANSI A", "ANSI B", "ANSI C", "ANSI D", "ANSI E"]
 
 Vec2 = list[float]
+AnnotationUnit = Literal["mm", "cm", "m", "in", "ft"]  # what the number on a drawing annotation is in
 Vec3 = list[float]
 
 _TL = threading.local()  # .origin = "ui" for web requests; MCP/tests default to "agent"

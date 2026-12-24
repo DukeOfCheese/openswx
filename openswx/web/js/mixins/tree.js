@@ -3,6 +3,7 @@
 import { icon } from "../icons.js";
 import { el, escapeHtml, SPECS } from "../propman.js";
 import { $ } from "../lib/dom.js";
+import { cutEnds } from "../lib/helpers.js";
 import { selectionComponent } from "../lib/component.js";
 import { TYPE_ICON, CURVE_TYPES } from "../lib/constants.js";
 
@@ -433,7 +434,8 @@ const MIXIN = {
     const r = await this.api("/api/command", { document: this.docId(), name: "weldment_cut_list", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     this.modal("Cut List", `<div class="kv"><div><b>Item / description</b></div><div><b>Length × Qty</b></div>${r.result.items.map((i) =>
-      `<div>${i.item}. ${escapeHtml(i.description)}</div><div>${i.length.toFixed(2)} mm × ${i.qty}</div>`).join("")}</div>`, null, "weldment");
+      `<div>${i.item}. ${escapeHtml(i.description)}<br><small>${escapeHtml(cutEnds(i))}</small></div><div>${i.length.toFixed(2)} mm × ${i.qty}</div>`).join("")}</div>
+      <p class="muted">Angles are from a square cut. Turned: how far the second cut is turned about the bar from the first; 0° has both long points on the same side, 180° on opposite sides.</p>`, null, "weldment");
   },
 
   rotateComponentDialog(name) {
