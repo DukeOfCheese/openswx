@@ -598,9 +598,11 @@ class RegionTransport(httpx.BaseTransport):
                 for name in ("content-length", "content-type", "transfer-encoding"):
                     headers.pop(name, None)
             try:
-                return self.inner.handle_request(httpx.Request(
+                response = self.inner.handle_request(httpx.Request(
                     request.method if probe is None else "GET", url, headers=headers,
                     stream=httpx.ByteStream(body if probe is None else b""), extensions=request.extensions))
+                response.extensions["address"] = address
+                return response
             except httpx.TransportError as exc:
                 exc.address = address  # (which one could not be reached: the caller's request names the server)
                 if _address(address) != _address(self.server):

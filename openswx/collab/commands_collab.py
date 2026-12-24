@@ -53,7 +53,30 @@ def _server(url: str | None = None, unlock: bool = True):
         with (unlocked() if unlock else contextlib.nullcontext()), auth.shared(url) as c:
             yield c
     except httpx.HTTPError as exc:
-        raise DocumentError(f"cannot reach the collaboration server at {url}: {exc}") from exc
+        raise DocumentError(f"cannot reach {_where(url, exc)}: {exc}") from exc
+
+
+def _where(url: str, exc: BaseException | None) -> str:
+    """What could not be reached, for a message: the region, when it was one's own address."""
+    from openswx.collab import regions
+    address = getattr(exc, "address", None)
+    if address and regions._address(address) != regions._address(url):
+        name = regions.of(url).name_of(address)
+        if name:
+            return f"the region {name} ({address})"
+    return f"the collaboration server at {url}"
+
+
+def _busy(r) -> bool:
+    """A read answered by a server that cannot serve now (a region or the directory is down), where the server has
+    regions: as good as not reached, so what was saved here is used."""
+    if r.status_code not in (502, 503, 504):
+        return False
+    from openswx.collab import auth, regions
+    try:
+        return r.request.method == "GET" and regions.of(auth.server()).had()
+    except (AttributeError, RuntimeError):
+        return False
 
 
 def _ok(r, what: str):
@@ -61,7 +84,13 @@ def _ok(r, what: str):
         auth, _ = _need()
         if r.status_code == 401:
             raise DocumentError(f"{what}: the server asks you to sign in again (collab_sign_in)")
-        raise DocumentError(f"{what}: {auth.error_text(r)}")
+        error = DocumentError(f"{what}: {auth.error_text(r)}")
+        if _busy(r):
+            import httpx
+            cause = httpx.HTTPStatusError(str(error), request=r.request, response=r)
+            cause.address = r.extensions.get("address")
+            raise error from cause
+        raise error
     return r.json() if r.content else None
 
 
@@ -85,7 +114,8 @@ def collab_sign_in(server: str, email: str | None = None, password: str | None =
     """Sign in to an openswx-collab server for live collaboration (shared cloud documents). Give the server's
     address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign
     in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an
-    invitation token, for a first sign-in on a server that needs one). The server and a session token are kept in
+    invitation token, for a first sign-in on a server that needs one; a new user signs in at the address in the
+    invite link, as only that address knows the invitation). The server and a session token are kept in
     the openswx home folder, so this is needed once per machine. Returns {server, user}."""
     auth, _ = _need()
     if provider is not None:
@@ -233,10 +263,10 @@ def collab_projects() -> dict:
 def _fetch_orgs(s) -> list:
     """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role, kind}]}]), as the
     collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them."""
-    orgs = _ok(s.get("/api/orgs"), "listing organisations")
-    saved, out = None, []
+    orgs = _ok(s.get("/api/orgs", timeout=_listing_timeout()), "listing organisations")
+    saved, out, dead = None, [], set()
     for o in orgs:
-        got = _org_projects(s, o)
+        got = _org_projects(s, o, dead)
         if got is _GONE:
             continue
         out.append(o)
@@ -254,26 +284,41 @@ def _fetch_orgs(s) -> list:
 _GONE = object()
 
 
-def _org_projects(s, o: dict):
+def _listing_timeout():
+    """A region that is down is given up on quickly: one is asked for every organisation. An ordinary server keeps
+    the client's own limit."""
+    import httpx
+
+    from openswx.collab import auth, regions
+    return httpx.Timeout(30.0, connect=5.0) if regions.of(auth.server()).had() else httpx.USE_CLIENT_DEFAULT
+
+
+def _org_projects(s, o: dict, dead: set):
     """An organisation's projects. When the server has several regions, a failure is that organisation's alone:
-    None when its region could not be asked, _GONE when the server says there is no such organisation."""
+    None when its region could not be asked, _GONE when the server says there is no such organisation. `dead`: the
+    addresses that did not answer in this pass, which are not asked again."""
     import httpx
 
     from openswx.collab import auth, regions
     home = regions.of(auth.server())
+    at = regions._address(o.get("api_base"))
+    if regions.unlisted(o) or at is not None and at in dead:  # (nowhere to ask, or it did not answer just now)
+        return None
     several = home.several()
     try:
-        r = s.get(f"/api/orgs/{o['id']}/projects")
-    except httpx.HTTPError:
+        r = s.get(f"/api/orgs/{o['id']}/projects", timeout=_listing_timeout())
+    except httpx.HTTPError as exc:
         if not several:
             raise
+        if isinstance(exc, httpx.TransportError) and (down := regions._address(getattr(exc, "address", None))):
+            dead.add(down)
         return None
     if r.status_code == 421 and home.had():  # (in a region that cannot be asked, even with only one accepted)
         return None
     if several and (r.status_code in (408, 425, 429) or r.status_code >= 500):
         return None
     if several and r.status_code == 404:
-        return _GONE if regions._own_404(r) else None
+        return _GONE if regions._own_error(r) else None
     return _ok(r, "listing projects")
 
 
@@ -394,18 +439,20 @@ def collab_create_project(name: str, org: str | None = None, library: bool = Fal
 
 
 def _project(s, project: str) -> dict:
-    found, unasked = [], None
-    for o in _ok(s.get("/api/orgs"), "listing organisations"):
-        got = _org_projects(s, o)
+    found, unasked, dead = [], None, set()
+    for o in _ok(s.get("/api/orgs", timeout=_listing_timeout()), "listing organisations"):
+        got = _org_projects(s, o, dead)
         if got is _GONE:
             continue
         if got is None:
             unasked = o.get("name") or o.get("id")
             continue
         for p in got:
-            if project == p["id"] or project.lower() == p["name"].lower():
+            if project == p["id"]:  # (an id is one project: nothing more to look for)
+                return {**p, "org_name": o["name"]}
+            if project.lower() == p["name"].lower():
                 found.append({**p, "org_name": o["name"]})
-    if unasked is not None and not any(p["id"] == project for p in found):
+    if unasked is not None:
         # (not missing, and a name may be another's too: only an id found is sure)
         import httpx
         raise DocumentError(f"cannot look for the project {project!r} everywhere: the organisation {unasked} "
@@ -1803,20 +1850,38 @@ def _accept(s, link: str, code: str):
     def accept(base: str = ""):
         return s.post(f"{base}/api/invites/accept", json={"token": code})
 
+    def attempt(base: str = ""):
+        """(answer, None) or (None, why): where there are regions, one that is down does not stop the others."""
+        import httpx
+        try:
+            return accept(base), None
+        except httpx.TransportError as exc:
+            if not home.listed():
+                raise
+            return None, exc
+
     if "://" in link and not link.startswith(auth.server() + "/"):
         _regions(s)
         base = home.region_of(link)
         if base is not None:
             return accept(base)
-    r = accept()
-    if r.status_code == 404:
+    r, failed = attempt()
+    busy = r is not None and r.status_code >= 500 and len(home.listed()) > 1
+    if r is None or r.status_code == 404 or busy:
+        listed = _regions(s) if r is not None and r.status_code == 404 else home.listed()
         asked = regions._address(auth.server())
-        for base in dict.fromkeys(x["api_base"] for x in _regions(s)):
+        for base in dict.fromkeys(x["api_base"] for x in listed):
             if regions._address(base) == asked:
                 continue
-            other = accept(base)
-            if other.status_code != 404:
+            other, why = attempt(base)
+            if other is None:
+                failed = why
+            elif other.status_code >= 500:
+                r = other  # (kept, to be told when no region takes it)
+            elif other.status_code != 404:
                 return other
+        if failed is not None and (r is None or r.status_code < 500):
+            raise failed
     return r
 
 

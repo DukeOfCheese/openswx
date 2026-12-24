@@ -311,9 +311,14 @@ class Cloud:
                 return s.request(method, path, **kw)
         except DocumentError as exc:
             if cc._unreachable(exc):
-                raise OfflineError(f"{what}: cannot reach {self.host}; this needs a connection to the "
-                                   f"collaboration server") from exc
+                raise OfflineError(f"{what}: cannot reach {self._where(exc.__cause__)}; this needs a connection to "
+                                   f"the collaboration server") from exc
             raise
+
+    def _where(self, cause: BaseException | None) -> str:
+        """The server's address, or the region's that did not answer."""
+        where = _cc()._where(self.host or "", cause)
+        return where if where.startswith("the region ") else str(self.host)
 
     def _answer(self, r, what: str, doc_id: str | None = None):
         """The server's answer, or the error it means: 404 is FileNotFoundError (a document's 404 also forgets
@@ -338,7 +343,8 @@ class Cloud:
             return cc._listing(kind, key, fetch)
         except DocumentError as exc:
             if cc._unreachable(exc):
-                raise OfflineError(f"cannot reach {self.host}, and this was never listed on this computer") from exc
+                raise OfflineError(f"cannot reach {self._where(exc.__cause__)}, and this was never listed on this "
+                                   f"computer") from exc
             raise
 
     def _saved_only(self, kind: str, key: str):
@@ -792,7 +798,9 @@ class Cloud:
             return self._folder_entry(folders[ident], pid, folders, extra)
         try:
             d = self._doc(ident, "looking up the document")
-        except OfflineError:
+        except DocumentError as exc:
+            if not (isinstance(exc, OfflineError) or _cc()._unreachable(exc)):
+                raise
             for data in self._all_contents():
                 for d in data.get("documents") or []:
                     if isinstance(d, dict) and d.get("id") == ident:

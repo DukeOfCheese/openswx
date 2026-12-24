@@ -23,6 +23,7 @@ B = "https://us-1.example.com"
 C = "https://eu-1.example.com"
 TOKEN = "s3cret-t0ken-value"
 USER = {"id": "u1", "name": "Ada"}
+IDS = {A: "home", B: "us", C: "eu"}  # (the region at each address)
 
 
 @pytest.fixture(autouse=True)
@@ -59,6 +60,7 @@ class World:
     def __init__(self, listed=(("home", A), ("us", B)), orgs=(("oa", A), ("ob", B)), directory=A):
         self.directory = directory
         self.listed = [{"id": i, "name": i.upper(), "api_base": u} for i, u in listed]
+        self.split = bool(self.listed)  # (False: one database, where `region` and `api_base` are both null)
         self.orgs = dict(orgs)  # org id -> the base it lives at
         self.said = {}  # org id -> what /api/orgs says its api_base is (default: where it lives)
         self.seen = []
@@ -98,7 +100,8 @@ class World:
         if host == self.directory:
             if path == "/api/server":
                 return httpx.Response(200, json={"protocol": 2, "regions": self.listed})
-            rows = [{"id": o, "name": o, "role": "owner", "region": "r", "api_base": self.said.get(o, base)}
+            rows = [{"id": o, "name": o, "role": "owner", "region": IDS.get(base, "r") if self.split else None,
+                     "api_base": self.said[o] if o in self.said else self.api_base(base)}
                     for o, base in self.orgs.items()]
             if path == "/api/orgs" and method == "GET":
                 return httpx.Response(200, json=rows)
@@ -127,6 +130,15 @@ class World:
                 return httpx.Response(200, json={"id": seg[2], "project_id": "p" + letter, "name": "Block"})
             return httpx.Response(200, json={})
         return gone
+
+    def api_base(self, base):
+        """As the server says an organisation's address: from the same table as /api/server, so None for a region
+        that is not in it."""
+        listed = self.listed
+        if isinstance(self.server_body, dict):
+            listed = self.server_body.get("regions")
+        listed = listed if isinstance(listed, list) else []
+        return next((r.get("api_base") for r in listed if isinstance(r, dict) and r.get("id") == IDS.get(base)), None)
 
     def tokens_at(self):
         """The hosts that got the token."""
@@ -1234,7 +1246,7 @@ def test_a_project_is_found_past_a_failing_region_and_never_called_missing(world
             CC._project(c, "pzz")
 
 
-def test_with_one_region_a_failure_is_as_before(world):
+def test_with_one_region_a_failure_is_the_listings(world):
     world.listed = [{"id": "home", "name": "H", "api_base": A}]
     world.orgs = {"oa": A, "ob": A}
     sign_in()
@@ -1244,8 +1256,8 @@ def test_with_one_region_a_failure_is_as_before(world):
     def answer(method, host, path, body):
         return httpx.Response(502, json={}) if path == "/api/orgs/ob/projects" else w(method, host, path, body)
     world.answer = answer
-    with pytest.raises(S.CommandError, match="listing projects"):
-        command("collab_projects")
+    got = command("collab_projects")  # (the whole saved listing, as for a server that does not answer)
+    assert got["offline"] is True and "listing projects" in got["error"]
 
 
 def test_an_invite_asks_the_signed_in_server_once(world):
@@ -1365,7 +1377,7 @@ def test_a_removed_region_ends_once_no_organisation_names_it(world, monkeypatch)
 
 
 def test_a_server_that_never_listed_regions_keeps_its_plain_404(world):
-    world.server_body = {"protocol": 2}
+    world.server_body, world.split = {"protocol": 2}, False
     world.plain.add("collab.example.com")
     sign_in()
     assert get("/api/documents/dz").status_code == 404
@@ -1530,3 +1542,276 @@ def test_a_421_stays_its_organisations_with_one_region_accepted(world, listed):
     orgs = {o["id"]: o for o in command("collab_projects")["orgs"]}
     assert [p["id"] for p in orgs["oa"]["projects"]] == ["pa"]
     assert orgs["ob"]["unavailable"] is True
+
+
+# ------------------------------------------------------------- an organisation in a region that left the list
+
+
+@pytest.mark.parametrize("new_run", [False, True], ids=["same run", "after a restart"])
+def test_a_region_that_left_the_list_deletes_nothing(world, monkeypatch, new_run):
+    """The server then gives its organisations `region` with `api_base` null."""
+    from openswx.files import cloud
+    forgotten = keep_in_recent(monkeypatch)
+    sign_in()
+    command("collab_projects")
+    list_everything()
+    world.listed = [HOME]
+    if new_run:
+        restart()
+    else:
+        later(monkeypatch)
+    for _ in range(2):  # (the listing that used to forget the address, and after it)
+        orgs = {o["id"]: o for o in command("collab_projects")["orgs"]}
+        assert orgs["ob"]["unavailable"] is True and [p["id"] for p in orgs["ob"]["projects"]] == ["pb"]
+        assert "unavailable" not in orgs["oa"]
+        for doc in ("db", "db2"):
+            with pytest.raises(cloud.OfflineError):
+                stat(doc)
+        assert regions.of(A).confirm_gone("db", TOKEN) is False
+        assert cloud.root().list(None) and {e.key: e for e in cloud.root().list(None)}["org:ob"].sync["unavailable"]
+        restart()
+    assert not forgotten
+    world.listed = [HOME, US]  # (back)
+    assert "unavailable" not in {o["id"]: o for o in command("collab_projects")["orgs"]}["ob"]
+    assert get("/api/documents/db").status_code == 200
+
+
+def test_an_organisation_in_a_region_never_listed_is_unavailable_and_not_asked(world, monkeypatch):
+    from openswx.files import cloud
+    forgotten = keep_in_recent(monkeypatch)
+    world.listed = [HOME]
+    sign_in()
+    orgs = {o["id"]: o for o in command("collab_projects")["orgs"]}
+    assert orgs["ob"]["unavailable"] is True
+    assert "/api/orgs/ob/projects" not in [p for _m, _h, p, *_ in world.seen]
+    with pytest.raises(cloud.OfflineError):
+        stat("db")
+    assert not forgotten
+
+
+# ------------------------------------------------------------------------------------------- a dead region
+
+
+def three_in_b(world):
+    world.orgs = {"oa": A, "ob": B, "oc": B, "od": B}
+
+
+def test_a_dead_region_is_tried_once_in_a_pass_with_a_short_connect_timeout(monkeypatch):
+    w, waits = World(), []
+
+    def server(request):
+        if request.url.path.endswith("/projects"):
+            waits.append(request.extensions["timeout"]["connect"])
+        return w(request)
+    monkeypatch.setattr(regions, "_direct", lambda: httpx.MockTransport(server))
+    three_in_b(w)
+    sign_in()
+    command("collab_projects")
+    w.down.add("us-1.example.com")
+    w.seen.clear()
+    waits.clear()
+    orgs = {o["id"]: o for o in command("collab_projects")["orgs"]}
+    assert [orgs[o].get("unavailable") for o in ("ob", "oc", "od")] == [True, True, True]
+    assert len([p for _m, h, p, *_ in w.seen if h == B]) == 1
+    assert waits and max(waits) <= 5
+
+
+def test_a_project_id_stops_at_its_match(world):
+    from openswx.collab import commands_collab as CC
+    sign_in()
+    with auth.shared(A) as c:
+        assert CC._project(c, "pa")["id"] == "pa"
+    assert "/api/orgs/ob/projects" not in [p for _m, _h, p, *_ in world.seen]
+
+
+# ------------------------------------------------------------------------------------- the lock and the network
+
+
+class Stalled(httpx.SyncByteStream):
+    def __init__(self):
+        self.reading, self.go = threading.Event(), threading.Event()
+
+    def __iter__(self):
+        self.reading.set()
+        self.go.wait(20)
+        yield b"[]"
+
+
+def test_a_stalled_answer_from_one_region_holds_nobody_else_up(monkeypatch):
+    w, body = World(), Stalled()
+
+    def server(request):
+        if request.url.path == "/api/projects/pb/documents":
+            return httpx.Response(200, stream=body, headers={"content-type": "application/json"})
+        return w(request)
+    monkeypatch.setattr(regions, "_direct", lambda: httpx.MockTransport(server))
+    sign_in()
+    get("/api/orgs")
+    get("/api/orgs/ob/projects")
+    reader = threading.Thread(target=get, args=("/api/projects/pb/documents",), daemon=True)
+    reader.start()
+    try:
+        assert body.reading.wait(10)
+
+        def others():
+            regions.of(A).base_for("/api/documents/da")
+            auth.forget()
+        other = threading.Thread(target=others, daemon=True)
+        other.start()
+        other.join(5)
+        assert not other.is_alive()
+    finally:
+        body.go.set()
+        reader.join(20)
+
+
+@pytest.mark.parametrize("module", [net, blobs], ids=["net", "blobs"])
+def test_the_route_is_not_read_on_the_event_loop(module):
+    import inspect
+    text = inspect.getsource(module)
+    assert "to_thread(home.base_for" in text or "to_thread(lambda: regions.of(server).base_for" in text
+
+
+# ---------------------------------------------------------------------------------- 502, 503, 504 on listings
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_busy_server_gives_the_saved_listings(world, status):
+    from openswx.files import cloud
+    sign_in()
+    root = cloud.root()
+    root.list(None)
+    root.list("project:pa")
+    command("collab_documents", project="pa")
+    root.project_folders("pa")
+    root.project_documents("pa")
+    world.status = {A: status, B: status}
+    assert command("collab_projects")["offline"] is True
+    assert command("collab_documents", project="pa")["offline"] is True
+    for key in (None, "org:oa", "project:pa"):
+        got = cloud.root().list(key)
+        assert got.parent.sync["offline"] is True, key
+    assert cloud.root().project_folders("pa")[1]["offline"] is True
+    assert cloud.root().project_documents("pa")[1]["offline"] is True
+    assert cloud.root().stat("doc:da").sync["offline"] is True
+
+
+def test_an_ordinary_servers_listings_keep_their_timeout(monkeypatch):
+    w, waits = World(listed=(), orgs=(("oa", A),)), []
+
+    def server(request):
+        if request.url.path.startswith("/api/orgs"):
+            waits.append(request.extensions["timeout"]["connect"])
+        return w(request)
+    monkeypatch.setattr(regions, "_direct", lambda: httpx.MockTransport(server))
+    sign_in()
+    command("collab_projects")
+    assert waits == [30.0, 30.0]
+
+
+def test_a_kept_part_opens_while_the_server_is_busy(world, monkeypatch):
+    from openswx.collab import commands_collab as CC, doc as client
+    sign_in()
+    get("/api/orgs")
+    world.status = {A: 503, B: 503}
+
+    class Opened(Exception):
+        pass
+
+    def opened(*a, **k):
+        raise Opened
+    monkeypatch.setattr(CC, "_stored_meta", lambda url, doc: {"id": doc, "kind": "part"})
+    monkeypatch.setattr(client.DocClient, "open", opened)
+    with pytest.raises(Opened):
+        CC._open("db")
+
+
+def test_an_ordinary_servers_503_is_as_before(world):
+    world.server_body, world.split = {"protocol": 2}, False
+    world.orgs = {"oa": A}
+    sign_in()
+    command("collab_projects")
+    world.status = {A: 503}
+    with pytest.raises(S.CommandError, match="503|x"):
+        command("collab_projects")
+
+
+# --------------------------------------------------------------------------------------------- small points
+
+
+def test_the_signed_in_server_is_compared_as_an_address(world):
+    sign_in("https://COLLAB.example.com")
+    regions.of(A)  # (first asked for in lower case)
+    assert regions.of("https://COLLAB.example.com").confirm_gone("db", TOKEN) is False
+    assert world.seen
+
+
+def test_a_proxys_403_is_not_the_regions_answer(world, monkeypatch):
+    w = world.answer
+
+    def answer(method, host, path, body):
+        if host == B and path == "/api/documents/db":
+            return httpx.Response(403, text="<html>Forbidden</html>")
+        return w(method, host, path, body)
+    world.answer = answer
+    sign_in()
+    with pytest.raises(httpx.ConnectError):
+        get("/api/documents/db")
+
+
+def test_only_a_404_confirms_that_a_document_is_gone(world):
+    sign_in()
+    get("/api/orgs")
+    world.status[B] = 403
+    assert regions.of(A).confirm_gone("db", TOKEN) is False
+
+
+@pytest.mark.parametrize("failure", ["down", 503])
+def test_an_invitation_is_tried_past_a_region_that_is_down(world, failure):
+    world.listed = [HOME, US, EU]
+    world.invite_at = C
+    sign_in()
+    if failure == "down":
+        world.down.add("us-1.example.com")
+    else:
+        world.status[B] = failure
+    assert command("collab_accept_invite", code="tok123")["org"] == "ob"
+    world.invite_at = "nowhere"
+    with pytest.raises(S.CommandError, match="US|us-1|503|x"):
+        command("collab_accept_invite", code="tok123")
+
+
+def test_the_message_names_the_region_that_cannot_be_reached(world):
+    from openswx.files import cloud
+    sign_in()
+    get("/api/orgs")
+    get("/api/orgs/ob/projects")
+    world.down.add("us-1.example.com")
+    for run in (lambda: command("collab_members", org="ob"), lambda: cloud.root().project_documents("pb"),
+                lambda: cloud.root().mkdir("project:pb", "F")):
+        with pytest.raises(Exception) as e:
+            run()
+        assert "US" in str(e.value) and "us-1.example.com" in str(e.value), str(e.value)
+        assert "collab.example.com" not in str(e.value), str(e.value)
+
+
+def test_the_websocket_library_follows_redirects_with_the_hook():
+    import tomllib
+    from pathlib import Path
+    deps = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "websockets>=13.1" in deps["project"]["optional-dependencies"]["collab"]
+
+
+def test_the_sign_in_help_says_where_a_new_user_signs_in():
+    from openswx.collab import commands_collab as CC
+    assert "address in the invite link" in " ".join(CC.collab_sign_in.__doc__.split())
+
+
+def test_a_busy_region_is_named_too(world):
+    from openswx.files import cloud
+    sign_in()
+    get("/api/orgs")
+    get("/api/orgs/ob/projects")
+    world.status[B] = 503
+    with pytest.raises(cloud.OfflineError, match="us-1.example.com"):
+        cloud.root().project_documents("pb")

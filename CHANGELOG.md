@@ -73,6 +73,9 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
   asks when there is more than one). The Team page shows an organisation's region. The sign-in token goes only to
   the server you signed in to and to the regions that server lists, over https. When one region cannot be reached,
   only its organisations are marked offline, and no part is treated as deleted until every region has been asked.
+  An organisation whose region the server no longer lists keeps what is on this computer. A region that answers
+  502, 503 or 504 counts as unreachable for listings and for opening a kept part. Errors name the region.
+  `collab` needs websockets 13.1 or later.
 
 ### Fixed
 
