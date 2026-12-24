@@ -29,6 +29,24 @@ formats or commands; files are migrated automatically and the change is listed h
   values in the document's units.
 - Measure gives the square distance between parallel holes and the angle from the face. The viewer file measures in
   the unit it names.
+- A command is recorded in the document it changed, also when another client switches documents as it ends, and a command
+  that worked is no longer reported as failed when it cannot be recorded in a macro or script.
+- The page's state and downloads always describe one document at one moment, never an unconfirmed preview, and a change
+  made while the page is being told of another is no longer missed.
+- A preview while the last document closes no longer leaves a nameless document.
+- A page that reconnects keeps its cloud locks for the full grace period.
+- Cancelling a job as it finishes gives one clear outcome, and a failed job always shows its reason.
+- Settings changed from two places at once are both kept. A settings file that is briefly locked or unreadable no longer
+  resets your other settings, and a damaged one is kept under another name.
+- Clearing recent files while one is being added keeps the list cleared.
+- Undo data is no longer dropped while another snapshot of the same body is made.
+- Autosave no longer overwrites a newer save, and writes your edits also on drives that report a different file time at
+  every look. Recovery copies are tried again after a failed write, and none are left after a normal exit.
+- Double-clicking New Part, New Assembly, a recent file or a cloud part makes or opens one document. Asking for a sketch
+  or sending a mark twice makes only one.
+- Switching documents, or leaving a sketch, while a feature, its dimensions or a sketch loads no longer shows them on the
+  wrong document or turns the view. Measure and the face-to-feature lookup ignore out-of-date answers.
+- Home stays open when it is opened while the page is starting.
 
 ## 0.7.3 (2026-12-24)
 
