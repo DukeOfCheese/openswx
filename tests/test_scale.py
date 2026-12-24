@@ -2,11 +2,13 @@
 count work (mate evaluations, meshes, volume integrals, feature builds, booleans) instead of timing it, and check
 that each shortcut gives what the slow way gives."""
 
+import inspect
 import math
 
 import numpy as np
 import pytest
 from build123d import Box, Pos
+from scipy.spatial.transform import Rotation
 
 from openswx import session as S
 from openswx.core import assembly as asm_mod
@@ -69,7 +71,7 @@ def count(monkeypatch):
         def counted(*args, **kwargs):
             calls.append(args)
             return real(*args, **kwargs)
-        monkeypatch.setattr(owner, name, staticmethod(counted) if isinstance(owner, type) else counted)
+        monkeypatch.setattr(owner, name, staticmethod(counted) if isinstance(inspect.getattr_static(owner, name), staticmethod) else counted)
         return calls
     return watch
 
@@ -77,16 +79,30 @@ def count(monkeypatch):
 # --- solving mates
 
 def test_solving_does_not_grow_with_components_without_mates(count):
-    work = {}
+    per = {}
     for n in (8, 32):
         asm = assembly(n, f"Asm{n}")
         mated(asm)
-        calls = count(asm_mod, "_mate_residual")
+        steps, calls = count(asm_mod._Equations, "jacobian"), count(asm_mod, "_mate_residual")
         S.move_component("Block-1", position=[60, 3, 4])
-        work[n] = len(calls)
+        per[n] = len(calls) / len(steps)  # (how many steps a solve takes differs between platforms)
         assert asm.status["state"] == "under_defined" and not asm.status["failing"]
         assert asm.component("Block-1").x[4] == pytest.approx(6 + 7, abs=1e-6)  # the gap over the 6 mm plate
-    assert work[32] < 2 * work[8], work  # (every mate for every number of every component: four times as many)
+    assert per[32] < 2 * per[8], per  # (every mate for every number of every component: four times as many)
+
+
+@pytest.mark.parametrize("turns", [0, 1, 2, -1, 28])
+def test_freedom_does_not_depend_on_full_turns(turns):
+    """A turn more or less is the same orientation: a planar face mate leaves two slides and one rotation."""
+    asm = assembly(3, turned=False)
+    mated(asm)
+    c = asm.component("Bar-1")
+    axis = np.array([0.6, 0.0, 0.8])
+    assert Rotation.from_rotvec(c.x[:3]).magnitude() < 1e-6
+    c.x[:3] = 2 * math.pi * turns * axis
+    free, idx, x, ents, _comp_x, eq = asm._mate_system({}, {})
+    status = asm._mate_status(x, free, idx, ents, eq)
+    assert status["dof"] == {"Block-1": 3, "Bar-1": 3} and not status["failing"]
 
 
 def test_solving_grows_in_step_with_the_mates(count):
@@ -116,14 +132,16 @@ def test_mate_derivative_and_freedom_match_the_full_evaluation():
     S.add_mate("lock", "Block-3", "Bar-3")
     hold = {"Block-1": asm.component("Block-1").x[:3].copy()}
     pose = {"Bar-1": asm.component("Bar-1").x.copy()}
-    free, idx, x0, ents, _comp_x, residuals = asm._mate_system(hold, pose)
+    free, _idx, x0, _ents, _comp_x, residuals = asm._mate_system(hold, pose)
     x0 = x0 + np.random.default_rng(1).uniform(-0.2, 0.2, len(x0))
     J = residuals.jacobian(x0)
     slow = approx_derivative(lambda X: residuals(X)[0], x0, method="2-point")
     assert J.shape == slow.shape == (len(residuals(x0)[0]), 6 * len(free))
     np.testing.assert_allclose(J, slow, atol=1e-5)
 
-    _free, _idx, x, _ents, _comp_x, eq = asm._mate_system({}, {})
+    for c in asm.components:  # (as the solver may leave them: see test_freedom_does_not_depend_on_full_turns)
+        c.x[:3] = Rotation.from_rotvec(c.x[:3]).as_rotvec()
+    free, idx, x, ents, _comp_x, eq = asm._mate_system({}, {})
     base = eq(x)[0]
     full = np.column_stack([(eq(x + 1e-7 * e)[0] - base) / 1e-7 for e in np.eye(len(x))])
     _u, s, vt = np.linalg.svd(full)

@@ -32,6 +32,7 @@ formats or commands; files are migrated automatically and the change is listed h
 - Large assemblies are much faster to open, mate, solve, move and undo.
 - Interference checks skip components that are too far apart to touch.
 - Selecting many faces in a large assembly is faster.
+- The degrees of freedom shown for a mated component are right also when solving turned it by one or more full turns.
 
 ## 0.7.3 (2026-12-24)
 

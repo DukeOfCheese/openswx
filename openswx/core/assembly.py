@@ -1643,6 +1643,11 @@ class AssemblyDocument:
         # degrees of freedom per component (6 minus constrained directions)
         dof = {c.name: 6 for c in free}  # (a component no mate holds keeps all six)
         if len(X) and len(res):
+            # Each orientation as its shortest rotation vector: at a whole number of turns (where the solver can end) the
+            # vector's direction turns nothing, and a constrained rotation would count as free.
+            X = np.array(X, float)
+            for k in range(0, len(X), 6):
+                X[k:k + 3] = Rotation.from_rotvec(X[k:k + 3]).as_rotvec()
             J = residuals.difference(X, np.full(len(X), 1e-7), np.full(len(X), 1e-7))
             rows = np.cumsum([0] + [len(r) for r in residuals._parts(X)])
             split = []  # mates that share no component are independent: one decomposition for each group of them
