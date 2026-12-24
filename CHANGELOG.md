@@ -29,6 +29,9 @@ formats or commands; files are migrated automatically and the change is listed h
   values in the document's units.
 - Measure gives the square distance between parallel holes and the angle from the face. The viewer file measures in
   the unit it names.
+- Large assemblies are much faster to open, mate, solve, move and undo.
+- Interference checks skip components that are too far apart to touch.
+- Selecting many faces in a large assembly is faster.
 
 ## 0.7.3 (2026-12-24)
 
