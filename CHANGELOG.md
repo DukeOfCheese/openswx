@@ -8,8 +8,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
-- Saved mate references resolve through nested paths and matching face records without shifting saved positions.
-- SOLIDWORKS assemblies open the saved configuration and preserve nested placement, visibility and BOM exclusions.
+- Assembly meshes and view images preserve the material, part and face colours assigned to components.
 - Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.
 - Opening a part for display and switching tabs skip uncached part volume calculations.
@@ -25,6 +24,7 @@ formats or commands; files are migrated automatically and the change is listed h
 - Costing counts holes (also with a keyway or breaking out through an edge) and bends correctly, and uses the given
   price for printing.
 - The BOM lists a replaced component as its new part, and drawings leave envelopes out of it.
+- SOLIDWORKS assemblies open the saved configuration and preserve nested placement, visibility and BOM exclusions.
 - H7 limits are right for holes above 180 mm. Inspection reports work out the limits of the fit a hole note names,
   also for notes saved by earlier versions (above 500 mm, run DimXpert again).
 - Tolerances, angles and hole callouts follow the drawing's units, and the Dimension Tolerances dialog shows and takes
@@ -35,6 +35,25 @@ formats or commands; files are migrated automatically and the change is listed h
 - Interference checks skip components that are too far apart to touch.
 - Selecting many faces in a large assembly is faster.
 - The degrees of freedom shown for a mated component are right also when solving turned it by one or more full turns.
+- Saved mate references resolve through nested paths and matching face records without shifting saved positions.
+- A command is recorded in the document it changed, also when another client switches documents as it ends, and a command
+  that worked is no longer reported as failed when it cannot be recorded in a macro or script.
+- The page's state and downloads always describe one document at one moment, never an unconfirmed preview, and a change
+  made while the page is being told of another is no longer missed.
+- A preview while the last document closes no longer leaves a nameless document.
+- A page that reconnects keeps its cloud locks for the full grace period.
+- Cancelling a job as it finishes gives one clear outcome, and a failed job always shows its reason.
+- Settings changed from two places at once are both kept. A settings file that is briefly locked or unreadable no longer
+  resets your other settings, and a damaged one is kept under another name.
+- Clearing recent files while one is being added keeps the list cleared.
+- Undo data is no longer dropped while another snapshot of the same body is made.
+- Autosave no longer overwrites a newer save, and writes your edits also on drives that report a different file time at
+  every look. Recovery copies are tried again after a failed write, and none are left after a normal exit.
+- Double-clicking New Part, New Assembly, a recent file or a cloud part makes or opens one document. Asking for a sketch
+  or sending a mark twice makes only one.
+- Switching documents, or leaving a sketch, while a feature, its dimensions or a sketch loads no longer shows them on the
+  wrong document or turns the view. Measure and the face-to-feature lookup ignore out-of-date answers.
+- Home stays open when it is opened while the page is starting.
 
 ## 0.7.3 (2026-12-24)
 

@@ -170,10 +170,11 @@ def remove(path: str | None = None, doc_id: str | None = None, server: str | Non
 
 
 def clear() -> None:
-    try:
-        path().unlink(missing_ok=True)
-    except OSError:
-        pass
+    with _MU:  # (not between another change's read and its write: that would bring the list back)
+        try:
+            path().unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def entries() -> list[dict]:
