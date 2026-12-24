@@ -1123,6 +1123,25 @@ def test_a_component_whose_material_has_no_poisson_ratio_is_named(command):
         call(command, {"mesh": "voxel", "element_size": 5})
 
 
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 4.0)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("force", [-1000, 1000])
+def test_faces_that_look_away_from_each_other_are_refused(mesh, h, swap, force):
+    """The underside of the lower block and the top of the upper one: the 40 mm between them was taken for an overlap,
+    and pushed out with 2e9 N."""
+    solids, _faces, _held, high = overhang(0, 20)
+    faces = side(solids[0], -1), side(high, 1)
+    with pytest.raises(ValueError, match="contact 1: the two faces look away from each other"):
+        solve_pair(mesh, solids, faces, side(solids[0], 1, "X"), (side(high, 1), (0, 0, force)), h, swap)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_faces_that_do_not_lie_over_each_other_are_refused(swap):
+    solids, faces, held, high = overhang(45)
+    with pytest.raises(ValueError, match="contact 1: no part of the two faces lies over the other"):
+        solve_pair("voxel", solids, faces, held, (side(high, 1), (0, 0, -1000)), 4.0, swap)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])

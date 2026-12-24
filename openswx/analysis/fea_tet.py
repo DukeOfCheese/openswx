@@ -565,12 +565,12 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
 
     bodies = None
     if model.solids or contacts:
-        body, at = np.zeros(model.nn, int), np.full(model.nn, -1)
-        body[model.T] = model.dom[:, None] - 1
+        of, at = np.zeros(model.nn, int), np.full(model.nn, -1)
+        of[model.T] = model.dom[:, None] - 1
         at[model.T] = model.region[:, None]
-        bodies = (model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), ties)
+        bodies = (model.P, of, body_names(of, at, yields), np.unique(fdofs // 3), ties)
     if contacts:
-        con = contacts_of(contacts, model.h, E, model.nn, lambda *a: _shapes(model, *a))
+        con = contacts_of(contacts, list(body.solids()), model.h, E, model.nn, lambda *a: _shapes(model, *a))
         U, closed, K, steps = solve_contact(K, F, free, fdofs, con, bodies, E, model.h, _sym_lu)
     else:
         loose = check_held(*bodies, None, F) if bodies else np.zeros((3 * model.nn, 0))

@@ -473,10 +473,29 @@ def contact_points(con: dict, h: float) -> dict:
             "area": max(float(np.prod(size / n)), h * h / 16)}
 
 
-def contacts_of(contacts: list, h: float, E: float, nn: int, shapes) -> dict:
+def look_away(points: dict, con: dict, solids: list) -> bool:
+    """Whether the faces of a contact are the far sides of the two bodies, such as the underside of the lower block and
+    the top of the upper one. Their normals point at each other's place then as they do where bodies overlap a little,
+    but just behind one face there is only its own body, and not the other as in an overlap."""
+    from nanocct.BRepClass3d import BRepClass3d_SolidClassifier
+    from nanocct.gp import gp_Pnt
+    from nanocct.TopAbs import TopAbs_IN, TopAbs_ON
+    deep = np.nonzero(points["gap"] < -1e-3)[0][:200]
+    if not len(deep):
+        return False
+    inside = BRepClass3d_SolidClassifier(solids[body_of(con["b"], solids)].wrapped)
+    both = 0
+    for k in deep:
+        inside.Perform(gp_Pnt(*map(float, points["a"][k] + 1e-3 * points["gap"][k] * points["ax"])), 1e-7)
+        both += inside.State() in (TopAbs_IN, TopAbs_ON)
+    return both < len(deep) / 2
+
+
+def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shapes) -> dict:
     """The contacts as equations: B, how fast each contact point opens with the nodes' displacements (points, 3 nodes),
     the gap of each, its stiffness when closed (N/mm: a layer ten times as stiff as an element) and which contact it is
-    of. shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each."""
+    of. shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each. Contacts
+    whose faces cannot press on each other are refused."""
     from scipy.sparse import csr_matrix
     rows, cols, vals, gaps, stiff, of = [], [], [], [], [], []
     n = 0
@@ -486,6 +505,9 @@ def contacts_of(contacts: list, h: float, E: float, nn: int, shapes) -> dict:
         if not len(c["gap"]):
             raise ValueError(f"{name}: no part of the two faces lies over the other and looks at it, so they cannot press on each "
                              "other: pick the two faces that touch")
+        if look_away(c, con, solids):
+            raise ValueError(f"{name}: the two faces look away from each other, one on the far side of each body, so they cannot "
+                             "press on each other: pick the two faces that touch")
         for face, points, sgn in ((con["b"], c["b"], 1.0), (con["a"], c["a"], -1.0)):
             nodes, w = shapes(face, points, c["ax"])
             row = np.repeat(n + np.arange(len(points)), nodes.shape[1])
@@ -803,14 +825,14 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
 
     loose, bodies = np.zeros((3 * nn, 0)), None
     if m.get("parts"):
-        body = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]])
+        of = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]])
         at = np.full(nn, -1)
         at[conn] = m["region"][:, None]
-        bodies = (coords, body, body_names(body, at, yields), fixed, ties)
+        bodies = (coords, of, body_names(of, at, yields), fixed, ties)
         if not contacts:
             loose = check_held(*bodies, None, F)
     if contacts:
-        con = contacts_of(contacts, h, E, nn, m["shapes"])
+        con = contacts_of(contacts, list(body.solids()), h, E, nn, m["shapes"])
         return _solve_contact(m, Kg, F, free, fdofs, con, bodies, E, material, yields)
     free = settled(free, loose)
     Kff = Kg[free][:, free]
