@@ -124,16 +124,16 @@ const MIXIN = {
   sketchCornerTool(tool) {
     if (!this.sk.active) return this.toast("Edit a sketch first.");
     const fillet = tool === "sk_fillet", corner = this.selection.find((s) => s.kind === "skpoint");
-    this.sk.openModify(this.vp.w / 2, this.vp.h / 2, fillet ? "Fillet radius" : "Chamfer distance", fillet ? this.skFilletR : this.skChamferD, async (v) => {
+    this.sk.openModify(this.vp.w / 2, this.vp.h / 2, fillet ? "Fillet radius" : "Chamfer distance", fillet ? this.skFilletR : this.skChamferD, async (v, _scope, doc) => {
       if (fillet) this.skFilletR = v; else this.skChamferD = v;
-      if (corner && corner.id !== "ORIGIN") await this.sketchCorner(tool, corner.id);
+      if (corner && corner.id !== "ORIGIN") await this.sketchCorner(tool, corner.id, doc);
       if (this.sk.active) this.setSketchTool(tool);
     });
   },
 
-  sketchCorner(tool, point) {
-    return tool === "sk_fillet" ? this.run("sketch_fillet", { sketch: this.sk.name, point, radius: this.skFilletR })
-      : this.run("sketch_chamfer", { sketch: this.sk.name, point, distance: this.skChamferD });
+  sketchCorner(tool, point, doc = this.docId()) {
+    return tool === "sk_fillet" ? this.run("sketch_fillet", { sketch: this.sk.name, point, radius: this.skFilletR }, { document: doc })
+      : this.run("sketch_chamfer", { sketch: this.sk.name, point, distance: this.skChamferD }, { document: doc });
   },
 };
 

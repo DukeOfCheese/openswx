@@ -234,6 +234,7 @@ const MIXIN = {
   },
 
   async toolboxDialog() {
+    const doc = this.docId();
     const cat = (await this.run("list_fasteners", {}, { quiet: true }).catch(() => null))?.result || {};
     const names = { hex_bolt: "Hex bolt", socket_cap_screw: "Socket head cap screw", button_head_screw: "Button head screw",
       countersunk_screw: "Countersunk screw", set_screw: "Set screw", hex_nut: "Hex nut", thin_nut: "Thin hex nut", washer: "Plain washer",
@@ -248,7 +249,7 @@ const MIXIN = {
       <div class="field"><label>Position X, Y, Z (mm)</label><input id="tbp" value="0, 0, 0"></div>`, async () => {
       const k = $("#tbk").value;
       await this.run("insert_fastener", { kind: k, size: $("#tbs").value, length: cat[k].needs_length ? parseFloat($("#tbl").value) : null, position: $("#tbp").value.split(",").map(Number) });
-    }, "toolbox");
+    }, "toolbox", { document: doc });
     const upd = () => {
       const c = cat[$("#tbk").value], inch = c.length_unit === "in";
       $("#tbs").innerHTML = c.sizes.map((s) => `<option ${["M8", "1/4-20", "6"].includes(s) ? "selected" : ""}>${s}</option>`).join("");
@@ -352,15 +353,15 @@ const MIXIN = {
   },
 
   async asmCutDialog(kind) { // Assembly Hole / Assembly Cut: start from a picked face (its point, into the material)
-    const sel = this.selection.find((s) => s.kind === "face");
+    const sel = this.selection.find((s) => s.kind === "face"), doc = this.docId();
+    const comps = (this.model.components || []).map((c) => c.name);
     let p = [0, 0, 0], n = [0, 0, 1];
     if (sel) {
-      const t = await this.api("/api/command", { document: this.docId(), name: "get_topology", args: {} });
+      const t = await this.api("/api/command", { document: doc, name: "get_topology", args: {} });
       const f = t.ok && t.result.faces.find((x) => x.id === sel.id);
       if (f && f.normal) { p = f.point; n = f.normal; }
     }
     const v3 = (a) => a.map((x) => +x.toFixed(3)).join(", ");
-    const comps = (this.model.components || []).map((c) => c.name);
     const scope = `<div class="field"><label>Components to cut (blank: all it meets)</label><input id="acc" value="" placeholder="${escapeHtml(comps.join(", "))}"></div>`;
     const num = (id) => parseFloat($(id).value);
     const vec = (id) => $(id).value.split(",").map((x) => parseFloat(x) || 0);
@@ -370,7 +371,7 @@ const MIXIN = {
         <div class="field"><label>Direction</label><input id="ahd" value="${v3(n.map((x) => -x))}"></div>
         <div class="field"><label>Diameter</label><input id="ahs" type="number" value="8" step="0.5"></div>
         <div class="field"><label>Depth (blank: through all)</label><input id="ahz" type="number" value=""></div>${scope}`,
-      () => this.run("assembly_hole", { position: vec("#ahp"), direction: vec("#ahd"), diameter: num("#ahs"), depth: num("#ahz") || null, components: list() }), "hole");
+      () => this.run("assembly_hole", { position: vec("#ahp"), direction: vec("#ahd"), diameter: num("#ahs"), depth: num("#ahz") || null, components: list() }), "hole", { document: doc });
       return;
     }
     // a rectangle on the picked face's plane, cut into the material
@@ -384,24 +385,24 @@ const MIXIN = {
       const c = vec("#acp"), w = num("#acw") / 2, h = num("#ach") / 2;
       const pts = [[-w, -h], [w, -h], [w, h], [-w, h]].map(([a, b]) => c.map((x, i) => x + U[i] * a + V[i] * b));
       return this.run("assembly_cut_extrude", { profile: pts, depth: num("#acz") || null, reverse: true, components: list() }); // U x V = N: reverse cuts inwards
-    }, "cut_extrude");
+    }, "cut_extrude", { document: doc });
   },
 
   async bomDialog() {
-    const r = await this.api("/api/command", { document: this.docId(), name: "assembly_bom", args: {} });
+    const doc = this.docId(), of = this.model.name, r = await this.api("/api/command", { document: doc, name: "assembly_bom", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     const rows = r.result.bom;
     this.modal("Bill of Materials", `<table class="dw-bom"><tr><th>Item</th><th>Part number</th><th>Description</th><th>Qty</th></tr>${rows.map((x) =>
       `<tr><td>${x.item}</td><td>${escapeHtml(x.part_number)}</td><td>${escapeHtml(x.description)}</td><td>${x.qty}</td></tr>`).join("")}</table>`, async () => {
       if (this.desk) { // Save the BOM as a CSV file where the user picks
-        const path = await this.askPath("save", `${this.model.name}-BOM.csv`, ["CSV (*.csv)"], "Save BOM");
-        if (path) { const r2 = await this.run("export_bom", { path }); this.toast(`Saved ${escapeHtml(r2.result.path || path)}`); }
+        const path = await this.askPath("save", `${of}-BOM.csv`, ["CSV (*.csv)"], "Save BOM");
+        if (path) { const r2 = await this.run("export_bom", { path }, { document: doc }); this.toast(`Saved ${escapeHtml(r2.result.path || path)}`); }
         return;
       }
       const q = (s) => `"${String(s).replace(/"/g, '""')}"`;
       const csv = ["ITEM NO.,PART NUMBER,DESCRIPTION,QTY.", ...rows.map((x) => [x.item, q(x.part_number), q(x.description), x.qty].join(","))].join("\r\n");
-      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${this.model.name}-BOM.csv`; a.click();
-    }, "properties");
+      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${of}-BOM.csv`; a.click();
+    }, "properties", { document: doc });
   },
 
   async interference() {
@@ -469,12 +470,13 @@ const MIXIN = {
 
   // Design Table: a row per configuration, a column per dimension or $STATE@Feature (S / U), as in SOLIDWORKS
   async designTableDialog() {
+    const doc = this.docId(), m = this.model;
     const t = await this.evalCall("get_design_table"); if (!t) return;
-    const eq = await this.evalCall("get_equations");
+    const eq = await this.evalCall("get_equations", {}, { document: doc });
     const dims = Object.keys(eq?.dimensions || {});
-    const feats = this.model.features.filter((f) => !f.absorbed_by && f.type !== "sketch").map((f) => f.name);
+    const feats = m.features.filter((f) => !f.absorbed_by && f.type !== "sketch").map((f) => f.name);
     const cols = t.columns.slice();
-    const rows = t.rows.length ? t.rows.map((r) => ({ name: r.name, values: r.values.map((v) => (v ?? "")) })) : (this.model.configurations || ["Default"]).map((n) => ({ name: n, values: [] }));
+    const rows = t.rows.length ? t.rows.map((r) => ({ name: r.name, values: r.values.map((v) => (v ?? "")) })) : (m.configurations || ["Default"]).map((n) => ({ name: n, values: [] }));
     const render = () => {
       const head = `<tr><th>Configuration</th>${cols.map((c, j) => `<th>${escapeHtml(c)} <a href="#" data-delcol="${j}" title="Remove column">✕</a></th>`).join("")}<th></th></tr>`;
       const body = rows.map((r, i) => `<tr><td><input data-r="${i}" data-c="-1" value="${escapeHtml(r.name)}"></td>${cols.map((_, j) =>
@@ -490,14 +492,14 @@ const MIXIN = {
       <div class="pm-row"><select id="dtcol">${dims.map((d) => `<option>${escapeHtml(d)}</option>`).join("")}${feats.map((f) => `<option>$STATE@${escapeHtml(f)}</option>`).join("")}</select>
         <button class="btn" id="dtaddc">Add Column</button><button class="btn" id="dtaddr">Add Row</button></div>
       <div class="pm-row" style="margin-top:6px"><button class="btn" id="dtcsv">Export CSV</button><label class="btn" style="cursor:pointer">Import CSV<input id="dtin" type="file" accept=".csv,text/csv" style="display:none"></label></div>`,
-    async () => { await this.run("apply_design_table", { columns: cols, rows }); }, "properties");
+    async () => { await this.run("apply_design_table", { columns: cols, rows }); }, "properties", { document: doc });
     render();
     $("#dtaddc").onclick = () => { const c = $("#dtcol").value; if (c && !cols.includes(c)) { cols.push(c); rows.forEach((r) => r.values.push("")); render(); } };
     $("#dtaddr").onclick = () => { let n = rows.length + 1; while (rows.some((r) => r.name === `Config${n}`)) n++; rows.push({ name: `Config${n}`, values: cols.map(() => "") }); render(); };
     $("#dtcsv").onclick = () => {
       const q = (x) => `"${String(x ?? "").replace(/"/g, '""')}"`;
       const csv = [["Configuration", ...cols].map(q).join(","), ...rows.map((r) => [r.name, ...cols.map((_, j) => r.values[j])].map(q).join(","))].join("\r\n");
-      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${this.model.name}-design-table.csv`; a.click();
+      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${m.name}-design-table.csv`; a.click();
     };
     $("#dtin").onchange = async () => { // first column: configuration names; header row: the parameters
       const text = await $("#dtin").files[0].text();
@@ -518,8 +520,8 @@ const MIXIN = {
     }, "config_item");
   },
 
-  async equationsDialog() {
-    const r = await this.api("/api/command", { document: this.docId(), name: "get_equations", args: {} });
+  async equationsDialog(doc = this.docId()) {
+    const r = await this.api("/api/command", { document: doc, name: "get_equations", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     const eq = r.result;
     const f = (v) => (v === null || v === undefined ? "-" : (+v).toFixed(3).replace(/\.?0+$/, ""));
@@ -532,8 +534,8 @@ const MIXIN = {
       <div class="kv">${eq.equations.map((e) => `<div><b>"${escapeHtml(e.target)}"</b> = ${escapeHtml(e.expression.replace(/^=/, ""))}</div><div>${f(e.value)}</div>`).join("") || "<div><i>none</i></div><div></div>"}</div>
       <div class="pm-row" style="margin-top:6px"><select id="eqt">${dims}</select></div>
       <div class="pm-row" style="margin:4px 0"><input id="eqe" placeholder='expression, e.g. "width"/2'><button class="btn" id="eqadd">Set</button><button class="btn" id="eqclr">Clear</button></div>
-      <div class="pm-msg">SOLIDWORKS syntax: reference variables and dimensions in quotes ("width", "D1@Sketch1"); + - * / ^, sin/cos/tan (degrees), sqrt, min, max.</div>`, null, "equations");
-    const reopen = () => this.equationsDialog();
+      <div class="pm-msg">SOLIDWORKS syntax: reference variables and dimensions in quotes ("width", "D1@Sketch1"); + - * / ^, sin/cos/tan (degrees), sqrt, min, max.</div>`, null, "equations", { document: doc });
+    const reopen = () => this.equationsDialog(doc);
     $("#gvadd").onclick = async () => { try { await this.run("set_global_variable", { name: $("#gvn").value.trim(), expression: $("#gve").value.trim() }); reopen(); } catch {} };
     $("#eqadd").onclick = async () => { try { await this.run("set_equation", { target: $("#eqt").value, expression: $("#eqe").value.trim() }); reopen(); } catch {} };
     $("#eqclr").onclick = async () => { try { await this.run("clear_equation", { target: $("#eqt").value }); reopen(); } catch {} };
@@ -568,11 +570,13 @@ const MIXIN = {
     tree.append(bar);
     bar.onpointerdown = (e) => {
       e.preventDefault(); bar.classList.add("dragging");
+      const doc = this.docId();
       const rows = [...tree.querySelectorAll(".t-row")].filter((r) => !r.classList.contains("t-root"));
       const names = feats.filter((f) => !f.absorbed_by).map((f) => f.name);
       const featureRows = rows.slice(rows.length - names.length - (rows.length - names.length - 8 > 0 ? 0 : 0)).slice(-names.length);
       const up = (ev) => {
         document.removeEventListener("pointerup", up); bar.classList.remove("dragging");
+        if (this.docId() !== doc) return; // (another document is shown by now: these are not its rows)
         let k = featureRows.findIndex((r) => ev.clientY < r.getBoundingClientRect().top + r.offsetHeight / 2);
         if (k < 0) k = names.length;
         const to = k === 0 ? null : names[k - 1];
@@ -586,7 +590,7 @@ const MIXIN = {
   // or on a folder to put it in the folder
   treeDragStart(e, name) {
     if (e.button !== 0 || this.pm.active || this.viewOnly()) return; // (view only: features are not reordered)
-    const tree = $("#tree"), y0 = e.clientY; let target = null, dragging = false;
+    const tree = $("#tree"), y0 = e.clientY, doc = this.docId(); let target = null, dragging = false;
     const mark = el("div", "tree-drop");
     const mv = (m) => {
       if (!dragging && Math.abs(m.clientY - y0) < 6) return;
@@ -598,11 +602,10 @@ const MIXIN = {
     const up = async () => {
       document.removeEventListener("pointermove", mv); document.removeEventListener("pointerup", up);
       mark.remove(); tree.classList.remove("dragging-feature");
-      if (!dragging || !target) return;
+      if (!dragging || !target || this.docId() !== doc) return; // (not onto a row of another document)
       this.treeDragged = true; setTimeout(() => { this.treeDragged = false; });
       if (target.dataset.folder) {
         const fd = (this.model.folders || []).find((x) => x.name === target.dataset.folder);
-        const doc = this.docId();
         await this.run("remove_folder", { name: fd.name }, { document: doc }); await this.run("add_folder", { name: fd.name, features: [...fd.features, name] }, { document: doc });
       } else await this.run("reorder_feature", { name, after: target.dataset.top ? null : target.dataset.feature }).catch(() => {});
     };

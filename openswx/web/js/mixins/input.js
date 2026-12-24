@@ -250,16 +250,19 @@ const MIXIN = {
   startCompDrag(e, pick) {
     const name = componentOf(pick.id), c = (this.model.components || []).find((x) => x.name === name);
     if (!c) return;
-    this.compDrag = { name, c, x0: e.x, y0: e.y, moved: false, fixed: c.fixed, cur: Object.fromEntries(this.model.components.map((k) => [k.name, k.pose])) };
+    this.compDrag = { name, c, doc: this.model.open_id, cloud: this.collabDoc?.()?.document_id || this.model.cloud_document_id, x0: e.x, y0: e.y, moved: false, fixed: c.fixed, cur: Object.fromEntries(this.model.components.map((k) => [k.name, k.pose])) };
   },
 
+  // The drag is for the assembly it began in. When the page goes to another one before the button is let go, it ends
+  // there: where the pointer is means nothing in the other view.
   moveCompDrag(e) {
     const d = this.compDrag;
+    if (d.doc !== this.model.open_id) return;
     if (!d.moved && Math.hypot(e.x - d.x0, e.y - d.y0) < 4) return;
     if (d.fixed) { if (!d.warned) { d.warned = true; this.toast(`${d.name} is fixed: Float it to drag it.`); } return; }
     d.moved = true;
-    if (!d.lock && this.asmIsCloud()) d.lock = this.asmCloudLock(d.name).then((ok) => { // (a cloud assembly: the component is locked while it is dragged)
-      if (!ok) { d.denied = true; this.vp.setComponentPoses(null, d.cur); } // (stop drawing the move: the toast says who holds it)
+    if (!d.lock && this.asmIsCloud()) d.lock = this.asmCloudLock(d.name, d.cloud).then((ok) => { // (a cloud assembly: the component is locked while it is dragged)
+      if (!ok) { d.denied = true; if (d.doc === this.model.open_id) this.vp.setComponentPoses(null, d.cur); } // (stop drawing the move: the toast says who holds it)
       return ok;
     });
     if (d.denied) return;
@@ -272,12 +275,13 @@ const MIXIN = {
   async endCompDrag() {
     const d = this.compDrag; this.compDrag = null;
     if (!d.moved || !d.delta) return;
+    if (d.doc !== this.model.open_id) { if (await d.lock) await this.asmCloudUnlock(d.name, d.cloud); return; }
     this.vp.setComponentPoses(null, d.cur);
     if (d.denied) return;
     const pos = d.c.pose.slice(3).map((v, i) => +(v + d.delta[i]).toFixed(4));
     if (d.lock && !(await d.lock)) return; // (someone else holds it: nothing moves)
-    try { await this.run("move_component", { name: d.name, position: pos }).catch(() => {}); }
-    finally { if (d.lock) await this.asmCloudUnlock(d.name); }
+    try { await this.run("move_component", { name: d.name, position: pos }, { document: d.doc }).catch(() => {}); }
+    finally { if (d.lock) await this.asmCloudUnlock(d.name, d.cloud); }
   },
 
   selectedComponentsAny() {

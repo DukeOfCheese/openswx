@@ -116,7 +116,7 @@ const MIXIN = {
   },
 
   async inspectionDialog() {
-    const r = await this.evalCall("inspection_characteristics"); if (!r) return;
+    const of = this.docId(), r = await this.evalCall("inspection_characteristics"); if (!r) return;
     const s = r.summary;
     const res = (c) => (c.result ? `<b style="color:${c.result === "pass" ? "#16a34a" : "#dc2626"}">${c.result.toUpperCase()}</b>` : "");
     const rows = r.characteristics.map((c) => `<tr>${td(c.number)}${td([c.sheet, c.zone].filter(Boolean).join(" "))}${td(c.designator)}${td(c.requirement)}`
@@ -141,7 +141,7 @@ const MIXIN = {
         }
         if ((edits.length || settings) && this.docId() === doc) this.inspectionDialog();
       });
-    }, "check");
+    }, "check", { document: of });
     const save = async (format) => {
       const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-inspection.${format}`, [format === "html" ? "Inspection report (*.html)" : "CSV (*.csv)"], "Save Inspection Report");
       if (!path) return;
@@ -169,7 +169,7 @@ const MIXIN = {
   },
 
   async fromToDialog() {
-    const info = await this.evalCall("electrical_info"); if (!info) return;
+    const of = this.docId(), info = await this.evalCall("electrical_info"); if (!info) return;
     const lines = info.wires.map((w) => [w.id, w.from, w.to, w.gauge, w.color].join(", ")).join("\n");
     this.modal("Electrical - From-To List", `<p class="muted">One wire per line: id, from (connector-pin), to, gauge (e.g. 22 AWG, 0.5 mm2), colour (RD, BK, BU...).
       Connectors: ${escapeHtml(Object.keys(info.connectors).join(", ") || "none yet")}.</p>
@@ -177,7 +177,7 @@ const MIXIN = {
       const doc = this.docId(), wires = $("#ft_list").value.split("\n").map((l) => l.split(",").map((x) => x.trim())).filter((p) => p.length >= 3 && p[1])
         .map(([id, from, to, gauge, color]) => ({ id, from, to, gauge: gauge || "22 AWG", color: color || "" }));
       setTimeout(async () => { const r = await this.run("electrical_wires", { wires, replace: true }, { document: doc }).catch(() => null); if (r) this.toast(`${r.result.wires.length} wires in the from-to list.`); });
-    }, "properties");
+    }, "properties", { document: of });
   },
 
   async harnessBuild() {

@@ -25,7 +25,7 @@ const MIXIN = {
     const fi = $("#fileinput");
     this.loadFileFormats();
     fi.onchange = async () => {
-      const f = fi.files[0], doc = this.docId(); if (!f) return;
+      const f = fi.files[0], doc = this.fileDoc ?? this.docId(); this.fileDoc = null; if (!f) return; // (the box can stay open for long)
       const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
       // Open: the file is staged on the server, then opened as a job (a SOLIDWORKS history rebuild shows its progress)
       const open = this.fileMode !== "import";
@@ -79,7 +79,7 @@ const MIXIN = {
 
   openFile(mode = "open") {
     if (this.desk && mode === "open") return this.openFromDesktop();
-    this.fileMode = mode; $("#fileinput").click();
+    this.fileMode = mode; this.fileDoc = this.docId(); $("#fileinput").click();
   },
 
   // The desktop shell's own Open dialog picks the file; it opens as a job, like an upload in a browser
@@ -183,10 +183,11 @@ const MIXIN = {
   // a material can be saved to Custom Materials for other parts
   async materialDialog() {
     if (this.editBlocked()) return; // (view only: ui.js)
+    const doc = this.docId(), was = this.model;
     const lib = (await this.run("list_materials", {}, { quiet: true }).catch(() => null))?.result || {};
     const cats = {}; for (const [n, m] of Object.entries(lib)) (cats[m.category] ||= []).push(n);
     const order = Object.keys(cats).sort((a, b) => (a === "Custom Materials") - (b === "Custom Materials") || a.localeCompare(b));
-    const curM = this.model.material || {}, cur = curM.name;
+    const curM = was.material || {}, cur = curM.name;
     const F = [["density", "Mass density", "kg/m³"], ["elastic_modulus", "Elastic modulus", "N/mm²"], ["poisson", "Poisson's ratio", "N/A"],
       ["yield_strength", "Yield strength", "N/mm²"], ["tensile_strength", "Tensile strength", "N/mm²"], ["thermal_conductivity", "Thermal conductivity", "W/(m·K)"],
       ["specific_heat", "Specific heat", "J/(kg·K)"]];
@@ -200,7 +201,7 @@ const MIXIN = {
       const name = $("#matname").value.trim() || "Custom", base = lib[name];
       const edited = base ? Object.fromEntries(Object.entries(props).filter(([k, v]) => +base[k] !== v)) : props;
       await this.run("set_material", { name, density_kg_m3: null, properties: Object.keys(edited).length ? edited : null });
-    }, "material");
+    }, "material", { document: doc });
     const show = (name) => {
       sel = name; const m = name ? lib[name] : curM;
       $("#matname").value = name || cur || "Custom"; $("#matcat").value = m?.category || "(custom, this part only)";

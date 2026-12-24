@@ -369,6 +369,7 @@ export class Sketcher {
   }
   async up() {
     const d = this.dragging; this.dragging = null;
+    if (!this.name) return false;
     if (!d) return false;
     this.vp.setTemp([]);
     if (!d.moved) return false;
@@ -456,9 +457,10 @@ export class Sketcher {
     const spec = this.dimSpec(uv);
     this.dimPick = []; this.dimPreview = null; this.vp.setSelection([]); this.vp.setTemp([]); this.vp.dirty = true;
     if (!spec) return;
-    const r = await this.app.run("sketch_dimension", { sketch: this.name, kind: spec.type, refs: spec.refs,
+    const doc = this.app.docId(), r = await this.app.run("sketch_dimension", { sketch: this.name, kind: spec.type, refs: spec.refs,
       position: spec.pos.map(r4), supplement: !!spec.supplement }).catch(() => null);
     const res = r?.result?.result; if (!res) return;
+    if (this.app.docId() !== doc) return; // (the page has gone to another document: its dimension of that name is not this one)
     if (res.driven) { this.app.toast("This dimension would over-define the sketch, so it was added as a driven (reference) dimension."); return; }
     this.openModify(e.x, e.y, res.dimension, res.value, spec.type === "angle", (v, sc, doc) => this.app.run("set_dimension", { dimension: res.dimension, value: v, configurations: sc }, { document: doc }), res.dimension);
   }
@@ -492,7 +494,7 @@ export class Sketcher {
   dragDimLabel(ev, d) {
     if (ev.button !== 0) return;
     ev.stopPropagation();
-    const start = [ev.clientX, ev.clientY]; let moved = false;
+    const start = [ev.clientX, ev.clientY], doc = this.app.docId(); let moved = false;
     const mv = (m) => {
       if (!moved && Math.hypot(m.clientX - start[0], m.clientY - start[1]) < 4) return;
       moved = true;
@@ -502,7 +504,7 @@ export class Sketcher {
     const up = async () => {
       document.removeEventListener("pointermove", mv); document.removeEventListener("pointerup", up);
       const dd = this.dimDrag;
-      if (moved && dd) {
+      if (moved && dd && this.app.docId() === doc) {
         this.labelDragged = true; setTimeout(() => { this.labelDragged = false; });
         await this.app.run("sketch_move_dimension", { sketch: this.name, dimension: `${d.label || d.id}@${this.name}`, position: dd.uv.map(r4) }).catch(() => {});
       }
@@ -516,7 +518,7 @@ export class Sketcher {
   openModify(x, y, title, value, isAngle, onOK, target = null) {
     if (this.app.editBlocked?.()) return; // (view only: a dimension shown on the model is not changed)
     if (typeof isAngle === "function") { onOK = isAngle; isAngle = false; }
-    if (!isAngle && UNITS.f !== 1) { const cb = onOK; onOK = (v) => cb(UNITS.toMM(v)); value = UNITS.len(+value); title = `${title} (${UNITS.name})`; }
+    if (!isAngle && UNITS.f !== 1) { const cb = onOK, f = UNITS.f; onOK = (v, ...rest) => cb(v * f, ...rest); value = UNITS.len(+value); title = `${title} (${UNITS.name})`; }
     this.closeModify();
     const box = el("div", ""); box.id = "modify";
     box.style.left = `${Math.min(x + 12, this.vp.w - 190)}px`; box.style.top = `${Math.min(y + 12, this.vp.h - 80)}px`;

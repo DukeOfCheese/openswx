@@ -277,7 +277,7 @@ class App {
     // a panel or sketch open on the document before belongs to that one (checked before this.model changes)
     if (this.version >= 0 && !same) {
       this.docSeq = (this.docSeq || 0) + 1; if (this.pm.active) this.closePM(); if (this.sk.active) await this.exitSketch(true);
-      this.cancelPlacing();
+      this.cancelPlacing(); $("#ctxmenu").classList.add("hidden"); // (its items are about the document before)
     }
     const first = this.version < 0 || !same;
     this.version = st.version; this.model = st.model; this.docs = st.documents; this.mesh = mesh; this.meshVersion = st.version;

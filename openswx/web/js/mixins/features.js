@@ -190,7 +190,9 @@ const MIXIN = {
 
   async enterSketch(name) {
     if (this.editBlocked()) return; // (view only: ui.js)
+    const seq = this.docSeq;
     if (!(this.sk.active && this.sk.name === name) && !(await this.collabLock(name, "sketch"))) return; // (a cloud document: yours alone while open)
+    if (this.docSeq !== seq) return this.collabRelease("sketch", name); // (another document meanwhile: its sketch of that name is not this one)
     if (this.pm.active) this.closePM();
     this.hideFeatureDims();
     if (this.sk.active && this.sk.name !== name) await this.exitSketch(true);

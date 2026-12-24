@@ -10,7 +10,7 @@ const MIXIN = {
     if (!this.photos?.length) return this.photoAdd();
     this.modal("Reference Photos", `${this.photos.map((p) => `<div class="ph-row"><img src="${escapeHtml(this.photoData.get(p.id))}" alt=""><div><b>${escapeHtml(p.name)}</b><div class="muted">${escapeHtml(p.plane)}, ${p.size.map((v) => v.toFixed(1)).join(" x ")} mm${p.frame ? "" : ". Its plane is gone"}</div></div>
       <button class="btn" data-edit="${escapeHtml(p.id)}">Edit...</button><button class="btn" data-hide="${escapeHtml(p.id)}">${p.visible ? "Hide" : "Show"}</button><button class="btn" data-del="${escapeHtml(p.id)}">Delete</button></div>`).join("")}
-      <button class="btn" id="ph-add">Add Photo...</button>`, null, "photo");
+      <button class="btn" id="ph-add">Add Photo...</button>`, null, "photo", { document: this.photosOf });
     const box = $("#modal-box"), again = () => (this.photos.length ? this.photosDialog() : $("#modal").classList.add("hidden"));
     const on = (what, fn) => box.querySelectorAll(`[data-${what}]`).forEach((b) => { b.onclick = () => fn(this.photos.find((p) => p.id === b.dataset[what])); });
     on("edit", (p) => this.photoEdit(p.id));
@@ -20,12 +20,13 @@ const MIXIN = {
   },
 
   async photoAdd() {
+    const doc = this.docId(); // (before the list closes: the document that one was for)
     $("#modal").classList.add("hidden");
-    const doc = this.docId(), path = await this.askPath("open", "", ["Picture (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)"], "Reference Photo");
+    const path = await this.askPath("open", "", ["Picture (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)"], "Reference Photo");
     if (!path) return;
     const plane = this.selection.find((s) => s.kind === "plane")?.id || "Front";
     const r = await this.run("add_reference_photo", { path, plane }, { document: doc }).catch(() => null);
-    if (!r) return;
+    if (!r || this.photosOf !== doc) return; // (the page has gone to another document: its photo of that id is not this one)
     this.photoLook(r.result.photo); this.photoEdit(r.result.photo.id);
   },
 
@@ -46,7 +47,7 @@ const MIXIN = {
 
   photoEdit(id) {
     const p = this.photos.find((q) => q.id === id); if (!p) return;
-    const pts = [];
+    const pts = [], doc = this.photosOf;
     this.modal(p.name || "Reference Photo", `<p>To set the size, click two points on the picture and type how far apart they really are. A third click starts again.</p>
       <div class="ph-pick"><img src="${escapeHtml(this.photoData.get(id))}" alt="${escapeHtml(p.name)}" draggable="false"><svg viewBox="0 0 ${p.pixels[0]} ${p.pixels[1]}"></svg></div>
       <div class="field"><label for="ph-len">Distance between the points (mm)</label><input id="ph-len" type="number" min="0" step="any" disabled></div>
@@ -62,8 +63,8 @@ const MIXIN = {
         Object.assign(args, { known_points: pts, known_length: num("#ph-len") });
       } else if ($("#ph-w").value !== $("#ph-w").defaultValue) args.width = num("#ph-w");
       const r = await this.run("edit_reference_photo", args);
-      this.photoLook(r.result.photo);
-    }, "photo");
+      if (this.photosOf === doc) this.photoLook(r.result.photo);
+    }, "photo", { document: doc });
     const img = $(".ph-pick img"), svg = $(".ph-pick svg"), R = p.pixels[0] / 90;
     img.onclick = (e) => {
       const b = img.getBoundingClientRect();
@@ -78,9 +79,9 @@ const MIXIN = {
 
   // after every refresh: the photos where they lie now (each picture is fetched once: it never changes)
   async loadPhotos() {
-    const doc = this.model?.name, any = this.model?.reference_photos?.length;
+    const doc = this.model?.open_id, any = this.model?.reference_photos?.length;
     if (this.photoDoc !== doc) { this.photoData = new Map(); this.photoDoc = doc; }
-    const ask = (args) => this.api("/api/command", { name: "list_reference_photos", args }).catch(() => null);
+    const ask = (args) => this.api("/api/command", { name: "list_reference_photos", args, document: doc }).catch(() => null);
     const r = any ? await ask({}) : null, list = r?.ok ? r.result.photos : [];
     for (const p of list) {
       const key = p.picture;
@@ -88,8 +89,8 @@ const MIXIN = {
       const one = await ask({ id: p.id });
       if (one?.ok) { this.photoData.set(p.id, `data:image/jpeg;base64,${one.result.jpeg_base64}`); this.photoData.set(`${p.id}#`, key); }
     }
-    if (this.model?.name !== doc) return;
-    this.photos = list;
+    if (this.model?.open_id !== doc) return;
+    this.photos = list; this.photosOf = doc;
     this.vp.setPhotos(list.filter((p) => p.visible && p.frame && this.photoData.has(p.id)).map((p) => ({ src: this.photoData.get(p.id), opacity: p.opacity, corners: this.photoCorners(p) })));
   },
 };
