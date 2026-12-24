@@ -57,6 +57,21 @@ formats or commands; files are migrated automatically and the change is listed h
 - Sharing a part, or making a cloud document, can be cancelled while it waits for the document to open elsewhere.
 - A part shared while someone here opens the new cloud document stays local, and says so.
 - A cloud part opened while its copy on this computer is read, edited or removed keeps its offline queue.
+- CAM cuts away the stock around the part whatever the tool and margin, and warns with the amount and reason when
+  material is left. It no longer drills through the part to a hole on the far side or moves at rapid into uncut stock,
+  and it keeps outside round shapes and leaves thin walls standing.
+- The 3D finish warns that it can cut into steep walls, and by how much.
+- The weldment cut list gives the length to order after mitres and trims, keeps opposite-handed pieces apart, and shows
+  the end angles and how they are turned.
+- The ISO 286 deviation for M6 over 250 to 315 mm is -9 µm.
+- Studies compare each component with its own yield, Poisson ratio and fatigue strength, and name the one that governs.
+- Contact between touching parts works in both meshes, in assemblies and at any angle. It no longer gives huge false
+  stresses when the element size does not divide the height, and a part on frictionless contact no longer drifts sideways.
+- A contact study with a component that nothing holds is refused, and a soft spring beside a stiff one no longer is.
+- Geometric tolerances show all their decimals, keep the unit they were written in and convert. Older frames keep their
+  number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
+- Unknown units and negative tolerances are refused.
+- Exported drawings always use the document's own unit, for dimensions and tolerances.
 
 ## 0.7.3 (2026-12-24)
 
