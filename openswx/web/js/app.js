@@ -169,21 +169,24 @@ class App {
 
   // Long solves run as background jobs (start_job): a progress toast with Cancel, and the UI stays usable. A job that
   // is usually quick (most opens) shows its toast only after JOB_TOAST_DELAY, so it does not flash.
-  async commandOrJob(name, args = {}) {
+  //
+  // Every command says which document it is for (open_id: unique, and the same after a rename), so it acts on that
+  // one, or is refused, when an agent or another window has activated another one that this page has not shown yet.
+  async commandOrJob(name, args = {}, { document: doc = this.docId() } = {}) {
     args = this.byLabel(args);
     if (["open_part", "files_open", "open_component", "activate_document"].includes(name)) {
       args = { include_volume: false, ...args };
     }
-    if (!["open_part", "files_open", "collab_open"].includes(name)) return this.runCommandOrJob(name, args);
+    if (!["open_part", "files_open", "collab_open"].includes(name)) return this.runCommandOrJob(name, args, doc);
     // (a double-click on a file, or Enter twice: it is opened once, and both get that answer)
     const key = JSON.stringify([name, args]), opening = (this.opening ||= new Map());
     if (!opening.has(key)) opening.set(key, this.runCommandOrJob(name, args).finally(() => opening.delete(key)));
     return opening.get(key);
   }
 
-  async runCommandOrJob(name, args) {
-    if (!LONG_JOBS.has(name)) return this.api("/api/command", { name, args });
-    const started = await this.api("/api/command", { name: "start_job", args: { name, args } });
+  async runCommandOrJob(name, args, doc) {
+    if (!LONG_JOBS.has(name)) return this.api("/api/command", { name, args, document: doc });
+    const started = await this.api("/api/command", { name: "start_job", args: { name, args }, document: doc });
     if (!started.ok) return started;
     const id = started.result.id;
     const title = name === "open_part" && args.path ? `${LONG_JOBS.get(name)} ${String(args.path).split(/[\\/]/).pop()}` : LONG_JOBS.get(name);
@@ -213,10 +216,24 @@ class App {
     } finally { t.remove(); }
   }
 
-  async run(name, args = {}, { quiet = false } = {}) {
-    const res = await this.commandOrJob(name, args);
+  // The document the user is acting on (its open_id): the one an open dialog was opened for, the drawing editor's,
+  // else the one on the page. An action of several steps, or one that asks for a file in between, takes it once at
+  // its start and gives it to each `run`.
+  docId() {
+    if (this.dialog && this.dialogOpen()) return this.dialog.doc;
+    return this.dwg?.isOpen() ? this.dwg.doc : this.model?.open_id;
+  }
+
+  dialogOpen() { return !$("#modal").classList.contains("hidden"); }
+
+  async run(name, args = {}, { quiet = false, document: doc = this.docId() } = {}) {
+    const dialog = this.dialogOpen() ? this.dialog : null;
+    const res = await this.commandOrJob(name, args, { document: doc });
     if (!res.ok) { if (!quiet) this.toast(res.error, "err"); throw new Error(res.error); }
     await this.refresh();
+    // (a button in a dialog, and the page has gone to another document meanwhile: the dialog lists what the one
+    // before has. Its OK closes it itself, once every step is done.)
+    if (dialog && dialog === this.dialog && !dialog.busy && dialog.page === dialog.doc && this.model?.open_id !== dialog.doc) $("#modal").classList.add("hidden");
     return res;
   }
 
@@ -251,13 +268,15 @@ class App {
 
   async refreshOnce() {
     const st = await this.api("/api/state?include_volume=false");
-    const meshFresh = this.mesh && st.version === this.meshVersion && this.model && this.model.name === st.model.name;
+    const same = this.model?.open_id === st.model.open_id; // (not by name: Save As renames one, and another can have the same)
+    const meshFresh = this.mesh && st.version === this.meshVersion && same;
     const mesh = meshFresh ? this.mesh : await this.fetchMesh();
-    const was = this.model?.name, now = st.documents.documents, other = this.version >= 0 && was !== st.model.name // (not the same one, renamed)
-      && (now.length !== this.docs.documents.length || now.some((d) => d.name === was));
     // a panel or sketch open on the document before belongs to that one (checked before this.model changes)
-    if (other) { this.docSeq = (this.docSeq || 0) + 1; if (this.pm.active) this.closePM(); if (this.sk.active) await this.exitSketch(true); }
-    const first = this.version < 0 || (this.model && this.model.name !== st.model.name);
+    if (this.version >= 0 && !same) {
+      this.docSeq = (this.docSeq || 0) + 1; if (this.pm.active) this.closePM(); if (this.sk.active) await this.exitSketch(true);
+      this.cancelPlacing();
+    }
+    const first = this.version < 0 || !same;
     this.version = st.version; this.model = st.model; this.docs = st.documents; this.mesh = mesh; this.meshVersion = st.version;
     if (UNITS.name !== (this.model.units || "mm")) { UNITS.set(this.model.units || "mm"); if (this.pm?.active) this.pm.render(); }
     if (this.sk.active && !this.model.features.some((f) => f.name === this.sk.name)) this.exitSketch(true);
@@ -298,7 +317,7 @@ class App {
 
   async loadSketch() {
     const n = this.sketchSeq = (this.sketchSeq || 0) + 1;
-    const res = await this.api("/api/command", { name: "get_feature", args: { name: this.sk.name } });
+    const res = await this.api("/api/command", { name: "get_feature", args: { name: this.sk.name }, document: this.model.open_id });
     if (!res.ok || !this.sk.active || this.sketchSeq !== n) return; // (left, or asked again since: another sketch, or a part's of the same name)
     const overlay = (this.mesh.sketches || []).find((s) => s.name === this.sk.name);
     this.sk.update(res.result, overlay);

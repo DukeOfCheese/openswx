@@ -25,11 +25,11 @@ const MIXIN = {
     const fi = $("#fileinput");
     this.loadFileFormats();
     fi.onchange = async () => {
-      const f = fi.files[0]; if (!f) return;
+      const f = fi.files[0], doc = this.docId(); if (!f) return;
       const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
       // Open: the file is staged on the server, then opened as a job (a SOLIDWORKS history rebuild shows its progress)
       const open = this.fileMode !== "import";
-      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode });
+      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode, document: doc });
       fi.value = "";
       if (!res.ok) return this.toast(res.error, "err");
       if (open) return this.openPath(res.result.path);
@@ -46,9 +46,19 @@ const MIXIN = {
     await this.refresh();
     if (!res.ok) { this.toast(res.error, "err"); return false; }
     if (res.result?.warning) this.toast(res.result.warning, "warn");
+    if (res.result?.already_open) this.saidOpen(res.result);
     this.vp.zoomFit(false);
     return true;
   },
+
+  // a file that is open already, with unsaved changes: its tab was shown, not the file read again
+  saidOpen(r) {
+    this.toast(r.note, "warn");
+    if (r.open_drawing && !this.dwg.isOpen()) this.dwg.open();
+  },
+
+  // an address of the server that gives something of the active document, for the one the page means
+  forDoc(url) { return `${url}${url.includes("?") ? "&" : "?"}document=${encodeURIComponent(this.docId() || "")}`; },
 
   // The formats the server opens and exports (list_file_formats: the built-in ones and those plugins added). The
   // Open dialog's filter, the Export menu and Save As follow it; until it arrives the page's own list stands.
@@ -84,12 +94,12 @@ const MIXIN = {
   // any desktop program. Cancelling the dialog leaves it unsaved, without a message.
   async save(as = false) {
     if (this.collabDoc?.()) return this.collabSave(as); // (a cloud part: kept by the server; Save As writes a local copy)
-    const copy = !!this.viewOnly(); // (a view-only file is never saved over: Save is Save a Copy)
+    const copy = !!this.viewOnly(), doc = this.docId(); // (a view-only file is never saved over: Save is Save a Copy)
     if (this.model?.path && !as && !copy) {
-      const res = await this.commandOrJob("save_part", {});
+      const res = await this.commandOrJob("save_part", {}, { document: doc });
       if (res.ok) { await this.refresh(); return this.toast(`Saved ${escapeHtml(res.result.saved)}`); }
       await this.refresh();
-      if (this.model?.path) return this.toast(res.error, "err"); // (a real failure: a read-only file, say)
+      if (this.model?.path || this.docId() !== doc) return this.toast(res.error, "err"); // (a real failure: a read-only file, say)
       // (the page's model was behind: the document has no file after all, so this is a Save As)
     }
     if (this.desk) return this.deskCall("save_as");
@@ -117,10 +127,11 @@ const MIXIN = {
   },
 
   async importDxf() {
+    const doc = this.docId(), into = this.sk.active ? this.sk.name : null;
     const path = await this.askPath("open", "", ["DXF/DWG drawing (*.dxf;*.dwg)"], "Import DXF/DWG");
     if (!path) return;
     const plane = this.selection.find((s) => s.kind === "plane")?.id || "Front";
-    const r = await this.run("import_dxf", { path, plane, sketch: this.sk.active ? this.sk.name : null });
+    const r = await this.run("import_dxf", { path, plane, sketch: into }, { document: doc });
     this.toast(`Imported ${r?.result?.result?.entities?.length ?? 0} entities into ${r?.result?.result?.sketch}`);
     this.vp.zoomFit();
   },
@@ -128,18 +139,18 @@ const MIXIN = {
   async exportSketchDxf() {
     const sk = this.sk.active ? this.sk.name : this.selectedSketch();
     if (!sk) return this.toast("Select a sketch (or edit one) to export.");
-    const path = await this.askPath("save", `${sk}.dxf`, ["DXF drawing (*.dxf)", "DWG drawing (*.dwg)"], "Export Sketch as DXF/DWG");
-    if (path) { const r = await this.run("export_sketch_dxf", { sketch: sk, path }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
+    const doc = this.docId(), path = await this.askPath("save", `${sk}.dxf`, ["DXF drawing (*.dxf)", "DWG drawing (*.dwg)"], "Export Sketch as DXF/DWG");
+    if (path) { const r = await this.run("export_sketch_dxf", { sketch: sk, path }, { document: doc }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
   },
 
   async exportFlatDxf() {
-    const path = await this.askPath("save", `${this.model.name}-flat.dxf`, ["DXF drawing (*.dxf)"], "Export Flat Pattern");
-    if (path) { const r = await this.run("export_flat_pattern_dxf", { path }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-flat.dxf`, ["DXF drawing (*.dxf)"], "Export Flat Pattern");
+    if (path) { const r = await this.run("export_flat_pattern_dxf", { path }, { document: doc }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
   },
 
   async deskCall(fn, ...args) {
-    let r;
-    try { r = await this.desk[fn](...args); } catch (err) { // (the shell raised: say so, never fail silently)
+    let r; // (every one of these takes the document last: the native dialog can stay up for long)
+    try { r = await this.desk[fn](...args, this.docId() ?? null); } catch (err) { // (the shell raised: say so, never fail silently)
       return this.toast(String(err?.message || err), "err");
     }
     if (r?.cancelled) return;
@@ -148,7 +159,7 @@ const MIXIN = {
     if (r?.result?.saved || r?.result?.exported || r?.result?.path) this.toast(`Saved ${escapeHtml(r.result.saved || r.result.exported || r.result.path)}`);
   },
 
-  exportAs(fmt) { if (this.desk) return this.deskCall("export", fmt); window.open(`/api/download?format=${fmt}`); },
+  exportAs(fmt) { if (this.desk) return this.deskCall("export", fmt); window.open(this.forDoc(`/api/download?format=${fmt}`)); },
 
   makeDrawing() { this.dwg.open(); },
 

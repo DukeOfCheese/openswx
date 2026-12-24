@@ -127,7 +127,7 @@ const MIXIN = {
     this.sk.openModify(this.vp.w / 2, this.vp.h / 2, fillet ? "Fillet radius" : "Chamfer distance", fillet ? this.skFilletR : this.skChamferD, async (v) => {
       if (fillet) this.skFilletR = v; else this.skChamferD = v;
       if (corner && corner.id !== "ORIGIN") await this.sketchCorner(tool, corner.id);
-      this.setSketchTool(tool);
+      if (this.sk.active) this.setSketchTool(tool);
     });
   },
 

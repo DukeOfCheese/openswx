@@ -93,7 +93,7 @@ Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that r
 list_documents()
 ```
 
-List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it)}]}, in the order they were opened.
+List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename)}]}, in the order they were opened.
 
 ### `activate_document`
 
@@ -109,7 +109,7 @@ Make an open document the active one (its tab in the window): the one later comm
 close_document(name: str | None = None)
 ```
 
-Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes.
+Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents does.
 
 ### `import_file`
 
@@ -288,7 +288,7 @@ Show a Local file or folder in the system's file manager (Show in Explorer on Wi
 get_model(include_volume: bool = True)
 ```
 
-Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status. view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format" | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them. open_marks: spots the user circled for you that are not dealt with yet (see list_marks). reference_photos: ids of the photos to model from (list_reference_photos). Set include_volume to false for display to omit an uncached part volume_mm3.
+Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status. open_id tells the document from every other one for as long as it is open. view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format" | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them. open_marks: spots the user circled for you that are not dealt with yet (see list_marks). reference_photos: ids of the photos to model from (list_reference_photos). Set include_volume to false for display to omit an uncached part volume_mm3.
 
 ### `get_feature` *(read-only)*
 
@@ -427,7 +427,7 @@ The photos the user (or you) put on the part's planes to model from: for each it
 undo()
 ```
 
-Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since.
+Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone.
 
 ### `redo`
 

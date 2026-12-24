@@ -132,8 +132,8 @@ def start_job(name: str, args: dict | None = None) -> dict:
         raise DocumentError(f"unknown command {name!r}")
     if name in ("start_job", "batch"):
         raise DocumentError(f"{name} cannot run as a job")
-    origin = getattr(S._TL, "origin", "agent")
-    jid = jobs.start(name, lambda: S.call(name, args or {}, origin))
+    origin, document = getattr(S._TL, "origin", "agent"), S.for_document()
+    jid = jobs.start(name, lambda: S.call(name, args or {}, origin, document))
     return jobs.public(jobs.get(jid))
 
 

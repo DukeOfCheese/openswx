@@ -21,10 +21,10 @@ const MIXIN = {
 
   async photoAdd() {
     $("#modal").classList.add("hidden");
-    const path = await this.askPath("open", "", ["Picture (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)"], "Reference Photo");
+    const doc = this.docId(), path = await this.askPath("open", "", ["Picture (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)"], "Reference Photo");
     if (!path) return;
     const plane = this.selection.find((s) => s.kind === "plane")?.id || "Front";
-    const r = await this.run("add_reference_photo", { path, plane }).catch(() => null);
+    const r = await this.run("add_reference_photo", { path, plane }, { document: doc }).catch(() => null);
     if (!r) return;
     this.photoLook(r.result.photo); this.photoEdit(r.result.photo.id);
   },

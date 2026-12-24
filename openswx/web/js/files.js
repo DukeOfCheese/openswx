@@ -562,6 +562,7 @@ const MIXIN = {
     } finally { this.fbOpening--; }
     if (!r.ok) return this.toast(r.error, "err");
     if (r.result?.warning) this.toast(r.result.warning, "warn");
+    if (r.result?.already_open) this.saidOpen(r.result);
     if (x.doc_id) this.refreshCollab();
     if (this.homeShown === shown) this.homeHide();
     this.vp.zoomFit(false);

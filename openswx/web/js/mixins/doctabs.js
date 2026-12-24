@@ -160,9 +160,18 @@ const MIXIN = {
       }
       const answer = await this.askSaveChanges(name, autosaved);
       if (answer === "cancel") return;
-      if (answer === "save") return this.saveThenClose(name);
+      if (answer === "save") return this.saveThenClose(doc.open_id);
     }
-    await this.run("close_document", { name }).then(() => this.vp.zoomFit()).catch(() => {});
+    if (doc) await this.closeOpen(doc.open_id);
+  },
+
+  // Close the document with this open_id (whatever it is called by now). The server says what is shown next; the
+  // view is only fitted when that is another document (refreshOnce does).
+  async closeOpen(id) {
+    try { await this.run("close_document", {}, { quiet: true, document: id }); } catch (err) {
+      await this.refresh();
+      if (this.docs.documents.some((d) => d.open_id === id)) this.toast(String(err.message || err), "err"); // (else: closed already)
+    }
   },
 
   // autosaved: whether "Save local parts automatically" is on (null: not known)
@@ -186,16 +195,14 @@ const MIXIN = {
 
   // Save the document (Save As when it has no file yet), then close it once it has no unsaved changes left.
   // Cancelling Save As keeps it open.
-  async saveThenClose(name) {
-    if (name !== this.model?.name) await this.run("activate_document", { name }).catch(() => {});
-    if (name !== this.model?.name) return;
-    const before = new Set((this.docs?.documents || []).map((d) => d.name));
+  async saveThenClose(id) {
+    const doc = () => (this.docs?.documents || []).find((d) => d.open_id === id); // (Save As may rename it after its file)
+    if (id !== this.model?.open_id && doc()) await this.run("activate_document", { name: doc().name }).catch(() => {});
+    if (id !== this.model?.open_id) return;
     await this.save();
     while (!$("#modal").classList.contains("hidden")) await new Promise((r) => setTimeout(r, 150)); // (the Save As box)
     await this.refresh();
-    // (Save As may have renamed it after its file: it is then the active document under its new name)
-    const now = before.has(this.model.name) && this.model.name !== name ? null : this.model;
-    if (now && !now.dirty) await this.run("close_document", { name: now.name }).then(() => this.vp.zoomFit()).catch(() => {});
+    if (doc() && !doc().dirty) await this.closeOpen(id);
   },
 };
 

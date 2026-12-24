@@ -268,11 +268,11 @@ const MIXIN = {
       <div class="field"><label>Frames</label><input id="mof" type="number" value="48"></div>
       <label class="pm-check"><input id="mosave" type="checkbox"> Save as animation (AVI video or GIF)</label>`, async () => {
       if ($("#mosave").checked) {
-        const path = await this.askPath("save", `${this.model.name}-motion.avi`, ["AVI video (*.avi)", "Animated GIF (*.gif)"], "Save Animation");
-        if (path) { const g = await this.run("motion_export", { mate: $("#mom").value, start: parseFloat($("#mo0").value), end: parseFloat($("#mo1").value), frames: parseInt($("#mof").value), path }); this.toast(`Saved ${escapeHtml(g.result.path)}`); }
+        const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-motion.avi`, ["AVI video (*.avi)", "Animated GIF (*.gif)"], "Save Animation");
+        if (path) { const g = await this.run("motion_export", { mate: $("#mom").value, start: parseFloat($("#mo0").value), end: parseFloat($("#mo1").value), frames: parseInt($("#mof").value), path }, { document: doc }); this.toast(`Saved ${escapeHtml(g.result.path)}`); }
         return;
       }
-      const r = await this.api("/api/command", { name: "motion_study", args: { mate: $("#mom").value, start: parseFloat($("#mo0").value), end: parseFloat($("#mo1").value), frames: parseInt($("#mof").value) } });
+      const r = await this.api("/api/command", { document: this.docId(), name: "motion_study", args: { mate: $("#mom").value, start: parseFloat($("#mo0").value), end: parseFloat($("#mo1").value), frames: parseInt($("#mof").value) } });
       if (!r.ok) return this.toast(r.error, "err");
       const cur = Object.fromEntries(this.model.components.map((c) => [c.name, c.pose]));
       const frames = r.result.frames; let i = 0;
@@ -285,8 +285,9 @@ const MIXIN = {
   async smartFasteners() {
     const comps = this.selectedComponentsAny();
     if (!comps.length) return this.toast("Select the component with the holes, then Smart Fasteners.");
+    const doc = this.docId();
     for (const c of comps) {
-      const r = await this.run("smart_fasteners", { component: c }).catch(() => null);
+      const r = await this.run("smart_fasteners", { component: c }, { document: doc }).catch(() => null);
       if (r) this.toast(`Inserted ${r.result.fasteners.length} fastener(s): ${r.result.fasteners.map((f) => `${f.size}x${f.length}`).join(", ")}`);
     }
   },
@@ -295,20 +296,22 @@ const MIXIN = {
 
   insertComponentDialog() {
     if (this.asmIsCloud()) return this.asmCloudInsertDialog(); // (the Cloud's parts: a local part cannot go in)
-    const parts = (this.docs?.documents || []).filter((d) => d.name !== this.model.name);
+    const parts = (this.docs?.documents || []).filter((d) => d.name !== this.model.name), doc = this.docId();
     this.modal("Insert Components", `<p>Open documents:</p><div class="pm-list">${parts.map((d) => `<button class="pm-rel" data-doc="${escapeHtml(d.name)}">${icon("part")}<span>${escapeHtml(d.name)}</span></button>`).join("") || "<i>No other open parts</i>"}</div>
       <div class="field" style="margin-top:10px"><label>…or a file path (.oswprt / .step / .x_t / .sldprt)</label><input id="compfile" placeholder="C:\\path\\part.oswprt"></div>
       <div class="field"><label>Position X, Y, Z (mm): blank to click where it goes</label><input id="comppos" value=""></div>`,
       async () => { const f = $("#compfile").value.trim(); if (f) this.startPlacing(f, $("#comppos").value); }, "insert_comp");
-    document.querySelectorAll("#modal [data-doc]").forEach((b) => { b.onclick = () => { const pos = $("#comppos").value; $("#modal").classList.add("hidden"); this.startPlacing(b.dataset.doc, pos); }; });
+    document.querySelectorAll("#modal [data-doc]").forEach((b) => { b.onclick = () => { const pos = $("#comppos").value; $("#modal").classList.add("hidden"); this.startPlacing(b.dataset.doc, pos, doc); }; });
   },
 
   // Insert Components as in SOLIDWORKS: the first one goes at the origin (fixed); later ones follow the cursor
   // (a preview) and a click places them, on the face under the cursor or in the view plane
-  startPlacing(source, typed = "") {
+  startPlacing(source, typed = "", doc = this.docId()) {
     const pos = typed.trim() ? typed.split(",").map((x) => parseFloat(x) || 0) : null;
-    if (pos || !(this.model.components || []).length) return this.insertComponent(source, pos || [0, 0, 0]);
-    this.placing = { source, busy: false };
+    const shown = doc === this.model.open_id;
+    if (pos || (shown && !(this.model.components || []).length)) return this.insertComponent(source, pos || [0, 0, 0], doc);
+    if (!shown) return this.toast("The assembly is not shown any more, so there is nowhere to click: nothing was inserted.", "err");
+    this.placing = { source, doc, busy: false };
     this.prompt(`Click in the graphics area to place ${source.name || source} (Esc cancels).`);
   },
 
@@ -321,7 +324,7 @@ const MIXIN = {
   async placingMove(e) {
     const pl = this.placing; if (pl.busy) { pl.next = e; return; }
     pl.busy = true;
-    const res = await this.api("/api/preview", { name: "insert_component", args: this.placeArgs(pl.source, this.placeAt(e)) });
+    const res = await this.api("/api/preview", { name: "insert_component", args: this.placeArgs(pl.source, this.placeAt(e)), document: pl.doc });
     pl.busy = false;
     if (this.placing !== pl) return;
     if (res.ok) { // only the new component
@@ -333,7 +336,7 @@ const MIXIN = {
 
   async placingClick(e) {
     const pl = this.placing; this.placing = null; this.vp.setPreview(null); this.prompt("");
-    await this.insertComponent(pl.source, this.placeAt(e));
+    await this.insertComponent(pl.source, this.placeAt(e), pl.doc);
   },
 
   // insert_component's arguments: a name or file path, or {document_id, seq} of a Cloud document (cloud assemblies)
@@ -343,8 +346,8 @@ const MIXIN = {
 
   cancelPlacing() { if (this.placing) { this.placing = null; this.vp.setPreview(null); this.prompt(""); } },
 
-  async insertComponent(source, pos = [0, 0, 0]) {
-    await this.run("insert_component", this.placeArgs(source, pos));
+  async insertComponent(source, pos = [0, 0, 0], doc = this.docId()) {
+    await this.run("insert_component", this.placeArgs(source, pos), { document: doc });
     if ((this.model.components || []).length === 1) this.vp.zoomFit();
   },
 
@@ -352,7 +355,7 @@ const MIXIN = {
     const sel = this.selection.find((s) => s.kind === "face");
     let p = [0, 0, 0], n = [0, 0, 1];
     if (sel) {
-      const t = await this.api("/api/command", { name: "get_topology", args: {} });
+      const t = await this.api("/api/command", { document: this.docId(), name: "get_topology", args: {} });
       const f = t.ok && t.result.faces.find((x) => x.id === sel.id);
       if (f && f.normal) { p = f.point; n = f.normal; }
     }
@@ -385,7 +388,7 @@ const MIXIN = {
   },
 
   async bomDialog() {
-    const r = await this.api("/api/command", { name: "assembly_bom", args: {} });
+    const r = await this.api("/api/command", { document: this.docId(), name: "assembly_bom", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     const rows = r.result.bom;
     this.modal("Bill of Materials", `<table class="dw-bom"><tr><th>Item</th><th>Part number</th><th>Description</th><th>Qty</th></tr>${rows.map((x) =>
@@ -402,7 +405,7 @@ const MIXIN = {
   },
 
   async interference() {
-    const r = await this.api("/api/command", { name: "check_interference", args: {} });
+    const r = await this.api("/api/command", { document: this.docId(), name: "check_interference", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     const list = r.result.interferences;
     this.modal("Interference Detection", list.length ? `<div class="kv">${list.map((i) => `<div>${escapeHtml(i.a)} ↔ ${escapeHtml(i.b)}</div><div>${i.volume.toFixed(3)} mm³</div>`).join("")}</div>` : "<p>No interferences.</p>", null, "interference");
@@ -423,7 +426,7 @@ const MIXIN = {
   },
 
   async cutList() {
-    const r = await this.api("/api/command", { name: "weldment_cut_list", args: {} });
+    const r = await this.api("/api/command", { document: this.docId(), name: "weldment_cut_list", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     this.modal("Cut List", `<div class="kv"><div><b>Item / description</b></div><div><b>Length × Qty</b></div>${r.result.items.map((i) =>
       `<div>${i.item}. ${escapeHtml(i.description)}</div><div>${i.length.toFixed(2)} mm × ${i.qty}</div>`).join("")}</div>`, null, "weldment");
@@ -516,7 +519,7 @@ const MIXIN = {
   },
 
   async equationsDialog() {
-    const r = await this.api("/api/command", { name: "get_equations", args: {} });
+    const r = await this.api("/api/command", { document: this.docId(), name: "get_equations", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     const eq = r.result;
     const f = (v) => (v === null || v === undefined ? "-" : (+v).toFixed(3).replace(/\.?0+$/, ""));
@@ -599,7 +602,8 @@ const MIXIN = {
       this.treeDragged = true; setTimeout(() => { this.treeDragged = false; });
       if (target.dataset.folder) {
         const fd = (this.model.folders || []).find((x) => x.name === target.dataset.folder);
-        await this.run("remove_folder", { name: fd.name }); await this.run("add_folder", { name: fd.name, features: [...fd.features, name] });
+        const doc = this.docId();
+        await this.run("remove_folder", { name: fd.name }, { document: doc }); await this.run("add_folder", { name: fd.name, features: [...fd.features, name] }, { document: doc });
       } else await this.run("reorder_feature", { name, after: target.dataset.top ? null : target.dataset.feature }).catch(() => {});
     };
     document.addEventListener("pointermove", mv); document.addEventListener("pointerup", up);
@@ -611,7 +615,7 @@ const MIXIN = {
     if (this.model.kind === "assembly") return {};
     if (this._owners?.version !== this.version) {
       const version = this.version; // (as asked: the model may have changed when the answer comes)
-      const r = await this.api("/api/command", { name: "face_features", args: {} });
+      const r = await this.api("/api/command", { document: this.docId(), name: "face_features", args: {} });
       this._owners = { version, map: r.ok ? r.result.faces : {} };
     }
     return this._owners.map;
@@ -660,7 +664,7 @@ const MIXIN = {
     const skName = f.type === "sketch" ? f.name : this.model.features.find((k) => k.absorbed_by === f.name && k.type === "sketch")?.name;
     if (!skName) { if (!quiet) this.editFeature(name); return; }
     const still = this.stillThere(f);
-    const res = await this.api("/api/command", { name: "get_feature", args: { name: skName } });
+    const res = await this.api("/api/command", { document: this.docId(), name: "get_feature", args: { name: skName } });
     if (!still()) return; // (another document meanwhile)
     const ov = (this.mesh.sketches || []).find((s) => s.name === skName);
     if (!res.ok || !ov) { this.sk.showDims = null; return; }

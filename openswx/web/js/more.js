@@ -729,7 +729,8 @@ const MIXIN = {
     if (!comps.length) return this.toast(`Select a component for ${label}.`, "err");
     const cur = (this.model.components || []).find((c) => c.name === comps[0]);
     const on = !(cur && cur[key]);
-    for (const c of comps) await this.run(cmd, { component: c, [key]: on }).catch(() => {});
+    const doc = this.docId();
+    for (const c of comps) await this.run(cmd, { component: c, [key]: on }, { document: doc }).catch(() => {});
     this.toast(`${label} ${on ? "on" : "off"}: ${comps.join(", ")}`);
   },
 
@@ -849,9 +850,9 @@ const MIXIN = {
   },
 
   async publishEDrawing() {
-    const path = await this.askPath("save", `${this.model.name}.html`, ["eDrawings-style viewer (*.html)"], "Publish eDrawings File");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}.html`, ["eDrawings-style viewer (*.html)"], "Publish eDrawings File");
     if (!path) return;
-    const r = await this.run("export_edrawing", { path }).catch(() => null);
+    const r = await this.run("export_edrawing", { path }, { document: doc }).catch(() => null);
     if (r) this.toast(`Published ${escapeHtml(r.result.path)}: open it in any browser to view and mark up.`);
   },
 
@@ -937,16 +938,16 @@ const MIXIN = {
   },
 
   async exportScript() {
-    const path = await this.askPath("save", `${this.model.name}.py`, ["Python script (*.py)"], "Export Script");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}.py`, ["Python script (*.py)"], "Export Script");
     if (!path) return;
-    const r = await this.api("/api/command", { name: "export_script", args: { path } });
+    const r = await this.api("/api/command", { name: "export_script", args: { path }, document: doc });
     if (r.ok) this.toast(`Saved ${r.result.commands} commands to ${escapeHtml(r.result.path)}`); else this.toast(r.error, "err");
   },
 
   async handoffPack() {
-    const path = await this.askPath("save", `${this.model.name}-pack`, ["Folder"], "Hand-off Pack (a folder and a .zip beside it)");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-pack`, ["Folder"], "Hand-off Pack (a folder and a .zip beside it)");
     if (!path) return;
-    const r = await this.api("/api/command", { name: "export_handoff_pack", args: { folder: path.replace(/\.zip$/i, "") } });
+    const r = await this.api("/api/command", { name: "export_handoff_pack", args: { folder: path.replace(/\.zip$/i, "") }, document: doc });
     if (r.ok) this.toast(`${r.result.files.length} files in ${escapeHtml(r.result.folder)}${r.result.not_included.length ? ` (${r.result.not_included.length} not included: see manifest.json)` : ""}`); else this.toast(r.error, "err");
   },
 
@@ -1074,9 +1075,9 @@ const MIXIN = {
   },
 
   async macroRun() {
-    const path = await this.askPath("open", "", ["Python macro (*.py)"], "Run Macro");
+    const doc = this.docId(), path = await this.askPath("open", "", ["Python macro (*.py)"], "Run Macro");
     if (!path) return;
-    const r = await this.run("run_macro", { path }).catch(() => null);
+    const r = await this.run("run_macro", { path }, { document: doc }).catch(() => null);
     if (r) { this.toast(`Macro ran ${r.result.commands} commands.`); this.vp.zoomFit(); }
   },
 };
