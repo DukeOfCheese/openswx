@@ -393,7 +393,7 @@ const MIXIN = {
       const j = await this.collabCmd("collab_accept_invite", { code });
       if (!j) return;
       this.toast(`You joined <b>${esc(j.org?.name)}</b> as ${esc(j.role)}`);
-      body.querySelector("#cl-code").value = ""; // (used)
+      const box = body.querySelector("#cl-code"); if (box) box.value = ""; // (used)
       this.fbCloudChanged(false);
       this.fbAwaitOrg(j.org?.id); // (not waited for: the page stays usable)
     };
