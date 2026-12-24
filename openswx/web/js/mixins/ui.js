@@ -74,9 +74,9 @@ const MIXIN = {
   // Why the active part can only be looked at ({reason, message}: session.view_only), or null: the cloud part's live
   // status when it is one, else what the model says (a local file of a newer format, or one you cannot write). The
   // one flag every edit tool is gated on.
-  viewOnly() {
-    const d = this.collabDoc?.();
-    return (d ? d.view_only : this.model?.view_only) || null;
+  viewOnly(m = this.model) {
+    const d = this.collabDoc?.(m);
+    return (d ? d.view_only : m?.view_only) || null;
   },
 
   // The banner at the top of the part saying why, and the edit tools hidden (the CommandManager shows the View tools
@@ -579,8 +579,9 @@ const MIXIN = {
   },
 
   // (what it does is done to the document it was opened for, also when the page shows another one by then: docId)
-  modal(title, body, onOK, ic = "help") {
-    const box = $("#modal-box"), dialog = this.dialog = { doc: this.docId(), page: this.model?.open_id, busy: false };
+  // `document`: that one, when the dialog waited for something before it opened (taken at the start of the action)
+  modal(title, body, onOK, ic = "help", { document: doc = this.docId() } = {}) {
+    const box = $("#modal-box"), dialog = this.dialog = { doc, page: this.model?.open_id, busy: false };
     box.innerHTML = `<div class="mb-title">${icon(ic)}<span>${escapeHtml(title)}</span></div><div class="mb-body">${body}</div><div class="mb-foot"></div>`;
     const foot = box.querySelector(".mb-foot");
     const back = document.activeElement;

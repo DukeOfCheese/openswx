@@ -194,12 +194,12 @@ const MIXIN = {
   },
 
   // Save the document (Save As when it has no file yet), then close it once it has no unsaved changes left.
-  // Cancelling Save As keeps it open.
+  // Cancelling Save As keeps it open. It is this document that is saved, also when a drawing of another one is open.
   async saveThenClose(id) {
     const doc = () => (this.docs?.documents || []).find((d) => d.open_id === id); // (Save As may rename it after its file)
     if (id !== this.model?.open_id && doc()) await this.run("activate_document", { name: doc().name }).catch(() => {});
-    if (id !== this.model?.open_id) return;
-    await this.save();
+    if (!doc()) return;
+    await this.save(false, id);
     while (!$("#modal").classList.contains("hidden")) await new Promise((r) => setTimeout(r, 150)); // (the Save As box)
     await this.refresh();
     if (doc() && !doc().dirty) await this.closeOpen(id);

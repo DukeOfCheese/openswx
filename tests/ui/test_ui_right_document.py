@@ -53,6 +53,29 @@ T.model = async (name) => { // a document by name, and the active one left as it
   await T.run('activate_document', {name: was}); return m;
 };
 T.away = async (name = 'Short') => { T.unheard(); await T.run('activate_document', {name}); };
+// which document each command is sent for: [command, open_id]. `answers` are given instead of the server's, and the
+// answers to `held` wait for T.release()
+T.watch = (answers = {}, held = null) => {
+  T.sent = []; let open, inner; const gate = new Promise((r) => { open = r; }), waits = held !== null;
+  T.release = () => { held = null; open(); }; T.unwatch = () => { T.release(); window.fetch = real; };
+  const say = (result) => new Response(JSON.stringify({ok: true, result}), {headers: {'Content-Type': 'application/json'}});
+  window.fetch = async (path, init) => {
+    const b = path === '/api/command' && init?.body ? JSON.parse(init.body) : null;
+    if (!b) return real(path, init);
+    if (b.name === 'job_status' && inner) return say({state: 'done', result: answers[inner]});
+    const name = b.name === 'start_job' ? b.args.name : b.name;
+    T.sent.push([name, b.document ?? null]);
+    if (waits && name === held) await gate;
+    if (!(name in answers)) return real(path, init);
+    if (b.name === 'start_job') { inner = name; return say({id: 'job'}); }
+    return say(answers[name]);
+  };
+};
+T.sentFor = async (name) => { // the names of the documents `name` was sent for
+  const docs = (await T.run('list_documents')).documents;
+  return T.sent.filter((s) => s[0] === name).map((s) => docs.find((d) => d.open_id === s[1])?.name ?? s[1]);
+};
+T.show = async (name) => { await T.run('activate_document', {name}); await app.refresh(); }; // (the page follows)
 0;
 """
 
@@ -111,7 +134,10 @@ def page(tab):
     listen = lambda e: errors.append(str(e))  # noqa: E731
     tab.on("pageerror", listen)
     tab.evaluate("""async () => {
+        if (T.unwatch) T.unwatch();
         if (T.refresh) await T.heard();
+        delete app.desk; app.markCancel(); app.dwg.close(); document.querySelector('#modal').classList.add('hidden');
+        document.querySelectorAll('.toast').forEach((t) => t.remove());
         app.cancelAll(); if (app.sk.active) await app.exitSketch(true);
         for (const n of await T.docs()) await T.run('close_document', {name: n});
         await T.block('Short', 5); await T.block('Long', 50);
@@ -350,6 +376,69 @@ def test_save_and_close_of_a_tab_the_agent_left(page, tmp_path):
     assert page.evaluate("T.docs()") == ["Short"]
     assert '"Rev"' in (tmp_path / "Long.oswprt").read_text(encoding="utf-8")
     unchanged(page)
+
+
+def drawing_open_beside(page, tmp_path, saved=True):
+    """Long's drawing in the drawing pane, then Ctrl+Tab to Short; both have unsaved changes. Returns their files."""
+    files = {n: tmp_path / f"{n}.oswprt" for n in ("Long", "Short")}
+    for n, f in files.items() if saved else ():
+        page.evaluate("([n, p]) => T.run('activate_document', {name: n}).then(() => T.run('save_part', {path: p}))", [n, str(f)])
+    page.evaluate("""async () => { for (const n of ['Short', 'Long']) { await T.run('activate_document', {name: n}); await T.run('set_custom_property', {name: 'Rev', value: '7'}); }
+        await T.run('drawing_new', {}); await app.refresh(); await app.dwg.open(); }""")
+    page.keyboard.press("Control+Tab")
+    page.wait_for_function("app.model.name === 'Short' && !app.refreshing && app.dwg.isOpen()")
+    return files
+
+
+def close_and_save(page):
+    page.evaluate("T.closing = app.closeDocTab(); 0")
+    page.locator("#modal-box", has_text="Save the changes to Short").wait_for()
+    page.click("#modal-box .primary")
+
+
+def test_saving_a_closing_tab_beside_a_drawing_saves_that_tab(page, tmp_path):
+    files = drawing_open_beside(page, tmp_path)
+    before = files["Long"].read_bytes()
+    close_and_save(page)
+    page.wait_for_function("app.docs.documents.length === 1 && !app.refreshing")
+    assert '"Rev"' in files["Short"].read_text(encoding="utf-8")
+    assert files["Long"].read_bytes() == before
+    assert page.evaluate("T.docs()") == ["Long"] and page.evaluate("T.tab('Long')")["dirty"] is True
+
+
+def test_save_as_of_a_closing_tab_beside_a_drawing_is_for_that_tab(page, tmp_path):
+    drawing_open_beside(page, tmp_path, saved=False)
+    close_and_save(page)
+    page.locator("#savepath").wait_for()
+    assert page.input_value("#savepath") == "Short.oswprt"
+    page.fill("#savepath", str(tmp_path / "Kept.oswprt"))
+    page.click("#modal-box .primary")
+    page.wait_for_function("app.docs.documents.length === 1 && !app.refreshing")
+    assert '"depth": 5' in (tmp_path / "Kept.oswprt").read_text(encoding="utf-8").replace("5.0", "5")
+    assert page.evaluate("T.docs()") == ["Long"] and page.evaluate("T.tab('Long')")["path"] is None
+
+
+def test_the_desktop_saves_the_closing_tab_beside_a_drawing(page, tmp_path):
+    drawing_open_beside(page, tmp_path, saved=False)
+    page.evaluate("""async () => { T.told = []; T.id = (await T.tab('Short')).open_id;
+        const desk = {save_as: async (...a) => { T.told.push(a); return {cancelled: true}; }};
+        Object.defineProperty(app, 'desk', {get: () => desk, configurable: true}); }""")
+    close_and_save(page)
+    page.wait_for_function("T.told.length")
+    page.evaluate("T.closing")
+    assert page.evaluate("[T.told, T.id]") == [[[page.evaluate("T.id")]], page.evaluate("T.id")]
+    assert sorted(page.evaluate("T.docs()")) == ["Long", "Short"]  # (Save As was cancelled: it stays open)
+
+
+def test_save_with_a_drawing_open_is_for_its_part(page, tmp_path):
+    """Ctrl+S in the drawing pane: the drawing's part, by its own file, also when the page is on another tab."""
+    files = drawing_open_beside(page, tmp_path)
+    page.evaluate("(p) => T.run('activate_document', {name: 'Short'}).then(() => T.run('save_part', {path: p}))", str(tmp_path / "Short.oswprt"))
+    before = files["Short"].read_bytes()
+    page.evaluate("app.save()")
+    assert '"Rev"' in files["Long"].read_text(encoding="utf-8") and files["Short"].read_bytes() == before
+    page.evaluate("app.save(true)")
+    assert Path(page.input_value("#savepath")) == files["Long"]
 
 
 # --- 4. a file that is open already ---------------------------------------------------------------------------------

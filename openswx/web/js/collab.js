@@ -106,8 +106,8 @@ const MIXIN = {
 
   // the collaboration state of the active document, by its cloud document id (null: it is not a cloud document);
   // never by name: two open parts may have the same one
-  collabDoc() {
-    const id = this.model?.cloud_document_id;
+  collabDoc(m = this.model) {
+    const id = m?.cloud_document_id;
     return (id && this.cl?.byId.get(id)) || null;
   },
 
@@ -782,15 +782,15 @@ const MIXIN = {
     }, "history");
   },
 
-  // Save on a cloud part: there is nothing to save (the server keeps every change); Save As writes a local copy
-  collabSave(as) {
+  // Save on a cloud part `m`: there is nothing to save (the server keeps every change); Save As writes a local copy
+  collabSave(as, m = this.model) {
     if (!as) return this.toast("Cloud parts save automatically: every change goes to the server. File › Save As saves a local copy.");
-    if (this.desk) return this.deskCall("save_as").then((r) => { if (r?.result?.saved) this.toast(`Saved a local copy: ${esc(r.result.saved)}`); });
-    this.modal("Save a Local Copy", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${esc(`${this.model.name}.oswprt`)}"></div>
+    if (this.desk) return this.deskCallFor(m.open_id, "save_as").then((r) => { if (r?.result?.saved) this.toast(`Saved a local copy: ${esc(r.result.saved)}`); });
+    this.modal("Save a Local Copy", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${esc(`${m.name}.oswprt`)}"></div>
       <p class="muted">The copy is an ordinary local part. This part stays the cloud part, shared with the others.</p>`, async () => {
       const r = await this.run("save_part", { path: $("#savepath").value });
       this.toast(`Saved a local copy: ${esc(r.result.saved)}`);
-    }, "save");
+    }, "save", { document: m.open_id });
   },
 
   // Home, when it is up: the Cloud listed again (after signing in or out, say)

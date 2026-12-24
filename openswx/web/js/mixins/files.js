@@ -91,26 +91,39 @@ const MIXIN = {
   },
 
   // Save: to the document's file; a document never saved to a file (no path yet) gets Save As instead, as in
-  // any desktop program. Cancelling the dialog leaves it unsaved, without a message.
-  async save(as = false) {
-    if (this.collabDoc?.()) return this.collabSave(as); // (a cloud part: kept by the server; Save As writes a local copy)
-    const copy = !!this.viewOnly(), doc = this.docId(); // (a view-only file is never saved over: Save is Save a Copy)
-    if (this.model?.path && !as && !copy) {
+  // any desktop program. Cancelling the dialog leaves it unsaved, without a message. `doc`: the document's open_id,
+  // which is not always the page's (a tab being closed, or a drawing's part while the page shows another one).
+  async save(as = false, doc = this.docId()) {
+    let m = await this.modelOf(doc);
+    if (!m) return;
+    if (this.collabDoc?.(m)) return this.collabSave(as, m); // (a cloud part: kept by the server; Save As writes a local copy)
+    const copy = !!this.viewOnly(m); // (a view-only file is never saved over: Save is Save a Copy)
+    if (m.path && !as && !copy) {
       const res = await this.commandOrJob("save_part", {}, { document: doc });
       if (res.ok) { await this.refresh(); return this.toast(`Saved ${escapeHtml(res.result.saved)}`); }
       await this.refresh();
-      if (this.model?.path || this.docId() !== doc) return this.toast(res.error, "err"); // (a real failure: a read-only file, say)
+      m = await this.modelOf(doc, { quiet: true });
+      if (!m || m.path) return this.toast(res.error, "err"); // (a real failure: a read-only file, say)
       // (the page's model was behind: the document has no file after all, so this is a Save As)
     }
-    if (this.desk) return this.deskCall("save_as");
-    const def = copy ? this.copyPathFor(this.model.path || `${this.model.name}.oswprt`) : this.model.path || `${this.model.name}.oswprt`;
+    if (this.desk) return this.deskCallFor(doc, "save_as");
+    const def = copy ? this.copyPathFor(m.path || `${m.name}.oswprt`) : m.path || `${m.name}.oswprt`;
     const exts = (this.fileFormats?.export || [".step", ".stl"]).join(" ");
     this.modal(copy ? "Save a Copy" : "Save As", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${escapeHtml(def)}"></div><div class="pm-msg">Saved as an openswx document (.oswprt / .oswasm), or exported when the name ends in ${escapeHtml(exts)}.</div>`,
       async () => {
         const path = $("#savepath").value, fmt = this.exportFormatFor(path);
         const r = fmt ? await this.run("export_file", { path, format: fmt.id }) : await this.run("save_part", { path });
         if (r?.ok) this.toast(`Saved ${escapeHtml(r.result.saved || r.result.exported)}`);
-      }, "save");
+      }, "save", { document: doc });
+  },
+
+  // the open document `doc` as get_model gives it: the page's own, or asked for when the page shows another one
+  // (null, after a message, when it cannot be had: it is closed, say)
+  async modelOf(doc, { quiet = false } = {}) {
+    if (this.model && this.model.open_id === doc) return this.model;
+    const r = await this.api("/api/command", { name: "get_model", args: { include_volume: false }, document: doc });
+    if (!r.ok && !quiet) this.toast(r.error, "err");
+    return r.ok ? r.result : null;
   },
 
   // "Bracket.oswprt" -> "Bracket copy.oswprt": where Save a Copy of a view-only file suggests writing
@@ -148,9 +161,11 @@ const MIXIN = {
     if (path) { const r = await this.run("export_flat_pattern_dxf", { path }, { document: doc }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
   },
 
-  async deskCall(fn, ...args) {
+  deskCall(fn, ...args) { return this.deskCallFor(this.docId(), fn, ...args); },
+
+  async deskCallFor(doc, fn, ...args) {
     let r; // (every one of these takes the document last: the native dialog can stay up for long)
-    try { r = await this.desk[fn](...args, this.docId() ?? null); } catch (err) { // (the shell raised: say so, never fail silently)
+    try { r = await this.desk[fn](...args, doc ?? null); } catch (err) { // (the shell raised: say so, never fail silently)
       return this.toast(String(err?.message || err), "err");
     }
     if (r?.cancelled) return;
