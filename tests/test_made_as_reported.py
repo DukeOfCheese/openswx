@@ -1274,6 +1274,96 @@ def test_a_foot_with_a_wide_curve_rocks_under_its_load(mesh, h, swap):
         solve_contacts(mesh, (plate, roller), [(side(plate, 1), curve)], [side(plate, -1)], (side(roller, 1), (0, 0, -1000)), h, swap)
 
 
+# --- what contact has to solve, in both meshes and whichever face comes first
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 5.0)])
+@pytest.mark.parametrize("swap", [False, True])
+def test_three_blocks_on_each_other(mesh, h, swap):
+    """60 mm of steel under 1000 N on 20 x 20: F L / (A E)."""
+    row = [Pos(0, 0, 20 * k) * Box(20, 20, 20, align=LOW) for k in range(3)]
+    contacts = [(side(row[k], 1), side(row[k + 1], -1)) for k in (0, 1)]
+    r = solve_contacts(mesh, row, contacts, [side(row[0], -1)], (side(row[2], 1), (0, 0, -1000)), h, swap)
+    assert r["max_displacement"] == pytest.approx(1000 * 60 / (400 * 200000), rel=0.03)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 5.0)])
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_gap_closes_first(mesh, h, swap):
+    low, high = Box(20, 20, 20, align=LOW), Pos(0, 0, 20.05) * Box(20, 20, 20, align=LOW)
+    r = solve_pair(mesh, (low, high), (side(low, 1), side(high, -1)), side(low, -1), (side(high, 1), (0, 0, -1000)), h, swap)
+    assert r["max_displacement"] == pytest.approx(0.05 + 1000 * 40 / (400 * 200000), rel=0.001)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 5.0), ("voxel", 2.5)])
+@pytest.mark.parametrize("swap", [False, True])
+def test_two_leaves_share_a_load_only_when_it_presses_them_together(mesh, h, swap):
+    """Beams of 100 x 10 x 10, held at one end, one on the other. 100 N down on the end of the upper one bends both,
+    F L^3 / (3 E 2 I), and 100 N up bends it alone, F L^3 / (3 E I); shear adds a little."""
+    low, high = Box(100, 10, 10, align=LOW), Pos(0, 0, 10) * Box(100, 10, 10, align=LOW)
+    one = 100 * 100 ** 3 / (3 * 200000 * 10 ** 4 / 12)
+    for force, want in ((-100, one / 2), (100, one)):
+        r = solve_contacts(mesh, (low, high), [(side(low, 1), side(high, -1))], [side(low, -1, "X"), side(high, -1, "X")],
+                           (side(high, 1, "X"), (0, 0, force)), h, swap)
+        assert r["max_displacement"] == pytest.approx(want, rel=0.02)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 4.0)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("placed", ["tilted", "mirrored"])
+def test_a_column_on_a_block_wherever_it_stands(mesh, h, swap, placed):
+    """14 x 14 on 20 x 20, off its middle, turned in space or as a mirrored copy, whose faces are inside out: F L / (A E)
+    of both, and at most the dent of the column more."""
+    from build123d import Location, Plane, mirror
+    low, high = Box(20, 20, 20, align=LOW), Pos(2, 1, 20) * Box(14, 14, 20, align=LOW)
+    if placed == "tilted":
+        at = Location((3, 4, 5), (17, 33, -41))
+        low, high = (at * b for b in (low, high))
+        back = lambda x: (x - o) @ axes.T  # noqa: E731
+        o = np.array([*at.position])
+        axes = np.array([[*(at * Pos(*np.eye(3)[k])).position] for k in range(3)]) - o
+    else:
+        low, high = (mirror(b, about=Plane.YZ).solids()[0] for b in (low, high))
+        o, axes = np.zeros(3), np.diag([-1.0, 1.0, 1.0])
+        back = lambda x: x * [-1, 1, 1]  # noqa: E731
+    up = axes[2]
+
+    def end(sol, way):
+        return max(sol.faces(), key=lambda f: way * (np.array([*f.normal_at(f.center())]) @ up))
+    r = solve_pair(mesh, (low, high), (end(low, 1), end(high, -1)), end(low, -1), (end(high, 1), tuple(-1000 * up)), h, swap)
+    g = r["_grid"]
+    P = back(g["coords"] if mesh == "tetrahedral" else g["sys"]["coords"])
+    on = (np.abs(P[:, :2] - (2, 1)).max(axis=1) < 6.9) & (P[:, 2] > 24) & (P[:, 2] < 36)
+    z, down = P[on, 2].mean(), -(g["U"][on] @ up).mean()
+    columns = 1000 / 200000 * (20 / 20 ** 2 + (z - 20) / 14 ** 2)
+    assert 0.85 * columns < down < columns + dent(1000, 14, 200000, 0.29)
+    assert r["reaction"] == pytest.approx(list(1000 * up), abs=1e-3)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_a_ball_a_roller_and_a_dome_the_same_from_both_sides(mesh):
+    """The ball picked first tipped over in the tetrahedral mesh, and the roller gave 0.14 mm. A
+    ball sinks in by (9 F^2 / (16 R E*^2))^(1/3) (Hertz; 1 / E* = 2 (1 - nu^2) / E), a mesh coarser than the place it
+    touches by less, and a roller of the same radius too; the bodies' own squash is a few 1e-4 mm. The same whichever
+    face comes first."""
+    from build123d import Sphere
+
+    def hertz(radius):
+        return (9 * 1000 ** 2 / (16 * radius * (200000 / 2 / (1 - 0.29 ** 2)) ** 2)) ** (1 / 3)
+    for kind in ("ball on a plate", "roller on a plate"):
+        got = [solve_round(kind, mesh, (0, 0, -1000), swap) for swap in (False, True)]
+        assert 0 < got[0]["max_displacement"] < hertz(8)
+        assert got[0]["max_displacement"] == pytest.approx(got[1]["max_displacement"], rel=1e-6)
+        assert got[0]["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    plate = Box(40, 40, 10, align=LOW)
+    dome = (Pos(0, 0, 40) * Sphere(30) & Pos(0, 0, 10) * Box(20, 20, 15, align=LOW)).solids()[0]
+    curve = next(f for f in dome.faces() if f.geom_type.name == "SPHERE")
+    got = [solve_pair(mesh, (plate, dome), (side(plate, 1), curve), side(plate, -1), (side(dome, 1), (0, 0, -1000)), 3.0, swap)
+           for swap in (False, True)]
+    assert 0 < got[0]["max_displacement"] < hertz(30)
+    assert got[0]["max_displacement"] == pytest.approx(got[1]["max_displacement"], rel=1e-6)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])
