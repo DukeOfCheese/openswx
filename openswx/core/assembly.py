@@ -8,7 +8,9 @@ The first inserted component is fixed, as in SOLIDWORKS.
 from __future__ import annotations
 
 import collections
+import contextlib
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -408,6 +410,94 @@ class _Equations:
             if deps:
                 groups[find(deps[0])][1].append(k)
         return list(groups.values())
+
+    def island(self, X, comps: list[int], terms: list[int]) -> _Equations:
+        """The equations of one of the islands() alone, in the poses of its own components; the terms read every
+        other component from X."""
+        if len(comps) == len(self.of) and len(terms) == len(self.terms):
+            return self
+        at, whole = _numbers(comps), np.array(X, float)
+        mine = {i: n for n, i in enumerate(comps)}
+
+        def alone(fn):
+            def value(x):
+                whole[at] = x
+                return fn(whole)
+            return value
+        return _Equations([(owner, alone(fn), tuple(mine[i] for i in deps))
+                           for owner, fn, deps in (self.terms[k] for k in terms)], len(comps))
+
+
+def _numbers(comps: list[int]) -> list[int]:
+    """Where the poses of these free components are in X."""
+    return [6 * i + k for i in comps for k in range(6)]
+
+
+MET = 1e-6  # a mate's largest residual when it counts as met
+
+
+def _error(eq: _Equations, X) -> tuple[float, float]:
+    """The largest residual at X, and the sum of the squares."""
+    r = eq(X)[0]
+    return float(np.abs(r).max(initial=0.0)), float(r @ r)
+
+
+def _run(eq: _Equations, start) -> tuple:
+    """One least-squares run from `start`: (poses, largest residual, sum of squares)."""
+    s = least_squares(lambda X: eq(X)[0], start, jac=eq.jacobian, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
+                      max_nfev=200 * (len(start) + 1))
+    return s.x, *_error(eq, s.x)
+
+
+def _solve_mates(eq: _Equations, x0) -> np.ndarray:
+    """The poses that meet the mates, starting at x0; components no term depends on stay exactly there."""
+    islands = eq.islands()
+    if not islands:
+        return x0
+    # Everything at once first. A partly free component has many answers, and which one the solver ends at depends on
+    # all the poses it is given (its first step is as long as they are), so this keeps the answers what they were.
+    first = _run(eq, x0)
+    X = x0.copy()
+    if first[1] <= MET:
+        held = _numbers([i for comps, _terms in islands for i in comps])
+        X[held] = first[0][held]
+        return X
+    for comps, terms in islands:  # each on its own: mates that cannot be met disturb no others
+        at, part = _numbers(comps), eq.island(x0, comps, terms)
+        X[at] = _solve_island(part, x0[at], first if part is eq else _run(part, x0[at]))
+    return X
+
+
+def _solve_island(eq: _Equations, x0, first: tuple) -> np.ndarray:
+    """The poses that meet one island's mates, starting at x0 (`first`: the run from there). Mates that contradict each
+    other get the least-squares compromise; where x0 already is one, nothing moves."""
+    X, worst, squares = first
+    if worst <= MET:
+        return X
+    # flipped mates start at a zero-gradient point: retry with each component of the island turned 180 degrees
+    T, tw, ts = X, worst, squares
+    for k in range(0, len(x0), 6):
+        for axis in np.eye(3):
+            seed = T.copy()
+            seed[k:k + 3] = (Rotation.from_rotvec(axis * math.pi) * Rotation.from_rotvec(seed[k:k + 3])).as_rotvec()
+            X2, w2, s2 = _run(eq, seed)
+            if w2 < tw:
+                T, tw, ts = X2, w2, s2
+            if tw <= MET:
+                return T
+    # not met either way: a turn has to be worth it (rounding alone makes one of several equal compromises the best)
+    if tw < 0.99 * worst or ts < 0.99 * squares:
+        X, squares = T, ts
+    return X if squares < (1 - 1e-9) * _error(eq, x0)[1] else np.array(x0, float)
+
+
+def _all_or_nothing(change):
+    """An AssemblyDocument method that leaves the assembly exactly as it was when it raises."""
+    @functools.wraps(change)
+    def method(self, *args, **kwargs):
+        with self.all_or_nothing():
+            return change(self, *args, **kwargs)
+    return method
 
 
 class AssemblyDocument:
@@ -974,6 +1064,7 @@ class AssemblyDocument:
                 if v is not None:
                     m["_base"], m["value"] = m.get("value"), v
 
+    @_all_or_nothing
     def add_configuration(self, name: str, copy_from: str | None = None) -> None:
         if not name or name in self.configurations:
             raise DocumentError(f"configuration {name!r} already exists" if name else "give the configuration a name")
@@ -986,6 +1077,7 @@ class AssemblyDocument:
         self._park()
         self.solve()
 
+    @_all_or_nothing
     def activate_configuration(self, name: str) -> None:
         if name not in self.configurations:
             raise DocumentError(f"no configuration {name!r}; this assembly has {list(self.configurations)}")
@@ -994,6 +1086,7 @@ class AssemblyDocument:
         self._park()
         self.solve()
 
+    @_all_or_nothing
     def delete_configuration(self, name: str) -> None:
         if name == "Default":
             raise DocumentError("the Default configuration cannot be deleted")
@@ -1006,6 +1099,7 @@ class AssemblyDocument:
         self._park()
         self.solve()
 
+    @_all_or_nothing
     def suppress_component(self, name: str, suppressed: bool = True, configuration: str | None = None) -> None:
         cfg_name = configuration or self.active_config
         if cfg_name not in self.configurations:
@@ -1058,6 +1152,50 @@ class AssemblyDocument:
         self._undo.append(snapshots.pack(self.to_dict()))
         self._undo = self._undo[-50:]
         self._redo.clear()
+
+    def _as_it_is(self) -> dict:
+        """What a change that solves can touch, for _put_back."""
+        lists = ("components", "mates", "features", "_parked", "_parked_mates", "_undo", "_redo")
+        values = ("active_config", "mate_counter", "status", "dirty", "_solved_for")
+        return {"lists": {k: (v, list(v)) for k in lists for v in [self.__dict__[k]]},
+                "values": {k: self.__dict__[k] for k in values if k in self.__dict__},
+                "configurations": copy.deepcopy(self.configurations), "revision": self.revision,
+                "components": [(c, {**c.__dict__, "x": c.x.copy(), "raw": dict(c.raw),
+                                    "given": None if c.given is None else dict(c.given)}) for c in self._all_components()],
+                "mates": [(m, dict(m)) for m in self._all_mates()]}
+
+    def _put_back(self, was: dict) -> None:
+        """The assembly exactly as `_as_it_is` found it: the same component and mate objects with their poses, unwrapped
+        angles and parts, the status, the undo and redo steps. (The revision only ever goes up: a client may have seen
+        the ones between.)"""
+        for k, (kept, items) in was["lists"].items():
+            kept[:] = items
+            self.__dict__[k] = kept
+        for k in ("active_config", "mate_counter", "status", "dirty", "_solved_for"):
+            self.__dict__.pop(k, None)
+        self.__dict__.update(was["values"])
+        self.configurations = was["configurations"]
+        for c, fields in was["components"]:
+            if fields["_doc"] is None and c.part is fields["part"] and c.ref == fields["ref"]:
+                fields["_doc"] = c._doc  # (loaded meanwhile, of the part it still has)
+            c.__dict__.clear()
+            c.__dict__.update(fields)
+        for m, fields in was["mates"]:
+            m.clear()
+            m.update(fields)
+        Component.names_changed += 1
+        if self.revision != was["revision"]:
+            self.revision += 1
+
+    @contextlib.contextmanager
+    def all_or_nothing(self):
+        """Changes made inside are taken back whole, exactly, when they raise."""
+        was = self._as_it_is()
+        try:
+            yield
+        except BaseException:
+            self._put_back(was)
+            raise
 
     def undo(self):
         if not self._undo:
@@ -1116,6 +1254,7 @@ class AssemblyDocument:
             raise DocumentError(f"no component {name!r}")
         return found
 
+    @_all_or_nothing
     def insert(self, part, link: str | None, position=(0, 0, 0), rotation=(0, 0, 0), fixed=None) -> Component:
         if part is self:
             raise DocumentError("an assembly cannot contain itself")
@@ -1142,6 +1281,7 @@ class AssemblyDocument:
             raise DocumentError(f"{doc.name} has no solid body to insert")
         return doc
 
+    @_all_or_nothing
     def insert_state(self, name: str, part: dict, ref: dict, position=(0, 0, 0), rotation=(0, 0, 0),
                      fixed=None) -> Component:
         """Insert a component pinned to a cloud state (a cloud assembly): `ref` ({"document", "seq", "version"?}),
@@ -1174,6 +1314,7 @@ class AssemblyDocument:
             x.state_key == key if key is not None else x.part is c.part)]
         return self.pin_components(targets, part, ref, need_body)
 
+    @_all_or_nothing
     def pin_components(self, targets: list, part: dict, ref: dict, need_body: bool = False) -> list[str]:
         """Pin exactly the components `targets` (a cloud assembly's) to `ref`, showing `part`, keeping where they are,
         then solve (replace_with_state; a re-pin after Edit Part in context). Returns their names."""
@@ -1197,6 +1338,7 @@ class AssemblyDocument:
         self.solve()
         return [x.name for x in targets]
 
+    @_all_or_nothing
     def move(self, name: str, position=None, rotation=None) -> None:
         c = self.component(name)
         self._checkpoint()
@@ -1209,11 +1351,13 @@ class AssemblyDocument:
             self.solve(hold_pose={name: c.x.copy()})
         self.solve()
 
+    @_all_or_nothing
     def set_fixed(self, name: str, fixed: bool) -> None:
         self._checkpoint()
         self.component(name).fixed = fixed
         self.solve()
 
+    @_all_or_nothing
     def replace_component(self, name: str, part, link: str | None, all_instances: bool = False) -> list[str]:
         """Replace Components: swap a component's part (keeping where it is); mates are re-resolved on the new
         part and any that no longer find their faces are reported failing. Returns the replaced names."""
@@ -1231,6 +1375,7 @@ class AssemblyDocument:
         self.solve()
         return [x.name for x in targets]
 
+    @_all_or_nothing
     def delete_component(self, name: str) -> None:
         self.component(name)
         self._checkpoint()
@@ -1263,6 +1408,7 @@ class AssemblyDocument:
         self.components.append(comp)
         return comp
 
+    @_all_or_nothing
     def add_component_pattern(self, kind: str, seeds: list[str], count: int, spacing: float = 0.0,
                               direction=(1, 0, 0), axis_origin=(0, 0, 0), axis_dir=(0, 0, 1),
                               angle: float = 360.0) -> dict:
@@ -1285,6 +1431,7 @@ class AssemblyDocument:
         self.solve()
         return feat
 
+    @_all_or_nothing
     def mirror_component(self, seeds: list[str], plane_origin=(0, 0, 0), plane_normal=(1, 0, 0)) -> dict:
         """Mirror Components (opposite hand): driven copies reflected through a world plane."""
         for sname in seeds:
@@ -1301,6 +1448,7 @@ class AssemblyDocument:
         self.solve()
         return feat
 
+    @_all_or_nothing
     def delete_feature(self, name: str) -> None:
         if not any(f["name"] == name for f in self.features):
             raise DocumentError(f"no assembly feature {name!r}")
@@ -1447,7 +1595,7 @@ class AssemblyDocument:
             raise DocumentError("motion needs a distance or angle mate to drive")
         if frames < 2:
             raise DocumentError("frames must be at least 2")
-        saved = (m["value"], [c.x.copy() for c in self.components], self.status, self.revision)
+        was, revision = self._as_it_is(), self.revision
         out = []
         try:
             for k in range(frames):
@@ -1456,12 +1604,11 @@ class AssemblyDocument:
                 out.append({"value": m["value"], "ok": not set(st["failing"]) - set(st.get("malformed", ())),
                             "poses": {c.name: c.x.tolist() for c in self.components}})
         finally:
-            m["value"] = saved[0]
-            for c, x in zip(self.components, saved[1]):
-                c.x = x
-            self.status, self.revision = saved[2], saved[3]
+            self._put_back(was)
+            self.revision = revision
         return out
 
+    @_all_or_nothing
     def add_mate(self, mtype: str, a: dict, b: dict, value: float | None = None, aligned: bool = False,
                  a2: dict | None = None, b2: dict | None = None, value2: float | None = None) -> dict:
         if mtype not in MATES:
@@ -1480,7 +1627,6 @@ class AssemblyDocument:
             if value is None or value2 is None or value2 < value:
                 raise DocumentError("limit mates need value (minimum) <= value2 (maximum)")
         self._checkpoint()
-        counter = self.mate_counter
         label = {"coincident": "Coincident", "parallel": "Parallel", "perpendicular": "Perpendicular",
                  "distance": "Distance", "angle": "Angle", "concentric": "Concentric", "tangent": "Tangent",
                  "lock": "Lock", "width": "Width", "gear": "Gear", "symmetric": "Symmetric", "slot": "Slot",
@@ -1504,14 +1650,10 @@ class AssemblyDocument:
             Ra, ta = ca.matrix()
             Rb, tb = cb.matrix()
             mate["rel"] = [*Rotation.from_matrix(Ra.T @ Rb).as_rotvec(), *(Ra.T @ (tb - ta))]
-        self.mate_counter = max(counter, int(name[len(label):]))  # (kept for older openswx reading the file)
+        self.mate_counter = max(self.mate_counter, int(name[len(label):]))  # (kept for older openswx reading the file)
         self.mates.append(mate)
         st = self.solve()
         if mate["name"] in st["failing"] and mate["name"] not in st.get("malformed", ()):  # (the solver's verdict)
-            self.mates.pop()
-            self._undo.pop()
-            self.mate_counter = counter
-            self.solve()
             raise DocumentError(f"{mate['name']} cannot be satisfied with the existing mates (over-defined)")
         return mate
 
@@ -1524,6 +1666,7 @@ class AssemblyDocument:
                 for g in [pat.fullmatch(m["name"])] if g]
         return f"{label}{max(used, default=0) + 1}"
 
+    @_all_or_nothing
     def edit_mate(self, name: str, value: float | None = None, aligned: bool | None = None) -> None:
         m = next((m for m in self.mates if m["name"] == name), None)
         if m is None:
@@ -1538,6 +1681,7 @@ class AssemblyDocument:
             m["aligned"] = aligned
         self.solve()
 
+    @_all_or_nothing
     def delete_mate(self, name: str) -> None:
         self._checkpoint()
         self.mates = [m for m in self.mates if m["name"] != name]
@@ -1680,35 +1824,12 @@ class AssemblyDocument:
     def solve(self, hold: dict | None = None, hold_pose: dict | None = None) -> dict:
         """Solve the mates. hold: {component: rotvec} orientations kept while the rest solves (Rotate
         Component drives mechanical mates this way: the turned part may still slide); hold_pose:
-        {component: x} whole poses kept (a dragged part leading)."""
+        {component: x} whole poses kept (a dragged part leading). Components that no mate and no held
+        pose depends on stay exactly where they are."""
         self._solved_for = self._followed()
         free, idx, x0, ents, comp_x, residuals = self._mate_system(hold or {}, hold_pose or {})
-        res0, owners = residuals(x0)
-
-        def run(start):
-            s = least_squares(lambda X: residuals(X)[0], start, jac=residuals.jacobian, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
-                              max_nfev=200 * (len(start) + 1))
-            return s.x, float(np.abs(residuals(s.x)[0]).max(initial=0.0))
-
-        if len(res0) and len(x0):
-            X, worst = run(x0)
-            if worst > 1e-6:
-                # flipped mates start at a zero-gradient point: retry with each free component turned 180 degrees
-                for c in free:
-                    for axis in np.eye(3):
-                        seed = X.copy()
-                        k = 6 * idx[c.name]
-                        r = Rotation.from_rotvec(axis * math.pi) * Rotation.from_rotvec(seed[k:k + 3])
-                        seed[k:k + 3] = r.as_rotvec()
-                        X2, w2 = run(seed)
-                        if w2 < worst:
-                            X, worst = X2, w2
-                        if worst <= 1e-6:
-                            break
-                    if worst <= 1e-6:
-                        break
-        else:
-            X = x0
+        residuals(x0)  # (a mate its entities cannot take is refused here, before anything moves)
+        X = _solve_mates(residuals, x0)
         for m in self.mates:  # trial evaluations must not move the unwrapped angles
             m.pop("_pending", None)
         residuals(X)

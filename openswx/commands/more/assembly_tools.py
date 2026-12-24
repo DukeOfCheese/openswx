@@ -153,19 +153,20 @@ def apply_mate_references(component: str | None = None) -> dict:
     have = {(m["a"].get("component"), m["b"].get("component"), m.get("ref")) for m in asm.mates}
     made = []
     comps = asm.components
-    for i, a in enumerate(comps):
-        for b in comps[i + 1:]:
-            if component and component not in (a.name, b.name):
-                continue
-            ra = {r["name"]: r for _, r in _component_infos(a, "mate_reference")}
-            rb = {r["name"]: r for _, r in _component_infos(b, "mate_reference")}
-            for name in sorted(ra.keys() & rb.keys()):
-                if (a.name, b.name, name) in have:
+    with asm.all_or_nothing():
+        for i, a in enumerate(comps):
+            for b in comps[i + 1:]:
+                if component and component not in (a.name, b.name):
                     continue
-                m = asm.add_mate(ra[name]["type"], {"component": a.name, "face": ra[name]["face"]},
-                                 {"component": b.name, "face": rb[name]["face"]}, None, ra[name].get("aligned", False))
-                m["ref"] = name
-                made.append(m["name"])
+                ra = {r["name"]: r for _, r in _component_infos(a, "mate_reference")}
+                rb = {r["name"]: r for _, r in _component_infos(b, "mate_reference")}
+                for name in sorted(ra.keys() & rb.keys()):
+                    if (a.name, b.name, name) in have:
+                        continue
+                    m = asm.add_mate(ra[name]["type"], {"component": a.name, "face": ra[name]["face"]},
+                                     {"component": b.name, "face": rb[name]["face"]}, None, ra[name].get("aligned", False))
+                    m["ref"] = name
+                    made.append(m["name"])
     return {"mates": made, "assembly": asm.summary()}
 
 
@@ -200,13 +201,14 @@ def show_alternate_position(name: str | None = None) -> dict:
         asm.active_alternate_position = name
         asm.revision += 1
         return asm.summary()
+    with asm.all_or_nothing():
+        asm._checkpoint()
+        for c in asm.components:
+            if c.name in pos:
+                c.x = np.array(pos[c.name], float)
+                c.place()
+        asm.solve()
     asm.active_alternate_position = None
-    asm._checkpoint()
-    for c in asm.components:
-        if c.name in pos:
-            c.x = np.array(pos[c.name], float)
-            c.place()
-    asm.solve()
     asm.revision += 1
     return asm.summary()
 
