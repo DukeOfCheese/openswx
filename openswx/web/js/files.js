@@ -324,7 +324,7 @@ const MIXIN = {
     const people = (x) => (x.online || []).slice(0, 8).map((n) => `<span class="cl-av cl-dot" title="${esc(n)}">${esc(initials(n))}</span>`).join("")
       + ((x.online || []).length > 8 ? `<span class="muted">+${x.online.length - 8}</span>` : "");
     const rowHtml = (x) => {
-      const st = stateOf(x.sync), docAttr = x.doc_id ? ` data-doc="${esc(x.doc_id)}"` : "";
+      const st = x.sync?.unavailable ? { s: "offline", words: "Cannot be reached" } : stateOf(x.sync), docAttr = x.doc_id ? ` data-doc="${esc(x.doc_id)}"` : "";
       const name = `<span class="hm-name">${icon(entryIcon(x))}<span class="fb-name">${esc(x.name)}</span></span>`;
       const cells = cloud
         ? `<td>${name}</td><td class="fb-sync"${st ? ` data-s="${st.s}"` : ""}>${st ? `<span class="fb-state"><span class="fb-dot"></span>${esc(st.words)}</span>` : ""}</td><td><div class="cl-here">${people(x)}</div></td><td class="hm-when">${esc(when(x.modified))}</td>`
@@ -387,7 +387,19 @@ const MIXIN = {
       if (!j) return;
       this.toast(`You joined <b>${esc(j.org?.name)}</b> as ${esc(j.role)}`);
       this.fbCloudChanged(false);
+      this.fbAwaitOrg(j.org?.id); // (not waited for: the page stays usable)
     };
+  },
+
+  // an organisation joined in another region is in the server's list about a second later: the Cloud's top is listed
+  // again until it is there, for about five seconds
+  async fbAwaitOrg(id) {
+    for (const wait of [500, 1000, 1500, 2000]) {
+      await new Promise((r) => setTimeout(r, wait));
+      const fb = this.fbState(), cur = fb.trail?.[fb.trail.length - 1];
+      if (!id || !this.homeOpen || cur?.key || (cur && cur.root !== "cloud") || fb.listing?.entries?.some((x) => x.key === `org:${id}`)) return;
+      this.fbCloudChanged(false);
+    }
   },
 
   // something in the Cloud changed from this page (signed in or out, an organisation or project made, left): what was

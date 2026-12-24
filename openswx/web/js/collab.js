@@ -936,7 +936,7 @@ const MIXIN = {
       ${powner && members.some((m) => !inProj.has(m.id)) ? `<div class="cl-invite"><select id="cl-padd">${members.filter((m) => !inProj.has(m.id)).map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("")}</select>
         <select id="cl-paddrole"><option>editor</option><option>viewer</option><option>owner</option></select><button class="btn" id="cl-paddb">Add to ${esc(proj.name)}</button></div>` : ""}` : "";
     box.innerHTML = `<div class="hm-head"><h2>Team · ${esc(org.name)}</h2><span class="muted">you are ${esc(mine)}</span></div>
-      ${org.region_name ? `<p class="muted">Region: ${esc(org.region_name)}</p>` : ""}
+      ${data.org?.region_name ? `<p class="muted">Region: ${esc(data.org.region_name)}</p>` : ""}
       <table class="hm-files cl-members"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th></th></tr></thead><tbody>${rows}</tbody></table>${inv}${proj_}`;
     const again = () => this.collabHomeTeam(box, org, proj, me);
     for (const s of box.querySelectorAll(".cl-role")) s.onchange = async () => { if (await this.collabCmd("collab_set_role", { org: org.id, user: s.dataset.u, role: s.value })) this.toast("Role changed"); again(); };
