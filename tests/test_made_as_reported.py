@@ -1168,6 +1168,30 @@ def test_a_flat_bar_in_a_bore_is_refused(mesh, h, swap, force):
         solve_pair(mesh, (tube, bar), (bore, side(bar, 1, "X")), side(tube, -1), (side(bar, 1), (force, 0, 0)), h, swap)
 
 
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_contact_on_a_shallow_curve_settles(mesh, swap):
+    """A foot with a radius of 100 mm on a plate: the points closed and opened in turn, 30 times, and where they stood
+    was given as the result (0.81 mm). Less than all the load down a strip one element wide: F L / (A E)."""
+    from build123d import Rot
+    drum = Pos(0, 0, 110) * Rot(90, 0, 0) * Cylinder(100, 40)
+    foot = (Pos(0, 0, 10) * Box(20, 20, 15, align=LOW) & drum).solids()[0]
+    plate = Box(40, 40, 10, align=LOW)
+    curve = next(f for f in foot.faces() if f.geom_type.name == "CYLINDER")
+    r = solve_pair(mesh, (plate, foot), (side(plate, 1), curve), side(plate, -1), (side(foot, 1), (0, 0, -1000)), 3.0, swap)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    assert 0 < r["max_displacement"] < 1000 * 25 / (3 * 20 * 200000)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_contact_that_does_not_settle_gives_no_result(mesh, monkeypatch):
+    from openswx.analysis import fea
+    monkeypatch.setattr(fea, "CONTACT_STEPS", 2)
+    solids, faces, held, high = overhang(9)  # (leans on the edge: takes about ten steps)
+    with pytest.raises(ValueError, match="the contact did not settle in 2 steps"):
+        solve_pair(mesh, solids, faces, held, (side(high, 1), (0, 0, -1000)), 5.0)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])
