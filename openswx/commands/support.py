@@ -712,8 +712,9 @@ def _resolve_study(doc):
     for c in doc.study.get("connectors", []):
         fa, fb = rf(c["a"]), rf(c["b"])
         if c["type"] == "contact":
-            axis = face_normal(fa, fa.center())  # from face a towards face b (touching: out of a, not as round-off has it)
-            if (fb.center() - fa.center()).dot(axis) < -1e-6:
+            axis = face_normal(fa, fa.center())  # from face a towards face b: out of a when they look at each other,
+            opposed = face_normal(fb, fb.center()).dot(axis) < -0.5  # also where they touch or overlap a little
+            if not opposed and (fb.center() - fa.center()).dot(axis) < -1e-6:
                 axis = -axis
             connectors.append({"a": fa, "b": fb, "contact": True, "axis": list(axis)})
         elif c["type"] == "spring":

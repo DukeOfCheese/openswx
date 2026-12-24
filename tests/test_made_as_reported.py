@@ -789,6 +789,55 @@ def test_contact_between_components_of_an_assembly(mesh, h, width):
         assert columns < down < columns + dent(1000, 13, E, nu)
 
 
+def standing(overlap, block_first, force):
+    """A 20 mm cube on a 40 x 40 x 20 block that is held below, let into it by `overlap`, in contact and loaded on top."""
+    for name, w in (("Low", 40), ("High", 20)):
+        block(name, w, w, 20)
+        call("set_material", {"name": "AISI 1020"})
+    call("new_assembly", {"name": "Let in"})
+    call("insert_component", {"source": "Low", "position": [0, 0, 0]})
+    call("insert_component", {"source": "High", "position": [10, 10, 20 - overlap]})
+    faces = call("get_topology", {})["faces"]
+
+    def face(name, way):
+        up = 1 if way == "up" else -1
+        return next(f["id"] for f in faces if f["id"].startswith(name) and f["normal"][2] * up > 0.99)
+    call("simulation_add_fixture", {"face": face("Low", "down")})
+    picked = [face("Low", "up"), face("High", "down")]
+    call("simulation_add_contact", dict(zip(("face1", "face2"), picked[::-1] if block_first else picked)))
+    call("simulation_add_force", {"face": face("High", "up"), "force": [0, 0, force]})
+
+
+@pytest.mark.parametrize("mesh, h", [("voxel", 4.0), ("tetrahedral", 7.0)])
+@pytest.mark.parametrize("overlap", [1e-5, 0.01])
+@pytest.mark.parametrize("block_first", [False, True])
+def test_contact_between_blocks_that_overlap_a_little(mesh, h, overlap, block_first):
+    """The overlap turned the contact round: it pulled, and let go of a block pressed on. The contact takes the overlap
+    out by lifting the block that far; then it is F L / (A E) of both blocks, and at most a dent more."""
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    standing(overlap, block_first, -1000)
+    r = call("simulation_run", {"mesh": mesh, "element_size": h})
+    steel = S.APP.documents["Low"].material
+    z, down = sunk(S.APP.sim_result[1], (20, 20), 10, 22, 38)
+    columns = 1000 / steel["elastic_modulus"] * (20 / 40 ** 2 + (z - 20 + overlap) / 20 ** 2)
+    assert columns < down + overlap < columns + dent(1000, 20, steel["elastic_modulus"], steel["poisson"])
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+
+
+@pytest.mark.parametrize("mesh, h", [("voxel", 4.0), ("tetrahedral", 7.0)])
+@pytest.mark.parametrize("overlap", [1e-5, 0.01])
+@pytest.mark.parametrize("block_first", [False, True])
+def test_contact_between_overlapping_blocks_does_not_pull(mesh, h, overlap, block_first):
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    standing(overlap, block_first, 1000)
+    with pytest.raises(Exception, match=r"High-1 is not held: the loads make it slide along \[0, 0, 1\]"):
+        call("simulation_run", {"mesh": mesh, "element_size": h})
+
+
 def test_contact_pushes_out_of_the_first_face_at_any_angle():
     """Two blocks touch, so the way from one face to the other is a round-off of either sign: in a tilted assembly the
     contact pulled in half of the positions. The first block's top looks up its own z."""
