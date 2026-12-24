@@ -321,11 +321,11 @@ def test_a_step_that_cannot_be_recorded_is_not_a_failed_command(monkeypatch):
     monkeypatch.setattr(S.APP, "macro", Full())
     warned = []
     monkeypatch.setattr(S._LOG, "exception", lambda msg, *a: warned.append(msg % a))
-    n = len(S.APP.log)
+    monkeypatch.setattr(S.APP, "log", [])  # (it keeps the last 200 commands: a full one does not grow)
     monkeypatch.setattr(S, "_journal", lambda name, arguments: Full().append(name))
     S.set_custom_property("Rev", "1")
     assert doc.properties["Rev"] == "1" and doc.dirty
-    assert [e["ok"] for e in S.APP.log[n:]] == [True]
+    assert [e["ok"] for e in S.APP.log] == [True]
     assert len(warned) == 2 and doc.journal is None  # (a script with a step missing is not offered)
 
 
