@@ -563,8 +563,9 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
-    from openswx.analysis.fea import at_rest, body_names, check_held, settled, strength, unit_ties
+    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, settled, strength, unit_ties
     contacts = [c for c in connectors or [] if c.get("contact")]
+    check_one_way(contacts)
     springs = [c for c in connectors or [] if not c.get("contact")]
     model = Model(body, element_size, target_elements, regions, separate=bool(connectors))
     K = model.stiffness(E, nu)

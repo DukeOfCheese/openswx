@@ -789,6 +789,128 @@ def test_contact_between_components_of_an_assembly(mesh, h, width):
         assert columns < down < columns + dent(1000, 13, E, nu)
 
 
+def round_contact(kind):
+    """(solids, the two faces, way the contact pushes, face held, face loaded) of bodies that touch on round faces."""
+    from build123d import Cone, Rot, Sphere
+
+    def curved(sol, name):
+        return next(f for f in sol.faces() if f.geom_type.name == name)
+
+    def end(sol, sgn):
+        return max(sol.faces(), key=lambda f: sgn * f.center().Z)
+    if kind in ("loose pin", "fitted pin"):
+        plate = (Box(40, 40, 12, align=LOW) - Cylinder(6, 12, align=LOW)).solids()[0]
+        pin = Pos(0, 0, -4) * Cylinder(5.95 if kind == "loose pin" else 6, 20, align=LOW)
+        return (plate, pin), (curved(pin, "CYLINDER"), curved(plate, "CYLINDER")), (1, 0, 0), min(plate.faces(), key=lambda f: f.center().X), end(pin, 1)
+    if kind == "ball in a socket":
+        base = (Box(40, 40, 20, align=LOW) - Pos(0, 0, 20) * Sphere(8)).solids()[0]
+        ball = (Pos(0, 0, 20) * Sphere(8) + Pos(0, 0, 20) * Cylinder(3, 20, align=LOW)).solids()[0]
+        return (base, ball), (curved(base, "SPHERE"), curved(ball, "SPHERE")), (0, 0, 1), end(base, -1), end(ball, 1)
+    if kind == "cone in a cone":
+        base = (Box(40, 40, 20, align=LOW) - Cone(4, 12, 20, align=LOW)).solids()[0]
+        plug = Cone(4, 12, 20, align=LOW)
+        return (base, plug), (curved(base, "CONE"), curved(plug, "CONE")), (1, 0, 0), min(base.faces(), key=lambda f: f.center().X), end(plug, 1)
+    plate = Box(40, 40, 10, align=LOW)
+    if kind == "ball on a plate":  # (its foot is cut off, so that there is a face to load; the touching end is whole)
+        top = (Pos(0, 0, 18) * Sphere(8) & Pos(0, 0, 10) * Box(40, 40, 12, align=LOW)).solids()[0]
+        return (plate, top), (end(plate, 1), curved(top, "SPHERE")), (0, 0, 1), end(plate, -1), end(top, 1)
+    if kind == "roller on a plate":
+        top = (Pos(0, 0, 18) * Rot(90, 0, 0) * Cylinder(8, 20) & Pos(0, 0, 10) * Box(40, 40, 12, align=LOW)).solids()[0]
+        return (plate, top), (end(plate, 1), curved(top, "CYLINDER")), (0, 0, 1), end(plate, -1), end(top, 1)
+    # two shallow cylinders, 100 mm radius over 20 mm: at most asin(10 / 100) = 5.7 degrees off
+    drum = Pos(0, 0, 105) * Rot(90, 0, 0) * Cylinder(100, 40)
+    low = (Box(20, 20, 10, align=LOW) - drum).solids()[0]
+    top = (Pos(0, 0, 5) * Box(20, 20, 15, align=LOW) & drum).solids()[0]
+    return (low, top), (curved(low, "CYLINDER"), curved(top, "CYLINDER")), (0, 0, 1), end(low, -1), end(top, 1)
+
+
+def solve_round(kind, mesh, force, swap=False, name=None):
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    solids, (a, b), axis, held, loaded = round_contact(kind)
+    con = {"a": b, "b": a, "axis": [-c for c in axis]} if swap else {"a": a, "b": b, "axis": list(axis)}
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    return solve(Compound(solids), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, [held], [(loaded, force)], 3.0,
+                 connectors=[{**con, "contact": True, **({"name": name} if name else {})}])
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("kind", ["loose pin", "fitted pin", "ball in a socket", "cone in a cone"])
+def test_contact_on_faces_that_wrap_round_is_refused(kind, swap, mesh):
+    """A contact pushes along one direction. In a hole the push turns with the wall, and a pin was moved 1.8 mm against
+    the load."""
+    axis = round_contact(kind)[2]
+    with pytest.raises(ValueError, match="contact 1 .*wrap round.*simulation_add_bolt"):
+        solve_round(kind, mesh, tuple(1000 * c for c in axis), swap)
+
+
+@pytest.mark.parametrize("kind, mesh", [("ball on a plate", "voxel"), ("roller on a plate", "voxel"), ("shallow cylinders", "voxel"),
+                                        ("shallow cylinders", "tetrahedral")])
+@pytest.mark.parametrize("swap", [False, True])
+def test_contact_that_pushes_one_way_is_still_solved(kind, swap, mesh):
+    """Where one of the faces is flat, or both nearly are, the push is along its normal however round the other is."""
+    r = solve_round(kind, mesh, (0, 0, -1000), swap)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3) and r["contact_pairs_closed"] > 0
+    assert 0 < r["max_displacement"] < 0.1
+
+
+@pytest.mark.parametrize("plate_first", [False, True])
+def test_a_round_face_pushes_along_the_flat_one_it_is_on(plate_first):
+    """Through the commands: whichever is picked first, the push is across the plate, not along the normal at the
+    middle of the round face, which is anywhere."""
+    from openswx.commands.support import _resolve_study
+    block("Plate", 40, 40, 10)
+    call("new_part", {"name": "Roller"})
+    call("create_sketch", {"plane": "Right"})
+    call("sketch_circle", {"sketch": "Sketch1", "center": [0, 0], "radius": 8})
+    call("extrude", {"sketch": "Sketch1", "depth": 20})
+    call("new_assembly", {"name": "Rolling"})
+    call("insert_component", {"source": "Plate", "position": [0, 0, 0]})
+    call("insert_component", {"source": "Roller", "position": [10, 20, 18]})
+    call("rotate_component", {"name": "Roller-1", "axis": [1, 0, 0], "angle_deg": 70})  # (so that its middle does not look down)
+    faces = call("get_topology", {})["faces"]
+    top = next(f["id"] for f in faces if f["id"].startswith("Plate") and f["normal"][2] > 0.99)
+    skin = next(f["id"] for f in faces if f["id"].startswith("Roller") and f["type"] == "cylinder")
+    call("simulation_add_contact", {"face1": top if plate_first else skin, "face2": skin if plate_first else top})
+    (contact,) = _resolve_study(S.APP.active_doc)[2]
+    assert contact["axis"] == pytest.approx([0, 0, 1 if plate_first else -1], abs=1e-9)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_a_pin_in_a_hole_is_refused_by_name_and_runs_with_a_bolt(mesh):
+    """The way round that the message gives has to work: 1000 N on the pin comes out at the plate's held edge."""
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    block("Plate", 40, 40, 12)
+    for name, r, depth in (("Plate", 6, 12), ("Pin", 5.95, 20)):
+        if name == "Pin":
+            call("new_part", {"name": name})
+        else:
+            call("activate_document", {"name": name})
+        sk = call("create_sketch", {"plane": "Front"})["sketch"]
+        call("sketch_circle", {"sketch": sk, "center": [20, 20], "radius": r})
+        call("extrude" if name == "Pin" else "cut_extrude", {"sketch": sk, "depth": depth, **({} if name == "Pin" else {"reverse": True})})
+        call("set_material", {"name": "AISI 1020"})
+    call("new_assembly", {"name": "Joint"})
+    call("insert_component", {"source": "Plate", "position": [0, 0, 0]})
+    call("insert_component", {"source": "Pin", "position": [0, 0, -4]})
+    faces = call("get_topology", {})["faces"]
+    hole, pin = (next(f["id"] for f in faces if f["id"].startswith(name) and f["type"] == "cylinder") for name in ("Plate", "Pin"))
+    call("simulation_add_fixture", {"face": next(f["id"] for f in faces if f["id"].startswith("Plate") and f["normal"][0] < -0.99)})
+    call("simulation_add_force", {"face": next(f["id"] for f in faces if f["id"].startswith("Pin") and f["normal"][2] > 0.99), "force": [1000, 0, 0]})
+    call("simulation_add_contact", {"face1": pin, "face2": hole})
+    with pytest.raises(Exception, match=r"contact 1 \(Pin-1 to Plate-1\)"):
+        call("simulation_run", {"mesh": mesh, "element_size": 6 if mesh == "tetrahedral" else 3})
+    S.APP.active_doc.study["connectors"].clear()
+    call("simulation_add_bolt", {"hole1": pin, "hole2": hole})
+    r = call("simulation_run", {"mesh": mesh, "element_size": 6 if mesh == "tetrahedral" else 3})
+    assert r["reaction"] == pytest.approx([-1000, 0, 0], abs=1e-2) and r["max_displacement"] < 0.05
+
+
 def standing(overlap, block_first, force):
     """A 20 mm cube on a 40 x 40 x 20 block that is held below, let into it by `overlap`, in contact and loaded on top."""
     for name, w in (("Low", 40), ("High", 20)):

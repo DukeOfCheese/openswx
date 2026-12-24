@@ -249,6 +249,34 @@ def body_of(face, solids: list) -> int:
     return min(range(len(solids)), key=lambda q: solids[q].distance_to(c))
 
 
+ONE_WAY = 15.0  # degrees a contact face may turn from the contact's axis
+
+
+def turned(face, ax: np.ndarray) -> float:
+    """The most a face's normal is off the line of ax anywhere on it, in degrees."""
+    if face.geom_type.name == "PLANE":
+        normals = [face.normal_at(face.center())]
+    else:  # a grid over the face's parameters, without the points that are trimmed away
+        at = [(u, v) for u in np.linspace(0.001, 0.999, 9) for v in np.linspace(0.001, 0.999, 9)]
+        near = 1e-5 * max(1.0, face.bounding_box().diagonal)
+        on = [(u, v) for u, v in at if face.distance_to(face.position_at(u, v)) < near]
+        normals = [face.normal_at(u, v) for u, v in on or at]
+    return max(math.degrees(math.acos(min(1.0, abs(np.array([*n]) @ ax)))) for n in normals)
+
+
+def check_one_way(contacts: list) -> None:
+    """Refuse a contact that pushes in more than one direction. It is solved along one axis, and where two faces touch
+    they have one normal between them, so it is right when either face keeps to the axis: a ball or a roller on a flat
+    plate is, however round. When both turn away, as a pin and its hole do, the push would go the wrong way."""
+    for k, con in enumerate(contacts, 1):
+        ax = np.asarray(con["axis"], float)
+        ax = ax / np.linalg.norm(ax)
+        if all(turned(con[f], ax) > ONE_WAY for f in "ab"):
+            raise ValueError(f"{con.get('name') or f'contact {k}'} is between faces that wrap round, such as a pin in a hole, and "
+                             "contact here pushes along one direction only: join a pin to its hole with simulation_add_bolt "
+                             "on the two round faces (it holds both ways), or put the contact on flat faces")
+
+
 def face_heights(face, ax: np.ndarray, points: np.ndarray) -> np.ndarray:
     """How far along ax the face is from each point: a flat one is taken to go on past its edges (grid nodes lie up to
     a cell outside the body); a curved one where the line through the point meets it nearest, else at its closest
@@ -438,6 +466,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
+    check_one_way([c for c in connectors or [] if c.get("contact")])
     separate = any(c.get("contact") for c in connectors or []) or bool(connectors and len(body.solids()) > 1)
     m = (_build_structural_separate if separate else _build_structural)(body, E, nu, element_size, target_elements, regions)
     h, mask, I, J, K = m["h"], m["mask"], m["I"], m["J"], m["K"]

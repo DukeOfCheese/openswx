@@ -712,11 +712,16 @@ def _resolve_study(doc):
     for c in doc.study.get("connectors", []):
         fa, fb = rf(c["a"]), rf(c["b"])
         if c["type"] == "contact":
-            axis = face_normal(fa, fa.center())  # from face a towards face b: out of a when they look at each other,
-            opposed = face_normal(fb, fb.center()).dot(axis) < -0.5  # also where they touch or overlap a little
+            na, nb = face_normal(fa, fa.center()), face_normal(fb, fb.center())
+            # from face a towards face b: out of a when they look at each other, also where they touch or overlap a little
+            axis = -nb if fb.geom_type.name == "PLANE" != fa.geom_type.name else na  # (a round face's middle looks anywhere)
+            opposed = nb.dot(axis) < -0.5
             if not opposed and (fb.center() - fa.center()).dot(axis) < -1e-6:
                 axis = -axis
-            connectors.append({"a": fa, "b": fb, "contact": True, "axis": list(axis)})
+            name = f"contact {sum(bool(x.get('contact')) for x in connectors) + 1}"
+            if "component" in c["a"]:
+                name += f" ({c['a']['component']} to {c['b']['component']})"
+            connectors.append({"a": fa, "b": fb, "contact": True, "axis": list(axis), "name": name})
         elif c["type"] == "spring":
             axis = fb.center() - fa.center()
             connectors.append({"a": fa, "b": fb, "kn": c["kn"], "kt": c["kt"],
