@@ -70,7 +70,7 @@ def render_rgb(doc, view: str = "isometric", width: int = 800, height: int = 600
     light = d * 0.6 + u * 0.5 + r * 0.2
     light /= np.linalg.norm(light)
     # every triangle of every face at once: corners in 3D (for the shading) and on screen
-    tris3, scr = [], []
+    tris3, scr, colors = [], [], []
     for f in mesh["faces"]:
         V = np.array(f["v"], float).reshape(-1, 3)
         T = np.array(f["t"], int).reshape(-1, 3)
@@ -79,6 +79,12 @@ def render_rgb(doc, view: str = "isometric", width: int = 800, height: int = 600
         X, Y, Z = project(V)
         tris3.append(V[T])
         scr.append(np.stack([X[T], Y[T], Z[T]], axis=-1))
+        color = f.get("color") or mesh.get("material_color")
+        try:
+            rgb = bytes.fromhex(color[1:]) if isinstance(color, str) and color.startswith("#") else b""
+        except ValueError:
+            rgb = b""
+        colors.append(list(rgb) if len(rgb) == 3 else BODY * 255)
     if tris3:
         V3, S3 = np.concatenate(tris3), np.concatenate(scr)
         n = np.cross(V3[:, 1] - V3[:, 0], V3[:, 2] - V3[:, 0])
@@ -86,7 +92,8 @@ def render_rgb(doc, view: str = "isometric", width: int = 800, height: int = 600
         keep = nn >= 1e-12
         n = n[keep] / nn[keep, None]
         shade = 0.35 + 0.65 * np.abs(n @ light)
-        cols = BODY[None, :] * 255 * shade[:, None] * np.where(n @ d >= 0, 1.0, 0.8)[:, None]
+        base = np.repeat(colors, [len(t) for t in tris3], axis=0)[keep]
+        cols = base * shade[:, None] * np.where(n @ d >= 0, 1.0, 0.8)[:, None]
         _tris(img, zbuf, S3[keep], cols)
     bias = 1e-2 * span
     if edges:

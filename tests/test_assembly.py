@@ -540,6 +540,42 @@ def test_weldment_and_gear_mate():
     assert b["rotation_deg"][2] == pytest.approx(-30, abs=1e-4)  # 60 deg on A -> -30 deg on B
 
 
+def test_assembly_keeps_part_and_face_colours():
+    from collections import Counter
+    from openswx.analysis.render import render_rgb
+    from openswx.server.mesh_binary import decode_mesh
+    from openswx.server.web_server import _viewport_mesh
+
+    S.new_part("Painted")
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [-5, -5], [5, 5])
+    S.extrude(sk, depth=10)
+    S.call("set_material", {"name": "Test", "density_kg_m3": 2000, "properties": {"color": "#00ff00"}})
+    S.new_assembly("Group")
+    S.insert_component("Painted")
+    assert {f["color"] for f in decode_mesh(_viewport_mesh())["faces"]} == {"#00ff00"}
+    r, g, b = render_rgb(S.APP.asm, "front", 100, 100, edges=False)[50, 50]
+    assert r == b == 0 and g > 100
+    S.activate_document("Painted")
+    S.call("set_appearance", {"target": "part", "color": "#0000ff"})
+    S.call("set_appearance", {"target": "face", "face": "Face0", "color": "#ff0000"})
+    S.activate_document("Group")
+    expected = {"#0000ff": 5, "#ff0000": 1}
+    # A colour-only edit keeps the same body but must invalidate the displayed frame.
+    assert Counter(f["color"] for f in decode_mesh(_viewport_mesh())["faces"]) == expected
+    assert Counter(f["color"] for f in S.call("get_mesh", {})["faces"]) == expected
+    S.new_assembly("Parent")
+    S.insert_component("Group", position=[35, 0, 0])
+    assert Counter(f["color"] for f in S.call("get_mesh", {})["faces"]) == expected
+
+    # Embedded edits can change the document without a tab switch.
+    S.new_assembly("Embedded")
+    S.APP.asm.insert(S.APP.documents["Painted"], None, [0, 0, 0], [0, 0, 0], True)
+    assert Counter(f["color"] for f in decode_mesh(_viewport_mesh())["faces"]) == expected
+    S.APP.asm.components[0].doc().set_appearance("#ffffff")
+    assert Counter(f["color"] for f in decode_mesh(_viewport_mesh())["faces"]) == {"#ffffff": 5, "#ff0000": 1}
+
+
 def test_materials_appearance_properties_units():
     block()
     S.set_material("6061-T6 (SS)")
