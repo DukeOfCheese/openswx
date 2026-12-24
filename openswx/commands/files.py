@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from openswx.core.document import DocumentError
+from openswx.core.document import DocumentError, free_name, refile, tab_name
 from openswx.session import APP, command
 from openswx.system.browser import child_env
 
@@ -74,23 +74,23 @@ def _follow_local(found: list[tuple], old: Path, new: Path) -> None:
     """A file or folder with open documents in it was renamed or moved (command lock held): they keep pointing at
     their file, so the next save writes where the file is now; Recent follows; a tab that carries the file's name
     takes the new one."""
+    from openswx.commands.document import followers, refollow
     from openswx.system import recent
     for doc, attr, p in found:
+        follow = followers(doc) if attr == "path" else []
         setattr(doc, attr, str(new / p.relative_to(old)) if p != old else str(new))
         if attr == "path" and p == old and doc.name == old.stem and new.stem != old.stem:
             key = next((k for k, v in APP.documents.items() if v is doc), None)
-            name, n = new.stem, 2
-            while name in APP.documents and name != key:
-                name, n = f"{new.stem} ({n})", n + 1
-            if key is not None and name != key:
-                items = [(name if k == key else k, v) for k, v in APP.documents.items()]
-                APP.documents.clear()
-                APP.documents.update(items)  # (in place, in the same order: others hold this dict)
-                doc.name = name
+            name = free_name(APP.documents, new.stem, doc)
+            doc.name = new.stem
+            if key is not None:
+                refile(APP.documents, doc, name)
                 if APP.active == key:
                     APP.active = name
                 if isinstance(APP.context, dict) and APP.context.get("part") == key:
                     APP.context["part"] = name
+        elif follow:  # (moved: the same part; one renamed is another, as a Save As under another name)
+            refollow(follow, doc, tab_name(doc))
     recent.relocate(old, new)
     APP.version += 1
 
@@ -375,6 +375,7 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     if changed:
         return {"needs": "changed_files", "moved": False, "changed": changed}
     for d in unsaved:  # (confirmed: what is on screen is saved first, so the files that go hold it)
+        d.tab = next((n for n, x in APP.documents.items() if x is d), d.tab)  # (its tab stays as it is)
         d.save()  # (an assembly saves the changed documents it follows first)
         APP.version += 1
     if unsaved:  # (saving can make a file changed since an earlier copy: asked about now, not failed later)

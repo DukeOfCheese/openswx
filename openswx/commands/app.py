@@ -37,8 +37,12 @@ def recover_document(id: str) -> dict:
     else:
         doc = PartDocument(name)
     data["name"] = name
+    for c in data.get("components") or [] if entry["kind"] == "assembly" else ():  # (a document of this session that
+        d = APP.documents.get(c.get("link")) if not c.get("file") and c.get("link") else None  # has the name is another)
+        if d is not None and not getattr(d, "recovered", False):
+            c["closed"] = f"#{c['link']}"
     doc.load_dict(data)
-    doc.path, doc.dirty = entry["path"], True
+    doc.path, doc.dirty, doc.recovered = entry["path"], True, True
     doc._undo.clear()
     model = doc.summary()
     APP.documents[name] = doc
@@ -66,7 +70,7 @@ def save_diagnostic_report(path: str, include_documents: bool = False) -> dict:
     if include_documents:
         for n, d in APP.documents.items():
             ext = "oswasm" if getattr(d, "kind", "part") == "assembly" else "oswprt"
-            extra[f"documents/{n}.{ext}"] = json.dumps(d.to_dict(), indent=1)
+            extra[f"documents/{n}.{ext}"] = json.dumps((d.file_dict if ext == "oswasm" else d.to_dict)(), indent=1)
     return {"saved": applog.write_report(path, extra), "contents": sorted(extra)}
 
 
@@ -112,6 +116,8 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
                 d._redo[:] = redo
                 d.dirty, d.path = dirty, path
                 APP.documents[n] = d
+                if d.tab is not None:  # (a save in the batch may have moved it to another)
+                    d.tab = n
             APP.active = active
         raise
     for n, (d, _text, n_undo, _redo, _dirty, _path) in before.items():  # one Undo step: back to before the batch

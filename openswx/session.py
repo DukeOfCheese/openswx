@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from openswx.system import applog, jobs
-from openswx.core.document import DocumentError, PartDocument
+from openswx.core.document import DocumentError, PartDocument, files_changed, free_name
 from openswx.core.features import FeatureError
 from openswx.core.sketch import SketchError
 
@@ -77,6 +77,13 @@ class Application:
         self.documents[name] = doc
         self.active = name
         return doc
+
+    def add_document(self, doc) -> None:
+        """Open `doc` in a tab of its own and make it active: under its name, or as "name (2)" when another open
+        document has that (which is never replaced)."""
+        doc.tab = self.active = free_name(self.documents, doc.name)
+        self.documents[doc.tab] = doc
+        files_changed()
 
     @property
     def active_doc(self):
@@ -516,7 +523,11 @@ def _journal(name: str, arguments) -> None:
     if doc is None or getattr(doc, "journal", None) is None:
         return
     try:
-        doc.journal.append({"command": name, "args": json.loads(json.dumps(dict(arguments), default=str))})
+        args = json.loads(json.dumps(dict(arguments), default=str))
+        source = APP.documents.get(args["source"]) if isinstance(args.get("source"), str) else None
+        if source is not None:  # (written by its name: the number of its tab is only this session's)
+            args["source"] = source.name
+        doc.journal.append({"command": name, "args": args})
     except (TypeError, ValueError):
         doc.journal = None  # (an argument that cannot be written down: the script would be incomplete)
 
@@ -714,6 +725,7 @@ def _preview_locked(name: str, args: dict) -> dict:
         key = APP.active
         real = APP.active_doc
         clone = type(real)(real.name)
+        clone.tab = real.tab
         docs = None
         if getattr(real, "kind", "part") == "assembly":
             clone.live_docs = APP.documents

@@ -110,9 +110,10 @@ def save_now(app) -> list[str]:
                             c.part = c.doc(doc.live_docs).to_dict()
                         except Exception:  # noqa: BLE001 - a component that cannot be read keeps its last state
                             pass
-            snaps.append((name, kind, getattr(doc, "path", None), json.dumps(doc.to_dict())))
-    for name, kind, path, text in snaps:
-        slug = _slug(name)
+            data = doc.file_dict() if kind == "assembly" else doc.to_dict()
+            snaps.append((name, doc.name, kind, getattr(doc, "path", None), json.dumps(data)))
+    for tab, name, kind, path, text in snaps:  # (a file for each tab; its number goes no further)
+        slug = _slug(tab)
         seen.add(slug)
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if _state["written"].get(slug) == digest:

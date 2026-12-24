@@ -10,6 +10,7 @@ import re
 from typing import Literal
 
 from openswx import session as _S
+from openswx.core.document import files_changed, free_name, numbered, refile, tab_name
 from openswx.core.features import END_CONDITIONS, mass_properties
 from openswx.commands.support import (
     _context_meshes,
@@ -76,7 +77,9 @@ def open_part(path: str, history: bool = True, include_volume: bool = True) -> d
     falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an
     .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm
     saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why):
-    edits are refused, and save_part needs a path (it saves a copy). For display, set include_volume to
+    edits are refused, and save_part needs a path (it saves a copy). An .oswprt/.oswasm that is already open with
+    unsaved changes is not read again: its tab becomes active. When another open document has the file's name, the
+    tab is called "name (2)" (the name in the result). For display, set include_volume to
     false to omit an uncached volume_mm3 from a part summary."""
     p = Path(path)
     if not p.exists():
@@ -88,13 +91,60 @@ def open_part(path: str, history: bool = True, include_volume: bool = True) -> d
     return res
 
 
+def _tab_of(p: Path, but=None):
+    """The open document whose file is `p` (not `but`), or None."""
+    return next((d for d in APP.documents.values() if d is not but and _same_file(p, getattr(d, "path", None))), None)
+
+
+def _refuse_open_elsewhere(target: Path, d) -> None:
+    """Refuse to write `d` to a file another open document has: that tab would then show something else."""
+    other = _tab_of(target, but=d)
+    if other is not None:
+        raise DocumentError(f"{target.name} is open in another tab ({tab_name(other)}): close it first, or save under "
+                            f"another name")
+
+
+def _file_opened(doc, was) -> None:
+    """Give a document read from its file its tab: in place of `was` (the same file read before) or a new one.
+    Open assemblies that use this file show it from then on."""
+    if was is not None:
+        before, follow = tab_name(was), followers(was)
+        refile(APP.documents, was, free_name(APP.documents, doc.name, was))
+        doc.tab = APP.active = was.tab
+        APP.documents[doc.tab] = doc
+        refollow(follow, doc, before)
+    else:
+        APP.add_document(doc)
+    for d in list(APP.documents.values()):
+        if d is not doc and getattr(d, "kind", "part") == "assembly" and not d.cloud:
+            d.file_opened(doc.path)
+
+
+def followers(doc) -> list:
+    """The components of open local assemblies that follow the open document `doc`."""
+    return [c for a in APP.documents.values() if getattr(a, "kind", "part") == "assembly" and not a.cloud
+            for c in a.followers(doc)]
+
+
+def refollow(comps: list, doc, tab: str) -> None:
+    """Keep `comps` on the document they followed after its file or its tab (it was `tab`) changed."""
+    for c in comps:
+        if c.link == tab or not c.file:
+            c.link = tab_name(doc)
+        if c.file:
+            c.file = str(Path(doc.path).resolve())
+
+
 def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
     ext = p.suffix.lower()
+    was = _tab_of(p) if ext in (".oswprt", ".oswasm") else None
+    if was is not None and was.dirty:  # (read again, it would lose them)
+        APP.active = next(n for n, d in APP.documents.items() if d is was)
+        return {**_summary(was, include_volume), "note": "already open, with unsaved changes: its tab was made active"}
     if ext == ".oswprt":
         doc = PartDocument.open(str(p), newer_ok=True)
         doc.view_only = _local_view_only(p, doc)
-        APP.documents[doc.name] = doc
-        APP.active = doc.name
+        _file_opened(doc, was)
         return doc.summary(include_volume=include_volume)
     from openswx.exchange import formats
     fmt = formats.by_extension(ext)
@@ -138,6 +188,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         asm.live_docs = APP.documents
         raw = p.read_bytes()
         data = _json.loads(raw.decode("utf-8"))
+        asm.folder = str(p.parent.resolve())
         asm.newer_format = migrate.newer(data, "openswx-assembly")
         if asm.newer_format:
             asm.newer_source = raw  # (Save a copy writes the file as it was opened: see _save_original)
@@ -148,8 +199,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         asm.view_only = _local_view_only(p, asm)
         if asm.view_only is None and asm.has_newer_parts():  # (its parts as they are: editing could rewrite them)
             asm.view_only = {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
-        APP.documents[asm.name] = asm
-        APP.active = asm.name
+        _file_opened(asm, was)
         if missing:
             return {**asm.summary(), "missing_files": missing,
                     "warning": "these components' part files were not found; the copies stored in the assembly are used"}
@@ -336,10 +386,13 @@ def save_part(path: str | None = None) -> dict:
     """Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the
     extension is added when missing. Without path the document is written to the file it was opened from or last
     saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without
-    path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no
-    saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's
-    view_only) is never saved over: without a path (or with its own) this is refused, and with another path it
-    writes a copy ("copy": true) and the open document stays the view-only one. Returns {"saved": path}."""
+    path go to the file last written. A file that is open in another tab, or that is a component of the assembly
+    being saved, is refused. A name another open document has is not (an assembly may be named like a part in it):
+    the file gets that name, and only the tab is called "name (2)". A cloud part (live collaboration) is
+    kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud
+    part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is
+    refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one.
+    Returns {"saved": path}."""
     d = APP.active_doc
     c = getattr(d, "_collab", None)
     vo = getattr(d, "view_only", None) if c is None or getattr(c, "closed", True) else None
@@ -350,6 +403,9 @@ def save_part(path: str | None = None) -> dict:
         if target is None or _same_file(target, getattr(d, "path", None)):
             raise DocumentError(f"{d.name} is view only: {vo['message']} It is never saved over; give a path to "
                                 f"save a copy (Save As)")
+        _refuse_open_elsewhere(target, d)
+        if getattr(d, "kind", "part") == "assembly":
+            d.refuse_over_component(target)
         if vo["reason"] == "newer_format" and (getattr(d, "newer_format", None) or _newer_source(d) is not None):
             saved = _save_original(d, target, _newer_source(d))
         else:
@@ -361,6 +417,9 @@ def save_part(path: str | None = None) -> dict:
         if not path:
             raise DocumentError("cloud parts save automatically (every change goes to the server); give a path to "
                                 "save a local copy")
+        from openswx.system import safefile
+        ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
+        _refuse_open_elsewhere(safefile.with_ext(path, ext), d)
         if _S.newer_format(d):  # (the server's content as it is: see _save_original)
             saved = _save_original(d, Path(path), c.original_content())
         else:
@@ -372,10 +431,18 @@ def save_part(path: str | None = None) -> dict:
         kind = getattr(d, "kind", "part")
         raise DocumentError(f"{d.name} has never been saved to a file, so there is nowhere to save it: give the "
                             f"path argument (the file to write, e.g. {d.name}{'.oswasm' if kind == 'assembly' else '.oswprt'})")
+    from openswx.system import safefile
+    target = safefile.with_ext(path or d.path, ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt")
+    _refuse_open_elsewhere(target, d)
+    tab, same, name, follow = APP.active, _same_file(target, d.path), d.name, followers(d)
+    before, was = tab, d.path
     saved = d.save(path)
-    if APP.active != d.name:
-        APP.documents[d.name] = APP.documents.pop(APP.active)
-        APP.active = d.name
+    if not (same and numbered(tab, d.name)):  # (Save again keeps the tab as it is, number and all)
+        tab = free_name(APP.documents, d.name, d)
+    refile(APP.documents, d, tab)
+    APP.active = tab
+    if d.name == name or (was and Path(was).stem == d.name):  # (saved under another name, it is another part: the assemblies keep the one they had)
+        refollow(follow, d, before)
     from openswx.system import recent
     recent.add(saved)
     return {"saved": saved}
@@ -461,11 +528,16 @@ def close_document(name: str | None = None) -> dict:
     name = name or APP.active
     from openswx.system import autosave
     autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)
-    closed = APP.documents.pop(name, None)
+    closed = APP.documents.get(name)
+    local = [(a, a.followers(closed)) for a in APP.documents.values()
+             if closed is not None and a is not closed and getattr(a, "kind", "part") == "assembly" and not a.cloud]
+    APP.documents.pop(name, None)
+    files_changed()
     if getattr(closed, "kind", "part") == "part" and getattr(closed, "path", None):
-        for d in APP.documents.values():
-            if getattr(d, "kind", "part") == "assembly" and not d.cloud:
-                d.file_closed(closed.path, name)
+        for a, comps in local:
+            a.file_closed(closed.path, comps)
+    for a, comps in local:
+        a.let_go(name, closed, comps)
     APP.active = next(iter(APP.documents), None)
     if isinstance(APP.context, dict) and isinstance(APP.context.get("cloud"), dict):
         from openswx.collab.commands_collab import settle_cloud_context

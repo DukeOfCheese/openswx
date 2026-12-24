@@ -69,7 +69,7 @@ const MIXIN = {
   },
 
   async buildSave() {
-    const folder = await this.askPath("save", `${this.model.name}-build`, ["Folder"], "Save Build Files (a folder)");
+    const folder = await this.askPath("save", `${this.model.title}-build`, ["Folder"], "Save Build Files (a folder)");
     if (!folder) return;
     const r = await this.run("build_files", { folder, bed: this.buildBed() }).catch(() => null);
     if (r) this.toast(`${r.result.files.length} files in ${escapeHtml(r.result.folder)}${r.result.failed.length ? ` (${r.result.failed.length} could not be written: ${escapeHtml(r.result.failed.map((f) => f.file).join(", "))})` : ""}`);

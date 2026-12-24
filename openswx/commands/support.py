@@ -134,8 +134,7 @@ def _open_sldasm_native(p: Path):
         raise DocumentError("no component could be read" + (f" ({'; '.join(failed[:3])})" if failed else ""))
     jobs.progress(1.0, "reading the mates")
     notes += _import_sldasm_mates(asm, p, placed)
-    APP.documents[asm.name] = asm
-    APP.active = asm.name
+    APP.add_document(asm)
     return asm, notes, failed
 
 

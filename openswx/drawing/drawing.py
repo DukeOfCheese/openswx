@@ -365,15 +365,14 @@ def _detail_view(front_vis, t_front, box, scale, W, margin) -> list[str]:
 
 def _bom(doc, margin) -> list[str]:
     """Bill of materials for assemblies: item, part number, quantity (grouped by source part)."""
-    from collections import Counter
-    counts = Counter((c.link or c.name.rsplit("-", 1)[0]) for c in doc.components)
+    counts = [(row.removeprefix(f"{comps[0].name}/"), len(comps)) for row, comps in doc.part_groups().items()]
     x0, y0, rh, cw = margin + 4, margin + 4, 5.5, (17, 60, 14)
     out = [f'<rect x="{x0}" y="{y0}" width="{sum(cw)}" height="{rh * (len(counts) + 1)}" fill="none" stroke="#000" stroke-width="0.35"/>']
     for i, (label, x) in enumerate(zip(("ITEM NO.", "PART NUMBER", "QTY."), (x0, x0 + cw[0], x0 + cw[0] + cw[1]))):
         out.append(f'<text x="{x + 1.5}" y="{y0 + rh * 0.72}" font-size="2.6" font-weight="700">{label}</text>')
         if i:
             out.append(f'<line x1="{x}" y1="{y0}" x2="{x}" y2="{y0 + rh * (len(counts) + 1)}" stroke="#000" stroke-width="0.25"/>')
-    for r, (part, q) in enumerate(counts.items(), 1):
+    for r, (part, q) in enumerate(counts, 1):
         y = y0 + rh * r
         out.append(f'<line x1="{x0}" y1="{y}" x2="{x0 + sum(cw)}" y2="{y}" stroke="#000" stroke-width="0.25"/>')
         for text, x in ((str(r), x0), (escape(part), x0 + cw[0]), (str(q), x0 + cw[0] + cw[1])):
@@ -389,13 +388,9 @@ def _balloons(doc, t_iso, body) -> list[str]:
     r_ = np.cross(up, dv); r_ /= np.linalg.norm(r_)
     u_ = np.cross(dv, r_)
     c0 = body.bounding_box().center()
-    items, out, seen = {}, [], set()
-    for c in doc.components:
-        key = c.link or c.name.rsplit("-", 1)[0]
-        items.setdefault(key, len(items) + 1)
-        if key in seen:
-            continue
-        seen.add(key)
+    out = []
+    for item, comps in enumerate(doc.part_groups().values(), 1):
+        c = comps[0]
         shape = c.doc(doc.live_docs).body
         if shape is None:
             continue
@@ -406,7 +401,7 @@ def _balloons(doc, t_iso, body) -> list[str]:
         out += [f'<line x1="{x:.3f}" y1="{y:.3f}" x2="{bx:.3f}" y2="{by:.3f}" stroke="#000" stroke-width="0.2"/>',
                 f'<circle cx="{x:.3f}" cy="{y:.3f}" r="0.6" fill="#000"/>',
                 f'<circle cx="{bx:.3f}" cy="{by:.3f}" r="3.6" fill="#fff" stroke="#000" stroke-width="0.3"/>',
-                f'<text x="{bx:.3f}" y="{by + 1.2:.3f}" font-size="3.4" text-anchor="middle">{items[key]}</text>']
+                f'<text x="{bx:.3f}" y="{by + 1.2:.3f}" font-size="3.4" text-anchor="middle">{item}</text>']
     return out
 
 

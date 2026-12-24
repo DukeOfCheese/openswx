@@ -79,7 +79,7 @@ from openswx.collab import copies, ids, issues, patch, protected, syncstate
 from openswx.collab.states import store_gate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (FORMAT, DocumentError, PartDocument, consumed_sketches, feature_refs, part_version,
-                                   rename_dimension_refs, rename_refs)
+                                   rename_dimension_refs, rename_refs, tab_name)
 from openswx.exchange import migrate
 
 log = logging.getLogger("openswx.collab")
@@ -2201,6 +2201,10 @@ class DocClient:
         with self.mu:
             return self.online and not self.engine.has_pending and not self.inbox
 
+    def tab_name(self) -> str:
+        """The name the document is open under (its tab), which the page finds it by."""
+        return tab_name(self.doc) if self.doc is not None else self.part_name()
+
     def part_name(self) -> str:
         return (self.doc.name if self.doc is not None else None) or self.meta.get("name") or "Part"
 
@@ -2308,7 +2312,7 @@ class DocClient:
                 summary = "Up to date"
             me = self.you.get("client_id")
             return {
-                "document_id": self.doc_id, "kind": self.KIND, "document": self.part_name(),
+                "document_id": self.doc_id, "kind": self.KIND, "document": self.tab_name(),
                 "cloud_name": self.cloud_name,
                 "project_id": self.project_id, "server": self.server, "state": self.state, "error": self.error,
                 "online": online, "connected": online, "seq": seq, "role": self.role, "read_only": self.read_only,

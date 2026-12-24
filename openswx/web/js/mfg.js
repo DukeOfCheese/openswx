@@ -69,13 +69,13 @@ const MIXIN = {
       const post = $("#cam_post").value;
       setTimeout(async () => {
         if (this.desk) {
-          const path = await this.askPath("save", `${this.model.name}.nc`, ["G-code (*.nc;*.tap;*.gcode)"], "Save G-code");
+          const path = await this.askPath("save", `${this.model.title}.nc`, ["G-code (*.nc;*.tap;*.gcode)"], "Save G-code");
           if (!path) return;
           const r = await this.run("cam_gcode", { post, path }).catch(() => null);
           if (r) this.toast(`Saved ${r.result.lines} lines to ${escapeHtml(r.result.path)}`);
           return;
         }
-        const r = await this.evalCall("cam_gcode", { post }); if (r) download(`${this.model.name}.nc`, r.gcode);
+        const r = await this.evalCall("cam_gcode", { post }); if (r) download(`${this.model.title}.nc`, r.gcode);
       });
     }, "export");
   },
@@ -143,7 +143,7 @@ const MIXIN = {
       });
     }, "check");
     const save = async (format) => {
-      const path = await this.askPath("save", `${this.model.name}-inspection.${format}`, [format === "html" ? "Inspection report (*.html)" : "CSV (*.csv)"], "Save Inspection Report");
+      const path = await this.askPath("save", `${this.model.title}-inspection.${format}`, [format === "html" ? "Inspection report (*.html)" : "CSV (*.csv)"], "Save Inspection Report");
       if (!path) return;
       const r2 = await this.run("inspection_report", { path, format }).catch(() => null);
       if (r2) this.toast(`Saved ${escapeHtml(r2.result.path)}`);
@@ -190,7 +190,7 @@ const MIXIN = {
   },
 
   async formboardSave() {
-    const path = await this.askPath("save", `${this.model.name}-formboard.svg`, ["SVG drawing (*.svg)"], "Save Formboard Drawing");
+    const path = await this.askPath("save", `${this.model.title}-formboard.svg`, ["SVG drawing (*.svg)"], "Save Formboard Drawing");
     if (!path) return;
     const r = await this.run("electrical_formboard", { path }).catch(() => null);
     if (r) this.toast(`Saved ${escapeHtml(r.result.path)}`);
@@ -215,7 +215,7 @@ const MIXIN = {
   },
 
   async composerExport() {
-    const path = await this.askPath("save", `${this.model.name}-instructions.html`, ["Interactive instructions (*.html)"], "Publish Composer Instructions");
+    const path = await this.askPath("save", `${this.model.title}-instructions.html`, ["Interactive instructions (*.html)"], "Publish Composer Instructions");
     if (!path) return;
     const r = await this.run("composer_export", { path }).catch(() => null);
     if (r) this.toast(`Published ${r.result.steps} steps to ${escapeHtml(r.result.path)}`);

@@ -8,6 +8,7 @@ from typing import Literal
 
 from openswx import session as _S
 from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file
+from openswx.core.document import tab_name
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
 from openswx.system import safefile
 
@@ -21,14 +22,14 @@ __all__ = ["new_assembly", "insert_component", "add_mate", "redefine_mate", "edi
 
 @command(category="assembly")
 def new_assembly(name: str | None = None) -> dict:
-    """Create a new assembly document (File > New > Assembly) and make it active."""
+    """Create a new assembly document (File > New > Assembly) and make it active. When another open document has
+    the name, its tab is called "name (2)" (the name in the returned summary); it is still saved under the name."""
     from openswx.core.assembly import AssemblyDocument
     APP.drop_throwaway()
     APP._doc_counter += 1
-    name = name or f"Assem{APP._doc_counter}"
-    asm = AssemblyDocument(name)
-    APP.documents[name] = asm
-    APP.active = name
+    while not name and f"Assem{APP._doc_counter}" in APP.documents:
+        APP._doc_counter += 1
+    APP.add_document(AssemblyDocument(name or f"Assem{APP._doc_counter}"))
     return APP.active_doc.summary()
 
 
@@ -91,6 +92,7 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
             from openswx.core.assembly import AssemblyDocument
             part = AssemblyDocument(p.stem)
             part.live_docs = APP.documents
+            part.folder = str(p.parent.resolve())
             part.load_dict(json.loads(p.read_text(encoding="utf-8")))
             part.path = str(p.resolve())
             part.refresh_from_files()
@@ -358,9 +360,9 @@ def open_component(component: str, include_volume: bool = True) -> dict:
     if c.is_subassembly or c.placeholder or not c.part or (c.derived and c.derived.get("mirror")):
         raise DocumentError("select a part component")
     source = c.doc(asm.live_docs)
-    if APP.documents.get(c.link) is source:
+    if c.linked(APP.documents) is source:
         result = source.summary(include_volume=include_volume)
-        APP.active = c.link
+        APP.active = tab_name(source)
         return result
     file = component_file({"file": c.file}, Path(asm.path).parent if asm.path else Path.cwd())
     if file is not None and file.is_file():
@@ -410,9 +412,6 @@ def _open_component_file(asm, file: Path, include_volume: bool) -> dict:
                  and getattr(d, "path", None) and _same_file(file, d.path)), None)
     if name is None:
         _S.confine("open_component", file)  # (no argument names it: the assembly does)
-        if file.stem in APP.documents:  # (tabs are named after their files: it would take the other one's place)
-            raise DocumentError(f"another document named {file.stem!r} is open: close it, or save it under another "
-                                f"name, to open {file}")
         _S.open_part(str(file), include_volume=include_volume)
         name = APP.active
     asm.follow_file(file, name)
@@ -439,20 +438,33 @@ def edit_in_context(component: str) -> dict:
     if asm.cloud:
         from openswx.collab.commands_collab import edit_cloud_in_context
         return edit_cloud_in_context(asm, c)
-    if not (c.link and c.link in APP.documents):  # inserted from a file: open its part as a linked document
+    doc, back = c.linked(APP.documents), APP.active
+    # the name its part goes by (in the BOM, too): opening it does not change that
+    link, name = c.link, asm.part_name(c)
+    if doc is None and c.where and c.where.lower().endswith(".oswprt") and Path(c.where).is_file():
+        _open_component_file(asm, Path(c.where), False)  # (its own file: saving the edit writes it there)
+        doc, APP.active = APP.active_doc, back
+        link = name
+        for x in asm._of_file(c.where):
+            x.link = name
+    if doc is None:  # inserted from an imported file, or its file is gone: open its part as a linked document
         doc = c.doc(asm.live_docs)
-        name = c.link or c.name.rsplit("-", 1)[0]
-        while name in APP.documents and APP.documents[name] is not doc:
-            name += "_1"
-        APP.documents[name] = doc
-        for other in asm.components:  # every instance of that part follows the open document
-            if other.part is c.part:
-                other.link = name
-        c.link = name
-    APP.context = {"assembly": APP.active, "component": component, "part": c.link,
-                   "local": {"assembly": asm, "part": APP.documents[c.link], "component": c.id}}
-    APP.active = c.link
-    return {"editing": c.link, "component": component, "model": APP.active_doc.summary()}
+        own = c.where or c.closed
+        same = [x for x in (*asm.components, *asm.past()) if x.part is c.part or (
+            (x.where or x.closed) == own and (own or (link and x.link == link)))]
+        if doc.path or any(d is doc for d in APP.documents.values()):  # (saved as another part since: a copy)
+            data, doc = doc.to_dict(), PartDocument(name)
+            doc.load_dict(data)
+        doc.name, doc.mark, back = name, own or "", APP.active
+        APP.add_document(doc)
+        APP.active = back
+        for x in same:  # every instance of that part follows the open document
+            x.link, x.file = doc.tab, None  # (the assembly's next save writes the part its own file)
+    tab = tab_name(doc)
+    APP.context = {"assembly": APP.active, "component": component, "part": tab,
+                   "local": {"assembly": asm, "part": doc, "component": c.id}}
+    APP.active = tab
+    return {"editing": tab, "component": component, "model": APP.active_doc.summary()}
 
 
 @command(category="assembly")
@@ -538,9 +550,10 @@ def assembly_bom() -> dict:
     from openswx.drawing.drawing_sheets import bom_rows
     asm = APP.asm
     rows = bom_rows(asm, {})
+    groups = asm.part_groups()
     for r in rows:
         if not r["description"]:
-            comp = next(c for c in asm.components if (c.link or c.name.rsplit("-", 1)[0]) == r["part"])
+            comp = groups[r["part"]][0]
             props = {k.lower(): v for k, v in getattr(comp.doc(asm.live_docs), "properties", {}).items()}
             r["description"] = props.get("description", "")
     return {"bom": rows}

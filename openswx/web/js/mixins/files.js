@@ -38,6 +38,7 @@ const MIXIN = {
     await this.refresh();
     if (!res.ok) { this.toast(res.error, "err"); return false; }
     if (res.result?.warning) this.toast(res.result.warning, "warn");
+    if (res.result?.note) this.toast(escapeHtml(res.result.note)); // (already open with unsaved changes: its tab is shown instead)
     this.vp.zoomFit(false);
     return true;
   },
@@ -85,7 +86,7 @@ const MIXIN = {
       // (the page's model was behind: the document has no file after all, so this is a Save As)
     }
     if (this.desk) return this.deskCall("save_as");
-    const def = copy ? this.copyPathFor(this.model.path || `${this.model.name}.oswprt`) : this.model.path || `${this.model.name}.oswprt`;
+    const def = copy ? this.copyPathFor(this.model.path || `${this.model.title}.oswprt`) : this.model.path || `${this.model.title}.oswprt`;
     const exts = (this.fileFormats?.export || [".step", ".stl"]).join(" ");
     this.modal(copy ? "Save a Copy" : "Save As", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${escapeHtml(def)}"></div><div class="pm-msg">Saved as an openswx document (.oswprt / .oswasm), or exported when the name ends in ${escapeHtml(exts)}.</div>`,
       async () => {
@@ -125,7 +126,7 @@ const MIXIN = {
   },
 
   async exportFlatDxf() {
-    const path = await this.askPath("save", `${this.model.name}-flat.dxf`, ["DXF drawing (*.dxf)"], "Export Flat Pattern");
+    const path = await this.askPath("save", `${this.model.title}-flat.dxf`, ["DXF drawing (*.dxf)"], "Export Flat Pattern");
     if (path) { const r = await this.run("export_flat_pattern_dxf", { path }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
   },
 

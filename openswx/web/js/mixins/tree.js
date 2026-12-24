@@ -268,7 +268,7 @@ const MIXIN = {
       <div class="field"><label>Frames</label><input id="mof" type="number" value="48"></div>
       <label class="pm-check"><input id="mosave" type="checkbox"> Save as animation (AVI video or GIF)</label>`, async () => {
       if ($("#mosave").checked) {
-        const path = await this.askPath("save", `${this.model.name}-motion.avi`, ["AVI video (*.avi)", "Animated GIF (*.gif)"], "Save Animation");
+        const path = await this.askPath("save", `${this.model.title}-motion.avi`, ["AVI video (*.avi)", "Animated GIF (*.gif)"], "Save Animation");
         if (path) { const g = await this.run("motion_export", { mate: $("#mom").value, start: parseFloat($("#mo0").value), end: parseFloat($("#mo1").value), frames: parseInt($("#mof").value), path }); this.toast(`Saved ${escapeHtml(g.result.path)}`); }
         return;
       }
@@ -391,13 +391,13 @@ const MIXIN = {
     this.modal("Bill of Materials", `<table class="dw-bom"><tr><th>Item</th><th>Part number</th><th>Description</th><th>Qty</th></tr>${rows.map((x) =>
       `<tr><td>${x.item}</td><td>${escapeHtml(x.part_number)}</td><td>${escapeHtml(x.description)}</td><td>${x.qty}</td></tr>`).join("")}</table>`, async () => {
       if (this.desk) { // Save the BOM as a CSV file where the user picks
-        const path = await this.askPath("save", `${this.model.name}-BOM.csv`, ["CSV (*.csv)"], "Save BOM");
+        const path = await this.askPath("save", `${this.model.title}-BOM.csv`, ["CSV (*.csv)"], "Save BOM");
         if (path) { const r2 = await this.run("export_bom", { path }); this.toast(`Saved ${escapeHtml(r2.result.path || path)}`); }
         return;
       }
       const q = (s) => `"${String(s).replace(/"/g, '""')}"`;
       const csv = ["ITEM NO.,PART NUMBER,DESCRIPTION,QTY.", ...rows.map((x) => [x.item, q(x.part_number), q(x.description), x.qty].join(","))].join("\r\n");
-      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${this.model.name}-BOM.csv`; a.click();
+      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${this.model.title}-BOM.csv`; a.click();
     }, "properties");
   },
 
@@ -494,7 +494,7 @@ const MIXIN = {
     $("#dtcsv").onclick = () => {
       const q = (x) => `"${String(x ?? "").replace(/"/g, '""')}"`;
       const csv = [["Configuration", ...cols].map(q).join(","), ...rows.map((r) => [r.name, ...cols.map((_, j) => r.values[j])].map(q).join(","))].join("\r\n");
-      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${this.model.name}-design-table.csv`; a.click();
+      const a = el("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `${this.model.title}-design-table.csv`; a.click();
     };
     $("#dtin").onchange = async () => { // first column: configuration names; header row: the parameters
       const text = await $("#dtin").files[0].text();

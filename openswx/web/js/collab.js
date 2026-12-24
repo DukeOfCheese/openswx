@@ -786,7 +786,7 @@ const MIXIN = {
   collabSave(as) {
     if (!as) return this.toast("Cloud parts save automatically: every change goes to the server. File › Save As saves a local copy.");
     if (this.desk) return this.deskCall("save_as").then((r) => { if (r?.result?.saved) this.toast(`Saved a local copy: ${esc(r.result.saved)}`); });
-    this.modal("Save a Local Copy", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${esc(`${this.model.name}.oswprt`)}"></div>
+    this.modal("Save a Local Copy", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${esc(`${this.model.title}.oswprt`)}"></div>
       <p class="muted">The copy is an ordinary local part. This part stays the cloud part, shared with the others.</p>`, async () => {
       const r = await this.run("save_part", { path: $("#savepath").value });
       this.toast(`Saved a local copy: ${esc(r.result.saved)}`);
@@ -1153,7 +1153,7 @@ const MIXIN = {
       <div class="field"><label>Project</label><select id="cl-proj">${this.collabProjectOptions(orgs, '<option value="__new">New project...</option>', true)}</select></div>
       <div id="cl-newp" class="hidden"><div class="field"><label>New project name</label><input id="cl-pname"></div>${orgSel}
         <label class="pm-check"><input id="cl-plib" type="checkbox"> Library (its parts are shared with the whole organisation)</label></div>
-      <div class="field"><label>Name in the cloud</label><input id="cl-dname" value="${esc(this.model.name)}"></div>
+      <div class="field"><label>Name in the cloud</label><input id="cl-dname" value="${esc(this.model.title)}"></div>
       <p class="muted">Everyone in the project can open it and edit it at the same time. Changes go to the server as you make them;
         a sketch or feature you have open is locked for the others.</p>`, async () => {
       let project = $("#cl-proj").value;

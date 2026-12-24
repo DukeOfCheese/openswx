@@ -308,7 +308,7 @@ _KNOWN = {"format", "version", "name", "mate_counter", "components", "mates", "f
           "journal", "requirements", "configurations", "active_config", "display_states", "display_state",
           "active_alternate_position"}
 # the keys of a component that `to_dict` writes itself; the others are written back as they came
-_COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
+_COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref", "closed"}
 
 
 def _json(v) -> str:

@@ -256,3 +256,28 @@ def test_open_part_opens_the_parts_own_file_and_the_view_shows_its_edits(page, t
     page.evaluate("f => app.run('shell', { thickness: 1, faces_to_remove: [f] })", face)
     page.locator("#doctabs .dt-tab[data-name='Bench']").click()
     page.wait_for_function("app.model.name === 'Bench' && app.vp.faces.size === 22")  # (both occurrences, hollow)
+
+
+def test_an_assembly_named_like_its_part_and_a_file_open_with_changes(page, tmp_path):
+    """The tab has a number, the suggested file name has not; opening a file with unsaved changes says what it did."""
+    path = tmp_path / "Bracket.oswprt"
+    r = page.evaluate("""async (path) => {
+      await T.run('new_part', {name: 'Bracket'});
+      await T.run('create_sketch', {plane: 'Front'});
+      await T.run('sketch_rectangle', {sketch: 'Sketch1', corner1: [0, 0], corner2: [20, 10]});
+      await T.run('extrude', {sketch: 'Sketch1', depth: 5});
+      await T.run('save_part', {path});
+      await T.run('set_custom_property', {name: 'Description', value: 'changed'});
+      await T.run('new_assembly', {name: 'Bracket'});
+      await window.app.refresh();
+      const tab = window.app.model.name;
+      await window.app.save(true);
+      const offered = document.querySelector('#savepath').value;
+      document.querySelector('#savepath').closest('.modal, dialog, #modal')?.querySelector('.cancel, [data-cancel]')?.click();
+      T.clear();
+      const ok = await window.app.openPath(path);
+      return {tab, offered, ok, model: window.app.model.name, said: [...document.querySelectorAll('#toasts .toast')].map((t) => t.textContent)};
+    }""", str(path))
+    assert r["tab"] == "Bracket (2)" and r["offered"].startswith("Bracket.")
+    assert r["ok"] and r["model"] == "Bracket"
+    assert any("already open, with unsaved changes" in t for t in r["said"])

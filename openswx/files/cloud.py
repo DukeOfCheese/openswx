@@ -63,7 +63,7 @@ import logging
 import re
 import sys
 
-from openswx.core.document import DocumentError
+from openswx.core.document import DocumentError, free_name, refile
 from openswx.files import Entry, Listing
 
 ROOT = "cloud"
@@ -666,13 +666,9 @@ class Cloud:
             old = next((k for k, v in APP.documents.items() if v is doc), None) if doc is not None else None
             if old is None or self._tab_fits(doc, name):
                 return
-            new, n = name, 2
-            while new in APP.documents and new != old:
-                new, n = f"{name} ({n})", n + 1
-            items = [(new if k == old else k, v) for k, v in APP.documents.items()]
-            APP.documents.clear()
-            APP.documents.update(items)  # (in place, in the same order: others hold this dict)
-            doc.name = new
+            new = free_name(APP.documents, name, doc)
+            refile(APP.documents, doc, new)
+            doc.name = name
             if APP.active == old:
                 APP.active = new
             if isinstance(APP.context, dict) and APP.context.get("part") == old:

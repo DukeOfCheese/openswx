@@ -642,12 +642,9 @@ def _open(document_id: str, info: dict | None = None) -> dict:
             c.close()
         raise
     APP.drop_throwaway()
-    name, n = info.get("name") or doc.name, 2
-    key = name
-    while key in APP.documents:
-        key, n = f"{name} ({n})", n + 1
-    doc.name = key
-    APP.documents[key] = doc
+    doc.name = info.get("name") or doc.name
+    APP.add_document(doc)
+    key = doc.tab
     opened = client.client_for(doc)
     if opened is not None:
         opened.shown = True  # (its tab was there: closing the tab before the first pump now closes the part)

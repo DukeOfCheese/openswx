@@ -27,7 +27,7 @@ from openswx.collab import asmform
 from openswx.core.assembly import FORMAT as ASSEMBLY_FORMAT
 from openswx.core.assembly import component_file
 from openswx.core.document import FORMAT as PART_FORMAT
-from openswx.core.document import DocumentError, PartDocument
+from openswx.core.document import DocumentError, PartDocument, path_keys, tab_name
 from openswx.exchange import migrate
 from openswx.files import transfer
 
@@ -134,26 +134,23 @@ class Plan:
 
 def followed(asm):
     """The open documents the components of the open local assembly `asm` follow, as `Component.doc` follows them
-    (by the name in a component's `link`, a document of the component's kind with a body, not a cloud component):
-    (link name, document) pairs, each link once. Command lock held."""
+    (a document of the component's kind with a body, not a cloud component): (the name it is open under, document)
+    pairs, each once. Command lock held."""
     live = getattr(asm, "live_docs", None) or {}
     met: set[str] = set()
     for c in asm._all_components():
-        link = c.link
-        if not isinstance(link, str) or link in met or c.ref is not None or c.follows is not None:
+        d = c.linked(live)
+        if d is None or d is asm or tab_name(d) in met or not c._shows(d):
             continue
-        d = live.get(link)
-        if d is None or d is asm or not c._shows(d):
-            continue
-        met.add(link)
-        yield link, d
+        met.add(tab_name(d))
+        yield tab_name(d), d
 
 
 def shown(doc) -> dict[str, dict]:
-    """What the open local assembly `doc` shows of each open document a component follows (by the name in the
-    component's `link`, as `Component.doc` follows it), read with the command lock held so it can be used without:
+    """What the open local assembly `doc` shows of each open document a component follows (by the name it is open
+    under, as `Component.doc` follows it), read with the command lock held so it can be used without:
     {"kind", "path"} for a document saved and unchanged (its file is what is shown), else {"kind", "data": its
-    content as on screen, "folder": its file's folder, or None}. Open subassemblies it follows are looked into
+    content as on screen, "folder": its file's folder, or None, "file": its file, or None}. Open subassemblies it follows are looked into
     too. For `Top.live`."""
     out: dict[str, dict] = {}
     todo, seen = [doc], {id(doc)}
@@ -166,7 +163,8 @@ def shown(doc) -> dict[str, dict]:
             if path and not getattr(d, "dirty", False):
                 out[link] = {"kind": kind, "path": str(path)}
             else:
-                out[link] = {"kind": kind, "data": d.to_dict(), "folder": str(Path(path).parent) if path else None}
+                out[link] = {"kind": kind, "data": d.to_dict(), "folder": str(Path(path).parent) if path else None,
+                             "file": str(path) if path else None, "mark": d.mark}
             if kind == "assembly" and id(d) not in seen:
                 seen.add(id(d))
                 todo.append(d)
@@ -411,11 +409,34 @@ class _Gather:
             uses[i] = uses[j]
         return [u for u in uses if u is not None]
 
+    def shown_of(self, c: dict, folder: Path | None) -> dict | None:
+        """The entry of `self.live` component `c` follows, found as `assembly._resolve` does: by its own file; by
+        its link when it has no file, or its file is gone and the document of that name has another."""
+        link = c.get("link")
+        if not isinstance(link, str):
+            return None
+        q, closed = component_file(c, folder if folder is not None else Path()), c.get("closed")
+        if q is None and isinstance(closed, str) and closed:  # (see Component.closed)
+            if closed.startswith("#"):
+                seen = self.live.get(link)
+                return seen if seen is not None and seen.get("mark") == closed else None
+            q = Path(closed)
+        named = self.live.get(link)
+        if q is None or not q.is_absolute() or (named is not None and not {"path", "file"} & named.keys()):
+            return named  # (no file to tell it by)
+        key = os.path.abspath(q).lower()
+        for e in self.live.values():
+            f = e.get("path") or e.get("file")
+            if f and key in path_keys(f):
+                return e
+        has_file = named is not None and (named.get("path") or named.get("file"))
+        return named if has_file and self.inside_as_named(q) and not q.exists() else None
+
     def component(self, c: dict, folder: Path | None, holder: str, level: int, label: str) -> str:
         """The source of component `c` of the assembly `holder` (named `label`), found at `level`. A component that
         follows an open document (`self.live`) is that document as it is shown: its file when saved and unchanged,
         else its content on screen (a copy, WHY_UNSAVED)."""
-        seen = self.live.get(c.get("link")) if self.screen and isinstance(c.get("link"), str) else None
+        seen = self.shown_of(c, folder) if self.screen else None
         if seen is not None and "path" in seen:
             c = {**c, "file": seen["path"]}
         elif seen is not None:

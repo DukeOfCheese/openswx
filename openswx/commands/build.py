@@ -7,7 +7,7 @@ import csv
 import re
 from pathlib import Path
 
-from openswx.core.document import DocumentError
+from openswx.core.document import DocumentError, tab_name
 from openswx.session import APP, command
 
 __all__ = ["build_guide", "build_files"]
@@ -18,16 +18,15 @@ BED = [220.0, 220.0, 250.0]  # (a common desktop printer)
 def _parts(doc) -> list[dict]:
     """Each different part once: {"part", "doc", "components"}; a part document is its own only part."""
     if getattr(doc, "kind", "part") != "assembly":
-        return [{"part": doc.name, "doc": doc, "components": []}]
-    out: dict[str, dict] = {}
-    for c in doc.components:
-        if c.envelope or c.placeholder:
-            continue
-        key = c.link or c.name.rsplit("-", 1)[0]  # (grouped as the BOM groups them)
-        row = out.setdefault(key, {"part": Path(key.replace("\\", "/")).stem if c.link and re.search(r"[\\/]", key) else key,
-                                   "doc": c.doc(doc.live_docs), "components": []})
-        row["components"].append(c.name)
-    return list(out.values())
+        return [{"row": doc.name, "part": doc.name, "doc": doc, "components": []}]
+    out = []
+    for row, group in doc.part_groups().items():  # (grouped as the BOM groups them)
+        comps = [c for c in group if not (c.envelope or c.placeholder)]
+        name = row.removeprefix(f"{group[0].name}/")
+        if comps:
+            out.append({"row": row, "part": Path(name.replace("\\", "/")).stem if re.search(r"[\\/]", name) else name,
+                        "doc": comps[0].doc(doc.live_docs), "components": [c.name for c in comps]})
+    return out
 
 
 def _method(d) -> str:
@@ -65,15 +64,16 @@ def _pairs(asm) -> list[tuple[str, str, str]]:
     return out
 
 
-def _count(names: list[str], part_of: dict) -> str:
+def _count(names: list[str], part_of: dict, shown: dict) -> str:
     by: dict[str, list] = {}
     for n in names:
         by.setdefault(part_of[n], []).append(n)
-    return ", ".join(ns[0] if len(ns) == 1 else f"{len(ns)} × {p}" for p, ns in by.items())
+    return ", ".join(ns[0] if len(ns) == 1 else f"{len(ns)} × {shown[p]}" for p, ns in by.items())
 
 
 def _steps(asm, parts: list[dict]) -> tuple[list[dict], str, list[str]]:
-    part_of = {n: p["part"] for p in parts for n in p["components"]}
+    part_of = {n: p["row"] for p in parts for n in p["components"]}
+    shown = {p["row"]: p["part"] for p in parts}
     bought = {n for p in parts if _method(p["doc"]) == "buy" for n in p["components"]}
     order = list(part_of)
     if len(order) < 2:
@@ -89,12 +89,12 @@ def _steps(asm, parts: list[dict]) -> tuple[list[dict], str, list[str]]:
     def add(names: list[str]) -> None:
         onto = sorted({o for n in names for o in near[n] if o in placed}, key=order.index)
         mates = sorted({t for n in names for o in onto for t in near[n].get(o, ())})
-        who = _count(names, part_of)
+        who = _count(names, part_of, shown)
         if not placed:
             text = f"Start with {who}."
         elif onto:
             verb = "Fit" if all(n in bought for n in names) else "Add"
-            text = f"{verb} {who} to {_count(onto, part_of)}" + (f" ({', '.join(t.replace('_', ' ') for t in mates)})." if mates else ".")
+            text = f"{verb} {who} to {_count(onto, part_of, shown)}" + (f" ({', '.join(t.replace('_', ' ') for t in mates)})." if mates else ".")
         else:
             text = f"Add {who}."
         steps.append({"step": len(steps) + 1, "add": names, "onto": onto, "text": text})
@@ -117,7 +117,7 @@ def _steps(asm, parts: list[dict]) -> tuple[list[dict], str, list[str]]:
         return steps, "exploded view", []
 
     def biggest(names):
-        vol = {p["part"]: (p["doc"].body.volume if p["doc"].body is not None else 0.0) for p in parts}
+        vol = {p["row"]: (p["doc"].body.volume if p["doc"].body is not None else 0.0) for p in parts}
         return max(names, key=lambda n: (len(near[n]), vol[part_of[n]]))
 
     own = [n for n in order if n not in bought] or order
@@ -142,7 +142,7 @@ def _guide(doc, bed: list[float] | None) -> tuple[dict, list[dict]]:
         raise DocumentError("bed is the printer's size, three lengths over 0 (mm)")
     parts = _parts(doc)
     rows = [_row(p, bed) for p in parts]
-    out = {"document": doc.name, "bed": bed, "parts": rows, "steps": [], "steps_from": "none", "warnings": []}
+    out = {"document": tab_name(doc), "bed": bed, "parts": rows, "steps": [], "steps_from": "none", "warnings": []}
     warn = out["warnings"]
     for r in rows:
         if r["how"] == "nothing":

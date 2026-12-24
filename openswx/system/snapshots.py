@@ -18,10 +18,11 @@ _store: dict[str, list] = {}  # sha -> [text, reference count]
 
 class Snapshot:
     """An opaque undo entry: `snapshots.unpack(s)` gives the dictionary back."""
-    __slots__ = ("text", "refs")
+    __slots__ = ("text", "refs", "past")
 
     def __init__(self, text: str, refs: tuple[str, ...]):
         self.text, self.refs = text, refs
+        self.past: dict = {}  # (an assembly: component id -> what it follows, see assembly._Past)
         for r in refs:
             _store[r][1] += 1
 

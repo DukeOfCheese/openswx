@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from openswx.core.document import DocumentError
+from openswx.core.document import DocumentError, path_keys
 from openswx.commands.support import _ext_params, _face
 from openswx.session import APP, Vec3, command
 from openswx.system import safefile
@@ -54,7 +54,7 @@ def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
                                              "sketch": sk.to_dict()})
         p = _ext_params(sk_feat["name"], 10.0, "ThroughAllBoth", False, 0.0, False, None, None, True, 0.0, None, 0.0, False)
         cut = doc.add_feature("cut_extrude", p)
-        if c.link not in APP.documents:  # an embedded part: keep the change in the assembly
+        if c.linked(APP.documents) is None:  # an embedded part: keep the change in the assembly
             c.part = doc.to_dict()
         made.append({"component": c.name, "diameter": dia, "feature": cut["name"]})
     asm.revision += 1
@@ -263,36 +263,44 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
     doc = APP.active_doc
     written = []
 
-    def packed(name, ext):
-        return f"{prefix}{name}{suffix}{ext}"
+    taken: dict[str, object] = {}  # a file in the package -> what it is of
 
-    def save(d, data=None):
-        ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
-        p = out / packed(d.name, ext)
-        data = data or d.to_dict()
+    def packed(name, ext, of, near=None):
+        """The file for `of` (a document, or a file's keys): a second part of a name goes into a folder of its own,
+        called like the one it comes from, so each keeps its name."""
+        base = f"{prefix}{name}{suffix}{ext}"
+        rel, n, near = base, 2, Path(near).parent.name if near else ""
+        while taken.setdefault(rel.lower(), of) != of:
+            rel, near, n = f"{near or n}/{base}", "", n if near else n + 1
+        return rel
+
+    def save(d, rel, data):
         data["name"] = f"{prefix}{d.name}{suffix}"
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(data, indent=1), encoding="utf-8")
         written.append(str(p))
     if getattr(doc, "kind", "part") == "assembly":
-        data = doc.to_dict()
-        linked = sorted({c.link for c in doc.components if c.link in APP.documents})
-        for cd in data["components"]:  # (the packed assembly refers to the packed copies, not the originals)
-            if cd.get("link") in linked:
-                d = APP.documents[cd["link"]]
-                cd["file"] = packed(d.name, ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt")
-            elif cd.get("file") and Path(cd["file"]).exists():  # a part known only by its file: copied in
-                src = Path(cd["file"])
-                cd["file"] = packed(src.stem, src.suffix)
+        top, data, linked = packed(doc.name, ".oswasm", id(doc)), doc.file_dict(), {}
+        for c, cd in zip(doc._all_components(), data["components"]):  # (the packed assembly refers to the packed
+            d = c.linked(APP.documents)  # copies, not the originals)
+            if d is not None:
+                cd["file"] = packed(d.name, ".oswasm" if c.is_subassembly else ".oswprt", id(d), d.path)
+                linked[cd["file"]] = d
+            elif c.where and Path(c.where).exists():  # a part known only by its file: copied in
+                src = Path(c.where)
+                cd["file"] = packed(src.stem, src.suffix, min(path_keys(src)), src)
                 if not (out / cd["file"]).exists():
+                    (out / cd["file"]).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(src, out / cd["file"])
                     written.append(str(out / cd["file"]))
             else:
                 cd.pop("file", None)
-        save(doc, data)
-        for name in linked:
-            save(APP.documents[name])
+        save(doc, top, data)
+        for rel, d in sorted(linked.items()):
+            save(d, rel, d.file_dict() if getattr(d, "kind", "part") == "assembly" else d.to_dict())
     else:
-        save(doc)
+        save(doc, packed(doc.name, ".oswprt", id(doc)), doc.to_dict())
     if zip_file:
         base = str(safefile.with_ext(zip_file, ".zip"))[:-4]
         shutil.make_archive(base, "zip", out)

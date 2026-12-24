@@ -572,7 +572,7 @@ const MIXIN = {
       if (this.desk) return this.deskCall("save_render", url);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${this.model.name}-render.png`;
+      a.download = `${this.model.title}-render.png`;
       a.click();
     }, "appearance");
     const foot = document.querySelector("#modal-box .mb-foot");
@@ -849,7 +849,7 @@ const MIXIN = {
   },
 
   async publishEDrawing() {
-    const path = await this.askPath("save", `${this.model.name}.html`, ["eDrawings-style viewer (*.html)"], "Publish eDrawings File");
+    const path = await this.askPath("save", `${this.model.title}.html`, ["eDrawings-style viewer (*.html)"], "Publish eDrawings File");
     if (!path) return;
     const r = await this.run("export_edrawing", { path }).catch(() => null);
     if (r) this.toast(`Published ${escapeHtml(r.result.path)}: open it in any browser to view and mark up.`);
@@ -932,14 +932,14 @@ const MIXIN = {
   },
 
   async exportScript() {
-    const path = await this.askPath("save", `${this.model.name}.py`, ["Python script (*.py)"], "Export Script");
+    const path = await this.askPath("save", `${this.model.title}.py`, ["Python script (*.py)"], "Export Script");
     if (!path) return;
     const r = await this.api("/api/command", { name: "export_script", args: { path } });
     if (r.ok) this.toast(`Saved ${r.result.commands} commands to ${escapeHtml(r.result.path)}`); else this.toast(r.error, "err");
   },
 
   async handoffPack() {
-    const path = await this.askPath("save", `${this.model.name}-pack`, ["Folder"], "Hand-off Pack (a folder and a .zip beside it)");
+    const path = await this.askPath("save", `${this.model.title}-pack`, ["Folder"], "Hand-off Pack (a folder and a .zip beside it)");
     if (!path) return;
     const r = await this.api("/api/command", { name: "export_handoff_pack", args: { folder: path.replace(/\.zip$/i, "") } });
     if (r.ok) this.toast(`${r.result.files.length} files in ${escapeHtml(r.result.folder)}${r.result.not_included.length ? ` (${r.result.not_included.length} not included: see manifest.json)` : ""}`); else this.toast(r.error, "err");

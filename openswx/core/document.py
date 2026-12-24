@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -212,7 +213,80 @@ def _sketch_input(data):
         return data
 
 
+def free_name(documents: dict, name: str, doc=None) -> str:
+    """The tab to give `doc` among the open documents: its `name`, or "name (2)", "name (3)", ... while another
+    document has that. Only the tab gets the number (`doc.tab`): `doc.name`, files and links never have it."""
+    key, n = name, 2
+    while key in documents and documents[key] is not doc:
+        key, n = f"{name} ({n})", n + 1
+    return key
+
+
+def numbered(tab: str, name: str) -> bool:
+    """Whether `tab` is `name`, or `name` with a number from `free_name`."""
+    return tab == name or re.fullmatch(re.escape(name) + r" \(\d+\)", tab) is not None
+
+
+def plain(tab: str, name: str) -> str:
+    """`tab` without its number, when it is `name` with one from `free_name`."""
+    return tab.rpartition(" (")[0] if tab != name and numbered(tab.lower(), name.lower()) and tab.lower() != name.lower() else tab
+
+
+def refile(documents: dict, doc, tab: str) -> None:
+    """Move the open document `doc` to the tab `tab` (free: see `free_name`), in its place in the order. The dict
+    stays the same object: open assemblies show their parts from it."""
+    items = [(tab if d is doc else n, d) for n, d in documents.items()]
+    documents.clear()
+    documents.update(items)
+    doc.tab = tab
+    files_changed()
+
+
+def tab_name(doc) -> str:
+    """The name `doc` is open under (its key among the open documents)."""
+    return doc.tab or doc.name
+
+
+def path_keys(path) -> frozenset:
+    """What `path` is compared by: as written and with links followed, in lower case (Windows and macOS do not
+    tell "Plate" from "plate")."""
+    keys = _PATH_KEYS.get(str(path))
+    if keys is None:
+        out = {os.path.abspath(path).lower()}
+        try:
+            out.add(str(Path(path).resolve()).lower())
+        except (OSError, RuntimeError, ValueError):
+            pass
+        keys = _PATH_KEYS[str(path)] = frozenset(out)
+        file_there(path)
+    return keys
+
+
+def file_there(path) -> bool:
+    """Whether the file is there, as last looked at: again after a document was opened, closed or saved."""
+    there = _THERE.get(str(path))
+    if there is None:
+        there = _THERE[str(path)] = os.path.exists(path)
+    return there
+
+
+def files_changed() -> None:
+    """A document was opened, closed or saved: look at the disk again (a file not there may come to be a link)."""
+    for path, there in _THERE.items():
+        if not there:
+            _PATH_KEYS.pop(path, None)
+    _THERE.clear()
+
+
+# (both are asked for every component each time it is shown)
+_PATH_KEYS: dict[str, frozenset] = {}
+_THERE: dict[str, bool] = {}
+
+
 class PartDocument:
+    tab: str | None = None  # the tab it is open under, when that was given to it (see free_name)
+    mark: str | None = None  # closed without being saved, and opened again from a component: that Component.closed
+
     def __init__(self, name: str = "Part1"):
         self.name = name
         self.path: str | None = None
@@ -1083,7 +1157,7 @@ class PartDocument:
         else:
             geometry = {"bodies": len(self.body.solids()) if self.body is not None else 0}
         return {
-            "name": self.name, "path": self.path, "units": self.units, "material": self.material,
+            "name": tab_name(self), "title": self.name, "path": self.path, "units": self.units, "material": self.material,
             "appearance": self.appearance, "properties": self.properties, "drawing": self.drawing, "study": self.study,
             "revision": self.revision, "dirty": self.dirty, "rollback": self.rollback,
             "can_undo": bool(self._undo), "can_redo": bool(self._redo),

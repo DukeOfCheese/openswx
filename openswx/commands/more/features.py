@@ -105,12 +105,10 @@ def defeature(max_hole_diameter: float | None = None, max_fillet_radius: float |
     if body is None:
         raise DocumentError("nothing to defeature")
     simple = defeature_shape(body, max_hole_diameter, max_fillet_radius)
-    name = f"{src.name}-Defeature"
-    doc = PartDocument(name)
+    doc = PartDocument(f"{src.name}-Defeature")
     doc.add_feature("import", {"brep": encode_shape(simple)})
-    APP.documents[name] = doc
-    APP.active = name
-    return {"document": name, "faces_before": len(body.faces()), "faces_after": len(simple.faces()),
+    APP.add_document(doc)
+    return {"document": APP.active, "faces_before": len(body.faces()), "faces_after": len(simple.faces()),
             "model": doc.summary()}
 
 

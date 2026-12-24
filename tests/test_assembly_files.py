@@ -190,9 +190,10 @@ def test_open_component_never_takes_the_place_of_another_document(tmp_path):
     _plate(depth=7)  # (another, unsaved Plate)
     other = S.APP.documents["Plate"]
     S.activate_document("Asm")
-    with pytest.raises(S.CommandError, match="another document named 'Plate' is open"):
-        S.call("open_component", {"component": "Plate-1"})
-    assert S.APP.documents["Plate"] is other and S.APP.active == "Asm"
+    S.call("open_component", {"component": "Plate-1"})  # (the component's file, in a tab of its own)
+    assert S.APP.documents["Plate"] is other and S.APP.active == "Plate (2)"
+    assert S.APP.active_doc is not other and S.APP.active_doc.path.endswith("Plate.oswprt")
+    assert _component("Plate-1").linked(S.APP.documents) is S.APP.active_doc
 
 
 def test_an_agent_opens_no_component_file_outside_its_workspace(tmp_path, monkeypatch):

@@ -11,7 +11,7 @@ from typing import Literal
 
 import numpy as np
 
-from openswx.core.document import DocumentError
+from openswx.core.document import DocumentError, tab_name
 from openswx.session import APP, Vec3, command, unlocked
 from openswx.system import safefile
 
@@ -52,7 +52,7 @@ def cam_generate(setup: Literal["+Z", "-Z", "+X", "-X", "+Y", "-Y"] = "+Z", tool
                          material, drill, max_drill_diameter, tolerance)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.cam_result = (doc.name, doc.revision, r)
+    APP.cam_result = (tab_name(doc), doc.revision, r)
     return _cam_summary(r)
 
 
@@ -143,7 +143,7 @@ def _cam_summary(r: dict) -> dict:
 def _cam():
     cached = getattr(APP, "cam_result", None)
     doc = APP.active_doc
-    if not cached or cached[0] != doc.name or cached[1] != doc.revision:
+    if not cached or cached[0] != tab_name(doc) or cached[1] != doc.revision:
         raise DocumentError("generate the toolpaths first (cam_generate)")
     return doc, cached[2]
 
@@ -215,7 +215,7 @@ def plastics_fill(gates: list, material: str = "ABS", melt_temperature: float | 
             r = fill(doc.body, gs, mat, fill_time, max_pressure, element_size, clamp_axis=clamp_axis)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.plastics_result = (doc.name, doc.revision, r, gates)
+    APP.plastics_result = (tab_name(doc), doc.revision, r, gates)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
 
@@ -226,7 +226,7 @@ def plastics_results(field: Literal["fill_time", "pressure", "thickness", "weld"
     from openswx.manufacturing.plastics import surface_values
     doc = APP.active_doc
     cached = getattr(APP, "plastics_result", None)
-    if not cached or cached[0] != doc.name or cached[1] != doc.revision:
+    if not cached or cached[0] != tab_name(doc) or cached[1] != doc.revision:
         raise DocumentError("run the fill analysis first")
     r = cached[2]
     vals = surface_values(r, doc.mesh(), field)
@@ -424,7 +424,7 @@ def electrical_harness(build: bool = True, slack: float = 0.05, end_allowance: f
         r = route(e["connectors"], e["wires"], e["routes"], slack, end_allowance, current)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.electrical_result = (asm.name, r)
+    APP.electrical_result = (tab_name(asm), r)
     out = public(r)
     if build and r["segments"]:
         old = e.get("component")
@@ -454,7 +454,7 @@ def electrical_formboard(path: str) -> dict:
     electrical_harness first."""
     from openswx.manufacturing.electrical import formboard_svg
     cached = getattr(APP, "electrical_result", None)
-    if not cached or cached[0] != APP.asm.name:
+    if not cached or cached[0] != tab_name(APP.asm):
         raise DocumentError("route the harness first (electrical_harness)")
     p = Path(path)
     if p.suffix.lower() != ".svg":

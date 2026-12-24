@@ -100,7 +100,7 @@ class Part:
         doc = _S.APP.active_doc
         if getattr(doc, "kind", "part") != "part":
             raise Error(f"{path} is an assembly; openswx.api.Part is for parts (use openswx.session for assemblies)")
-        return cls(_existing=doc.name)
+        return cls(_existing=_S.APP.active)
 
     def run(self, command: str, **args):
         """Run any openswx command on this part."""
