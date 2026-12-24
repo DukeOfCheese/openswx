@@ -176,13 +176,29 @@ def _rigid(coords: np.ndarray, body: np.ndarray, n: int) -> tuple[np.ndarray, fl
     return R.reshape(-1, 6 * n), size
 
 
+def _spring_rates(tie: dict, coords: np.ndarray, body: np.ndarray, n: int, size: float) -> np.ndarray:
+    """How fast a connector's springs stretch with the bodies' rigid motions (6 n), each at one place halfway between its
+    ends. The solver's springs join nodes some way apart, and turning two bodies together stretches those: as if a hand
+    held them up. A real connector turns with the bodies, and does not keep the pair of them from tipping."""
+    rows = []
+    x = (tie["at"] - coords.mean(axis=0)) / size
+    for way in tie["ways"]:
+        row = np.hstack([np.tile(way, (len(x), 1)), np.cross(x, way)])
+        out = np.zeros((len(x), n, 6))
+        out[np.arange(len(x)), body[tie["a"]]] -= row
+        out[np.arange(len(x)), body[tie["b"]]] += row
+        rows.append(out.reshape(len(x), -1))
+    return np.concatenate(rows)
+
+
 def _unresisted(flat: np.ndarray, fixed, ties: list, B=None) -> np.ndarray:
-    """The rigid motions that neither the fixed nodes, the connectors nor the contacts B (taken to hold both ways) resist."""
+    """The rigid motions that neither the fixed nodes, the connectors nor the contacts B (taken to hold both ways) resist.
+    ties: of each connector its matrix, or its _spring_rates()."""
     dofs = 3 * np.asarray(sorted(fixed), int)[:, None] + np.arange(3)
     f = flat[dofs.ravel()]
     Q = f.T @ f / max(1, len(dofs))
     for K in ties:
-        Q += flat.T @ (K @ flat)
+        Q += K.T @ K / len(K) if isinstance(K, np.ndarray) else flat.T @ (K @ flat)
     if B is not None and B.shape[0]:
         g = B @ flat
         Q += g.T @ g / len(g)
@@ -239,9 +255,11 @@ def left_over(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: li
     from scipy.optimize import nnls
     n = len(names)
     flat, size = _rigid(coords, body, n)
+    still = flat @ _unresisted(flat, fixed, [t["matrix"] for t in ties], B)
+    ties = [_spring_rates(t, coords, body, n, size) for t in ties]
     ways = _unresisted(flat, fixed, ties)
     if not ways.shape[1]:
-        return flat @ ways, []
+        return still, []
     own = _own_frames(coords, body, n, size)[0]
     W = own @ ways
     ways = ways @ np.linalg.inv(np.linalg.cholesky(W.T @ W)).T
@@ -267,10 +285,9 @@ def left_over(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: li
             continue
         for row in at[(np.abs(G @ each[q]) > 1e-3 * speed[q]) & at[:, q]]:
             joined[q, row] = True
-        for K in ties:
-            force = K @ (flat @ each[q])
-            if force @ (flat @ each[q]) > 1e-6 * speed[q] ** 2:
-                joined[q, np.unique(body[np.nonzero(np.abs(force) > 1e-9 * np.abs(force).max())[0] // 3])] = True
+        for T in ties:
+            if np.linalg.norm(T @ each[q]) > 1e-3 * speed[q]:
+                joined[q, np.abs(T).reshape(len(T), n, 6).max(axis=(0, 2)) > 0] = True
     held = np.array([np.linalg.norm(ways[6 * q:6 * q + 6]) < 1e-9 for q in range(n)])
     joined[held], joined[:, held] = False, False
     from scipy.sparse.csgraph import connected_components
@@ -288,7 +305,7 @@ def left_over(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: li
         groups.append({"bodies": mine, "load": max(float(np.linalg.norm(loads[mine].sum(axis=0))), 0.5 * float(pushes)),
                        "motion": np.where(only, motion, 0.0), "slides": np.where(only, slides, 0.0),
                        "all": np.where(only, all_left, 0.0), "size": size, "free": ways @ free, "own": own})
-    return flat @ loose, groups
+    return still, groups
 
 
 def _off_axis(group: dict, left: np.ndarray, motion: np.ndarray) -> float:
@@ -329,8 +346,7 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
                rates=None, miss: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Refuse a study when the loads can move one of its bodies freely: such a motion has no answer (the solver's would
     be round-off, 1e11 mm say). See left_over() for how that is found. body: the body of each node, numbered as names.
-    ties: the matrix of each connector at a stiffness of 1 N/mm, one for each way it holds (unit_ties): a soft spring
-    holds a body as surely as a stiff one, it only gives more. B: how fast each contact point opens with the nodes'
+    ties: the connectors, see unit_ties(). B: how fast each contact point opens with the nodes'
     displacements (None: no contact); rates: the same for the bodies' rigid motions, where it is not B's.
 
     Left over may be, of the load on the bodies that would move: SIDEWAYS along a motion that nothing resists even both
@@ -375,11 +391,14 @@ def balanced(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: lis
     return F
 
 
-def unit_ties(connectors: list, matrix) -> list:
-    """The connectors for check_held: matrix(connector) of each at 1 N/mm along its axis, and across it, where it has
-    any stiffness that way."""
-    return [matrix({**c, "kn": along, "kt": across, "preload": 0.0}) for c in connectors
-            for along, across, k in ((1.0, 0.0, c["kn"]), (0.0, 1.0, c["kt"])) if k > 0]
+def unit_ties(con: dict, ax: np.ndarray, places: tuple, matrix) -> list:
+    """A connector for check_held, once along its axis and once across, where it has any stiffness that way: its matrix at
+    1 N/mm (a soft spring holds a body as surely as a stiff one, it only gives more), matrix(connector), and its springs:
+    places (points halfway along them, a node of the body at each end) and the ways they hold."""
+    e1 = np.cross(ax, np.eye(3)[int(np.argmin(np.abs(ax)))])
+    e1 /= np.linalg.norm(e1)
+    return [{"matrix": matrix({**con, "kn": along, "kt": across, "preload": 0.0}), "at": places[0], "a": places[1], "b": places[2], "ways": ways}
+            for along, across, k, ways in ((1.0, 0.0, con["kn"], [ax]), (0.0, 1.0, con["kt"], [e1, np.cross(ax, e1)])) if k > 0]
 
 
 def settled(free: np.ndarray, loose: np.ndarray) -> np.ndarray:
@@ -1018,7 +1037,8 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
             return _tie_matrix(tied, (c["kn"] * along + c["kt"] * across) / len(tied), nn)
         Kg = Kg + matrix(con)
         if m.get("parts"):
-            ties += unit_ties([con], matrix)
+            i, j = np.array(tied).T
+            ties += unit_ties(con, ax, (0.5 * (coords[i] + coords[j]), i, j), matrix)
         if con.get("preload"):  # bolt pretension: equal and opposite clamping forces along the axis
             wa, wb = adj[na] / adj[na].sum(), adj[nb] / adj[nb].sum()
             sgn = np.sign(np.dot(coords[nb].mean(0) - coords[na].mean(0), ax)) or 1.0

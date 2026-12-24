@@ -1567,6 +1567,36 @@ def test_a_rounded_load_gives_the_same_stress_as_the_exact_one(mesh, sizes, angl
         assert np.abs(rounded["_grid"]["U"] - right["_grid"]["U"]).max() < 1e-3 * right["max_displacement"]
 
 
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 8.0), ("voxel", 5.0)])
+@pytest.mark.parametrize("kt", [0.0, 1e4])
+@pytest.mark.parametrize("angle", [0, 25])
+def test_a_spring_does_not_hold_up_the_two_blocks_it_joins(mesh, h, kt, angle):
+    """Two blocks on a bed, 10 mm apart with a spring between their sides. The bed ends at x = -20 and the left one, from
+    -40 to -10, carries 1000 N at -25: 5 mm past the edge, 5 N m. 100 N on the right one, 30 mm inside, are 3 N m
+    against it: both tip, joined or not. 1000 N there are 30 N m, and they stand. The spring's ends are
+    apart, and turning both together stretched it, as if it was tied to the ground."""
+    from build123d import Rot
+    turn = Rot(0, angle, 0)
+    up, along = (np.array([*(turn * Pos(*p)).position]) for p in ((0, 0, 1), (1, 0, 0)))
+
+    def end(sol, way):
+        return max(sol.faces(), key=lambda f: np.array([*f.normal_at(f.center())]) @ way)
+    bed, left, right = (turn * b for b in (Pos(10, 0, 0) * Box(60, 40, 20, align=LOW), Pos(-25, 0, 20) * Box(30, 24, 15, align=LOW),
+                                           Pos(10, 0, 20) * Box(20, 20, 20, align=LOW)))
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    joints = [{"a": end(bed, up), "b": end(b, -up), "axis": list(up), "contact": True} for b in (left, right)]
+    joints.append({"a": end(left, along), "b": end(right, -along), "axis": list(along), "kn": 1e4, "kt": kt})
+    study = lambda other: solve(Compound([bed, left, right]), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0},  # noqa: E731
+                                [end(bed, -up)], [(end(left, up), tuple(-1000 * up)), (end(right, up), tuple(-other * up))], h, connectors=joints)
+    with pytest.raises(ValueError, match="is not held: the loads make it turn or tip over"):
+        study(100)
+    assert study(1000)["reaction"] == pytest.approx(list(2000 * up), abs=0.1)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])

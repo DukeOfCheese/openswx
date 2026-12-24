@@ -463,6 +463,37 @@ def _across(model: Model, face_b, ax: np.ndarray):
     return at
 
 
+def _springs(model: Model, con: dict) -> tuple[np.ndarray, list]:
+    """(axis, [(node of face a, its share, (nodes, weights) of the point of face b it is tied to)]) of a connector."""
+    (na, wa), nb = model.face_shares(con["a"]), model.face_shares(con["b"])[0]
+    ax = np.asarray(con.get("axis") if con.get("axis") is not None else [1.0, 0.0, 0.0], float)
+    ax = ax / np.linalg.norm(ax)
+    Pp = np.eye(3) - np.outer(ax, ax)
+    cb = model.P[nb]
+    across = _across(model, con["b"], ax)
+    out = []
+    for i, share in zip(na, wa):
+        hit = across(model.P[i]) if across else None
+        if hit is None:
+            dvec = cb - model.P[i]
+            j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
+            hit = (np.array([j]), np.array([1.0]))
+        out.append((i, share, hit))
+    return ax, out
+
+
+def _unit_ties(model: Model, springs: list, F: np.ndarray) -> list:
+    """The connectors as fea.check_held takes them."""
+    from openswx.analysis.fea import unit_ties
+    out = []
+    for con in springs:
+        ax, tied = _springs(model, con)
+        places = np.array([0.5 * (model.P[i] + w @ model.P[nodes]) for i, _share, (nodes, w) in tied])
+        a, b = np.array([i for i, _share, _hit in tied]), np.array([hit[0][0] for _i, _share, hit in tied])
+        out += unit_ties(con, ax, (places, a, b), lambda c: _connector_matrix(model, [c], F))
+    return out
+
+
 def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
     """Spring / bolt connectors between faces: each mid-side node of face a, with its area share of the stiffness
     (kn along the axis, kt across it - the consistent split for quadratic elements, as for loads), is tied to the
@@ -473,19 +504,10 @@ def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
     rows, cols, vals = [], [], []
     for con in connectors:
         (na, wa), (nb, wb) = model.face_shares(con["a"]), model.face_shares(con["b"])
-        ax = np.asarray(con.get("axis") if con.get("axis") is not None else [1.0, 0.0, 0.0], float)
-        ax = ax / np.linalg.norm(ax)
-        Pp = np.eye(3) - np.outer(ax, ax)
-        cb = model.P[nb]
-        k_axis = con["kn"] * np.outer(ax, ax) + con["kt"] * Pp
-        across = _across(model, con["b"], ax)
-        for i, share in zip(na, wa):
+        ax, tied = _springs(model, con)
+        k_axis = con["kn"] * np.outer(ax, ax) + con["kt"] * (np.eye(3) - np.outer(ax, ax))
+        for i, share, hit in tied:
             kc = k_axis * share
-            hit = across(model.P[i]) if across else None
-            if hit is None:
-                dvec = cb - model.P[i]
-                j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
-                hit = (np.array([j]), np.array([1.0]))
             nodes = np.concatenate([[i], hit[0]])
             coef = np.concatenate([[-1.0], hit[1]])  # relative displacement = sum(N u_b) - u_a
             for r_, cr in zip(nodes, coef):
@@ -556,7 +578,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
-    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, contacts_of, pieces, settled, solve_contact, strength, unit_ties
+    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, contacts_of, pieces, settled, solve_contact, strength
     contacts = [c for c in connectors or [] if c.get("contact")]
     check_one_way(contacts)
     springs = [c for c in connectors or [] if not c.get("contact")]
@@ -568,7 +590,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         F.reshape(-1, 3)[nodes] += np.outer(w, np.asarray(force, float))
     if springs:
         K = K + _connector_matrix(model, springs, F)
-    ties = unit_ties(springs, lambda c: _connector_matrix(model, [c], F)) if model.solids else []
+    ties = _unit_ties(model, springs, F) if model.solids else []
     fdofs = model.fixed_dofs(fixtures)
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
 
