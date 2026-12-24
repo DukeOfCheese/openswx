@@ -34,7 +34,8 @@ install(App);
 const app = new App();
 {script}
 """, encoding="utf-8")
-    r = subprocess.run(["node", str(tmp_path / "t.mjs")], capture_output=True, text=True, cwd=tmp_path, timeout=60)
+    r = subprocess.run(["node", str(tmp_path / "t.mjs")], capture_output=True, encoding="utf-8", cwd=tmp_path,
+                       timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 

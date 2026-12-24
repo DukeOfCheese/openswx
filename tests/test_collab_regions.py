@@ -6,6 +6,7 @@ seen, whatever its host, so "the token went nowhere else" can be asserted). `Liv
 """
 import asyncio
 import json
+import re
 import socket
 import threading
 import time
@@ -1852,8 +1853,8 @@ def test_the_message_names_the_region_that_cannot_be_reached(world):
                 lambda: cloud.root().mkdir("project:pb", "F")):
         with pytest.raises(Exception) as e:
             run()
-        assert "US" in str(e.value) and "us-1.example.com" in str(e.value), str(e.value)
-        assert "collab.example.com" not in str(e.value), str(e.value)
+        assert "US" in str(e.value), str(e.value)
+        assert set(re.findall(r"[\w.-]+\.example\.com", str(e.value))) == {"us-1.example.com"}, str(e.value)
 
 
 def test_the_websocket_library_follows_redirects_with_the_hook():
