@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import threading
 
 from build123d import Axis, Edge, Face, Plane, Shape, Vector
 from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
@@ -202,7 +203,12 @@ def edge_info(i: int, e: Edge) -> dict:
     return info
 
 
-_TESS_CACHE: dict = {}
+_TESS_CACHE: dict = {}  # least recently used first: key -> (shape, mesh, how many numbers the mesh holds)
+_TESS_NUMBERS = 4_000_000  # the meshes kept, in coordinates and indices together (about 32 bytes each)
+_NODES: dict = {}  # id(triangulation) -> (triangulation, its nodes, its triangles), oldest first
+_NODES_NUMBERS = 4_000_000  # the most kept, in coordinates and indices together (8 bytes each)
+_nodes_held = 0  # how many are kept now
+_NODES_MU = threading.Lock()  # for the two above; nothing else is taken while it is held
 
 
 def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict:
@@ -213,14 +219,45 @@ def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict
     if shape is None:
         return out
     key = (hash(shape), str(shape.wrapped.Location().Transformation().TranslationPart().Coord()), tol, ang)
-    hit = _TESS_CACHE.get(key)
+    hit = _TESS_CACHE.pop(key, None)
     if hit is None or not hit[0].IsSame(shape.wrapped):
-        hit = (shape.wrapped, _tessellate(shape, tol, ang))
-        if len(_TESS_CACHE) > 16:
-            _TESS_CACHE.clear()
-        _TESS_CACHE[key] = hit
+        made = _tessellate(shape, tol, ang)
+        size = sum(len(f["v"]) + len(f["t"]) for f in made["faces"]) + sum(len(e["p"]) for e in made["edges"])
+        hit = (shape.wrapped, made, size)
+        total = size + sum(h[2] for h in list(_TESS_CACHE.values()))
+        for old in list(_TESS_CACHE):  # (by size, not number: an assembly has a mesh for each of its components)
+            if total <= _TESS_NUMBERS:
+                break
+            total -= _TESS_CACHE.pop(old, (None, None, 0))[2]
+    _TESS_CACHE[key] = hit
     m = hit[1]
     return {"faces": [dict(f) for f in m["faces"]], "edges": [dict(e) for e in m["edges"]]}
+
+
+def _nodes(poly) -> tuple:
+    """A face's triangulation as arrays (nodes, triangles from 0), before its placement. Kept per triangulation: the
+    occurrences of a part in an assembly share it, and reading it node by node is most of the work."""
+    import numpy as np
+    hit = _NODES.get(id(poly))
+    if hit is not None and hit[0] is poly:
+        return hit[1], hit[2]
+    v = np.empty((poly.NbNodes(), 3))
+    for k in range(len(v)):
+        p = poly.Node(k + 1)
+        v[k] = (p.X(), p.Y(), p.Z())
+    t = np.empty((poly.NbTriangles(), 3), int)
+    for k in range(len(t)):
+        t[k] = poly.Triangle(k + 1).Get()
+    t -= 1
+    global _nodes_held
+    with _NODES_MU:  # (by size, not number: one face of an imported part can have a million triangles)
+        if id(poly) not in _NODES:
+            _nodes_held = (_nodes_held if _NODES else 0) + v.size + t.size
+            while _NODES and _nodes_held > _NODES_NUMBERS:
+                _, ov, ot = _NODES.pop(next(iter(_NODES)))
+                _nodes_held -= ov.size + ot.size
+            _NODES[id(poly)] = (poly, v, t)
+    return v, t
 
 
 def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
@@ -257,18 +294,12 @@ def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
             v = np.array([(p.X, p.Y, p.Z) for p in verts], float).reshape(-1, 3)
             t = np.array(tris, int).reshape(-1, 3)
         else:
-            trsf = loc.Transformation()
-            n = poly.NbNodes()
-            v = np.empty((n, 3))
-            for k in range(n):
-                p = poly.Node(k + 1).Transformed(trsf)
-                v[k] = (p.X(), p.Y(), p.Z())
-            m = poly.NbTriangles()
-            t = np.empty((m, 3), int)
-            for k in range(m):
-                a, b, c = poly.Triangle(k + 1).Get()
-                t[k] = (a, b, c)
-            t -= 1
+            v, t = _nodes(poly)
+            if not loc.IsIdentity():
+                m = loc.Transformation()
+                x, y, z = v.T
+                v = np.column_stack([m.Value(r, 1) * x + m.Value(r, 2) * y + m.Value(r, 3) * z + m.Value(r, 4)
+                                     for r in (1, 2, 3)])
             if f.wrapped.Orientation() == TopAbs_REVERSED:
                 t = t[:, [0, 2, 1]]
         out["faces"].append({"id": f"Face{i}", "type": geom_name(f), "v": np.round(v, 5).ravel().tolist(),
@@ -289,6 +320,24 @@ def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
                 pts = np.array([(p.X, p.Y, p.Z) for p in q])
         out["edges"].append({"id": f"Edge{i}", "p": np.round(pts, 5).ravel().tolist()})
     return out
+
+
+def near_pairs(shapes: list):
+    """The pairs (i, j), i < j, whose bounding boxes meet: the only ones that can have a volume in common. The boxes
+    are never smaller than the shapes (OCC's own, with their tolerances)."""
+    import numpy as np
+    from nanocct.Bnd import Bnd_Box
+    from nanocct.BRepBndLib import BRepBndLib
+    lo, hi = np.full((len(shapes), 3), np.inf), np.full((len(shapes), 3), -np.inf)
+    for i, s in enumerate(shapes):
+        box = Bnd_Box()
+        BRepBndLib.Add_s(s.wrapped, box, False)  # (from the geometry, not a display mesh, which cuts corners)
+        if not box.IsVoid():
+            a, b = box.CornerMin(), box.CornerMax()
+            lo[i], hi[i] = (a.X(), a.Y(), a.Z()), (b.X(), b.Y(), b.Z())
+    for i in range(len(shapes)):
+        for j in np.flatnonzero(np.all((lo[i] <= hi[i + 1:]) & (lo[i + 1:] <= hi[i]), axis=1)):
+            yield i, i + 1 + int(j)
 
 
 def angle_deg(a, b) -> float:

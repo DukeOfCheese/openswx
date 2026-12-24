@@ -363,6 +363,14 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                     done, hooked = hooked, None
                     _hooks_after(done, True)
                 before = None  # (it went through)
+                if mutates and not getattr(_TL, "preview", False):
+                    # still under the lock: once it is let go another client may switch documents, and this command
+                    # would be written into the journal of the wrong one
+                    warning = result.get("warning") if isinstance(result, dict) else None  # (in the log: a fallback)
+                    APP.bump(fn.__name__, dict(bound.arguments), True, warning if isinstance(warning, str) else "",
+                             origin)
+                    if depth == 0:
+                        _record(fn.__name__, bound.arguments)
                 if outer is None and not getattr(_TL, "preview", False) and (mutates or time.perf_counter() - t0 > 1.0):
                     _LOG.info("%s (%s) %.3f s", fn.__name__, origin, time.perf_counter() - t0)
                     _LOG.debug("%s args %s", fn.__name__, _short(dict(bound.arguments)))
@@ -395,21 +403,11 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 if outer is None:
                     APP.running.pop(threading.get_ident(), None)
                 APP.lock.release()
-            if mutates and not getattr(_TL, "preview", False):
-                warning = result.get("warning") if isinstance(result, dict) else None  # (in the log: a fallback)
-                with APP.lock:
-                    APP.bump(fn.__name__, dict(bound.arguments), True, warning if isinstance(warning, str) else "",
-                             origin)
-                    if APP.macro is not None and outer is None and not fn.__name__.startswith("macro_"):
-                        APP.macro.append({"command": fn.__name__,
-                                          "args": json.loads(json.dumps(dict(bound.arguments), default=str))})
-                if depth == 0:
-                    _journal(fn.__name__, bound.arguments)
-                if outer is None:
-                    from openswx.system import recovery
-                    recovery.start(APP)  # (autosave thread: started by the first change, see recovery.py)
-                    from openswx.system import autosave
-                    autosave.schedule_changed(APP)  # (local autosave, off by default)
+            if mutates and outer is None and not getattr(_TL, "preview", False):
+                from openswx.system import recovery
+                recovery.start(APP)  # (autosave thread: started by the first change, see recovery.py)
+                from openswx.system import autosave
+                autosave.schedule_changed(APP)  # (local autosave, off by default)
             return result
         COMMANDS[fn.__name__] = {"fn": wrapper, "mutates": mutates, "category": category, "mcp": mcp,
                                  "doc": inspect.getdoc(fn) or ""}
@@ -500,6 +498,23 @@ NO_JOURNAL = {"new_part", "new_assembly", "open_part", "open_component", "save_p
               "standard_part", "simulation_report"}
 # (the vault, macros, collaboration and the file tree: about files and the session, never the document itself)
 NO_JOURNAL_PREFIXES = ("pdm_", "macro_", "collab_", "files_")
+
+
+def _record(name: str, arguments) -> None:
+    """Write a command that went through into the macro being recorded and the document's journal. Never raises: the
+    document is changed already, so a step that cannot be written down is logged, not reported as a failed command."""
+    try:
+        if APP.macro is not None and not name.startswith("macro_"):
+            APP.macro.append({"command": name, "args": json.loads(json.dumps(dict(arguments), default=str))})
+    except Exception:  # noqa: BLE001
+        _LOG.exception("%s is not in the macro being recorded", name)
+    try:
+        _journal(name, arguments)
+    except Exception:  # noqa: BLE001
+        _LOG.exception("%s could not be written into the document's journal", name)
+        doc = APP.documents.get(APP.active)
+        if getattr(doc, "journal", None) is not None:
+            doc.journal = None  # (as in _journal: with a step missing the script would be incomplete)
 
 
 def _journal(name: str, arguments) -> None:
@@ -711,8 +726,8 @@ class _PreviewCloud:
 
 def _preview_locked(name: str, args: dict) -> dict:
     with APP.lock:
+        real = APP.active_doc  # (makes a part when the last one was closed meanwhile: so before its name is read)
         key = APP.active
-        real = APP.active_doc
         clone = type(real)(real.name)
         docs = None
         if getattr(real, "kind", "part") == "assembly":

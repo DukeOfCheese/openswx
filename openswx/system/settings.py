@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
+import threading
+import time
 from pathlib import Path
+
+from openswx.system import safefile
 
 # how the mouse moves the view (the web UI's viewport.js has the same table); Alt + left drag always rotates
 MOUSE_PRESETS = {
@@ -64,6 +69,14 @@ _COMBO = re.compile(r"(Ctrl\+)?(Alt\+)?(Shift\+)?([A-Z0-9]|F([1-9]|1[0-2])|Space
                     r"PageUp|PageDown|Insert|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|[-=\[\];',./`\\])")
 
 
+# one read, or one read-change-write, of the file at a time: two changes at once would lose one of them, and on
+# Windows a file being read cannot be replaced (nor one being replaced read). Held for the file access alone and
+# nothing else is taken inside it, so it cannot deadlock with the command lock.
+_MU = threading.RLock()
+_LOG = logging.getLogger("openswx")
+_state = {"unreadable": False}  # the last read failed for good: a query then tries once, without waiting again
+
+
 class SettingsError(ValueError):
     pass
 
@@ -72,12 +85,85 @@ def path() -> Path:
     return Path(os.environ.get("OPENSWX_HOME") or Path.home() / ".openswx") / "settings.json"
 
 
+def _read(tries: int) -> str | None:
+    """The file's text (None: there is no file), tried again for a moment while another program has it open."""
+    wait = safefile.WAIT
+    for i in range(tries):
+        try:
+            text = path().read_text(encoding="utf-8-sig")  # (some editors start a file with a BOM)
+        except FileNotFoundError:
+            text = None
+        except OSError:
+            if i == tries - 1:
+                _state["unreadable"] = True
+                raise
+            time.sleep(wait)
+            wait *= 2
+            continue
+        _state["unreadable"] = False
+        return text
+
+
 def _file() -> dict:
+    """What the file holds, to look a setting up: a file that cannot be read or is damaged counts as empty (the
+    defaults)."""
     try:
-        d = json.loads(path().read_text(encoding="utf-8"))
+        with _MU:
+            text = _read(1 if _state["unreadable"] else safefile.TRIES)
+        d = json.loads(text or "{}")
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _file_to_change() -> dict:
+    """What the file holds, to write it back changed (called with _MU held). Unlike `_file` it never takes a file it
+    could not read for an empty one, which would drop every other setting: that raises. A damaged file is set aside
+    under another name, so what the user wrote in it is not lost either."""
+    def read() -> str | None:
+        try:
+            return _read(safefile.TRIES)
+        except UnicodeDecodeError:
+            return "?"  # (not text at all: damaged, as below)
+        except OSError as exc:
+            raise SettingsError(f"the settings file cannot be read ({exc.strerror or type(exc).__name__}): nothing was "
+                                "changed. Try again") from exc
+    text = read()
+    for _ in range(safefile.TRIES):
+        if not (text or "").strip():
+            return {}
+        try:
+            d = json.loads(text)
+        except ValueError:
+            d = None
+        if isinstance(d, dict):
+            return d
+        seen, text = text, read()  # (another openswx, or an editor, may have put it right by now: then that one counts)
+        if text == seen:
+            break
+    else:
+        raise SettingsError("the settings file keeps changing: nothing was changed. Try again")
+    p = path()
+    aside = p.with_name(f"{p.name}.damaged-{time.time_ns()}")
+    try:
+        safefile._replace(p, aside)
+    except OSError as exc:
+        raise SettingsError(f"the settings file is damaged and cannot be set aside ({exc.strerror or type(exc).__name__}): "
+                            "nothing was changed") from exc
+    _LOG.warning("settings: %s was damaged; kept as %s", p.name, aside.name)
+    return {}
+
+
+def _write(d: dict) -> None:
+    p = path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")  # (another openswx may be writing its own)
+    try:
+        tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+        safefile._replace(tmp, p)  # (tried again while another program has the file open)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _check(key: str, value):
@@ -139,20 +225,16 @@ def all_settings() -> dict:
 def update(values: dict) -> dict:
     """Check and save several settings; nothing is written if any is invalid."""
     checked = {k: _check(k, v) for k, v in values.items()}
-    d = _file()
-    d.update(checked)
-    p = path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    with _MU:
+        _write({**_file_to_change(), **checked})
     return all_settings()
 
 
 def reset() -> dict:
-    d = {k: v for k, v in _file().items() if k not in SETTINGS}
-    if d:
-        path().write_text(json.dumps(d, indent=1), encoding="utf-8")
-    else:
-        path().unlink(missing_ok=True)
+    with _MU:
+        d = {k: v for k, v in _file_to_change().items() if k not in SETTINGS}
+        if d:
+            _write(d)
+        else:
+            path().unlink(missing_ok=True)
     return all_settings()

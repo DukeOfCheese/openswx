@@ -14,6 +14,9 @@ from openswx.commands.support import (
     _plane_spec,
     _resolve_study,
     _sim_doc,
+    _study_body,
+    _study_key,
+    _where_solved,
     _sim_face,
     _study_edit,
     _thermal,
@@ -71,9 +74,16 @@ def undercut_analysis(direction: str | Vec3 = "Y") -> dict:
 @command(mutates=False, category="evaluate")
 def clearance_verification(min_clearance: float = 1.0, components: list[str] | None = None) -> dict:
     """Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those
-    listed); pairs closer than min_clearance mm - touching or interfering included - are reported."""
+    listed); pairs closer than min_clearance mm - touching or interfering included - are reported. Envelopes
+    are left out unless listed, and an exploded view is ignored."""
     from openswx.analysis.evaluate import clearance_verification as cv
-    shapes = [(c.name, s) for c, s in APP.asm.world_shapes() if not components or c.name in components]
+    asm = APP.asm
+    if components:
+        listed = [asm.component(n) for n in dict.fromkeys(components)]  # (a name that is not there is refused)
+        shapes = [(c.name, b.moved(c.location(asm.shown_pose(c)))) for c in listed
+                  if (b := asm._local_body(c, shown=True)) is not None]
+    else:
+        shapes = [(c.name, s) for c, s in asm.assembled_shapes()]
     return cv(shapes, min_clearance)
 
 
@@ -213,13 +223,14 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()
-    if doc.body is None:
+    body = _study_body(doc)
+    if body is None:
         raise DocumentError("the document has no body")
     fixtures, loads, connectors = _resolve_study(doc)
     material, regions = getattr(doc, "material", None), None
     if getattr(doc, "kind", "part") == "assembly":  # bonded components, each with its own part material
         mats = []
-        for c, shape in doc.world_shapes():
+        for c, shape in doc.assembled_shapes(shown=False):
             m = getattr(c.doc(doc.live_docs), "material", {}) or {}
             if not m.get("elastic_modulus"):
                 raise DocumentError(f"assign a library material to {c.name}'s part first")
@@ -229,18 +240,19 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
         regions = [(sol, m["elastic_modulus"] / material["elastic_modulus"]) for _, shape, m in mats for sol in shape.solids()]
     from openswx.analysis import fea_tet
     mesh = _mesh_kind(mesh)  # (with connectors both meshes keep the bodies apart: they touch only through them)
+    key = _study_key(doc)
     try:
         with unlocked():
             if mesh == "tetrahedral":
-                r = fea_tet.solve_static(doc.body, material, fixtures, loads, element_size or doc.study.get("element_size"),
+                r = fea_tet.solve_static(body, material, fixtures, loads, element_size or doc.study.get("element_size"),
                                          regions=regions, connectors=connectors)
             else:
-                r = solve_static(doc.body, material, fixtures, loads, element_size or doc.study.get("element_size"),
+                r = solve_static(body, material, fixtures, loads, element_size or doc.study.get("element_size"),
                                  regions=regions, connectors=connectors)
                 r["mesh"] = "voxel (hexahedral, finite-cell)"
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.sim_result = (doc.revision, r)
+    APP.sim_result = (key, r)
     out = {k: v for k, v in r.items() if not k.startswith("_")}
     if regions:
         out["bonded_components"] = len(regions)
@@ -252,14 +264,14 @@ def simulation_results() -> dict:
     """Per-vertex von Mises stress and displacement on the display mesh for the last simulation_run (UI plot)."""
     from openswx.analysis.fea import map_to_mesh
     cached = getattr(APP, "sim_result", None)
-    if not cached or cached[0] != _sim_doc().revision:
+    if not cached or cached[0] != _study_key(_sim_doc()):
         raise DocumentError("run the study first (the model changed since the last run)")
     r = cached[1]
     from openswx.analysis.fea import refine_mesh
     mesh = refine_mesh(_sim_doc().mesh(), 2 * r["element_size"])
     for f in mesh["faces"]:
         f["v"] = [round(c, 4) for c in f["v"]]
-    out = map_to_mesh(r, mesh)
+    out = map_to_mesh(r, _where_solved(_sim_doc(), mesh))
     out["faces"] = mesh["faces"]  # the refined display mesh the per-vertex values refer to
     out.update({k: v for k, v in r.items() if not k.startswith("_")})
     return out
@@ -273,13 +285,14 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
     from openswx.analysis import fea_tet
     from openswx.analysis.fea import solve_modal
     doc = _sim_doc()
-    if doc.body is None:
+    body = _study_body(doc)
+    if body is None:
         raise DocumentError("the document has no body")
     fixtures, _loads, _con = _resolve_study(doc)
     material, regions = getattr(doc, "material", None), None
     if getattr(doc, "kind", "part") == "assembly":
         mats = []
-        for c, shape in doc.world_shapes():
+        for c, shape in doc.assembled_shapes(shown=False):
             m = getattr(c.doc(doc.live_docs), "material", {}) or {}
             if not (m.get("elastic_modulus") and m.get("density")):
                 raise DocumentError(f"assign a library material to {c.name}'s part first")
@@ -287,13 +300,14 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
         material = dict(mats[0][1])
         regions = [(sol, m["elastic_modulus"] / material["elastic_modulus"], m["density"] / material["density"])
                    for shape, m in mats for sol in shape.solids()]
+    key = _study_key(doc)
     try:
         with unlocked():
             solver = fea_tet.solve_modal if _mesh_kind(mesh) == "tetrahedral" else solve_modal
-            r = solver(doc.body, material, fixtures, modes, element_size or doc.study.get("element_size"), regions=regions)
+            r = solver(body, material, fixtures, modes, element_size or doc.study.get("element_size"), regions=regions)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.modal_result = (doc.revision, r)
+    APP.modal_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
 
@@ -302,14 +316,14 @@ def frequency_mode_shape(mode: int = 1) -> dict:
     """Normalised mode shape (per display-mesh vertex displacement) of the last frequency_run (UI plot)."""
     from openswx.analysis.fea import map_to_mesh, refine_mesh
     cached = getattr(APP, "modal_result", None)
-    if not cached or cached[0] != _sim_doc().revision:
+    if not cached or cached[0] != _study_key(_sim_doc()):
         raise DocumentError("run the frequency study first")
     r = cached[1]
     if not 1 <= mode <= len(r["frequencies_hz"]):
         raise DocumentError(f"mode must be 1..{len(r['frequencies_hz'])}")
     g = dict(r["_grid"], U=r["_grid"]["shapes"][mode - 1])
     mesh = refine_mesh(_sim_doc().mesh(), 2 * r["element_size"])
-    out = map_to_mesh({"_grid": g}, mesh)
+    out = map_to_mesh({"_grid": g}, _where_solved(_sim_doc(), mesh))
     return {"faces": mesh["faces"], "displacement": out["displacement"], "frequency_hz": r["frequencies_hz"][mode - 1],
             "mode": mode}
 
@@ -324,13 +338,14 @@ def buckling_run(modes: int = 3, element_size: float | None = None, mesh: Litera
     if doc.body is None:
         raise DocumentError("the part has no body")
     fixtures, loads, _con = _resolve_study(doc)
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
             solver = fea_tet.solve_buckling if _mesh_kind(mesh) == "tetrahedral" else solve_buckling
-            r = solver(doc.body, doc.material, fixtures, loads, modes, element_size or doc.study.get("element_size"))
+            r = solver(body, doc.material, fixtures, loads, modes, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.buckling_result = (doc.revision, r)
+    APP.buckling_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
 
@@ -339,7 +354,7 @@ def buckling_mode_shape(mode: int = 1) -> dict:
     """Normalised buckling mode shape per display-mesh vertex of the last buckling_run (UI plot)."""
     from openswx.analysis.fea import map_to_mesh, refine_mesh
     cached = getattr(APP, "buckling_result", None)
-    if not cached or cached[0] != APP.doc.revision:
+    if not cached or cached[0] != _study_key(APP.doc):
         raise DocumentError("run the buckling study first")
     r = cached[1]
     if not 1 <= mode <= len(r["load_factors"]):
@@ -399,6 +414,7 @@ def thermal_run(element_size: float | None = None, transient: bool = False, dura
     loads = ([(rf(x["face"]), x["value"]) for x in th["temperatures"]],
              [(rf(x["face"]), x["value"]) for x in th["heat"]],
              [(rf(x["face"]), x["h"], x["ambient"]) for x in th["convection"]])
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         if transient:
             from openswx.core.materials import lookup
@@ -406,16 +422,16 @@ def thermal_run(element_size: float | None = None, transient: bool = False, dura
             cp = mat.get("specific_heat") or (lookup(mat.get("name") or "") or {}).get("specific_heat")
             with unlocked():
                 solver = fea_tet.solve_thermal_transient if kind == "tetrahedral" else solve_thermal_transient
-                r = solver(doc.body, mat.get("thermal_conductivity"), mat.get("density"), cp, *loads,
+                r = solver(body, mat.get("thermal_conductivity"), mat.get("density"), cp, *loads,
                                             initial=initial_temperature, duration=duration, steps=steps,
                                             element_size=element_size)
         else:
             with unlocked():
                 solver = fea_tet.solve_thermal if kind == "tetrahedral" else solve_thermal
-                r = solver(doc.body, doc.material.get("thermal_conductivity"), *loads, element_size)
+                r = solver(body, doc.material.get("thermal_conductivity"), *loads, element_size)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.thermal_result = (doc.revision, r)
+    APP.thermal_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
 
@@ -424,7 +440,7 @@ def thermal_results() -> dict:
     """Temperature per display-mesh vertex for the last thermal_run (UI plot)."""
     from openswx.analysis.fea import map_temperature, refine_mesh
     cached = getattr(APP, "thermal_result", None)
-    if not cached or cached[0] != APP.doc.revision:
+    if not cached or cached[0] != _study_key(APP.doc):
         raise DocumentError("run the thermal study first (the model changed since the last run)")
     r = cached[1]
     mesh = refine_mesh(APP.doc.mesh(), 2 * r["element_size"])

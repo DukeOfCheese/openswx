@@ -441,7 +441,7 @@ def edit_in_context(component: str) -> dict:
         return edit_cloud_in_context(asm, c)
     if not (c.link and c.link in APP.documents):  # inserted from a file: open its part as a linked document
         doc = c.doc(asm.live_docs)
-        name = c.link or c.name.rsplit("-", 1)[0]
+        name = c.source_name
         while name in APP.documents and APP.documents[name] is not doc:
             name += "_1"
         APP.documents[name] = doc
@@ -540,7 +540,7 @@ def assembly_bom() -> dict:
     rows = bom_rows(asm, {})
     for r in rows:
         if not r["description"]:
-            comp = next(c for c in asm.components if (c.link or c.name.rsplit("-", 1)[0]) == r["part"])
+            comp = next(c for c in asm.components if c.source_name == r["part"])
             props = {k.lower(): v for k, v in getattr(comp.doc(asm.live_docs), "properties", {}).items()}
             r["description"] = props.get("description", "")
     return {"bom": rows}
@@ -631,14 +631,15 @@ def smart_fasteners(component: str, kind: Literal["hex_bolt", "socket_cap_screw"
 
 @command(mutates=False, category="assembly")
 def check_interference() -> dict:
-    """Interference Detection: volumes where components overlap (envelopes are left out)."""
-    shapes = [x for x in APP.asm.world_shapes() if not getattr(x[0], "envelope", False)]
+    """Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded
+    view is ignored: the components are checked where they are assembled."""
+    from openswx.core.geom import near_pairs
+    shapes = APP.asm.assembled_shapes()
     hits = []
-    for i in range(len(shapes)):
-        for j in range(i + 1, len(shapes)):
-            common = shapes[i][1].intersect(shapes[j][1])
-            items = common if isinstance(common, (list, tuple)) else [common]
-            v = sum(s.volume for it in items if it is not None for s in it.solids())
-            if v > 1e-6:
-                hits.append({"a": shapes[i][0].name, "b": shapes[j][0].name, "volume": v})
+    for i, j in near_pairs([s for _, s in shapes]):  # (a boolean for every pair took minutes in a large assembly)
+        common = shapes[i][1].intersect(shapes[j][1])
+        items = common if isinstance(common, (list, tuple)) else [common]
+        v = sum(s.volume for it in items if it is not None for s in it.solids())
+        if v > 1e-6:
+            hits.append({"a": shapes[i][0].name, "b": shapes[j][0].name, "volume": v})
     return {"interferences": hits}

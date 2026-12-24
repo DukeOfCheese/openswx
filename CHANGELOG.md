@@ -8,11 +8,51 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
-- Picking skips distant assembly components and checks edge occlusion once per pick.
+- Assembly meshes and view images preserve the material, part and face colours assigned to components.
 - Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.
 - Opening a part for display and switching tabs skip uncached part volume calculations.
   Returning to an unchanged assembly reuses its display mesh. Mass Properties still gives exact values.
+- Assembly volume leaves envelopes out, and assemblies follow a part edited in its own tab when it sits in a
+  subassembly, also one that is not open.
+- Interference, clearance and studies use the assembled position, also in an exploded view, and leave envelopes out.
+- Study results are only shown for the model that was solved, and mesh convergence refuses runs of different models.
+  Editing a part while a study runs no longer mixes the two. Toolpaths, fill results and harness lengths no longer
+  outlive the model they came from.
+- The simulation report gives the right Poisson ratio, mass, materials and mesh.
+- The design review reports faces without draft, and Compare notices changes in mass, material and assembly parts.
+- Costing counts holes (also with a keyway or breaking out through an edge) and bends correctly, and uses the given
+  price for printing.
+- The BOM lists a replaced component as its new part, and drawings leave envelopes out of it.
+- H7 limits are right for holes above 180 mm. Inspection reports work out the limits of the fit a hole note names,
+  also for notes saved by earlier versions (above 500 mm, run DimXpert again).
+- Tolerances, angles and hole callouts follow the drawing's units, and the Dimension Tolerances dialog shows and takes
+  values in the document's units.
+- Measure gives the square distance between parallel holes and the angle from the face. The viewer file measures in
+  the unit it names.
+- Large assemblies are much faster to open, mate, solve, move and undo.
+- Interference checks skip components that are too far apart to touch.
+- Selecting many faces in a large assembly is faster.
+- Picking skips distant assembly components and checks edge occlusion once per pick.
+- The degrees of freedom shown for a mated component are right also when solving turned it by one or more full turns.
+- A command is recorded in the document it changed, also when another client switches documents as it ends, and a command
+  that worked is no longer reported as failed when it cannot be recorded in a macro or script.
+- The page's state and downloads always describe one document at one moment, never an unconfirmed preview, and a change
+  made while the page is being told of another is no longer missed.
+- A preview while the last document closes no longer leaves a nameless document.
+- A page that reconnects keeps its cloud locks for the full grace period.
+- Cancelling a job as it finishes gives one clear outcome, and a failed job always shows its reason.
+- Settings changed from two places at once are both kept. A settings file that is briefly locked or unreadable no longer
+  resets your other settings, and a damaged one is kept under another name.
+- Clearing recent files while one is being added keeps the list cleared.
+- Undo data is no longer dropped while another snapshot of the same body is made.
+- Autosave no longer overwrites a newer save, and writes your edits also on drives that report a different file time at
+  every look. Recovery copies are tried again after a failed write, and none are left after a normal exit.
+- Double-clicking New Part, New Assembly, a recent file or a cloud part makes or opens one document. Asking for a sketch
+  or sending a mark twice makes only one.
+- Switching documents, or leaving a sketch, while a feature, its dimensions or a sketch loads no longer shows them on the
+  wrong document or turns the view. Measure and the face-to-feature lookup ignore out-of-date answers.
+- Home stays open when it is opened while the page is starting.
 
 ## 0.7.3 (2026-12-24)
 
@@ -69,6 +109,14 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
   and type how far apart they really are, and sketch over it at real size. Agents see the picture too, so you can ask
   for a part modelled from a photo: `add_reference_photo`, `edit_reference_photo`, `list_reference_photos` and
   `delete_reference_photo`. Photos are saved in the part, without the camera's data such as where they were taken.
+- **Regions.** On a collaboration server that keeps organisations in several regions, openswx sends each
+  organisation's requests to its own region, and `collab_create_org` takes `region` (the New Organisation dialog
+  asks when there is more than one). The Team page shows an organisation's region. The sign-in token goes only to
+  the server you signed in to and to the regions that server lists, over https. When one region cannot be reached,
+  only its organisations are marked offline, and no part is treated as deleted until every region has been asked.
+  An organisation whose region the server no longer lists keeps what is on this computer. A region that answers
+  502, 503 or 504 counts as unreachable for listings and for opening a kept part. Errors name the region.
+  `collab` needs websockets 13.1 or later.
 
 ### Fixed
 

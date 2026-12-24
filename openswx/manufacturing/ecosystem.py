@@ -319,7 +319,7 @@ document.getElementById("secax").onchange = section; document.getElementById("se
 const ray = new THREE.Raycaster(); let picks = [];
 function hit(e) { const r = renderer.domElement.getBoundingClientRect(); ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), camera);
   return ray.intersectObjects(meshes.filter((m) => m.parent.visible))[0]; }
-function measure(e) { const h = hit(e); if (!h) return; picks.push(h.point.clone()); if (picks.length === 2) { const d = picks[0].distanceTo(picks[1]); const v = picks[1].clone().sub(picks[0]);
+function measure(e) { const h = hit(e); if (!h) return; picks.push(h.point.clone()); if (picks.length === 2) { const v = picks[1].clone().sub(picks[0]).multiplyScalar(1 / M.unit_mm), d = v.length();  // (the model is in mm)
   status.textContent = `Distance ${d.toFixed(3)} ${M.units}  (dX ${v.x.toFixed(3)}, dY ${v.y.toFixed(3)}, dZ ${v.z.toFixed(3)})`; picks = []; } else status.textContent = "Pick the second point"; }
 // markup: pen strokes and notes, both pinned to the screen; kept in this browser
 const ctx = ink.getContext("2d"); let strokes = [], notes = [], pen = null;

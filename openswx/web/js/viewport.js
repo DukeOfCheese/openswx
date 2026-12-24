@@ -473,7 +473,14 @@ export class Viewport {
   }
 
   _applyHighlights() {
-    const isSel = (k, id, sk) => this.selection.some((s) => s.kind === k && s.id === id && (!sk || s.sketch === sk));
+    // asked for every face and edge on screen: looked up, not searched for in the selection each time
+    const picked = new Map(); // kind -> its ids (a sketch item's also as sketch + id)
+    for (const s of this.selection) {
+      if (!picked.has(s.kind)) picked.set(s.kind, new Set());
+      picked.get(s.kind).add(s.id);
+      if (s.sketch) picked.get(s.kind).add(`${s.sketch}\u0000${s.id}`);
+    }
+    const isSel = (k, id, sk) => !!picked.get(k)?.has(sk ? `${sk}\u0000${id}` : id);
     const isHov = (k, id, sk) => this.hover && this.hover.kind === k && this.hover.id === id && (!sk || this.hover.sketch === sk);
     const inPart = (id) => this.selectedParts.size && this.selectedParts.has(componentOf(id));
     const partColor = tint(COL.sel), partEdge = new THREE.Color(COL.sel).multiplyScalar(0.35).getHex();

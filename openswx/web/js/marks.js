@@ -126,7 +126,10 @@ const MIXIN = {
     f.onsubmit = async (e) => {
       e.preventDefault();
       const t = f.querySelector("textarea"), note = t.value.trim(); if (!note) return t.focus();
+      if (m.sending) return; // (Enter twice: one mark)
+      m.sending = true;
       const ok = await this.run("add_mark", { note, faces: m.faces, edges: m.edges, point: m.point, loop: m.loop3, picture: m.picture }).catch(() => null);
+      m.sending = false;
       if (!ok) return;
       this.markCancel(); await this.loadMarks();
       if ($("#taskpane").classList.contains("collapsed") || $("#tp-agent").classList.contains("hidden")) this.showTask("agent");

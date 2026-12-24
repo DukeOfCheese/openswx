@@ -127,7 +127,72 @@ PRICE_PER_KG = {"Steel": 1.2, "Stainless Steel": 4.5, "Iron": 0.9, "Aluminium Al
                 "Titanium Alloys": 35.0, "Plastics": 3.0, "Rubber": 4.0, "Woods": 1.5, "Other": 2.0}  # generic, USD/kg
 REMOVAL_CM3_MIN = {"Steel": 12.0, "Stainless Steel": 8.0, "Iron": 15.0, "Aluminium Alloys": 50.0, "Copper Alloys": 25.0,
                    "Titanium Alloys": 5.0, "Plastics": 60.0, "Rubber": 30.0, "Woods": 80.0, "Other": 20.0}
-BEND_FEATURES = ("edge_flange", "hem", "sketched_bend", "miter_flange", "jog")
+def _covered(arcs: list[tuple[float, float]]) -> float:
+    """The angle (rad) the arcs (start, turn) cover together on one circle."""
+    full, spans = 2 * math.pi, []
+    for start, turn in arcs:
+        lo, hi = start % full, start % full + min(turn, full)
+        spans += [(lo, min(hi, full)), (0.0, hi - full)] if hi > full else [(lo, hi)]
+    total = end = 0.0
+    for lo, hi in sorted(spans):
+        total, end = total + max(0.0, hi - max(lo, end)), max(end, hi)
+    return total
+
+
+def _hole_faces(body, whole: bool = False) -> list[tuple]:
+    """The body's round holes: (cylinder, a point on its axis, the axis direction) of every cylinder that faces
+    inwards and goes more than half way round, whole or in pieces about one axis (a wall split in two, as other
+    programs often write it; a bore with a keyway; a hole that breaks out through an edge). Bosses, fillets and
+    the ends of a slot (half a turn each) are not holes. whole: only the walls that are one full cylinder."""
+    from build123d import Vector
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from openswx.core.geom import face_normal, geom_name, interior_point
+    out, pieces = [], {}
+    for f in body.faces():
+        if geom_name(f) != "cylinder":
+            continue
+        ad = BRepAdaptor_Surface(f.wrapped)
+        cyl = ad.Cylinder()
+        q = interior_point(f)
+        o, dd = cyl.Axis().Location(), cyl.Axis().Direction()
+        a = Vector(dd.X(), dd.Y(), dd.Z())
+        to_axis = Vector(o.X(), o.Y(), o.Z()) - q
+        to_axis = to_axis - a * to_axis.dot(a)
+        if face_normal(f, q).dot(to_axis) <= 0:
+            continue
+        turn, centre = ad.LastUParameter() - ad.FirstUParameter(), q + to_axis
+        if turn >= 2 * math.pi - 1e-3:
+            out.append((cyl, centre, a))
+        elif not whole:
+            sign = next((1 if c > 0 else -1 for c in a if abs(c) > 1e-6), 1)  # (pieces may point either way)
+            foot = centre - a * centre.dot(a)  # (where the axis line passes the origin: the same for every piece)
+            key = tuple(round(v, 4) for v in (cyl.Radius(), *foot, *(a * sign)))
+            pieces.setdefault(key, []).append((ad, cyl, centre, a, a * sign, turn))
+    for group in pieces.values():
+        axis = group[0][4]
+        x = group[0][1].Position().XDirection()
+        x = Vector(x.X(), x.Y(), x.Z())
+        y = axis.cross(x)
+        walls: list[list] = []  # the pieces beside each other along the axis: [end, the first piece, arcs]
+        spans = []
+        for ad, cyl, centre, a, _axis, turn in group:
+            ends = []
+            for u, v in ((ad.FirstUParameter(), ad.FirstVParameter()), (ad.LastUParameter(), ad.LastVParameter())):
+                at = ad.Value(u, v)
+                at = Vector(at.X(), at.Y(), at.Z())
+                r = at - centre
+                ends.append((at.dot(axis), math.atan2(r.dot(y), r.dot(x))))
+            # (the angle grows from the first end to the last about the cylinder's own right-handed axis)
+            first = ends[0][1] if (a.dot(axis) > 0) == cyl.Direct() else ends[1][1]
+            spans.append((min(ends[0][0], ends[1][0]), max(ends[0][0], ends[1][0]), (cyl, centre, a), (first, turn)))
+        for lo, hi, piece, arc in sorted(spans, key=lambda w: w[:2]):
+            if walls and lo < walls[-1][0] - 1e-6:
+                walls[-1][0] = max(walls[-1][0], hi)
+                walls[-1][2].append(arc)
+            else:
+                walls.append([hi, piece, [arc]])
+        out += [piece for _hi, piece, arcs in walls if _covered(arcs) > math.pi + 1e-3]
+    return out
 
 
 def _material(doc):
@@ -155,7 +220,7 @@ def cost_estimate(doc, method: str = "machining", quantity: int = 1, rate_per_ho
         bb = body.bounding_box()
         stock_cm3 = (bb.size.X + 4) * (bb.size.Y + 4) * (bb.size.Z + 4) / 1000
         removed = max(0.0, stock_cm3 - vol_cm3)
-        holes = sum(1 for f in body.faces() if f.geom_type.name.lower() == "cylinder")
+        holes = len(_hole_faces(body))
         minutes = removed / REMOVAL_CM3_MIN.get(cat, 20.0) + 0.5 * holes + 0.1 * len(body.faces())
         lines = [("Material (stock)", stock_cm3 * density / 1e6 * price), ("Machining", minutes * rate_min),
                  ("Setup (shared over the batch)", setup_hours * rate_per_hour / batch)]
@@ -167,13 +232,14 @@ def cost_estimate(doc, method: str = "machining", quantity: int = 1, rate_per_ho
         t = float(sheet["thickness"])
         area = mp["volume"] / t
         cut_m = (4 * math.sqrt(area) + sum(e.length for e in body.edges()) / 6) / 1000  # outline + openings, roughly
-        bends = sum(1 for f in doc.features if f["type"] in BEND_FEATURES and not f.get("suppressed"))
+        bends = len(sheet.get("bends") or [])  # (every bend: a jog has two, a miter flange one an edge)
         lines = [("Material (blank + 10% scrap)", area * 1.1 * t * density / 1e9 * price), ("Laser cutting", cut_m / 5.0 * rate_min),
                  ("Bending", bends * 0.5 * rate_min), ("Setup (shared over the batch)", setup_hours * rate_per_hour / batch)]
         detail = {"thickness": t, "blank_area_mm2": area, "cut_length_m": cut_m, "bends": bends}
     elif method == "additive":
         hours = vol_cm3 / 15.0 + 0.5
-        lines = [("Material", vol_cm3 * 0.25), ("Machine time", hours * 5.0), ("Post-processing", 10.0 / batch + 2.0)]
+        material = vol_cm3 * 0.25 if price_per_kg is None else mass_kg * price
+        lines = [("Material", material), ("Machine time", hours * 5.0), ("Post-processing", 10.0 / batch + 2.0)]
         detail = {"print_hours": hours}
     elif method == "casting":
         tooling = 2000.0 + 40.0 * len(body.faces())
@@ -232,20 +298,19 @@ def sustainability(doc, region: str = "Oceania", process: str = "machining", tra
             "units": {"co2": "kg CO2e", "energy": "MJ", "water": "L"}}
 
 
-def _hole_tol(dia: float) -> str:  # ISO 286 H7
-    for top, tol in ((3, "+0.010"), (6, "+0.012"), (10, "+0.015"), (18, "+0.018"), (30, "+0.021"), (50, "+0.025"),
-                     (80, "+0.030"), (120, "+0.035")):
-        if dia <= top:
-            return f"{tol}/0"
-    return "+0.040/0"
+def _hole_tol(dia: float) -> str:
+    """The H7 deviations of a hole as text ('+0.021/0'), as fit_calculator gives them (ISO 286, up to 500 mm)."""
+    from openswx.analysis.tolerance import ToleranceError, fit_deviations
+    try:
+        return f"+{fit_deviations(dia, 'H7')[1]:.3f}/0"
+    except ToleranceError:
+        return ""
 
 
 def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: float = 0.1) -> list[dict]:
     """An automatic dimension and tolerance scheme in 3D (PMI): datums A (largest planar face), B and C (the
     largest planar faces at right angles to it and to each other), the overall sizes with a general
     tolerance, hole patterns (count x diameter, H7) with a position tolerance to the datums."""
-    from build123d import Vector
-    from nanocct.BRepAdaptor import BRepAdaptor_Surface
     from openswx.core.geom import face_normal, geom_name, interior_point
     planes = sorted((f for f in body.faces() if geom_name(f) == "plane"), key=lambda f: -f.area)
     if not planes:
@@ -268,27 +333,14 @@ def dimxpert_scheme(body, general_tolerance: float = 0.1, position_tolerance: fl
         pmi.append({"type": "size", "axis": axis, "value": round(size, 4), "text": f"{size:.2f} ±{general_tolerance:g}",
                     "anchor": anchor})
     groups: dict = {}
-    for f in body.faces():
-        if geom_name(f) != "cylinder":
-            continue
-        ad = BRepAdaptor_Surface(f.wrapped)
-        if ad.LastUParameter() - ad.FirstUParameter() < 2 * math.pi - 1e-3:
-            continue  # fillets and partial cylinders are not holes
-        cyl = ad.Cylinder()
-        q = interior_point(f)
-        o, dd = cyl.Axis().Location(), cyl.Axis().Direction()
-        a = Vector(dd.X(), dd.Y(), dd.Z())
-        to_axis = Vector(o.X(), o.Y(), o.Z()) - q
-        to_axis = to_axis - a * to_axis.dot(a)
-        if face_normal(f, q).dot(to_axis) <= 0:
-            continue  # a boss, not a hole
+    for cyl, centre, a in _hole_faces(body, whole=True):
         key = (round(2 * cyl.Radius(), 4), tuple(round(abs(v), 3) for v in (a.X, a.Y, a.Z)))
-        groups.setdefault(key, []).append(q + to_axis)
+        groups.setdefault(key, []).append(centre)
     refs = " | ".join("ABC"[:len(datums)])
     for (dia, _ax), centres in sorted(groups.items()):
-        n = len(centres)
+        n, limits = len(centres), _hole_tol(dia)
         pmi.append({"type": "hole", "diameter": dia, "count": n,
-                    "text": f"{n}X ⌀{dia:g} H7 ({_hole_tol(dia)})" if n > 1 else f"⌀{dia:g} H7 ({_hole_tol(dia)})",
+                    "text": (f"{n}X " if n > 1 else "") + f"⌀{dia:g}" + (f" H7 ({limits})" if limits else ""),
                     "anchor": list(centres[0]), "position": f"⌖ ⌀{position_tolerance:g} | {refs}"})
     for i, p in enumerate(pmi, 1):
         p["id"] = f"PMI{i}"

@@ -4,6 +4,7 @@ Kept in `<home>/collab/` (home: OPENSWX_HOME, else ~/.openswx):
     config.json   {"server": "https://...", "user": {...}}
     token         the session token, readable by this user only (POSIX: mode 0600; Windows: an access list
                   that names this user alone, set with icacls)
+    regions.json  which address holds which organisation, project and document (regions.py)
 
 `client_id` is one random string per run of openswx (made when it is first needed, kept across reconnects of
 that run): the server uses it (with the user id) to recognise this app across a dropped connection, so locks
@@ -166,6 +167,8 @@ def shared(url: str | None = None, tok: str | None = None):
     import contextlib
 
     import httpx
+
+    from openswx.collab.regions import RegionTransport
     url = url or server()
     if not url:
         raise AuthError("not signed in to a collaboration server (collab_sign_in)")
@@ -177,20 +180,21 @@ def shared(url: str | None = None, tok: str | None = None):
             while len(_POOL) >= 4:  # (old tokens and servers: dropped, not closed, as a request may still use one)
                 _POOL.pop(next(iter(_POOL)))
             headers = {"Authorization": f"Bearer {tok}"} if tok else {}
-            c = _POOL[key] = httpx.Client(base_url=url, headers=headers, timeout=30)
+            c = _POOL[key] = httpx.Client(base_url=url, headers=headers, timeout=30, transport=RegionTransport(url))
     return contextlib.nullcontext(c)
 
 
 def http(url: str | None = None, tok: str | None = None, transport=None):
     """An HTTP client for the server, signed in when there is a token."""
     import httpx
+
+    from openswx.collab.regions import RegionTransport
     url = url or server()
     if not url:
         raise AuthError("not signed in to a collaboration server (collab_sign_in)")
     tok = token() if tok is None else tok
     headers = {"Authorization": f"Bearer {tok}"} if tok else {}
-    kw = {"transport": transport} if transport is not None else {}
-    return httpx.Client(base_url=url, headers=headers, timeout=30, **kw)
+    return httpx.Client(base_url=url, headers=headers, timeout=30, transport=RegionTransport(url, transport))
 
 
 def error_text(r) -> str:
@@ -373,7 +377,17 @@ def forget() -> tuple[str | None, str | None]:
         d.pop("user", None)
         _save_config(d)
         _new_ids_for({}, None)
+        if url:
+            _forget_regions(url)
     return tok, url
+
+
+def _forget_regions(url: str) -> None:
+    try:
+        from openswx.collab import regions
+    except ImportError:  # (without the collab extra nothing was ever learned)
+        return
+    regions.of(url).forget()
 
 
 def logout(url: str | None, tok: str | None, transport=None) -> None:

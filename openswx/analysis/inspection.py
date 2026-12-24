@@ -81,13 +81,34 @@ def state(st: dict) -> dict:
     return ins
 
 
-def _iso286(text: str, fallback: str) -> tuple[float, float]:
-    """(lower, upper) deviations in mm from a '(+0.015/0)'-style ISO 286 note, else from the fallback text."""
+def _iso286(text: str, fallback: str) -> tuple[float | None, float | None]:
+    """(lower, upper) deviations in mm from a '(+0.015/0)'-style ISO 286 note, else from the fallback text;
+    (None, None) when neither gives them (no tolerance)."""
     for s in (text, fallback):
         m = re.search(r"\+\s*(\d*\.?\d+)\s*/\s*([+-]?\s*\d*\.?\d+)", s or "")
         if m:
             return float(m.group(2).replace(" ", "")), float(m.group(1))
-    return 0.0, 0.0
+    return None, None
+
+
+def _named_fit(text: str, diameter: float) -> tuple[float, float] | None:
+    """(lower, upper) deviations in mm of the hole class a note names ('⌀200 H7 (+0.040/0)'), worked out from ISO 286
+    and not read from the note (one saved by an earlier version can hold a wrong limit); None when it names none the
+    table has at this size."""
+    from openswx.analysis.tolerance import ToleranceError, fit_deviations
+    m = re.search(r"(?<!\w)[A-Z]{1,2}\d{1,2}(?!\w)", text or "")
+    try:
+        return fit_deviations(diameter, m.group(0)) if m else None
+    except ToleranceError:
+        return None
+
+
+def _text_unit(doc, shown: float, model: float) -> float:
+    """mm in one unit of a dimension's override text: the document's unit - unless the text gives the model's own
+    value in the other of mm and inches (a drawing's text kept as it was imported)."""
+    from openswx.drawing.drawing import UNIT_FACTORS
+    unit = UNIT_FACTORS.get(getattr(doc, "units", "mm") or "mm", 1.0)
+    return next((f for f in (unit, 1.0, 25.4) if math.isclose(shown * f, model, rel_tol=0.01)), unit)
 
 
 def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
@@ -104,7 +125,7 @@ def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
             value, kind, text = DS.dim_value(d), d["kind"], d.get("text") or ""
             parsed = DS.parse_dim_text(text) if text else None
             if parsed:  # text that overrides the value: inspect what the drawing says
-                value = parsed["value"]
+                value = parsed["value"] * (1.0 if kind == "angle" else _text_unit(doc, parsed["value"], value))
             m = re.match(r"\s*(\d+)\s*[Xx×]", text)
             count = int(m.group(1)) if m else 1
             if kind == "angle":
@@ -156,7 +177,7 @@ def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
                               "designator": f"Size {p['axis']}", "nominal": p["value"], "upper": tol, "lower": -tol,
                               "unit": "", "count": 1, "general": not m, "text": p.get("text")})
             elif p["type"] == "hole":
-                lo, hi = _iso286(p.get("text", ""), _hole_tol(p["diameter"]))
+                lo, hi = _named_fit(p.get("text", ""), p["diameter"]) or _iso286(p.get("text", ""), _hole_tol(p["diameter"]))
                 items.append({"source": p["id"], "sheet": "3D (PMI)", "view": None, "zone": "", "type": "diameter",
                               "designator": "Hole diameter", "nominal": p["diameter"], "upper": hi, "lower": lo, "unit": "",
                               "count": p.get("count", 1), "general": False, "text": p.get("text")})

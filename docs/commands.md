@@ -360,7 +360,7 @@ Which feature made each face of the part: {"Face3": "Boss-Extrude1", ...} (assem
 measure_items(items: list[str | Vec3])
 ```
 
-Measure: one item gives its size (face area, radius/diameter, edge length, vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders, dX/dY/dZ and the angle between planar faces or straight edges. Items: Face#/Edge# ids (Component/Face# in an assembly) or [x, y, z] vertices.
+Measure: one item gives its size (face area, radius/diameter, edge length, vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders (parallel cylinders: square to their axes), dX/dY/dZ and the angle in degrees between planar faces, straight edges and cylinder axes (an edge or axis against a face: from the face, 90 = perpendicular to it). Items: Face#/Edge# ids (Component/Face# in an assembly) or [x, y, z] vertices.
 
 ### `list_materials` *(read-only)*
 
@@ -392,7 +392,7 @@ Render the active part to a PNG (base64) from a standard view, for visual checks
 get_dimension_tolerances(all_dimensions: bool = False)
 ```
 
-The model dimensions that carry a tolerance, each with its value, deviations, limits and display text (all_dimensions=True also lists the untoleranced ones). A tolerance whose dimension no longer exists is reported under `orphaned`.
+The model dimensions that carry a tolerance, each with its value, unit ("mm" whatever the document's units, "deg" for an angle, "" for a count), deviations, limits and display text (all_dimensions=True also lists the untoleranced ones). A tolerance whose dimension no longer exists is reported under `orphaned`.
 
 ### `fit_calculator` *(read-only)*
 
@@ -2279,7 +2279,7 @@ Smart Fasteners: find the cylindrical holes of `component`, pick the ISO size wh
 check_interference()
 ```
 
-Interference Detection: volumes where components overlap (envelopes are left out).
+Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded view is ignored: the components are checked where they are assembled.
 
 ### `hole_series`
 
@@ -2458,7 +2458,7 @@ Delete a saved display state.
 electrical_connector(name: str, component: str, pins: int | None = None, point: Vec3 | None = None)
 ```
 
-Electrical: make a component a connector `name` (e.g. 'J1') with `pins` pins. Wires attach at `point` (assembly coordinates), else at the component's first connection point, else its centre.
+Electrical: make a component a connector `name` (e.g. 'J1') with `pins` pins. Wires attach at `point` (assembly coordinates, fixed there), else at the component's first connection point, else its centre: these two move with the component.
 
 ### `electrical_route_segment`
 
@@ -2998,7 +2998,7 @@ Evaluate > Undercut Detection: for a mold pulled along +/- direction ('X'/'Y'/'Z
 clearance_verification(min_clearance: float = 1.0, components: list[str] | None = None)
 ```
 
-Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those listed); pairs closer than min_clearance mm - touching or interfering included - are reported.
+Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those listed); pairs closer than min_clearance mm - touching or interfering included - are reported. Envelopes are left out unless listed, and an exploded view is ignored.
 
 ### `curvature_analysis` *(read-only)*
 
@@ -3062,7 +3062,7 @@ Sustainability: carbon footprint (kg CO2e), total energy (MJ) and water (L) of t
 compare_documents(a: str, b: str | None = None)
 ```
 
-What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass, surface area and bounding box. For parts it also gives the volume of material added and removed.
+What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass and surface area (and a part's bounding box). For parts it also gives the volume of material added and removed. identical: none of these differ.
 
 ### `check_requirements` *(read-only)*
 
@@ -3737,7 +3737,7 @@ Help > Check for Updates: ask the release feed (the GitHub repository in the upd
 collab_sign_in(server: str, email: str | None = None, password: str | None = None, provider: Literal['google', 'github'] | None = None, invite: str | None = None)
 ```
 
-Sign in to an openswx-collab server for live collaboration (shared cloud documents). Give the server's address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an invitation token, for a first sign-in on a server that needs one). The server and a session token are kept in the openswx home folder, so this is needed once per machine. Returns {server, user}.
+Sign in to an openswx-collab server for live collaboration (shared cloud documents). Give the server's address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an invitation token, for a first sign-in on a server that needs one; a new user signs in at the address in the invite link, as only that address knows the invitation). The server and a session token are kept in the openswx home folder, so this is needed once per machine. Returns {server, user}.
 
 ### `collab_server_info` *(read-only)*
 
@@ -3793,7 +3793,7 @@ Live collaboration status: the server and who is signed in, and for every open c
 collab_projects()
 ```
 
-The organisations and projects you can use on the collaboration server: [{id, name, role, projects: [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be reached, the list last seen here is given, with offline: true and saved_at (the time it was seen).
+The organisations and projects you can use on the collaboration server: [{id, name, role, projects: [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be reached, the list last seen here is given, with offline: true and saved_at (the time it was seen). On a server with several regions, an organisation whose region cannot be reached has unavailable: true and the projects seen here last; the others are listed as usual.
 
 ### `collab_create_project` *(read-only)*
 
@@ -3886,10 +3886,10 @@ Update components of the active cloud assembly to a newer state of the part or s
 ### `collab_create_org` *(read-only)*
 
 ```
-collab_create_org(name: str)
+collab_create_org(name: str, region: str | None = None)
 ```
 
-Create an organisation on the collaboration server (you become its owner). Organisations hold projects and the people who work in them. Servers may allow only their admin to do this. Returns {id, name, role}.
+Create an organisation on the collaboration server (you become its owner). Organisations hold projects and the people who work in them. Servers may allow only their admin to do this. region: where its data is kept, on a server with several regions (collab_server_info lists them: id or name); it must be given when more than one accepts new organisations, and cannot be changed later. Returns {id, name, role}.
 
 ### `collab_libraries` *(read-only)*
 
@@ -3897,7 +3897,7 @@ Create an organisation on the collaboration server (you become its owner). Organ
 collab_libraries(org: str | None = None)
 ```
 
-The libraries of an organisation that you can open: projects that hold its shared parts, which every member can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default: your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty when there are none, or when the server does not know libraries. When the server cannot be reached, the list last seen here is given, with offline: true and saved_at. Make one with collab_create_project(library=True).
+The libraries of an organisation that you can open: projects that hold its shared parts, which every member can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default: your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty when there are none, or when the server does not know libraries. When the server cannot be reached, the list last seen here is given, with offline: true and saved_at. When only the organisation's region cannot be reached, the answer has unavailable: true and the libraries seen here last (an empty list then does not mean none). Make one with collab_create_project(library=True).
 
 ### `collab_set_library` *(read-only)*
 
@@ -3929,7 +3929,7 @@ The assemblies that use a cloud part or subassembly directly (the ones in projec
 collab_members(org: str | None = None)
 ```
 
-The people in an organisation (id or name; default: your only one) with their roles (owner, admin, member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}.
+The people in an organisation (id or name; default: your only one) with their roles (owner, admin, member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}; on a server with several regions, org.region_name says where the organisation's data is kept.
 
 ### `collab_invite` *(read-only)*
 
