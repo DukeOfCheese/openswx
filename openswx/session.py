@@ -39,6 +39,23 @@ def open_id(doc) -> str | None:
     return None if doc is None else doc.__dict__.setdefault("_open_id", uuid.uuid4().hex)
 
 
+def takes_place(doc, was, same: bool = False) -> None:
+    """`doc` is now open in the tab of `was`. With `same` (it holds just what `was` held) it stays that document: it
+    keeps its open_id, and what is open on it goes on. Else it is another one, that says which ones it `replaced`:
+    what only shows the tab (the page's drawing pane) can follow it there; anything else meant for `was` is refused."""
+    gone = replaced(was)
+    if same:
+        doc.__dict__["_open_id"] = open_id(was)
+    else:
+        gone = [*gone, open_id(was)]
+    doc.__dict__["_replaced"] = gone
+
+
+def replaced(doc) -> list[str]:
+    """The open_ids of the documents that were open in the tab of `doc` before it (see takes_place)."""
+    return list(doc.__dict__.get("_replaced", ()))
+
+
 class _Target:
     """The document a request named, while its command runs (see on_document): `key` is what this thread sees as the
     active document meanwhile, None once there is none. `shown` is the document that is active for everyone else."""

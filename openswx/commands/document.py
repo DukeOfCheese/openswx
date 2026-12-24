@@ -122,9 +122,11 @@ def _already_open(d, include_volume: bool = True) -> dict:
 
 def _put(doc, was) -> None:
     """Make `doc`, just read from its file, an open document and the active one; in the tab of `was`, the document
-    that file was open as (None: it was not open)."""
+    that file was open as (None: it was not open). When the file holds just what `was` does, it is the same document
+    still; when another program changed it, its features may be other ones of the same names, so it is not."""
     if was is not None:
         doc.name = APP.name_of(was)
+        _S.takes_place(doc, was, same=json.dumps(doc.to_dict()) == json.dumps(was.to_dict()))
     APP.documents[doc.name] = doc
     APP.active = doc.name
 
@@ -501,9 +503,11 @@ def list_documents() -> dict:
     """List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path"
     (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true
     when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open,
-    also after a rename)}]}, in the order they were opened."""
+    also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this
+    tab before it, whose file was read again or that became this cloud document)}]}, in the order they were opened."""
     return {"active": APP.active, "documents": [
-        {"name": n, "open_id": _S.open_id(d), "path": d.path, "dirty": d.dirty, "kind": getattr(d, "kind", "part"), "drawing": bool(getattr(d, "drawing_path", None))}
+        {"name": n, "open_id": _S.open_id(d), "path": d.path, "dirty": d.dirty, "kind": getattr(d, "kind", "part"), "drawing": bool(getattr(d, "drawing_path", None)),
+         **({"replaces": _S.replaced(d)} if _S.replaced(d) else {})}
         for n, d in APP.documents.items()]}
 
 

@@ -281,6 +281,7 @@ class App {
     }
     const first = this.version < 0 || !same;
     this.version = st.version; this.model = st.model; this.docs = st.documents; this.mesh = mesh; this.meshVersion = st.version;
+    this.dwg?.follow(st.documents.documents);
     if (UNITS.name !== (this.model.units || "mm")) { UNITS.set(this.model.units || "mm"); if (this.pm?.active) this.pm.render(); }
     if (this.sk.active && !this.model.features.some((f) => f.name === this.sk.name)) this.exitSketch(true);
     if (first) { // another document: its own selection and display state

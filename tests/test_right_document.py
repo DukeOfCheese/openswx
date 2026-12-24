@@ -452,6 +452,50 @@ def test_an_open_file_without_changes_is_read_again_in_its_tab(tmp_path):
     assert S.APP.active_doc.properties["Rev"] == "8" and "already_open" not in r
 
 
+def ids():
+    return {d["name"]: (d["open_id"], d.get("replaces")) for d in S.call("list_documents")["documents"]}
+
+
+@pytest.mark.parametrize("kind", ["part", "assembly"])
+def test_a_file_read_again_as_it_was_stays_the_same_document(tmp_path, kind):
+    """What is open on it (a dialog, the drawing pane, a note being written) stays for it."""
+    block("Bracket")
+    file = str(tmp_path / "Bracket.oswprt")
+    if kind == "assembly":
+        S.call("new_assembly", {"name": "Rig"})
+        S.call("insert_component", {"source": "Bracket"})
+        file = str(tmp_path / "Rig.oswasm")
+    S.call("drawing_new", {})
+    S.call("save_part", {"path": file})
+    name, was = S.APP.active, S.APP.active_doc
+    before = ids()
+    S.call("open_part", {"path": file})
+    assert S.APP.active_doc is not was and ids()[name] == before[name]
+    S.call("drawing_add_note", {"text": "Same", "x": 20, "y": 20}, document=before[name][0])
+    assert "Same" in json.dumps(S.APP.active_doc.drawing)
+
+
+def test_a_file_changed_meanwhile_is_another_document_that_says_which_it_replaced(tmp_path):
+    """Its features may be other ones of the same names: a sketch or dialog of the one before must not go on."""
+    file = tmp_path / "Bracket.oswprt"
+    block("Bracket")
+    S.call("save_part", {"path": str(file)})
+    first = ids()["Bracket"][0]
+    seen = [first]
+    for rev in ("8", "9"):
+        d = json.loads(file.read_text(encoding="utf-8"))
+        file.write_text(json.dumps({**d, "properties": {"Rev": rev}}), encoding="utf-8")
+        S.call("open_part", {"path": str(file)})
+        now, replaces = ids()["Bracket"]
+        assert now not in seen and replaces == seen
+        seen.append(now)
+    with pytest.raises(S.CommandError, match="no longer open"):
+        S.call("set_custom_property", {"name": "Rev", "value": "1"}, document=first)
+    S.call("close_document")
+    S.call("open_part", {"path": str(file)})
+    assert ids()["Bracket"][1] is None  # (closed, then opened: it took nothing's place)
+
+
 def test_opening_a_drawing_again_keeps_its_changes(tmp_path):
     block("Bracket")
     S.call("save_part", {"path": str(tmp_path / "Bracket.oswprt")})

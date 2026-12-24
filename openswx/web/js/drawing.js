@@ -39,13 +39,19 @@ const TOOL_HINT = {
 export class DrawingEditor {
   constructor(app) { this.app = app; this.pane = null; this.tool = null; this.drag = null; this.pick = null; }
 
-  async open() {
+  async open(doc = this.app.model?.open_id) {
     if (!this.pane) this.build();
-    const doc = this.app.model?.open_id;
     if (doc !== this.doc) { this.drag = this.sel = null; this.setTool(null); } // (what was picked or held is of the drawing before)
     this.doc = doc; // (the document whose drawing it is: what every tool here acts on)
     this.pane.classList.remove("hidden");
     await this.load();
+  }
+
+  // another document took the place of the one shown, in its tab (its file was read again, or it became the cloud
+  // assembly): show that one's drawing. One that was closed stays on screen, and what is done to it is refused.
+  follow(docs) {
+    const next = this.isOpen() && docs.find((d) => d.replaces?.includes(this.doc));
+    if (next) this.open(next.open_id);
   }
 
   close() { this.pane?.classList.add("hidden"); this.setTool(null); }

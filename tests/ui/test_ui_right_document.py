@@ -695,6 +695,117 @@ def test_an_import_goes_into_the_document_it_was_chosen_for(page, tmp_path):
     unchanged(page)
 
 
+# --- 3c. a command that opens or replaces a document -----------------------------------------------------------------
+
+def add_note(page):
+    """A note added in the drawing pane, then Save (both for the pane's document): what the page said."""
+    page.evaluate("""async () => { document.querySelectorAll('.toast').forEach((t) => t.remove());
+        await app.dwg.cmd('drawing_add_note', {text: 'Zebra', x: 20, y: 20}); await app.save(); }""")
+    return page.evaluate("[...document.querySelectorAll('.toast.err')].map((t) => t.textContent)")
+
+
+@pytest.mark.parametrize("how", ["part", "part, changed", "drawing", "drawing, part changed"])
+def test_the_drawing_pane_goes_on_when_its_file_is_opened_again(page, tmp_path, how):
+    part, drawing = tmp_path / "Long.oswprt", tmp_path / "Long.oswdrw"
+    page.evaluate("""async ([p, d]) => { await T.run('drawing_new', {}); await T.run('save_part', {path: p}); await T.run('save_drawing_document', {path: d});
+        await T.run('save_part', {path: p}); await app.refresh(); await app.dwg.open(); }""", [str(part), str(drawing)])
+    if "changed" in how:  # (by another program: a different document in the same tab)
+        text = part.read_text(encoding="utf-8")
+        part.write_text(text.replace('"properties": {}', '"properties": {"Rev": "8"}'), encoding="utf-8")
+        assert part.read_text(encoding="utf-8") != text
+        page.evaluate("(p) => app.openPath(p)", str(part))
+    if "drawing" in how:
+        page.evaluate("(p) => app.openPath(p)", str(drawing))
+    elif how == "part":
+        page.evaluate("(p) => app.openPath(p)", str(part))
+    assert page.evaluate("app.dwg.isOpen() && app.dwg.doc === app.model.open_id")
+    assert add_note(page) == []
+    assert "Zebra" in part.read_text(encoding="utf-8") and "Zebra" in page.inner_html("#drawing-pane")
+
+
+def test_the_drawing_pane_of_a_closed_document_changes_nothing(page, tmp_path):
+    """Closed, and its file opened again before the page looked: that is not the drawing on screen."""
+    part = tmp_path / "Long.oswprt"
+    page.evaluate("async (p) => { await T.run('drawing_new', {}); await T.run('save_part', {path: p}); await app.refresh(); await app.dwg.open(); }", str(part))
+    before = part.read_bytes()
+    page.evaluate("async (p) => { await T.run('close_document', {name: 'Long'}); await T.run('open_part', {path: p}); await app.refresh(); }", str(part))
+    assert any("no longer open" in t for t in add_note(page))
+    page.evaluate("T.run('close_document', {name: 'Long'}).then(() => app.refresh())")
+    assert any("no longer open" in t for t in add_note(page))
+    assert part.read_bytes() == before
+    unchanged(page)
+
+
+def test_a_sketch_closes_when_its_file_was_changed_and_opened_again(page, tmp_path):
+    part = tmp_path / "Long.oswprt"
+    page.evaluate("(p) => T.run('save_part', {path: p}).then(() => app.refresh()).then(() => app.enterSketch('Sketch1'))", str(part))
+    page.wait_for_function("app.sk.active && app.sk.detail")
+    page.evaluate("(p) => app.openPath(p)", str(part))
+    assert page.evaluate("app.sk.active")  # (the same document: nothing changed)
+    part.write_text(part.read_text(encoding="utf-8").replace('"properties": {}', '"properties": {"Rev": "8"}'), encoding="utf-8")
+    page.evaluate("(p) => app.openPath(p)", str(part))
+    assert page.evaluate("app.sk.active") is False
+
+
+@pytest.fixture
+def cloud_page(browser, tmp_path, monkeypatch):
+    """A page of a server in this process, whose collaboration server is the fake one of test_files_transfer.py."""
+    pytest.importorskip("openswx_collab_core")
+    httpx = pytest.importorskip("httpx")
+    import contextlib
+    import threading
+
+    import uvicorn
+    from openswx.collab import auth
+    from openswx.collab import doc as D
+    from openswx.server import web_server
+    from test_files_asm_move import serve
+    from test_files_transfer import SERVER, FakeNet, Server
+
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "home"))
+    fake, net = Server([]), FakeNet()
+    mock = httpx.MockTransport(fake.handler)
+    monkeypatch.setattr(web_server, "_UI_EVAL", True)  # (for wait_for_function)
+    monkeypatch.setattr(auth, "server", lambda: SERVER)
+    monkeypatch.setattr(auth, "token", lambda: "tok")
+    monkeypatch.setattr(auth, "user", lambda: {"id": "u1", "name": "Ada"})
+    monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(httpx.Client(base_url=u or SERVER, transport=mock)))
+    D.set_network(net)
+    serve(fake, net)
+    app = uvicorn.Server(uvicorn.Config(web_server.create_app(False, token=TOKEN), host="127.0.0.1", port=0, log_level="error"))
+    thread = threading.Thread(target=app.run, daemon=True)
+    thread.start()
+    page = None
+    try:
+        until = time.time() + 20
+        while not app.started and time.time() < until:
+            time.sleep(0.05)
+        port = app.servers[0].sockets[0].getsockname()[1]
+        page = browser.new_page(viewport={"width": 1400, "height": 800})
+        page.set_default_timeout(15000)
+        page.goto(f"http://127.0.0.1:{port}/?token={TOKEN}")
+        page.wait_for_function("window.app && window.app.version >= 0")
+        page.evaluate(HELPERS)
+        yield page
+    finally:
+        if page is not None:
+            page.close()
+        app.should_exit = app.force_exit = True
+        thread.join(10)
+        D.set_network(None)
+
+
+def test_the_drawing_pane_goes_on_when_its_assembly_becomes_the_cloud_one(cloud_page):
+    page = cloud_page
+    page.evaluate("""async () => { await T.block('Plate', 5); await T.run('new_assembly', {name: 'Rig'}); await T.run('insert_component', {source: 'Plate'});
+        await app.refresh(); await app.dwg.open(); T.was = app.dwg.doc; }""")
+    out = page.evaluate("app.run('collab_enable', {project: 'p1'}).then((r) => r.result)")
+    assert out["shared"] is True
+    page.wait_for_function("!app.refreshing")
+    assert page.evaluate("[app.model.name, !!app.model.cloud_document_id, app.dwg.doc !== T.was, app.dwg.doc === app.model.open_id]") == ["Rig", True, True, True]
+    assert page.evaluate("app.api('/api/command', {name: 'get_model', args: {}, document: app.docId()}).then((r) => r.ok)")
+
+
 # --- 4. a file that is open already ---------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("how", ["page", "home", "upload"])

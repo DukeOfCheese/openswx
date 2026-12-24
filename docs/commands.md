@@ -93,7 +93,7 @@ Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that r
 list_documents()
 ```
 
-List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename)}]}, in the order they were opened.
+List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document)}]}, in the order they were opened.
 
 ### `activate_document`
 
