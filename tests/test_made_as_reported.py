@@ -1364,6 +1364,67 @@ def test_a_ball_a_roller_and_a_dome_the_same_from_both_sides(mesh):
     assert got[0]["max_displacement"] == pytest.approx(got[1]["max_displacement"], rel=1e-6)
 
 
+def foot_on_bed(bed=300, angle=0.0, scale=1.0, middle=False):
+    """A 20 mm cube on a square plate of that width, 20 thick (middle: with a 100 mm block between them), turned about y:
+    the solids, their contacts, the face held, the face loaded, and the way up."""
+    from build123d import Rot
+    row = [(bed, 20), *([(100, 20)] if middle else []), (20, 20)]
+    solids, z = [], 0
+    for wide, high in row:
+        solids.append(Rot(0, angle, 0) * Pos(0, 0, z * scale) * Box(wide * scale, wide * scale, high * scale, align=LOW))
+        z += high
+    up = np.array([math.sin(math.radians(angle)), 0, math.cos(math.radians(angle))])
+
+    def end(sol, way):
+        return max(sol.faces(), key=lambda f: way * (np.array([*f.normal_at(f.center())]) @ up))
+    return (solids, [(end(a, 1), end(b, -1)) for a, b in zip(solids, solids[1:])], [end(solids[0], -1)], end(solids[-1], 1), up)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 20.0), ("voxel", 10.0)])
+@pytest.mark.parametrize("middle", [False, True])
+@pytest.mark.parametrize("angle, digits", [(0, 4), (30, 3), (37, 3), (12.5, 3), (30, 2), (37, 2), (12.5, 2)])
+def test_a_small_part_on_a_large_one_takes_a_load_as_typed(mesh, h, middle, angle, digits):
+    """1000 N straight down on a foot, typed with two to four decimals, is up to 0.007 N to the side. The further the
+    model outweighed the foot, the less of that it took to be refused. The foot is squashed by F L / (A E)."""
+    solids, contacts, held, top, up = foot_on_bed(angle=angle, middle=middle)
+    force = np.round(-1000 * up, digits) + (0 if angle else np.array([1e-4, 0, 0]))
+    r = solve_contacts(mesh, solids, contacts, held, (top, tuple(force)), h)
+    assert r["reaction"] == pytest.approx(list(1000 * up), abs=0.02)
+    if not angle:
+        columns = 1000 * 20 / (400 * 200000)
+        assert columns < r["max_displacement"] < columns + (3 if middle else 2) * dent(1000, 20, 200000, 0.29)
+
+
+@pytest.mark.parametrize("bed", [40, 300])
+@pytest.mark.parametrize("h, scale", [(10.0, 1.0), (5.0, 1.0), (1.0, 0.1), (100.0, 10.0)])
+def test_how_far_to_the_side_a_load_may_point(bed, h, scale):
+    """A hundred thousandth of it, whatever the foot stands on, the mesh and the size."""
+    if bed == 300 and h == 5.0:
+        h = 7.0
+    solids, contacts, held, top, _up = foot_on_bed(bed, scale=scale)
+    r = solve_contacts("voxel", solids, contacts, held, (top, (0.009, 0, -1000)), h)
+    assert r["reaction"][2] == pytest.approx(1000, abs=1e-3)
+    for side_force in (0.011, 0.1, 10):
+        with pytest.raises(ValueError, match=r"body 2 is not held: the loads make it slide along \[1, 0, 0\]"):
+            solve_contacts("voxel", solids, contacts, held, (top, (side_force, 0, -1000)), h)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 10.0), ("voxel", 5.0)])
+@pytest.mark.parametrize("bed", [20, 200])
+def test_the_edge_a_part_tips_over_is_sharp(mesh, h, bed):
+    """A block with its middle a thousandth of a millimetre past the edge of the plate under it tips, and one that far
+    inside does not, also when the plate is much larger."""
+    for miss in (-0.001, 0.001):
+        low = Pos(10 - bed / 2, 0, 0) * Box(bed, bed, 20, align=LOW)  # (its edge is at x = 10)
+        high = Pos(10 + miss, 0, 20) * Box(40, 20, 20, align=LOW)
+        study = (mesh, (low, high), [(side(low, 1), side(high, -1))], [side(low, -1)], (side(high, 1), (0, 0, -1000)), h)
+        if miss < 0:
+            assert solve_contacts(*study)["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+        else:
+            with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+                solve_contacts(*study)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])

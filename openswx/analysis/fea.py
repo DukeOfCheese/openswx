@@ -199,7 +199,28 @@ def _way(motion: np.ndarray, coords: np.ndarray, body: np.ndarray, size: float) 
     return q, t, bool(np.linalg.norm(each[q, 3:]) > 0.3 * np.linalg.norm(t))
 
 
-def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, tol: float = 1e-6,
+def _by_size(motions: np.ndarray, coords: np.ndarray, body: np.ndarray, size: float) -> np.ndarray:
+    """Rigid motions combined so that the loads' work on them is a net force on a body, or a net moment on it over its own
+    length (half the diagonal of its box): the same for a small body on a large one as alone, in any mesh and any unit."""
+    if not motions.shape[1]:
+        return motions
+    n, middle = len(motions) // 6, coords.mean(axis=0)
+    own = np.zeros((6 * n, 6 * n))
+    for q in range(n):
+        lo, hi = coords[body == q].min(axis=0), coords[body == q].max(axis=0)
+        x, y, z = (0.5 * (lo + hi) - middle) / size
+        c = 6 * q
+        own[c:c + 3, c:c + 3] = np.eye(3)
+        own[c:c + 3, c + 3:c + 6] = [[0, z, -y], [-z, 0, x], [y, -x, 0]]  # (how fast its middle goes when it turns)
+        own[c + 3:c + 6, c + 3:c + 6] = np.eye(3) * 0.5 * np.linalg.norm(hi - lo) / size
+    W = own @ motions
+    return motions @ np.linalg.inv(np.linalg.cholesky(W.T @ W)).T
+
+
+SIDEWAYS, TIPPING = 1e-5, 1e-6  # the part of the loads that may push a way nothing holds, and that may tip a body
+
+
+def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, tol: float | None = None,
                rates=None) -> np.ndarray:
     """Refuse a study when the loads can move one of its bodies freely: such a motion has no answer (the solver's would
     be round-off, 1e11 mm say). Each body is taken as rigid. The fixed nodes and the connectors hold it both ways; a
@@ -210,25 +231,34 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
     of each node, numbered as names. ties: the matrix of each connector at a stiffness of 1 N/mm, one for each way it
     holds (unit_ties): a soft spring holds a body as surely as a stiff one, it only gives more. B: how fast each contact
     point opens with the nodes' displacements (None: no contact); rates: the same for the bodies' rigid motions, where it
-    is not B's. tol: the part of the loads that may be left over."""
+    is not B's.
+    Left over may be, of all the loads together: SIDEWAYS along a motion that nothing resists even both ways, such as a
+    block sliding on a plate. A force typed with two decimals is off by up to 0.005 N in each direction, 0.0087 N in all,
+    which is that part of 1000 N; the solver leaves it out, and the least friction would hold it. And TIPPING of what
+    has to be held by pushing: the solver has only weak springs for that, and a part past an edge has to be refused, so it
+    is as little as the places of the contact points allow (1e-5 mm on a 20 mm block). Moments count over the length of
+    the body, see _by_size(). tol: one number for both instead."""
     from scipy.optimize import nnls
     flat, size = _rigid(coords, body, len(names))
     total = np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
     open_ways = _unresisted(flat, fixed, ties)
-    if open_ways.shape[1]:  # (each motion by the mass it moves, so what is left is the way the bodies would start to go)
-        W = flat @ open_ways
-        open_ways = open_ways @ np.linalg.inv(np.linalg.cholesky(W.T @ W / len(coords))).T
+    if not open_ways.shape[1]:
+        return flat @ open_ways
+    open_ways = _by_size(open_ways, coords, body, size)
     left = open_ways.T @ (flat.T @ F)
-    if open_ways.shape[1] and B is not None and B.shape[0]:
+    loose = _unresisted(flat, fixed, ties, B)
+    free = np.linalg.qr(np.linalg.lstsq(open_ways, loose, rcond=None)[0])[0]
+    slides = free @ (free.T @ left)
+    if B is not None and B.shape[0]:
         A = open_ways.T @ (B @ flat if rates is None else rates).T
         left = left + A @ nnls(A, -left, maxiter=max(300, 10 * A.shape[1]))[0]
-    if open_ways.shape[1] and np.linalg.norm(left) > tol * total:
+    if np.linalg.norm(slides) > (tol or SIDEWAYS) * total or np.linalg.norm(left - slides) > (tol or TIPPING) * total:
         q, t, turns = _way(open_ways @ left, coords, body, size)
         how = ("turn or tip over" if turns else
                "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(t / np.linalg.norm(t), 6)) + "]")
         raise ValueError(f"{names[q]} is not held: the loads make it {how}, and no fixture, connector or closed contact stops "
                          "that (contact is frictionless and only pushes): add a fixture or a connector")
-    return flat @ _unresisted(flat, fixed, ties, B)
+    return flat @ loose
 
 
 def balanced(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, h: float) -> np.ndarray:
