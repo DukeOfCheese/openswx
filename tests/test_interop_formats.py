@@ -651,6 +651,22 @@ def test_second_trim_within_the_edge_tolerance_is_kept(uv, limits):
     assert BRep_Tool.Tolerance_s(reader.vertex(4)) < 1e-3
 
 
+def test_second_trim_that_cannot_be_built_leaves_the_edge():
+    from build123d import Edge
+    reader = _tolerant_edge(_WALL, (1, 0, 0, 0), (.2, 1.2))  # past the end of its curve
+    edge = reader.edge(1)
+    assert Edge(edge).length == pytest.approx(10.)
+    assert _stored_trim(reader, edge)[0] is None
+    assert any("second face" in w for w in reader.warnings)
+
+
+def test_ring_wall_trim_that_cannot_be_built_leaves_the_cap_outline():
+    from build123d import Edge
+    reader, wall = _capped_wall(2, wall_limits=(1.2, .2))
+    assert Edge(reader.edge(1)).length == pytest.approx(2 * PI, rel=1e-6)
+    assert any("second face" in w for w in reader.warnings)
+
+
 def test_ring_wall_trim_off_the_cap_outline_is_left_out():
     from build123d import Edge
     from nanocct.BRep import BRep_Tool

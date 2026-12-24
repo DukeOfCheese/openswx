@@ -1204,6 +1204,7 @@ class _Builder:
     def _capped_ring(self, er):
         """Use the planar trim for the end outline and the wall's own trim for its seam. None when the two
         cannot be used together: the edge is then built from one of them, like any other."""
+        from nanocct.Standard import Standard_Failure
         first = self.node(er["fin"])[1]
         trims = {}
         for fin in (first, self.node(first["other"])[1]):
@@ -1215,7 +1216,11 @@ class _Builder:
             return None
         plane, cap, limits = trims[50]
         _, side, interval = trims[124]
-        edge = self._sp_edge(cap, 0, 0, "+", limits)
+        try:
+            edge = self._sp_edge(cap, 0, 0, "+", limits)
+        except Standard_Failure:
+            self.warn(self._NO_SECOND_TRIM)
+            return None
         if not self._add_trim(edge, side, interval, er["tolerance"]):
             return None
         if plane is not first:
@@ -1230,25 +1235,32 @@ class _Builder:
         if first["curve"] and found and found[0]["surface"] != surface_id:
             self._add_trim(edge, *found, er["tolerance"])
 
+    _NO_SECOND_TRIM = "the trim of a tolerant edge on its second face could not be built; the first one was projected"
+
     def _add_trim(self, edge, sp_curve, limits, tolerance) -> bool:
         """Attach the second face's own trim to a tolerant edge built from the first one's. It has to follow the edge
         from end to end within the stored tolerance; otherwise nothing is changed, and ShapeFix projects the edge
         onto the second face."""
         from nanocct.BRep import BRep_Builder, BRep_Tool
         from nanocct.gp import gp_Pnt, gp_Vec
+        from nanocct.Standard import Standard_Failure
         from nanocct.TopAbs import TopAbs_VERTEX
         from nanocct.TopExp import TopExp_Explorer
         from nanocct.TopLoc import TopLoc_Location
         from nanocct import TopoDS
         lo, hi = sorted(limits)
-        pcurve, surface = self._sp_curve(sp_curve)
-        slack = 1e-9 * max(1.0, abs(lo), abs(hi))
-        if hi - lo < 1e-12 or lo < pcurve.FirstParameter() - slack or hi > pcurve.LastParameter() + slack:
-            raise XTError("trim limits outside the curve")
-        trace = []
-        for k in range(self._TRACE + 1):
-            q = pcurve.Value(lo + (hi - lo) * k / self._TRACE)
-            trace.append(surface.Value(q.X(), q.Y()))
+        try:
+            pcurve, surface = self._sp_curve(sp_curve)
+            slack = 1e-9 * max(1.0, abs(lo), abs(hi))
+            if hi - lo < 1e-12 or lo < pcurve.FirstParameter() - slack or hi > pcurve.LastParameter() + slack:
+                raise XTError("trim limits outside the curve")
+            trace = []
+            for k in range(self._TRACE + 1):
+                q = pcurve.Value(lo + (hi - lo) * k / self._TRACE)
+                trace.append(surface.Value(q.X(), q.Y()))
+        except (Standard_Failure, XTError, LookupError, TypeError, ZeroDivisionError):  # (or damaged)
+            self.warn(self._NO_SECOND_TRIM)
+            return False
         curve, first, last = BRep_Tool.Curve_s(edge)
         reach = tolerance * SCALE + 1e-5  # (the 3D curve is itself approximated, to 1e-5 mm)
         start, end = curve.Value(first), curve.Value(last)
