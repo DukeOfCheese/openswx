@@ -273,8 +273,8 @@ def check_one_way(contacts: list) -> None:
         ax = ax / np.linalg.norm(ax)
         if all(turned(con[f], ax) > ONE_WAY for f in "ab"):
             raise ValueError(f"{con.get('name') or f'contact {k}'} is between faces that wrap round, such as a pin in a hole, and "
-                             "contact here pushes along one direction only: join a pin to its hole with simulation_add_bolt "
-                             "on the two round faces (it holds both ways), or put the contact on flat faces")
+                             "contact here pushes along one direction only: join a pin to its hole with a bolt connector "
+                             "(simulation_add_bolt) on the two round faces, which holds both ways, or put the contact on flat faces")
 
 
 def face_heights(face, ax: np.ndarray, points: np.ndarray) -> np.ndarray:
