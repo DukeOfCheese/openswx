@@ -273,6 +273,13 @@ def at_rest(U: np.ndarray, loose: np.ndarray, fixed_dofs) -> np.ndarray:
     return U
 
 
+def pieces(conn: np.ndarray, nn: int) -> np.ndarray:
+    """The piece each node is of, in a mesh whose bodies share their nodes where they touch: 0, 1, ..."""
+    from scipy.sparse.csgraph import connected_components
+    rows = np.repeat(conn[:, 0], conn.shape[1])
+    return connected_components(coo_matrix((np.ones(conn.size), (rows, conn.ravel())), shape=(nn, nn)), directed=False)[1]
+
+
 def body_of(face, solids: list) -> int:
     """Which of the solids the face belongs to. Where two bodies touch, a face of each lies in the same place and only
     their outward normals differ. The face may be another copy of the solid's own (an assembly places its parts anew
@@ -829,17 +836,14 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     free = np.setdiff1d(np.arange(3 * nn), fdofs)
     U = np.zeros(3 * nn)
 
-    loose, bodies = np.zeros((3 * nn, 0)), None
-    if m.get("parts"):
-        of = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]])
-        at = np.full(nn, -1)
-        at[conn] = m["region"][:, None]
-        bodies = (coords, of, body_names(of, at, yields), fixed, ties)
-        if not contacts:
-            loose = check_held(*bodies, None, F)
+    of = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]]) if m.get("parts") else pieces(conn, nn)
+    at = np.full(nn, -1)
+    at[conn] = m["region"][:, None]
+    bodies = (coords, of, body_names(of, at, yields), fixed, ties)
     if contacts:
         con = contacts_of(contacts, list(body.solids()), h, E, nn, m["shapes"])
         return _solve_contact(m, Kg, F, free, fdofs, con, bodies, E, material, yields)
+    loose = check_held(*bodies, None, F)
     free = settled(free, loose)
     Kff = Kg[free][:, free]
     if len(free) <= 90000:  # direct: symmetric minimum-degree ordering is ~10x faster than the default here

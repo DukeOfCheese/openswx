@@ -1192,6 +1192,27 @@ def test_contact_that_does_not_settle_gives_no_result(mesh, monkeypatch):
         solve_pair(mesh, solids, faces, held, (side(high, 1), (0, 0, -1000)), 5.0)
 
 
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 5.0)])
+def test_a_loose_body_is_refused_without_connectors_too(mesh, h):
+    """Two blocks 10 mm apart, the lower one held: a load on the upper one moved it by 5.9e11 mm, at a plausible safety
+    factor. With the load on the lower one it has an answer, F L / (A E), and the upper one stays where it is."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    low, high = Box(20, 20, 20, align=LOW), Pos(0, 0, 30) * Box(20, 20, 20, align=LOW)
+    steel = {"elastic_modulus": 200000.0, "poisson": 0.0, "yield_strength": 350.0}
+    with pytest.raises(ValueError, match=r"body 2 is not held: the loads make it slide along \[0, 0, -1\]"):
+        solve(Compound([low, high]), steel, [side(low, -1)], [(side(high, 1), (0, 0, -1000))], h)
+    r = solve(Compound([low, high]), steel, [side(low, -1)], [(side(low, 1), (0, 0, -1000))], h)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    P = r["_grid"]["coords"] if mesh == "tetrahedral" else r["_grid"]["sys"]["coords"]
+    U = r["_grid"]["U"]
+    assert -U[np.abs(P[:, 2] - 20) < 0.1, 2].mean() == pytest.approx(1000 * 20 / (200000 * 400), rel=0.01)
+    assert np.abs(U[P[:, 2] > 25]).max() < 1e-9
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])

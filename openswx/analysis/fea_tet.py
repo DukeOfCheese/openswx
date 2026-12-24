@@ -547,7 +547,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
-    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, contacts_of, settled, solve_contact, strength, unit_ties
+    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, contacts_of, pieces, settled, solve_contact, strength, unit_ties
     contacts = [c for c in connectors or [] if c.get("contact")]
     check_one_way(contacts)
     springs = [c for c in connectors or [] if not c.get("contact")]
@@ -563,17 +563,14 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     fdofs = model.fixed_dofs(fixtures)
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
 
-    bodies = None
-    if model.solids or contacts:
-        of, at = np.zeros(model.nn, int), np.full(model.nn, -1)
-        of[model.T] = model.dom[:, None] - 1
-        at[model.T] = model.region[:, None]
-        bodies = (model.P, of, body_names(of, at, yields), np.unique(fdofs // 3), ties)
+    of, at = pieces(model.T, model.nn), np.full(model.nn, -1)
+    at[model.T] = model.region[:, None]
+    bodies = (model.P, of, body_names(of, at, yields), np.unique(fdofs // 3), ties)
     if contacts:
         con = contacts_of(contacts, list(body.solids()), model.h, E, model.nn, lambda *a: _shapes(model, *a))
         U, closed, K, steps = solve_contact(K, F, free, fdofs, con, bodies, E, model.h, _sym_lu)
     else:
-        loose = check_held(*bodies, None, F) if bodies else np.zeros((3 * model.nn, 0))
+        loose = check_held(*bodies, None, F)
         solve = settled(free, loose)
         U = np.zeros(3 * model.nn)
         U[solve] = _sym_lu(K[solve][:, solve]).solve(F[solve])
