@@ -339,12 +339,11 @@ class Model:
         out = np.array([int(i) for i in c if face.distance_to(Vector(*self.P[i])) <= self.tol], int)
         if self.solids:  # bodies meshed apart: only the nodes of the body the face belongs to (touching faces
             # of two bodies lie in one place, and each has its own nodes there)
-            k = next((n for n, sol in enumerate(self.solids) if any(face.is_same(f) for f in sol.faces())), None)
-            if k is not None:
-                if not hasattr(self, "_node_dom"):
-                    self._node_dom = np.zeros(self.nn, int)
-                    self._node_dom[self.T.ravel()] = np.repeat(self.dom, self.T.shape[1])
-                out = out[self._node_dom[out] == k + 1]
+            from openswx.analysis.fea import body_of
+            if not hasattr(self, "_node_dom"):
+                self._node_dom = np.zeros(self.nn, int)
+                self._node_dom[self.T.ravel()] = np.repeat(self.dom, self.T.shape[1])
+            out = out[self._node_dom[out] == body_of(face, self.solids) + 1]
         if len(out) == 0:
             raise ValueError("no mesh nodes found on a boundary face; reduce element_size")
         return out

@@ -222,6 +222,47 @@ def at_rest(U: np.ndarray, loose: np.ndarray, fixed_dofs) -> np.ndarray:
     return U
 
 
+def body_of(face, solids: list) -> int:
+    """Which of the solids the face belongs to. Where two bodies touch, a face of each lies in the same place and only
+    their outward normals differ. The face may be another copy of the solid's own (an assembly places its parts anew
+    each time it is asked), so the places are compared when none is the same object."""
+    from openswx.core.geom import face_normal
+    for q, sol in enumerate(solids):
+        if any(face.is_same(f) for f in sol.faces()):
+            return q
+    c, area = face.center(), face.area
+    n = face_normal(face, c)
+    near = 1e-6 * max(1.0, face.bounding_box().diagonal)
+    for q, sol in enumerate(solids):
+        for f in sol.faces():
+            at = f.center()
+            if (at - c).length < near and abs(f.area - area) <= 1e-6 * area and face_normal(f, at).dot(n) > 0.999:
+                return q
+    return min(range(len(solids)), key=lambda q: solids[q].distance_to(c))
+
+
+def face_heights(face, ax: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """How far along ax the face is from each point: a flat one is taken to go on past its edges (grid nodes lie up to
+    a cell outside the body); a curved one where the line through the point meets it nearest, else at its closest
+    point."""
+    from build123d import Vector
+    c = face.center()
+    if face.geom_type.name == "PLANE":
+        n = np.array([*face.normal_at(c)])
+        if abs(n @ ax) > 1e-6:
+            return (np.array([*c]) - points) @ n / (n @ ax)
+    from nanocct.gp import gp_Dir, gp_Lin, gp_Pnt
+    from nanocct.IntCurvesFace import IntCurvesFace_ShapeIntersector
+    inter = IntCurvesFace_ShapeIntersector()
+    inter.Load(face.wrapped, 1e-7)
+    out = np.empty(len(points))
+    for k, p in enumerate(points):
+        inter.Perform(gp_Lin(gp_Pnt(*map(float, p)), gp_Dir(*map(float, ax))), -1e9, 1e9)
+        met = [inter.WParameter(i) for i in range(1, inter.NbPnt() + 1)] if inter.IsDone() else []
+        out[k] = min(met, key=abs) if met else (np.array([*face.closest_points(Vector(*p))[0]]) - p) @ ax
+    return out
+
+
 def body_names(body: np.ndarray, node_region, yields: list | None) -> list[str]:
     """A name for each body of a separate mesh: its component's, or its number."""
     out = []
@@ -244,11 +285,9 @@ def _build_structural_separate(body, E: float, nu: float, element_size, target_e
     edofs = np.vstack([m["edofs"] + 3 * node0[k] for k, m in enumerate(subs)]).astype(np.int32)
 
     solids = list(body.solids())
-    of = [set(sol.faces()) for sol in solids]
 
     def nodes_near(face):  # a face belongs to exactly one body: search only that body's grid
-        c = face.center()  # (where two bodies touch, the face's centre is on both: the one that has the face)
-        k = min(range(len(solids)), key=lambda q: (face not in of[q], solids[q].distance_to(c)))
+        k = body_of(face, solids)
         return [n_ + int(node0[k]) for n_ in subs[k]["nodes_near"](face)]
 
     parts = [{"origin": m["origin"], "n": m["n"], "elem_ijk": np.stack([m["I"], m["J"], m["K"]], 1), "used": m["used"],
@@ -419,10 +458,12 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
             ax /= np.linalg.norm(ax)
             Pp = np.eye(3) - np.outer(ax, ax)
             cb = coords[nb]
-            for i in na:
+            # (the gap is between the faces: the grids' nodes are up to a cell off them, by another amount in each body)
+            gaps = face_heights(con["b"], ax, coords[na]) - face_heights(con["a"], ax, coords[na])
+            for i, gap in zip(na, gaps):
                 dvec = cb - coords[i]
                 j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
-                contact_pairs.append((i, j, ax, float(np.dot(coords[j] - coords[i], ax))))
+                contact_pairs.append((i, j, ax, float(gap)))
             continue
         if not na or not nb:
             raise ValueError("no mesh nodes on a connector face; reduce element_size")

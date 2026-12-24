@@ -627,8 +627,9 @@ def test_fatigue_uses_each_components_own_material():
     assert [n.split("-")[0] for n in f["components_without_tensile_strength"]] == ["Steel"]
 
 
-def stacked(mesh, force, connector="contact", kn=1e5, h=5.0):
-    """A 10 mm wide block 20 high standing on a 20 mm cube that is held below, pushed at its top."""
+def stacked(mesh, force, connector="contact", kn=1e5, h=5.0, top_held=False):
+    """A 10 mm wide block 20 high standing on a 20 mm cube that is held below, pushed at its top (top_held: at its
+    side, and its top is held)."""
     from build123d import Compound
     from openswx.analysis import fea, fea_tet
     if mesh == "tetrahedral" and not fea_tet.available():
@@ -641,7 +642,8 @@ def stacked(mesh, force, connector="contact", kn=1e5, h=5.0):
     con |= {"contact": True} if connector == "contact" else {"kn": kn, "kt": kn}
     solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
     return solve(Compound([low, high]), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0},
-                 [end(low, -1)], [(end(high, 1), force)], h, connectors=[con])
+                 [end(low, -1), *([end(high, 1)] if top_held else [])],
+                 [(max(high.faces(), key=lambda f: f.center().X) if top_held else end(high, 1), force)], h, connectors=[con])
 
 
 @pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
@@ -654,6 +656,110 @@ def test_a_block_only_pushed_on_by_contact_is_held_when_the_load_presses_it_down
     # a spring holds it sideways too: 100 N / 1e4 N/mm, and it leans by 100 x 20 / (1e4 x 10^2 / 12) over 20 mm
     r = stacked(mesh, (100, 0, 0), "spring", kn=1e4)
     assert r["reaction"] == pytest.approx([-100, 0, 0], abs=1e-3) and 0.01 < r["max_displacement"] < 0.01 + 0.48
+
+
+def sunk(r, middle, half, low, high):
+    """(mean height, mean downward movement) of the mesh nodes inside a block, between two heights. (The corner nodes of
+    cells the surface cuts are outside it, and move more where a load is put on them, contact or not.)"""
+    g = r["_grid"]
+    P = g["coords"] if "coords" in g else g["sys"]["coords"]
+    x = np.abs(P[:, :2] - middle).max(axis=1)
+    on = (x < half - 0.01) & (P[:, 2] > low) & (P[:, 2] < high)
+    return P[on, 2].mean(), -g["U"][on, 2].mean()
+
+
+def dent(force, side, E, nu):
+    """Mean movement of a square under an even pressure on a half-space (Timoshenko & Goodier, art. 139): 0.95 F (1 -
+    nu^2) / (E side). The body under it is no half-space and its own squash is counted as well: an upper limit."""
+    return 0.95 * force * (1 - nu ** 2) / (E * side)
+
+
+@pytest.mark.parametrize("h", [5.0, 4.5, 3.5, 3.0, 2.7])  # (only 5 divides the height)
+def test_voxel_contact_measures_the_gap_between_the_faces(h):
+    """The grids' nodes lie up to a cell off the faces, by another amount in each body: two touching blocks were a
+    millimetre apart or inside each other, and 1 N gave 15,000 MPa. Pushed at its side the upper block is a beam held at
+    its top, F L^3 / (3 E I) with all the load at the far end being the most it can give; its bending stress is
+    F L / 2 over I / c = 10^3 / 6, and the clamped edge raises that a few times."""
+    r = stacked("voxel", (-1, 0, 0), h=h, top_held=True)
+    assert r["max_displacement"] < 1 * 20 ** 3 / (3 * 200000 * 10 ** 4 / 12)
+    assert r["max_von_mises"] < 5 * 1 * 10 / (10 ** 3 / 6)
+    r = stacked("voxel", (0, 0, -1000), h=h)
+    z, down = sunk(r, (0, 0), 5, 24, 36)
+    columns = 1000 / 200000 * (20 / 20 ** 2 + (z - 20) / 10 ** 2)  # F L / (A E) of the cube and of the block up to z
+    assert columns < down < columns + dent(1000, 10, 200000, 0.29)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+
+
+def test_the_height_of_a_face_over_a_point():
+    """A flat face 1 mm up is 1 mm away also past its edge, a tilted one follows its slope, and the underside of a
+    ball of radius 5 that rests at height 2 is 2 + 5 - sqrt(25 - d^2) up at a distance d from the middle."""
+    from build123d import Rot, Sphere
+    from openswx.analysis.fea import face_heights
+    up = np.array([0.0, 0.0, 1.0])
+    at = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, -4.0, 0.5]])
+    flat = min((Pos(0, 0, 1) * Box(6, 6, 2, align=LOW)).faces(), key=lambda f: f.center().Z)
+    assert face_heights(flat, up, at) == pytest.approx([1, 1, 0.5], abs=1e-9)
+    tilted = min((Rot(0, 30, 0) * Box(6, 6, 2, align=LOW)).faces(), key=lambda f: f.normal_at().Z)
+    assert face_heights(tilted, up, at) == pytest.approx([0, -3 * math.tan(math.radians(30)), -0.5], abs=1e-9)
+    ball = (Pos(0, 0, 7) * Sphere(5)).faces()[0]
+    assert face_heights(ball, up, at) == pytest.approx([2, 7 - 4, 7 - 3 - 0.5], abs=1e-6)
+
+
+@pytest.mark.parametrize("mesh, h", [("voxel", 2.0), ("voxel", 3.5), ("tetrahedral", 4.0)])
+@pytest.mark.parametrize("width", [20, 13])
+def test_contact_between_components_of_an_assembly(mesh, h, width):
+    """The faces of a component as it is placed are other copies than those of the body that is solved, and the blocks'
+    touching faces lie in one place (at the same width they differ in nothing but their side): the voxel mesh joined a
+    block to itself and called the upper one not held. F / E (L / A + L / A), and at 13 mm the dent in the wider one."""
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    for name, w in (("Low", 20), ("High", width)):
+        block(name, w, w, 17)
+        call("set_material", {"name": "AISI 1020"})
+    call("new_assembly", {"name": "Stack"})
+    call("insert_component", {"source": "Low", "position": [0.1, 0.2, 0.3]})
+    call("insert_component", {"source": "High", "position": [0.1 + (20 - width) / 2, 0.2 + (20 - width) / 2, 17.3]})
+    faces = call("get_topology", {})["faces"]
+
+    def face(name, up):
+        return next(f["id"] for f in faces if f["id"].startswith(name) and f["normal"][2] * up > 0.99)
+    call("simulation_add_fixture", {"face": face("Low", -1)})
+    call("simulation_add_contact", {"face1": face("Low", 1), "face2": face("High", -1)})
+    call("simulation_add_force", {"face": face("High", 1), "force": [0, 0, -1000]})
+    r = call("simulation_run", {"mesh": mesh, "element_size": h})
+    steel = S.APP.documents["Low"].material
+    E, nu = steel["elastic_modulus"], steel["poisson"]
+    z, down = sunk(S.APP.sim_result[1], (10.1, 10.2), width / 2, 20, 31)
+    columns = 1000 / E * (17 / 20 ** 2 + (z - 17.3) / width ** 2)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3) and r["contact_pairs_closed"] > 0
+    if width == 20:  # (one bar of an even section; in 3.5 mm voxels one solid bar of this size comes out 16% off too)
+        assert down == pytest.approx(columns, rel=0.2 if h == 3.5 else 0.15)
+    else:
+        assert columns < down < columns + dent(1000, 13, E, nu)
+
+
+def test_contact_pushes_out_of_the_first_face_at_any_angle():
+    """Two blocks touch, so the way from one face to the other is a round-off of either sign: in a tilted assembly the
+    contact pulled in half of the positions. The first block's top looks up its own z."""
+    from openswx.commands.support import _resolve_study
+    for name, w in (("Low", 20), ("High", 13)):
+        block(name, w, w, 17.1)
+    call("new_assembly", {"name": "Tilted"})
+    call("insert_component", {"source": "Low", "position": [0, 0, 0]})
+    call("insert_component", {"source": "High", "position": [1, 1, 17.1]})
+    faces = call("get_topology", {})["faces"]
+    top, foot = (next(f["id"] for f in faces if f["id"].startswith(name) and f["normal"][2] * up > 0.99)
+                 for name, up in (("Low", 1), ("High", -1)))
+    call("simulation_add_contact", {"face1": top, "face2": foot})
+    asm = S.APP.active_doc
+    for k in range(20):
+        turn = [0.02 * k, 0.31, -0.013 * k]
+        R = asm.component("Low-1").matrix(np.array([*turn, 0, 0, 0]))[0]
+        for name, at in (("Low-1", [0, 0, 0.7 * k]), ("High-1", [1, 1, 0.7 * k + 17.1])):
+            asm.component(name).x = np.array([*turn, *(R @ at)])
+        (contact,) = _resolve_study(asm)[2]
+        assert contact["axis"] == pytest.approx(R[:, 2], abs=1e-9)
 
 
 @pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("tetrahedral", 5.0), ("tetrahedral", 3.5), ("voxel", 5.0), ("voxel", 2.5)])
