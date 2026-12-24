@@ -78,6 +78,29 @@ def test_switching_the_drawings_unit_converts_and_switching_back_gives_what_was_
     assert frames()[0]["tolerance"] == 0.005
 
 
+@pytest.mark.parametrize("before, units, tolerance, width", [("mm", "in", "0.05", "2.362"), ("in", "mm", "1.27", "60")])
+def test_an_export_is_in_the_documents_own_unit(before, units, tolerance, width, tmp_path):
+    """A sheet exported before it was shown took the unit of the drawing shown last: 0.05 in was printed as 1.27, and a
+    60 mm wide plate in an inch document as 60. 60 / 25.4 = 2.362 and 0.05 x 25.4 = 1.27."""
+    plate(units)
+    gid = add(0.05, unit="in")["id"]
+    sheet = S.APP.active_doc.drawing["sheets"][0]
+    sheet["dims"] = [{"id": "Dim1", "view": sheet["views"][0]["id"], "kind": "horizontal", "a": [0, 0], "b": [60, 0], "offset": 10}]
+    ours = S.APP.active_doc.name
+    call("new_part", {"name": "Other"})  # a drawing in another unit is shown in between
+    call("create_sketch", {"plane": "Front"})
+    call("sketch_rectangle", {"sketch": "Sketch1", "corner1": [0, 0], "corner2": [10, 10]})
+    call("extrude", {"sketch": "Sketch1", "depth": 5})
+    call("set_units", {"units": before})
+    call("create_drawing", {})
+    call("activate_document", {"name": ours})
+    out = call("export_drawing", {"path": str(tmp_path / "plate.svg")})["path"]
+    with open(out, encoding="utf-8") as f:
+        svg = f.read().replace("\n", "")
+    assert re.findall(rf'<rect data-ann="{gid}"[^>]*/><text[^>]*>([^<]*)<', svg)[1] == tolerance
+    assert f">{width}<" in svg
+
+
 @pytest.mark.parametrize("value, unit, to, text", [
     (0.005, "in", "mm", "0.127"), (0.0005, "in", "mm", "0.0127"), (0.0001, "in", "mm", "0.00254"),
     (0.0625, "in", "mm", "1.5875"), (0.12345, "in", "mm", "3.13563"), (1, "in", "mm", "25.4"),
