@@ -506,46 +506,30 @@ def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
     return coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsc()
 
 
-def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, fdofs, max_iter: int = 30):
-    """Frictionless no-penetration contact by node pairs (each node of face a with its nearest node of face b
-    across the contact normal): penalty springs active only while the pair is closed, weak springs otherwise so
-    a separated body does not drift. Returns the stiffness with the final springs, and the displacements."""
-    from openswx.analysis.fea import _pair_matrix, at_rest, settled
-    pairs = []
-    for con in contacts:
-        ax = np.asarray(con["axis"], float)
-        ax = ax / np.linalg.norm(ax)
-        Pp = np.eye(3) - np.outer(ax, ax)
-        na, nb = model.nodes_on(con["a"]), model.nodes_on(con["b"])
-        cb = model.P[nb]
-        for i in na:
-            dvec = cb - model.P[i]
-            j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
-            pairs.append((int(i), int(j), ax, float(np.dot(model.P[j] - model.P[i], ax))))
-    loose = held(pairs)  # (with every contact closed, the most that can hold it)
-    free = settled(free, loose)
-    nn, h = model.nn, model.h
-    k_pen = 10 * E * h / max(1, len(pairs) ** 0.5)
-    k_soft = 1e-7 * E * h
-    active = np.zeros(len(pairs), bool)
-    U = np.zeros(3 * nn)
-    for _ in range(max_iter):
-        Kt = (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc()
-        Fc = F.copy()
-        for (i, j, ax, g), act in zip(pairs, active):
-            if act:  # the spring closes at the actual gap, not at zero
-                Fc[3 * i: 3 * i + 3] += k_pen * g * ax
-                Fc[3 * j: 3 * j + 3] -= k_pen * g * ax
-        U = np.zeros(3 * nn)
-        U[free] = _sym_lu(Kt[free][:, free]).solve(Fc[free])
-        Uv = U.reshape(-1, 3)
-        new = np.array([g + np.dot(Uv[j] - Uv[i], ax) for (i, j, ax, g) in pairs]) <= 1e-9
-        if np.array_equal(new, active):
-            break
-        active = new
-    held([p for p, on in zip(pairs, active) if on])
-    model.contact_closed = int(active.sum())
-    return (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc(), at_rest(U, loose, fdofs)
+def _shapes(model: Model, face, points: np.ndarray, ax: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(nodes, weights) of points on the face: the 6-node triangle over each, seen along ax, the nearest in height where
+    the face folds over itself. Triangles have straight sides here, so a point by a curved edge can lie just outside all
+    of them: it takes the one it is least outside of."""
+    tr = model.face_tris(face)
+    e1 = np.cross(ax, np.eye(3)[int(np.argmin(np.abs(ax)))])
+    e1 /= np.linalg.norm(e1)
+    P2, high = model.P[tr[:, :3]] @ np.stack([e1, np.cross(ax, e1)], 1), model.P[tr[:, :3]] @ ax
+    a, u, v = P2[:, 0], P2[:, 1] - P2[:, 0], P2[:, 2] - P2[:, 0]
+    den = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+    ok = np.abs(den) > 1e-9 * (np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1))
+    tr, high, a, u, v, den = tr[ok], high[ok], a[ok], u[ok], v[ok], den[ok]
+    if not len(tr):
+        raise ValueError("no mesh found on a contact face; reduce element_size")
+    nodes, L = np.empty((len(points), 6), int), np.empty((len(points), 2))
+    for k, p in enumerate(points):
+        x = np.array([p @ e1, p @ np.cross(ax, e1)]) - a
+        l2, l3 = (x[:, 0] * v[:, 1] - x[:, 1] * v[:, 0]) / den, (u[:, 0] * x[:, 1] - u[:, 1] * x[:, 0]) / den
+        l1 = 1 - l2 - l3
+        out = np.maximum(0, -np.minimum(np.minimum(l1, l2), l3) - 1e-6)
+        off = np.abs(l1 * high[:, 0] + l2 * high[:, 1] + l3 * high[:, 2] - p @ ax) / model.h
+        t = int(np.argmin(out + np.where(out > 0.5, np.inf, off))) if (out <= 0.5).any() else int(np.argmin(out))
+        nodes[k], L[k] = tr[t], (l2[t], l3[t])
+    return nodes, tri_shape_values(L)
 
 
 def solve_static(body, material: dict, fixtures: list, loads: list, element_size: float | None = None,
@@ -563,7 +547,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
-    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, settled, strength, unit_ties
+    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, contacts_of, settled, solve_contact, strength, unit_ties
     contacts = [c for c in connectors or [] if c.get("contact")]
     check_one_way(contacts)
     springs = [c for c in connectors or [] if not c.get("contact")]
@@ -579,17 +563,17 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     fdofs = model.fixed_dofs(fixtures)
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
 
-    def held(pairs):
-        if not model.solids:
-            return np.zeros((3 * model.nn, 0))
+    bodies = None
+    if model.solids or contacts:
         body, at = np.zeros(model.nn, int), np.full(model.nn, -1)
         body[model.T] = model.dom[:, None] - 1
         at[model.T] = model.region[:, None]
-        return check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), ties, pairs, F)
+        bodies = (model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), ties)
     if contacts:
-        K, U = _solve_contact(model, K, F, free, contacts, E, held, fdofs)
+        con = contacts_of(contacts, model.h, E, model.nn, lambda *a: _shapes(model, *a))
+        U, closed, K, steps = solve_contact(K, F, free, fdofs, con, bodies, E, model.h, _sym_lu)
     else:
-        loose = held([])
+        loose = check_held(*bodies, None, F) if bodies else np.zeros((3 * model.nn, 0))
         solve = settled(free, loose)
         U = np.zeros(3 * model.nn)
         U[solve] = _sym_lu(K[solve][:, solve]).solve(F[solve])
@@ -606,7 +590,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
            **strength(material, own, model.region, yields), "reaction": reaction.tolist(), "applied": F.reshape(-1, 3).sum(axis=0).tolist(),
            "_materials_at": parts, "_grid": model.grid(vm=vm, U=U.reshape(-1, 3), sig=sig)}
     if contacts:
-        out["contact_pairs_closed"] = getattr(model, "contact_closed", 0)
+        out["contact_pairs_closed"], out["contact_iterations"] = int(closed.sum()), steps
     if _keep:
         out["_model"] = (model, K, free, U)
     return out

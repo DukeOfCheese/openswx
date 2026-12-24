@@ -741,18 +741,105 @@ def test_voxel_contact_measures_the_gap_between_the_faces(h):
 
 
 def test_the_height_of_a_face_over_a_point():
-    """A flat face 1 mm up is 1 mm away also past its edge, a tilted one follows its slope, and the underside of a
-    ball of radius 5 that rests at height 2 is 2 + 5 - sqrt(25 - d^2) up at a distance d from the middle."""
+    """A flat face 1 mm up is 1 mm away, a tilted one follows its slope, and the underside of a ball of radius 5 that
+    rests at height 2 is 2 + 5 - sqrt(25 - d^2) up at a distance d from the middle. Past its edge a face is nowhere."""
     from build123d import Rot, Sphere
-    from openswx.analysis.fea import face_heights
+    from openswx.analysis.fea import crossings
     up = np.array([0.0, 0.0, 1.0])
-    at = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, -4.0, 0.5]])
+    at = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, -2.9, 0.5]])
+
+    def heights(face):
+        return [min((t for t, n in c if n[2] < 0), default=None) for c in crossings(face, up, at)]
     flat = min((Pos(0, 0, 1) * Box(6, 6, 2, align=LOW)).faces(), key=lambda f: f.center().Z)
-    assert face_heights(flat, up, at) == pytest.approx([1, 1, 0.5], abs=1e-9)
+    assert heights(flat) == pytest.approx([1, 1, 0.5], abs=1e-9)
     tilted = min((Rot(0, 30, 0) * Box(6, 6, 2, align=LOW)).faces(), key=lambda f: f.normal_at().Z)
-    assert face_heights(tilted, up, at) == pytest.approx([0, -3 * math.tan(math.radians(30)), -0.5], abs=1e-9)
+    assert heights(tilted) == pytest.approx([0, -2.5 * math.tan(math.radians(30)), -0.5], abs=1e-9)
     ball = (Pos(0, 0, 7) * Sphere(5)).faces()[0]
-    assert face_heights(ball, up, at) == pytest.approx([2, 7 - 4, 7 - 3 - 0.5], abs=1e-6)
+    assert heights(ball) == pytest.approx([2, 7 - math.sqrt(25 - 2.5 ** 2), 7 - math.sqrt(25 - 2.9 ** 2) - 0.5], abs=1e-6)
+    assert crossings(flat, up, np.array([[3.1, 0.0, 0.0], [0.0, -4.0, 0.0]])) == [[], []]
+
+
+# --- contact only where the faces lie over each other
+
+def solve_pair(mesh, solids, faces, fixed, load, h, swap=False):
+    """Two bodies in contact: fixed and load as solve_static takes them; swap: the second face picked first."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    a, b = faces
+    ax = [*a.normal_at(a.center())] if a.geom_type.name == "PLANE" else [-c for c in b.normal_at(b.center())]
+    con = {"a": b, "b": a, "axis": [-c for c in ax]} if swap else {"a": a, "b": b, "axis": ax}
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    return solve(Compound(list(solids)), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, [fixed], [load], h,
+                 connectors=[{**con, "contact": True}])
+
+
+def side(sol, way, axis="Z"):
+    """The face of a solid furthest along an axis (way: 1), or back along it (-1)."""
+    return max(sol.faces(), key=lambda f: way * getattr(f.center(), axis))
+
+
+def overhang(middle, length=40, height=20):
+    """A 20 mm cube around x = 0 and on it a block of that length with its middle at x = middle."""
+    low, high = Box(20, 20, 20, align=LOW), Pos(middle, 0, 20) * Box(length, 20, height, align=LOW)
+    return (low, high), (side(low, 1), side(high, -1)), side(low, -1), high
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_beam_that_hangs_over_too_far_tips(mesh, swap):
+    """60 mm long and 45 of them past the edge of the cube, with 1000 N down on its far end: nothing holds the other
+    end down. With the beam's face picked first it was held by the air under it, at a safety factor of 5 or 25."""
+    solids, faces, held, beam = overhang(25, 60, 10)
+    with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+        solve_pair(mesh, solids, faces, held, (side(beam, 1, "X"), (0, 0, -1000)), 5.0, swap)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 4.0), ("voxel", 3.0)])
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_block_tips_when_its_load_is_past_the_edge(mesh, h, swap):
+    """The load is spread over the top, so it acts at the block's middle: 10.2 mm out is over the edge at 10, 9.8 is not.
+    Held, it leans on the edge: more than the 1000 x 20 / (200000 x 400) mm that the cube gives under a central load."""
+    solids, faces, held, high = overhang(10.2)
+    with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+        solve_pair(mesh, solids, faces, held, (side(high, 1), (0, 0, -1000)), h, swap)
+    solids, faces, held, high = overhang(9.8)
+    r = solve_pair(mesh, solids, faces, held, (side(high, 1), (0, 0, -1000)), h, swap)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    assert r["max_displacement"] > 1000 * 20 / (200000 * 400)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_the_order_of_the_faces_does_not_change_the_answer(mesh):
+    """Plates that lie over each other in part, with the load where they do: 20 x 20 mm of contact at the corner."""
+    low, high = Box(40, 40, 10, align=LOW), Pos(20, 20, 10) * Box(40, 40, 10, align=LOW)
+    boss = Pos(10, 10, 20) * Box(10, 10, 5, align=LOW)
+    high = (high + boss).solids()[0]
+    got = [solve_pair(mesh, (low, high), (side(low, 1), side(high, -1)), side(low, -1), (side(high, 1), (0, 0, -1000)), 5.0, swap)
+           for swap in (False, True)]
+    for r in got:
+        assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    for key in ("max_displacement", "max_von_mises", "contact_pairs_closed"):
+        assert got[0][key] == pytest.approx(got[1][key], rel=1e-6)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_contact_points_stay_inside_the_overlap(swap):
+    """The pressure spread over a whole plate from a block in its corner. The overlap here is x 0..20, y 0..20: no point
+    is outside it, its corners are in, and there is a point near every place in it."""
+    from openswx.analysis.fea import contact_points
+    low, high = Box(40, 40, 10, align=LOW), Pos(20, 20, 10.5) * Box(40, 40, 10, align=LOW)
+    a, b = side(low, 1), side(high, -1)
+    c = contact_points({"a": b, "b": a, "axis": [0, 0, -1]} if swap else {"a": a, "b": b, "axis": [0, 0, 1]}, 4.0)
+    x = c["a"][:, :2]
+    assert x.min() > -1e-3 and x.max() < 20 + 1e-3
+    for corner in ((0, 0), (0, 20), (20, 0), (20, 20)):
+        assert np.linalg.norm(x - corner, axis=1).min() < 1e-3
+    for u in range(1, 20, 3):
+        for v in range(1, 20, 3):
+            assert np.linalg.norm(x - (u, v), axis=1).min() < 2.0
+    assert c["gap"] == pytest.approx(np.full(len(x), 0.5), abs=1e-9)
 
 
 @pytest.mark.parametrize("mesh, h", [("voxel", 2.0), ("voxel", 3.5), ("tetrahedral", 4.0)])
@@ -848,7 +935,7 @@ def test_contact_on_faces_that_wrap_round_is_refused(kind, swap, mesh):
 
 
 @pytest.mark.parametrize("kind, mesh", [("ball on a plate", "voxel"), ("roller on a plate", "voxel"), ("shallow cylinders", "voxel"),
-                                        ("shallow cylinders", "tetrahedral")])
+                                        ("shallow cylinders", "tetrahedral"), ("ball on a plate", "tetrahedral"), ("roller on a plate", "tetrahedral")])
 @pytest.mark.parametrize("swap", [False, True])
 def test_contact_that_pushes_one_way_is_still_solved(kind, swap, mesh):
     """Where one of the faces is flat, or both nearly are, the push is along its normal however round the other is."""
