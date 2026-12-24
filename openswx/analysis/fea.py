@@ -199,93 +199,178 @@ def _way(motion: np.ndarray, coords: np.ndarray, body: np.ndarray, size: float) 
     return q, t, bool(np.linalg.norm(each[q, 3:]) > 0.3 * np.linalg.norm(t))
 
 
-def _by_size(motions: np.ndarray, coords: np.ndarray, body: np.ndarray, size: float) -> np.ndarray:
-    """Rigid motions combined so that the loads' work on them is a net force on a body, or a net moment on it over its own
-    length (half the diagonal of its box): the same for a small body on a large one as alone, in any mesh and any unit."""
-    if not motions.shape[1]:
-        return motions
-    n, middle = len(motions) // 6, coords.mean(axis=0)
-    own = np.zeros((6 * n, 6 * n))
+def _own_frames(coords: np.ndarray, body: np.ndarray, n: int, size: float) -> tuple[np.ndarray, list, np.ndarray]:
+    """For each body, how fast its middle goes and how fast it turns over its own length (half the diagonal of its box) in
+    a rigid motion, as a matrix (6 n, 6 n); also the middles and the lengths. What works on these is a net force and a
+    net moment over that length: the same for a small body on a large one as alone, in any mesh and any unit."""
+    own, middles, lengths = np.zeros((6 * n, 6 * n)), [], np.zeros(n)
     for q in range(n):
         lo, hi = coords[body == q].min(axis=0), coords[body == q].max(axis=0)
-        x, y, z = (0.5 * (lo + hi) - middle) / size
+        middles.append(0.5 * (lo + hi))
+        lengths[q] = 0.5 * np.linalg.norm(hi - lo) or size
+        x, y, z = (middles[q] - coords.mean(axis=0)) / size
         c = 6 * q
         own[c:c + 3, c:c + 3] = np.eye(3)
-        own[c:c + 3, c + 3:c + 6] = [[0, z, -y], [-z, 0, x], [y, -x, 0]]  # (how fast its middle goes when it turns)
-        own[c + 3:c + 6, c + 3:c + 6] = np.eye(3) * 0.5 * np.linalg.norm(hi - lo) / size
-    W = own @ motions
-    return motions @ np.linalg.inv(np.linalg.cholesky(W.T @ W)).T
+        own[c:c + 3, c + 3:c + 6] = [[0, z, -y], [-z, 0, x], [y, -x, 0]]
+        own[c + 3:c + 6, c + 3:c + 6] = np.eye(3) * lengths[q] / size
+    return own, middles, lengths
 
 
-SIDEWAYS, TIPPING = 1e-5, 1e-6  # the part of the loads that may push a way nothing holds, and that may tip a body
-
-
-def _off_axis(motion: np.ndarray, work: float, F: np.ndarray, size: float) -> float:
-    """How far the loads pass from the axis that a motion turns round (mm): their work on it over how much it turns."""
-    turn = np.linalg.norm(motion.reshape(-1, 6)[:, 3:], axis=1).max() / size
-    return work / (turn * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()) if turn > 0 else math.inf
-
-
+SIDEWAYS, TIPPING = 1e-5, 1e-6  # the part of its load that may push a body a way nothing holds, and that may tip it
 OFF_MIDDLE = 0.01  # of an element: how far off the point it stands on a ball may be loaded, as the mesh places it no better
+ROUND_OFF = 1e-10  # of all loads together
+
+
+def left_over(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, rates=None) -> tuple:
+    """What the loads do that nothing balances, with each body as a rigid one. The fixed nodes and the connectors hold a
+    body both ways, a contact point only pushes: the pushes, none of them a pull, are found that balance the loads best
+    (least squares with positive unknowns, Lawson and Hanson), and the remainder is the motion that nothing stops,
+    tipping over an edge included. B and rates: as in check_held.
+
+    It is judged for each group of bodies that would move together, against the load on that group alone: a heavy part
+    elsewhere excuses nothing. Bodies are of one group when a connector, or a contact that carries load, stands in the
+    way of one moving without the other. The load on a group is the sum of the forces on it as arrows, so two that
+    oppose each other count as nothing: they press it on nothing. Or it is what its neighbours put through it, half the
+    sum of their pushes, for a part that is loaded only by those that stand on it.
+
+    Returns (motions that nothing resists even both ways, as columns of (3 nodes, motions), groups), each group with its
+    bodies, its load, the motion (6 n), and what is left over (6 n: force, and moment over the body's length, of each
+    body): slides, along those motions, and all."""
+    from scipy.optimize import nnls
+    n = len(names)
+    flat, size = _rigid(coords, body, n)
+    ways = _unresisted(flat, fixed, ties)
+    if not ways.shape[1]:
+        return flat @ ways, []
+    own = _own_frames(coords, body, n, size)[0]
+    W = own @ ways
+    ways = ways @ np.linalg.inv(np.linalg.cholesky(W.T @ W)).T
+    left = ways.T @ (flat.T @ F)
+    loose = _unresisted(flat, fixed, ties, B)
+    free = np.linalg.qr(np.linalg.lstsq(ways, loose, rcond=None)[0])[0]
+    slides = own @ ways @ (free @ (free.T @ left))
+    contact = B is not None and B.shape[0] > 0
+    G, push = np.zeros((0, 6 * n)), np.zeros(0)
+    if contact:
+        G = B @ flat if rates is None else rates
+        A = ways.T @ G.T
+        push = nnls(A, -left, maxiter=max(300, 10 * A.shape[1]))[0]
+        left = left + A @ push
+        G, push = G[push > 0], push[push > 0]
+    motion = ways @ left
+    each = [np.where(np.arange(6 * n) // 6 == q, motion, 0.0) for q in range(n)]
+    speed = [np.linalg.norm(own @ m) for m in each]
+    at = np.linalg.norm(G.reshape(len(G), n, 6)[:, :, :3], axis=2) > 1e-6  # which bodies each push is between
+    joined = np.eye(n, dtype=bool)
+    for q in range(n):
+        if speed[q] <= 1e-9 * max(speed):
+            continue
+        for row in at[(np.abs(G @ each[q]) > 1e-3 * speed[q]) & at[:, q]]:
+            joined[q, row] = True
+        for K in ties:
+            force = K @ (flat @ each[q])
+            if force @ (flat @ each[q]) > 1e-6 * speed[q] ** 2:
+                joined[q, np.unique(body[np.nonzero(np.abs(force) > 1e-9 * np.abs(force).max())[0] // 3])] = True
+    held = np.array([np.linalg.norm(ways[6 * q:6 * q + 6]) < 1e-9 for q in range(n)])
+    joined[held], joined[:, held] = False, False
+    from scipy.sparse.csgraph import connected_components
+    kind = connected_components(joined, directed=False)[1]
+    loads = np.array([F.reshape(-1, 3)[body == q].sum(axis=0) for q in range(n)])
+    all_left = own @ motion
+    groups = []
+    for g in np.unique(kind[~held]):
+        mine = np.nonzero((kind == g) & ~held)[0]
+        pushes = 0.0
+        for q in np.setdiff1d(np.arange(n), mine):
+            between = at[:, q] & at[:, mine].any(axis=1)
+            pushes += np.linalg.norm(push[between] @ G[between][:, 6 * q:6 * q + 3])
+        only = np.isin(np.arange(6 * n) // 6, mine)
+        groups.append({"bodies": mine, "load": max(float(np.linalg.norm(loads[mine].sum(axis=0))), 0.5 * float(pushes)),
+                       "motion": np.where(only, motion, 0.0), "slides": np.where(only, slides, 0.0),
+                       "all": np.where(only, all_left, 0.0), "size": size, "free": ways @ free, "own": own})
+    return flat @ loose, groups
+
+
+def _off_axis(group: dict, left: np.ndarray, motion: np.ndarray) -> float:
+    """How far a group's load passes from the axis that a motion turns it round (mm): the work of what is left over on the
+    motion, over how much it turns and the load."""
+    turn = np.linalg.norm(motion.reshape(-1, 6)[:, 3:], axis=1).max() / group["size"]
+    return float(left @ left) / (turn * group["load"]) if turn * group["load"] > 0 else math.inf
+
+
+def _take_off(F: np.ndarray, coords: np.ndarray, body: np.ndarray, n: int, left: np.ndarray, size: float) -> np.ndarray:
+    """The loads without a net force and moment on each body, (6 n) as left_over gives them. It is taken off where the body
+    is loaded, by how much."""
+    _own, middles, lengths = _own_frames(coords, body, n, size)
+    F = F.copy()
+    for q in range(n):
+        want = left[6 * q:6 * q + 6]
+        if not want.any():
+            continue
+        nodes = np.nonzero(body == q)[0]
+        x = (coords[nodes] - middles[q]) / lengths[q]
+        J = np.zeros((len(nodes), 3, 6))
+        J[:, :, :3] = np.eye(3)
+        for k in range(3):
+            J[:, :, 3 + k] = np.cross(np.eye(3)[k], x)
+        load = np.linalg.norm(F.reshape(-1, 3)[nodes], axis=1)
+        for w in (load, np.ones(len(nodes))):  # (a body with no load of its own: over all of it)
+            if not w.any():
+                continue
+            Q = np.einsum("i,ikp,ikr->pr", w / w.sum(), J, J)
+            z = np.linalg.lstsq(Q, want, rcond=1e-9)[0]
+            if np.linalg.norm(Q @ z - want) <= 1e-6 * np.linalg.norm(want):
+                F.reshape(-1, 3)[nodes] -= (w / w.sum())[:, None] * (J @ z)
+                break
+    return F
 
 
 def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, tol: float | None = None,
-               rates=None, miss: float = 0.0) -> np.ndarray:
+               rates=None, miss: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Refuse a study when the loads can move one of its bodies freely: such a motion has no answer (the solver's would
-    be round-off, 1e11 mm say). Each body is taken as rigid. The fixed nodes and the connectors hold it both ways; a
-    contact point only pushes. So the loads are held when pushes of the contact points, none of them a pull, balance
-    what the rest leaves: the least-squares problem with only positive unknowns (Lawson and Hanson), whose remainder is
-    the motion that nothing stops, tipping over an edge included. Motions that nothing resists and no load pushes are
-    returned, as the columns of (3 nodes, motions): the solver has to choose among them, see settled(). body: the body
-    of each node, numbered as names. ties: the matrix of each connector at a stiffness of 1 N/mm, one for each way it
-    holds (unit_ties): a soft spring holds a body as surely as a stiff one, it only gives more. B: how fast each contact
-    point opens with the nodes' displacements (None: no contact); rates: the same for the bodies' rigid motions, where it
-    is not B's.
-    Left over may be, of all the loads together: SIDEWAYS along a motion that nothing resists even both ways, such as a
-    block sliding on a plate. A force typed with two decimals is off by up to 0.005 N in each direction, 0.0087 N in all,
-    which is that part of 1000 N; the solver leaves it out, and the least friction would hold it. And TIPPING of what
-    has to be held by pushing: the solver has only weak springs for that, and a part past an edge has to be refused, so it
-    is as little as the places of the contact points allow (1e-5 mm on a 20 mm block). Moments count over the length of
-    the body, see _by_size(). tol: one number for both instead. miss: how far (mm) the loads may pass from the axis they would
-    turn a body round."""
-    from scipy.optimize import nnls
-    flat, size = _rigid(coords, body, len(names))
-    total = np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
-    open_ways = _unresisted(flat, fixed, ties)
-    if not open_ways.shape[1]:
-        return flat @ open_ways
-    open_ways = _by_size(open_ways, coords, body, size)
-    left = open_ways.T @ (flat.T @ F)
-    loose = _unresisted(flat, fixed, ties, B)
-    free = np.linalg.qr(np.linalg.lstsq(open_ways, loose, rcond=None)[0])[0]
-    slides = free @ (free.T @ left)
-    if B is not None and B.shape[0]:
-        A = open_ways.T @ (B @ flat if rates is None else rates).T
-        left = left + A @ nnls(A, -left, maxiter=max(300, 10 * A.shape[1]))[0]
-    if np.linalg.norm(slides) > (tol or SIDEWAYS) * total or np.linalg.norm(left - slides) > (tol or TIPPING) * total:
-        if miss and _off_axis(open_ways @ left, left @ left, F, size) <= miss:
-            return flat @ loose
-        q, t, turns = _way(open_ways @ left, coords, body, size)
+    be round-off, 1e11 mm say). See left_over() for how that is found. body: the body of each node, numbered as names.
+    ties: the matrix of each connector at a stiffness of 1 N/mm, one for each way it holds (unit_ties): a soft spring
+    holds a body as surely as a stiff one, it only gives more. B: how fast each contact point opens with the nodes'
+    displacements (None: no contact); rates: the same for the bodies' rigid motions, where it is not B's.
+
+    Left over may be, of the load on the bodies that would move: SIDEWAYS along a motion that nothing resists even both
+    ways, such as a block sliding on a plate. A force typed with two decimals is off by up to 0.005 N in each direction,
+    0.0087 N in all, which is that part of 1000 N, and the least friction would hold it. And TIPPING of what has to be
+    held by pushing: the solver has only weak springs for that, and a part past an edge has to be refused, so it is as
+    little as the places of the contact points allow (1e-5 mm on a 20 mm block). tol: one number for both instead. miss:
+    how far (mm) the load may pass from the axis it would turn a body round.
+
+    Returns the motions that nothing resists and no load pushes, as the columns of (3 nodes, motions), for the solver
+    has to choose among them, see settled(); and the loads."""
+    loose, groups = left_over(coords, body, names, fixed, ties, B, F, rates)
+    noise = ROUND_OFF * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
+    for g in groups:
+        slides, rest = np.linalg.norm(g["slides"]), np.linalg.norm(g["all"] - g["slides"])
+        if slides <= (tol or SIDEWAYS) * g["load"] + noise and rest <= (tol or TIPPING) * g["load"] + noise:
+            continue
+        if miss and _off_axis(g, g["all"], g["motion"]) <= miss:
+            continue
+        q, t, turns = _way(g["motion"], coords, body, g["size"])
         how = ("turn or tip over" if turns else
                "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(t / np.linalg.norm(t), 6)) + "]")
         raise ValueError(f"{names[q]} is not held: the loads make it {how}, and no fixture, connector or closed contact stops "
                          "that (contact is frictionless and only pushes): add a fixture or a connector")
-    return flat @ loose
+    return loose, F
 
 
 def balanced(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, miss: float) -> np.ndarray:
     """The loads, put straight above the points B that touch first where they miss them by less than that (mm). A ball
     stands on one point, and it would roll until another one touched. A moment does it, so the force stays as it is."""
-    flat, size = _rigid(coords, body, len(names))
-    V = _unresisted(flat, fixed, ties, B)
-    push = V.T @ (flat.T @ F)
-    if not push.any() or _off_axis(V @ push, push @ push, F, size) > miss or not _way(V @ push, coords, body, size)[2]:
-        return F
-    turns = [flat[:, 6 * q + 3:6 * q + 6].reshape(-1, 3, 3).copy() for q in range(len(names))]
-    for q, turn in enumerate(turns):  # round the body's own middle: a moment, and no force
-        turn[body == q] -= turn[body == q].mean(axis=0)
-    W = np.concatenate(turns, axis=2).reshape(len(flat), -1)
-    return F - W @ np.linalg.lstsq((flat @ V).T @ W, push, rcond=1e-6)[0]
+    for g in left_over(coords, body, names, fixed, ties, B, F)[1]:
+        own, free, n = g["own"], g["free"], len(names)
+        motion = free @ (free.T @ (own.T @ g["slides"]))
+        if not g["slides"].any() or not _way(motion, coords, body, g["size"])[2] or _off_axis(g, g["slides"], motion) > miss:
+            continue
+        turns = np.concatenate([np.arange(6 * q + 3, 6 * q + 6) for q in g["bodies"]])
+        left = np.zeros(6 * n)
+        left[turns] = np.linalg.lstsq((own @ free)[turns].T, (own @ free).T @ g["slides"], rcond=1e-6)[0]
+        F = _take_off(F, coords, body, n, left, g["size"])
+    return F
 
 
 def unit_ties(connectors: list, matrix) -> list:
@@ -625,7 +710,8 @@ def rolls_away(con: dict, coords: np.ndarray, body: np.ndarray, F: np.ndarray):
         heights = [np.average((coords[own] - r["touch"]) @ r["up"], weights=load[own])] if own.any() else []
         heights += [float(((p - r["touch"]) @ r["up"]).max()) for k, node, p in con["places"]
                     if k != r["of"] and body[node] == q]
-        if heights and max(heights) > r["radius"]:
+        down = -(F.reshape(-1, 3)[own] @ r["up"]) @ ((coords[own] - r["touch"]) @ r["up"] - r["radius"])  # (> 0: rolls on)
+        if heights and (max(heights) > r["radius"] or down > 0):
             use[mine] = True
     if not use.any():
         return None
@@ -653,7 +739,7 @@ def close_contact(K, F: np.ndarray, free: np.ndarray, con: dict, soft: float, fa
     U = np.zeros(len(F))
     closed = np.zeros(len(gap), bool)  # (first whether the loads just part them, then from the points that touch)
     best, seen, plain = (0.5 * (k * np.minimum(gap, 0) ** 2).sum(), U), set(), True
-    small = 1e-6 * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
+    small = 1e-9 * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
     for it in range(1, CONTACT_STEPS + 1):
         C = B[closed]
         Kt = (base + C.T @ diags(k[closed]) @ C).tocsr()
@@ -661,7 +747,8 @@ def close_contact(K, F: np.ndarray, free: np.ndarray, con: dict, soft: float, fa
         new[free] = factor(Kt[free][:, free].tocsc()).solve((F - C.T @ (k[closed] * gap[closed]))[free])
         sep = gap + B @ new
         wrong = (sep <= 0) != closed
-        if (k[wrong] * np.abs(sep[wrong])).sum() <= small:
+        off, on = (np.bincount(con["of"], k * np.abs(sep) * w) for w in (wrong, closed & ~wrong))
+        if (off <= 1e-6 * on + small).all():  # (each contact by the force it carries itself)
             return new, closed, Kt, it
         if plain:
             seen.add(closed.tobytes())
@@ -948,7 +1035,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     if contacts:
         con = contacts_of(contacts, list(body.solids()), h, E, nn, m["shapes"])
         return _solve_contact(m, Kg, F, free, fdofs, con, bodies, E, material, yields)
-    loose = check_held(*bodies, None, F)
+    loose, F = check_held(*bodies, None, F)
     free = settled(free, loose)
     Kff = Kg[free][:, free]
     if len(free) <= 90000:  # direct: symmetric minimum-degree ordering is ~10x faster than the default here
@@ -999,7 +1086,7 @@ def _tie_matrix(tied, k3, nn):
 def solve_contact(K, F: np.ndarray, free: np.ndarray, fdofs, con: dict, bodies: tuple, E: float, h: float, factor) -> tuple:
     """A study with contact, on either mesh: checked, solved (close_contact) and checked again with only the points that
     are closed in the end. bodies: the first arguments of check_held."""
-    loose = check_held(*bodies, con["B"], F)
+    loose, F = check_held(*bodies, con["B"], F)
     rates = rolls_away(con, bodies[0], bodies[1], F)
     if rates is not None:
         check_held(*bodies, con["B"], F, rates=rates, miss=OFF_MIDDLE * h)

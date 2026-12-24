@@ -1466,6 +1466,90 @@ def test_a_voxel_load_acts_at_the_middle_of_its_face(h, middle, wide):
     assert lean == pytest.approx(100 * middle / (2000 * h ** 2 * (rows ** 2 - 1) / 12), rel=0.005)
 
 
+def solve_loads(mesh, solids, contacts, fixed, loads, h):
+    """As solve_contacts, with several loads."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    return solve(Compound(list(solids)), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, fixed, loads, h,
+                 connectors=[{"a": a, "b": b, "axis": [*a.normal_at(a.center())], "contact": True} for a, b in contacts])
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 2.5)])
+@pytest.mark.parametrize("kind", ["roller", "ball"])
+def test_a_load_elsewhere_does_not_hold_a_roller(mesh, h, kind):
+    """100 N on it, 1 mm off its middle, rolls it away, also when a post beside it carries 2000 N or the bed 100 kN: how
+    far off it may be was taken from all loads together."""
+    from build123d import Rot, Sphere
+    bed, post = Box(40, 40, 10, align=LOW), Pos(100, 0, 0) * Box(20, 20, 20, align=LOW)
+    whole = Pos(0, 0, 18) * (Sphere(8) if kind == "ball" else Rot(90, 0, 0) * Cylinder(8, 20))
+
+    def study(off, *others):
+        top = ((whole & Pos(0, 0, 10) * Box(30, 30, 14.5, align=LOW)) + Pos(off, 0, 24) * Box(4, 8, 5, align=LOW)).solids()[0]
+        curve = max((f for f in top.faces() if f.geom_type.name != "PLANE"), key=lambda f: f.area)
+        return (mesh, (bed, top, post), [(side(bed, 1), curve)], [side(bed, -1), side(post, -1)],
+                [(side(top, 1), (0, 0, -100)), *others], h)
+    on_post, on_bed = (side(post, 1), (0, 0, -2000)), (side(bed, 1, "X"), (0, 0, -1e5))
+    for others in ((), (on_post,), (on_bed,)):
+        with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+            solve_loads(*study(1.0, *others))
+    r = solve_loads(*study(0.0, on_post))
+    assert r["reaction"] == pytest.approx([0, 0, 2100], abs=1e-2)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 10.0), ("voxel", 5.0)])
+@pytest.mark.parametrize("where", ["nowhere", "post", "bed", "squeezed"])
+def test_a_sideways_load_counts_against_its_own_body(mesh, h, where):
+    """0.0009 N of 100 N may be left over and 0.5 N not, whatever 100 kN do elsewhere, or pressing on the block itself from
+    both sides: those cancel, and press it on nothing."""
+    bed, foot, post = Box(60, 60, 20, align=LOW), Pos(0, 0, 20) * Box(20, 20, 20, align=LOW), Pos(100, 0, 0) * Box(20, 20, 20, align=LOW)
+    others = {"nowhere": [], "post": [(side(post, 1), (0, 0, -1e5))], "bed": [(side(bed, 1, "X"), (0, 0, -1e5))],
+              "squeezed": [(side(foot, 1, "Y"), (0, -1e5, 0)), (side(foot, -1, "Y"), (0, 1e5, 0))]}[where]
+    for push in (0.0009, 0.5):
+        study = (mesh, (bed, foot, post), [(side(bed, 1), side(foot, -1))], [side(bed, -1), side(post, -1)],
+                 [(side(foot, 1), (push, 0, -100)), *others], h)
+        if push < 0.001:
+            total = 100 + (1e5 if where in ("post", "bed") else 0)
+            assert solve_loads(*study)["reaction"][2] == pytest.approx(total, rel=1e-6)
+        else:
+            with pytest.raises(ValueError, match=r"body 2 is not held: the loads make it slide along \[1, 0, 0\]"):
+                solve_loads(*study)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 10.0), ("voxel", 5.0)])
+def test_a_load_that_comes_through_another_part_counts(mesh, h):
+    """A slab with no load of its own on a cube, and a block with 1000 N on the slab: past the cube's edge by a thousandth
+    of a millimetre it tips the slab. Inside, the slab is held, and stays so beside 100 kN on another part."""
+    cube, slab = Box(20, 20, 20, align=LOW), Pos(5, 0, 20) * Box(50, 20, 10, align=LOW)
+    post = Pos(100, 0, 0) * Box(20, 20, 20, align=LOW)
+    for middle in (9.999, 10.001):
+        block_ = Pos(middle, 0, 30) * Box(10, 10, 10, align=LOW)
+        study = (mesh, (cube, slab, block_, post), [(side(cube, 1), side(slab, -1)), (side(slab, 1), side(block_, -1))],
+                 [side(cube, -1), side(post, -1)], [(side(block_, 1), (0, 0, -1000)), (side(post, 1), (0, 0, -1e5))], h)
+        if middle < 10:
+            assert solve_loads(*study)["reaction"] == pytest.approx([0, 0, 101000], abs=1e-2)
+        else:
+            with pytest.raises(ValueError, match="body [23] is not held: the loads make it turn or tip over"):
+                solve_loads(*study)
+
+
+@pytest.mark.parametrize("small, held", [((0, 0, -10), True), ((0.003, 0, -10), False)])
+def test_rounding_on_one_part_does_not_count_for_another(small, held):
+    """Two feet on a bed, 100 kN and 10 N. 0.5 N to the side is five millionths of the large load and may stay. 0.003 N is
+    more than a hundred thousandth of the small one: a load as small as that needs three more decimals."""
+    bed = Box(120, 60, 20, align=LOW)
+    feet = [Pos(x, 0, 20) * Box(20, 20, 20, align=LOW) for x in (-30, 30)]
+    study = ("voxel", (bed, *feet), [(side(bed, 1), side(f, -1)) for f in feet], [side(bed, -1)],
+             [(side(feet[0], 1), (0.5, 0, -1e5)), (side(feet[1], 1), small)], 5.0)
+    if held:
+        assert solve_loads(*study)["reaction"][2] == pytest.approx(100010, abs=1e-2)
+    else:
+        with pytest.raises(ValueError, match=r"body 3 is not held: the loads make it slide along \[1, 0, 0\]"):
+            solve_loads(*study)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])

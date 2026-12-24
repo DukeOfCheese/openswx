@@ -579,7 +579,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         con = contacts_of(contacts, list(body.solids()), model.h, E, model.nn, lambda *a: _shapes(model, *a))
         U, closed, K, steps = solve_contact(K, F, free, fdofs, con, bodies, E, model.h, _sym_lu)
     else:
-        loose = check_held(*bodies, None, F)
+        loose, F = check_held(*bodies, None, F)
         solve = settled(free, loose)
         U = np.zeros(3 * model.nn)
         U[solve] = _sym_lu(K[solve][:, solve]).solve(F[solve])
