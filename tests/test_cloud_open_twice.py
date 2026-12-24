@@ -100,6 +100,7 @@ def hold_request(monkeypatch, cloud, method, path, held):
 def one_connection(cloud, document_id):
     """The document is open once: one tab, one client, and that client's connection is up."""
     c = D.CLIENTS[document_id]
+    settle(c)  # (opened from disk, it is shown before the applier has read the welcome)
     assert not c.closed and cloud.net.clients[document_id] is c and c.status()["online"]
     assert len(tabs_of(document_id)) == 1 and len(S.APP.documents) == len({id(d) for d in S.APP.documents.values()})
     assert [d for d in S.APP.documents.values() if getattr(d, "_collab", None) is None] == []
