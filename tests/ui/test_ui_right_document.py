@@ -671,6 +671,19 @@ def test_a_tree_drag_and_a_menu_end_when_another_document_is_shown(page):
     unchanged(page)
 
 
+@pytest.mark.parametrize("other", [False, True])
+def test_insert_components_opens_for_the_new_assembly_only(page, other):
+    """An agent's assembly may be on the page by the time the new one is there: nothing is offered for that one."""
+    page.evaluate("T.run('new_assembly', {name: 'Theirs'}).then(() => T.show('Long'))")
+    page.evaluate("T.watch({}, 'new_assembly'); T.doing = app.newAssembly(); 0")
+    page.wait_for_function("T.sent.some((s) => s[0] === 'new_assembly')")
+    if other:  # (it comes up between the new assembly and the page's look at it)
+        page.evaluate("""() => { const f = app.refresh.bind(app); app.refresh = async (...a) => { await T.run('activate_document', {name: 'Theirs'}); return f(...a); }; }""")
+    page.evaluate("async () => { T.release(); await T.doing; delete app.refresh; }")
+    assert page.evaluate("app.model.name === 'Theirs'") is other
+    assert page.evaluate("app.dialogOpen()") is not other
+
+
 def test_an_import_goes_into_the_document_it_was_chosen_for(page, tmp_path):
     """The file box can stay open for long."""
     page.evaluate("(p) => T.run('export_file', {path: p})", str(tmp_path / "Block.step"))

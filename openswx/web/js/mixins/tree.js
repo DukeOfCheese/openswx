@@ -293,7 +293,10 @@ const MIXIN = {
     }
   },
 
-  async newAssembly() { await this.once("new_assembly", () => this.run("new_assembly")); this.insertComponentDialog(); },
+  async newAssembly() {
+    const r = await this.once("new_assembly", () => this.run("new_assembly"));
+    if (this.model.name === r.result.name) this.insertComponentDialog(); // (not when another document came up meanwhile)
+  },
 
   insertComponentDialog() {
     if (this.asmIsCloud()) return this.asmCloudInsertDialog(); // (the Cloud's parts: a local part cannot go in)
