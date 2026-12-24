@@ -8,6 +8,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Assembly meshes and view images preserve the material, part and face colours assigned to components.
 - Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.
 - Opening a part for display and switching tabs skip uncached part volume calculations.
@@ -51,6 +52,11 @@ formats or commands; files are migrated automatically and the change is listed h
 - Switching documents, or leaving a sketch, while a feature, its dimensions or a sketch loads no longer shows them on the
   wrong document or turns the view. Measure and the face-to-feature lookup ignore out-of-date answers.
 - Home stays open when it is opened while the page is starting.
+- Opening the same cloud document from several places at once gives one tab and one connection.
+- A job cancelled too late now says that it finished and that what it did was kept.
+- Sharing a part, or making a cloud document, can be cancelled while it waits for the document to open elsewhere.
+- A part shared while someone here opens the new cloud document stays local, and says so.
+- A cloud part opened while its copy on this computer is read, edited or removed keeps its offline queue.
 
 ## 0.7.3 (2026-12-24)
 

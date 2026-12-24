@@ -124,7 +124,7 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
 def start_job(name: str, args: dict | None = None) -> dict:
     """Start a long command (simulation_run, cfd_external, cfd_internal, plastics_fill, cam_generate, ...) in the
     background and return at once with a job id. Poll job_status(id) for its progress and, when it is done,
-    its result; cancel_job(id) stops it. The application stays usable meanwhile. Any command can be started
+    its result; cancel_job(id) asks it to stop. The application stays usable meanwhile. Any command can be started
     this way; the solvers named above also let other commands run while they compute."""
     from openswx.system import jobs
     from openswx import session as S
@@ -140,7 +140,10 @@ def start_job(name: str, args: dict | None = None) -> dict:
 @command(mutates=False, category="tools", lock=False)  # (answers while the job's own command holds the lock)
 def job_status(id: str | None = None) -> dict:
     """A background job's state (running / done / error / cancelled), progress (0-1, when the solver reports
-    it), seconds so far and - once done - its result. Without an id: every job of this session."""
+    it), seconds so far and - once done - its result. cancel_too_late: true is there when the job was cancelled
+    but finished first: it is then done (or error), and what it did was kept - the changed document, the file it
+    wrote, or a study's or CAM result that later commands use. cancelled means that it stopped, or that its
+    result was dropped. Without an id: every job of this session."""
     from openswx.system import jobs
     if id is None:
         return {"jobs": [jobs.public(j, with_result=False) for j in jobs.all_jobs()]}
@@ -152,8 +155,11 @@ def job_status(id: str | None = None) -> dict:
 
 @command(mutates=False, category="tools", lock=False)
 def cancel_job(id: str) -> dict:
-    """Cancel a running job. Solvers that report progress stop at their next step; others finish their
-    current computation and the result is discarded."""
+    """Ask a running job to stop. One that reports progress stops at its next step and ends as cancelled; any
+    other finishes what it is doing. One that finished all the same ends as done with cancel_too_late: true, and
+    what it did was kept (undo it if it is not wanted); only a calculation that leaves nothing behind (harmonic_run,
+    plastics_gate_advisor, thickness_analysis, ...) ends as cancelled then too, its result dropped. Returns the
+    job's state now and cancel_requested (false: it had ended already); job_status(id) says how it ended."""
     from openswx.system import jobs
     job = jobs.get(id)
     if job is None:
