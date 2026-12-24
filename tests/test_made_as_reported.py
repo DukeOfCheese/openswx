@@ -1155,6 +1155,19 @@ def test_a_block_that_stands_on_its_edge_is_refused(mesh, h, swap, force):
         solve_pair(mesh, (plate, cube), (side(plate, 1), foot), side(plate, -1), (top, (0, 0, force)), h, swap)
 
 
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 4.0)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("force", [-1000, 1000])
+def test_a_flat_bar_in_a_bore_is_refused(mesh, h, swap, force):
+    """A 12 mm square bar in a bore of radius 10: its flat side meets the bore at its two edges, 6 mm off the middle, where
+    the bore's wall is turned by asin(6 / 10) = 37 degrees. One face is flat, so it was solved, and gave 0.5 to 17 mm."""
+    tube = (Cylinder(15, 30, align=LOW) - Cylinder(10, 30, align=LOW)).solids()[0]
+    bar = Box(12, 12, 30, align=LOW)
+    bore = next(f for f in tube.faces() if f.geom_type.name == "CYLINDER" and f.radius < 11)
+    with pytest.raises(ValueError, match="contact 1: where the two faces first touch they are 37 degrees off each other"):
+        solve_pair(mesh, (tube, bar), (bore, side(bar, 1, "X")), side(tube, -1), (side(bar, 1), (force, 0, 0)), h, swap)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])
