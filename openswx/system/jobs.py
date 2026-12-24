@@ -56,22 +56,29 @@ def start(name: str, fn, label: str | None = None) -> str:
         for k in done[:-KEEP]:
             del _jobs[k]
 
+    def end(state: str, result=None, error: str | None = None):
+        # with _lock, which cancel() takes too: a cancel comes before the end (and the job is cancelled) or after it
+        # (and is refused). The state goes last: whoever sees the job ended sees its result or error as well.
+        with _lock:
+            if job["cancel"].is_set():
+                state, result, error = "cancelled", None, None  # (finished after the cancel: its result is not wanted)
+            job.update(result=result, error=error, finished=time.time())
+            if state == "done":
+                job["progress"] = 1.0
+            job["state"] = state
+
     def work():
         _TL.job = job
         try:
-            job["result"] = fn()
-            job["state"] = "cancelled" if job["cancel"].is_set() else "done"
-            if job["state"] == "cancelled":
-                job["result"] = None  # (finished after the cancel: its result is not wanted)
+            end("done", fn())
         except Cancelled:
-            job["state"] = "cancelled"
+            end("cancelled")
         except Exception as exc:  # noqa: BLE001 - reported through the job
-            cause = exc.__cause__
-            job["state"] = "cancelled" if isinstance(cause, Cancelled) or job["cancel"].is_set() else "error"
-            job["error"] = None if job["state"] == "cancelled" else str(exc)
+            if isinstance(exc.__cause__, Cancelled):
+                end("cancelled")
+            else:
+                end("error", error=str(exc))  # (the text is made before the lock is taken)
         finally:
-            job["finished"] = time.time()
-            job["progress"] = 1.0 if job["state"] == "done" else job["progress"]
             _TL.job = None
 
     t = threading.Thread(target=work, name=f"openswx-{jid}", daemon=True)
@@ -98,10 +105,13 @@ def all_jobs() -> list[dict]:
 
 def cancel(jid: str) -> bool:
     job = _jobs.get(jid)
-    if job is None or job["state"] != "running":
+    if job is None:
         return False
-    job["cancel"].set()
-    return True
+    with _lock:  # (held for a moment only, and nothing else is taken inside: see `end` in start)
+        if job["state"] != "running":
+            return False
+        job["cancel"].set()
+        return True
 
 
 def wait(jid: str, timeout: float | None = None) -> dict:
