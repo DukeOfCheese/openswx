@@ -3737,7 +3737,7 @@ Help > Check for Updates: ask the release feed (the GitHub repository in the upd
 collab_sign_in(server: str, email: str | None = None, password: str | None = None, provider: Literal['google', 'github'] | None = None, invite: str | None = None)
 ```
 
-Sign in to an openswx-collab server for live collaboration (shared cloud documents). Give the server's address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an invitation token, for a first sign-in on a server that needs one). The server and a session token are kept in the openswx home folder, so this is needed once per machine. Returns {server, user}.
+Sign in to an openswx-collab server for live collaboration (shared cloud documents). Give the server's address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an invitation token, for a first sign-in on a server that needs one; a new user signs in at the address in the invite link, as only that address knows the invitation). The server and a session token are kept in the openswx home folder, so this is needed once per machine. Returns {server, user}.
 
 ### `collab_server_info` *(read-only)*
 
