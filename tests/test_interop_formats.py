@@ -675,3 +675,87 @@ def test_ring_wall_trim_off_the_cap_outline_is_left_out():
     edge = reader.edge(1)
     assert BRep_Tool.CurveOnSurface_s(edge, wall, TopLoc_Location())[0] is None
     assert Edge(edge).length == pytest.approx(2 * PI, rel=1e-6)
+
+
+@pytest.mark.parametrize("support, uv, expected", [
+    # section x = 10 mm t swept along z by a length in metres
+    ((67, {"section": 40, "sweep": (0, 0, 1), "sense": "+"}), (.25, .004), (2.5, 0, 4)),
+    # bilinear patch over (0..2, 0..3): (4 u, 4 v, u v), so its knots are neither lengths nor angles
+    ((124, {"nurbs": 50}), (.5, 1.), (2, 4, .5)),
+])
+def test_surface_curve_parameters_on_swept_and_spline_supports(support, uv, expected):
+    from build123d import Edge
+    reader = _tolerant_edge(support, (*uv, uv[0] + .1, uv[1]), (0., 1.))
+    reader.nodes.update({
+        50: (126, {"n_u_vertices": 2, "n_v_vertices": 2, "vertex_dim": 3, "bspline_vertices": 51, "rational": "F",
+                   "u_knots": 52, "u_knot_mult": 44, "v_knots": 53, "v_knot_mult": 44, "u_degree": 1, "v_degree": 1,
+                   "u_periodic": "F", "v_periodic": "F"}),
+        51: (45, {"vertices": [0, 0, 0, 0, .012, 0, .008, 0, 0, .008, .012, .006]}),
+        52: (128, {"knots": [0, 2]}), 53: (128, {"knots": [0, 3]})})
+    edge = Edge(reader._sp_edge({"surface": 13, "b_curve": 110}, 0, 0, "+"))
+    assert tuple(edge.position_at(0)) == pytest.approx(expected, abs=1e-6)
+
+
+def test_cone_tip_named_by_its_apex_has_the_whole_area():
+    """Radius 3 at height 3: the lateral area is pi r l = pi 3 (3 sqrt 2)."""
+    from build123d import Face
+    from nanocct.ShapeFix import ShapeFix_Face
+    half = 2 ** -.5
+    reader = _xt_reader({
+        1: (52, {"pvec": (0, 0, .003), "axis": (0, 0, 1), "x_axis": (1, 0, 0), "radius": .003, "sin_half_angle": half,
+                 "cos_half_angle": half, "sense": "+"}),
+        10: (14, {"loop": 11, "surface": 1, "sense": "+"}),
+        11: (15, {"fin": 12, "next": 15}), 15: (15, {"fin": 16, "next": 0}),
+        12: (17, {"edge": 13, "vertex": 0, "other": 0, "forward": 12, "sense": "-", "curve": 0}),
+        16: (17, {"edge": 0, "vertex": 17, "other": 0, "forward": 16, "sense": "+", "curve": 0}),
+        17: (18, {"point": 18}), 18: (29, {"pvec": (0, 0, 0)}),
+        13: (16, {"curve": 14, "fin": 12, "tolerance": None}),
+        14: (31, {"centre": (0, 0, .003), "normal": (0, 0, 1), "x_axis": (1, 0, 0), "radius": .003, "sense": "+"})})
+    fix = ShapeFix_Face(reader.face(10))
+    fix.Perform()
+    assert Face(fix.Face()).area == pytest.approx(9 * PI * 2 ** .5, rel=1e-6)
+
+
+def test_spherical_zone_across_the_stored_poles_has_the_area_between_its_cuts():
+    """The planes x = -3 and x = 3 leave a zone of area 2 pi r h = 60 pi on a sphere of radius 5 whose stored axis
+    is z. Each loop runs from its circle to the pole (0, 0, 5) and straight back."""
+    from build123d import Face
+    from nanocct.ShapeFix import ShapeFix_Face
+    nodes = {1: (53, {"centre": (0, 0, 0), "radius": .005, "axis": (0, 0, 1), "x_axis": (1, 0, 0), "sense": "+"}),
+             2: (18, {"point": 3}), 3: (29, {"pvec": (0, 0, .005)}),
+             10: (14, {"loop": 20, "surface": 1, "sense": "+"})}
+    for n, x in ((20, -3), (40, 3)):
+        # the zone lies on the +x side of the first circle and on the -x side of the second
+        circle_sense = "+" if x < 0 else "-"
+        nodes.update({
+            n: (15, {"fin": n + 1, "next": 40 if n == 20 else 0}),
+            n + 1: (17, {"edge": n + 5, "vertex": n + 8, "other": n + 4, "forward": n + 2, "sense": circle_sense}),
+            n + 2: (17, {"edge": n + 6, "vertex": 2, "other": n + 3, "forward": n + 3, "sense": "+"}),
+            n + 3: (17, {"edge": n + 6, "vertex": n + 8, "other": n + 2, "forward": n + 1, "sense": "-"}),
+            n + 4: (17, {"edge": n + 5, "vertex": n + 8, "other": n + 1, "forward": n + 4, "sense": "+"}),
+            n + 5: (16, {"curve": n + 10, "fin": n + 1, "tolerance": None}),
+            n + 6: (16, {"curve": n + 11, "fin": n + 2, "tolerance": None}),
+            n + 8: (18, {"point": n + 9}), n + 9: (29, {"pvec": (x / 1000, 0, .004)}),
+            n + 10: (31, {"centre": (x / 1000, 0, 0), "normal": (1, 0, 0), "x_axis": (0, 0, 1), "radius": .004,
+                          "sense": "+"}),
+            # the great circle through both poles, running from this vertex to the pole
+            n + 11: (31, {"centre": (0, 0, 0), "normal": (0, -x / 3, 0), "x_axis": (x / 3, 0, 0), "radius": .005,
+                          "sense": "+"})})
+    fix = ShapeFix_Face(_xt_reader(nodes).face(10))
+    fix.Perform()
+    assert Face(fix.Face()).area == pytest.approx(60 * PI, rel=1e-6)
+
+
+def test_far_limit_counts_for_an_edge_but_not_for_a_spine():
+    """The chart of a radius 10 arc runs 2 mm past its quarter cylinder, to an 'L' limit. On an edge that end is a
+    vertex the curve has to reach; on the spine of a blend it is artificial, and the exact arc is kept."""
+    import math
+    from openswx.exchange.parasolid import _dist_on
+    for owner in (16, 56):
+        reader = _quarter_cylinder_cut(2., owner)
+        curve = reader.curve(1)
+        end = reader._pnt(reader.nodes[5][1]["hvec"][0])
+        assert (_dist_on(curve, end) < 1e-4) == (owner == 16)
+    t0, t1 = curve.FirstParameter(), curve.LastParameter()
+    points = [curve.Value(t0 + (t1 - t0) * k / 200) for k in range(201)]
+    assert max(abs(math.hypot(p.X(), p.Y()) - 10) for p in points) < 1e-6
