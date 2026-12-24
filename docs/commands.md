@@ -2095,7 +2095,7 @@ Edit a mate in full (Edit Feature on a mate): new type, selections (as for add_m
 edit_mate(name: str, value: float | None = None, aligned: bool | None = None)
 ```
 
-Change a mate's value (distance/angle) or alignment.
+Change a mate's value (distance in mm, angle in degrees) or alignment. A value the other mates do not allow is kept: the mate is then listed as failing in the result, and undo restores the old one. (add_mate and redefine_mate refuse such a mate instead and change nothing.)
 
 ### `delete_mate`
 
