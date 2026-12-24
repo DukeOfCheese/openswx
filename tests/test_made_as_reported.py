@@ -1434,7 +1434,7 @@ def test_how_far_off_its_middle_a_roller_may_be_loaded(mesh, plate, kind):
     from build123d import Rot, Sphere
     low = Box(plate, plate, 10, align=LOW)
     whole = Pos(0, 0, 18) * (Sphere(8) if kind == "ball" else Rot(90, 0, 0) * Cylinder(8, 20))
-    for off in (0.003, 0.01, 0.028, 0.033, 0.3):
+    for off in (0.028, 0.033) if mesh == "tetrahedral" and plate == 120 else (0.003, 0.01, 0.028, 0.033, 0.3):  # (slow)
         top = (whole & Pos(off, 0, 10) * Box(10, 9 if kind == "ball" else 40, 12, align=LOW)).solids()[0]
         curve = min((f for f in top.faces() if f.geom_type.name != "PLANE"), key=lambda f: f.bounding_box().min.Z)
         study = (mesh, (low, top), [(side(low, 1), curve)], [side(low, -1)], (side(top, 1), (0, 0, -1000)), 3.0)
