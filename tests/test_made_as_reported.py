@@ -1142,6 +1142,19 @@ def test_faces_that_do_not_lie_over_each_other_are_refused(swap):
         solve_pair("voxel", solids, faces, held, (side(high, 1), (0, 0, -1000)), 4.0, swap)
 
 
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 4.0)])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("force", [-1000, 1000])
+def test_a_block_that_stands_on_its_edge_is_refused(mesh, h, swap, force):
+    """A cube turned by 25 degrees on a plate: 8 to 16 mm pressed on, and held when pulled off."""
+    from build123d import Rot
+    plate, cube = Box(60, 60, 10, align=LOW), Rot(0, 25, 0) * Box(20, 20, 20, align=LOW)
+    cube = Pos(0, 0, 10 - cube.bounding_box().min.Z) * cube
+    foot, top = (max(cube.faces(), key=lambda f: way * f.normal_at().Z) for way in (-1, 1))
+    with pytest.raises(ValueError, match="contact 1: where the two faces first touch they are 25 degrees off each other"):
+        solve_pair(mesh, (plate, cube), (side(plate, 1), foot), side(plate, -1), (top, (0, 0, force)), h, swap)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])

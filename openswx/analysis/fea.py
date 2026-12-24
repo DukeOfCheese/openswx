@@ -292,7 +292,8 @@ def body_of(face, solids: list) -> int:
     return min(range(len(solids)), key=lambda q: solids[q].distance_to(c))
 
 
-ONE_WAY = 15.0  # degrees a contact face may turn from the contact's axis
+ONE_WAY = 15.0  # degrees a contact face may turn from the contact's axis, and the two faces from each other where they
+# touch: the push along the axis is then within 1 - cos 15 = 3.4% of the one along the other face's normal
 
 
 def turned(face, ax: np.ndarray) -> float:
@@ -508,6 +509,11 @@ def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shape
         if look_away(c, con, solids):
             raise ValueError(f"{name}: the two faces look away from each other, one on the far side of each body, so they cannot "
                              "press on each other: pick the two faces that touch")
+        angle = c["angle"][first_touch({**c, "of": np.zeros(len(c["gap"]), int)}, h)].min()
+        if angle > ONE_WAY:
+            raise ValueError(f"{name}: where the two faces first touch they are {angle:.0f} degrees off each other, an edge against a "
+                             f"face, and contact here pushes along one direction only (up to {ONE_WAY:.0f} degrees): turn a part so "
+                             "that the faces meet flat, or put the contact on faces that do")
         for face, points, sgn in ((con["b"], c["b"], 1.0), (con["a"], c["a"], -1.0)):
             nodes, w = shapes(face, points, c["ax"])
             row = np.repeat(n + np.arange(len(points)), nodes.shape[1])
