@@ -16,12 +16,13 @@ export class Sketcher {
 
   get active() { return !!this.name; }
 
+  // (visit: raised by every enter and exit, so what waited for an answer can tell whether the user has left since)
   enter(name) {
-    this.name = name; this.tool = "select"; this.reset();
+    this.visit = (this.visit || 0) + 1; this.name = name; this.tool = "select"; this.reset();
     this.app.vp.activeSketch = name;
   }
 
-  exit() { this.name = null; this.reset(); this.vp.activeSketch = null; this.vp.setTemp([]); this.closeModify(); this.app.overlayDims.innerHTML = ""; }
+  exit() { this.visit = (this.visit || 0) + 1; this.name = null; this.reset(); this.vp.activeSketch = null; this.vp.setTemp([]); this.closeModify(); this.app.overlayDims.innerHTML = ""; }
 
   reset() { this.gen = (this.gen || 0) + 1; this.clicks = []; this.chainStart = null; this.dimPick = []; this.dimPreview = null; this.cue = null; this.arcSweep = 0; this.vp.setTemp([]); this.vp.dirty = true; this.app.collabSketchDraft?.(null); }
 

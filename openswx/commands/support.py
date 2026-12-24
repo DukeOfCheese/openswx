@@ -177,18 +177,16 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
             reason = f"file not found: {PureWindowsPath(c['stored_path'] or name).name}" if not c["path"] else "unresolved subassembly"
             failed.append(f"{name}: {c['error'] or reason}")
             continue
-        key = (c["path"], c["virtual_streams"], c["configuration_id"], name if name in replacements else None)
+        target = scratch / f"replacement-{i}.x_b" if name in replacements else None
+        key = (c["path"], c["virtual_streams"], c["configuration_id"], target)
         if key not in parts and key not in errors:
             try:
                 source = document_path(c["path"], c["virtual_streams"])
-                geometry = source
                 part = PartDocument(PureWindowsPath(c["stored_path"]).stem)
                 try:
-                    if name in replacements:
-                        target = scratch / f"replacement-{i}.x_b"
+                    if target is not None:
                         target.write_bytes(replacement_partition(replacements[name]))
-                        geometry = str(target)
-                        shape, notes = _read_foreign(geometry)
+                        shape, notes = _read_foreign(str(target))
                         _import_shape(part, shape, notes, Path(source).name, allow_surfaces=True)
                     else:
                         _import_file(part, source, c["configuration_id"], allow_surfaces=True)
@@ -205,7 +203,7 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
                     else:
                         issue = None
                 _sw_properties(part, read_info(source))
-                parts[key] = (geometry, part.to_dict(), issue)
+                parts[key] = (source, part.to_dict(), issue)
             except jobs.Cancelled:
                 raise
             except Exception as exc:
@@ -213,7 +211,7 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
         if key in errors:
             failed.append(f"{name}: {errors[key]}")
             continue
-        geometry, data, issue = parts[key]
+        source, data, issue = parts[key]
         if c["hidden"]:
             hidden.append(name)
         # Load the saved poses together. Interactive insert checkpoints and solves after every addition.
@@ -228,7 +226,7 @@ def _assemble_sldasm(p: Path, tree: dict, scratch: Path):
             issues[issue].append(name)
             comp.raw["import_issue"] = labels[issue]
         if issue != "references":
-            placed[name] = (geometry, c["configuration_id"])
+            placed[name] = (str(target) if target is not None else source, c["configuration_id"])
     if not placed:
         raise DocumentError("no component could be read" + (f" ({'; '.join(failed[:3])})" if failed else ""))
     jobs.progress(1.0, "reading the mates")
