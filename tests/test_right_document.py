@@ -545,6 +545,90 @@ def test_undo_of_a_drawing_keeps_the_name(tmp_path):
     assert doc.name == "Bracket" and "One" in json.dumps(doc.drawing)
 
 
+def two_drawings(folder, first="One", second="Two"):
+    """A part with two drawing files, each with a note of its own; the second one is shown."""
+    doc = block("Bracket")
+    S.call("save_part", {"path": str(folder / "Bracket.oswprt")})
+    for name in (first, second):
+        S.call("drawing_new", {})
+        S.call("drawing_add_note", {"text": f"Note {name}", "x": 20, "y": 20})
+        S.call("save_drawing_document", {"path": str(folder / f"{name}.oswdrw")})
+    S.call("close_document")
+    S.call("open_part", {"path": str(folder / "Bracket.oswprt")})
+    return doc
+
+
+def notes(file):
+    return [w for w in ("Note One", "Note Two", "Changed", "Third") if w in Path(file).read_text(encoding="utf-8")]
+
+
+def test_undo_across_two_drawings_saves_each_in_its_own_file(tmp_path):
+    two_drawings(tmp_path)
+    one, two = tmp_path / "One.oswdrw", tmp_path / "Two.oswdrw"
+    S.call("open_part", {"path": str(one)})
+    S.call("drawing_add_note", {"text": "Changed", "x": 40, "y": 20})
+    S.call("open_part", {"path": str(two)})
+    doc = S.APP.active_doc
+    S.call("undo")
+    assert "Changed" in json.dumps(doc.drawing) and S.call("get_model")["drawing_document"] == str(one.resolve())
+    S.call("save_drawing_document")
+    assert notes(one) == ["Note One", "Changed"] and notes(two) == ["Note Two"]
+    S.call("redo")
+    assert "Note Two" in json.dumps(doc.drawing) and S.call("get_model")["drawing_document"] == str(two.resolve())
+    S.call("drawing_add_note", {"text": "Third", "x": 60, "y": 20})
+    S.call("save_drawing_document")
+    assert notes(one) == ["Note One", "Changed"] and notes(two) == ["Note Two", "Third"]
+
+
+def test_undo_past_a_drawing_opened_without_an_undo_step_of_its_own(tmp_path):
+    """The part was saved in between, so opening the other drawing took no undo step: the one before is One's."""
+    two_drawings(tmp_path)
+    S.call("open_part", {"path": str(tmp_path / "One.oswdrw")})
+    S.call("drawing_add_note", {"text": "Changed", "x": 40, "y": 20})
+    S.call("save_part")
+    S.call("open_part", {"path": str(tmp_path / "Two.oswdrw")})
+    S.call("undo")
+    S.call("save_drawing_document")
+    assert notes(tmp_path / "Two.oswdrw") == ["Note Two"] and notes(tmp_path / "One.oswdrw") == ["Note One"]
+
+
+@pytest.mark.parametrize("path", [None, "Bracket.oswdrw"])
+def test_a_drawing_never_saved_does_not_take_the_place_of_the_one_opened(tmp_path, path):
+    """The opened one has the very name a drawing without a file is saved under."""
+    two_drawings(tmp_path, second="Bracket")
+    taken = tmp_path / "Bracket.oswdrw"
+    was = taken.read_bytes()
+    S.call("drawing_new", {})
+    S.call("drawing_add_note", {"text": "Third", "x": 40, "y": 20})
+    S.call("open_part", {"path": str(taken)})
+    S.call("undo")
+    doc = S.APP.active_doc
+    assert "Third" in json.dumps(doc.drawing) and "drawing_document" not in S.call("get_model")
+    args = {} if path is None else {"path": str(tmp_path / path)}
+    with pytest.raises(S.CommandError, match="Bracket.oswdrw is another drawing"):
+        S.call("save_drawing_document", args)
+    S.call("drawing_add_note", {"text": "Changed", "x": 60, "y": 20})  # (nothing to redo any more)
+    with pytest.raises(S.CommandError, match="Bracket.oswdrw is another drawing"):
+        S.call("save_drawing_document", args)
+    assert taken.read_bytes() == was
+    S.call("save_drawing_document", {"path": str(tmp_path / "Own.oswdrw")})
+    assert notes(tmp_path / "Own.oswdrw") == ["Changed", "Third"]
+    S.call("undo")
+    S.call("save_drawing_document")
+    assert "Changed" not in (tmp_path / "Own.oswdrw").read_text(encoding="utf-8") and taken.read_bytes() == was
+
+
+def test_a_failed_batch_gives_the_drawing_its_file_back(tmp_path):
+    two_drawings(tmp_path)
+    S.call("open_part", {"path": str(tmp_path / "One.oswdrw")})
+    S.call("drawing_add_note", {"text": "Changed", "x": 40, "y": 20})
+    with pytest.raises(S.CommandError):
+        S.call("batch", {"commands": [{"name": "open_part", "args": {"path": str(tmp_path / "Two.oswdrw")}},
+                                      {"name": "extrude", "args": {"sketch": "None", "depth": 1}}]})
+    S.call("save_drawing_document")
+    assert notes(tmp_path / "Two.oswdrw") == ["Note Two"] and notes(tmp_path / "One.oswdrw") == ["Note One", "Changed"]
+
+
 # --- 6. recovery copies ------------------------------------------------------------------------------------------
 
 def crashed():
@@ -584,6 +668,29 @@ def test_saving_one_document_keeps_the_copy_of_another(tmp_path):
     assert sorted(e["name"] for e in crashed()) == ["A.B", "A_B"]
 
 
+def test_a_locked_old_copy_does_not_stop_the_new_ones(monkeypatch):
+    """Windows: a virus scanner or a backup has the old copy open, so it cannot be deleted for now."""
+    block("Old")
+    recovery.save_now(S.APP)
+    old = recovery.session_dir() / "Old.oswprt"
+    S.call("close_document")
+    block("New")
+    unlink = Path.unlink
+
+    def locked(self, *a, **k):
+        if self.name == old.name:
+            raise PermissionError(13, "in use", str(self))
+        return unlink(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", locked)
+        assert recovery.save_now(S.APP) == ["New"]
+        assert old.exists() and old.with_name("New.oswprt").is_file()
+    recovery.save_now(S.APP)  # (free again: it goes with the next copies)
+    assert not old.exists()
+    assert [e["name"] for e in crashed()] == ["New"]
+
+
 def test_copies_of_an_earlier_version_are_still_offered():
     doc = block("Old one")
     dead = recovery.root() / "999999999-1"
@@ -611,26 +718,3 @@ def test_closing_without_a_name_closes_the_document_it_was_for():
         S.call("new_part", {"name": name})
     S.call("close_document", {}, document=ident("A"))
     assert S.APP.active == "C" and set(S.APP.documents) == {"B", "C"}
-def test_a_locked_old_copy_does_not_stop_the_new_ones(monkeypatch):
-    """Windows: a virus scanner or a backup has the old copy open, so it cannot be deleted for now."""
-    block("Old")
-    recovery.save_now(S.APP)
-    old = recovery.session_dir() / "Old.oswprt"
-    S.call("close_document")
-    block("New")
-    unlink = Path.unlink
-
-    def locked(self, *a, **k):
-        if self.name == old.name:
-            raise PermissionError(13, "in use", str(self))
-        return unlink(self, *a, **k)
-
-    with monkeypatch.context() as m:
-        m.setattr(Path, "unlink", locked)
-        assert recovery.save_now(S.APP) == ["New"]
-        assert old.exists() and old.with_name("New.oswprt").is_file()
-    recovery.save_now(S.APP)  # (free again: it goes with the next copies)
-    assert not old.exists()
-    assert [e["name"] for e in crashed()] == ["New"]
-
-

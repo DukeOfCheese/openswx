@@ -85,7 +85,7 @@ Forget one recent file (path), one recent cloud part (doc_id), or the whole list
 save_drawing_document(path: str | None = None)
 ```
 
-Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part / assembly file by a relative path (save the model first); opening it opens the model with this drawing.
+Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part / assembly file by a relative path (save the model first); opening it opens the model with this drawing. Without path it is written to the drawing's own file, else beside the model under its name. The file of another drawing that was opened on this document is never written over.
 
 ### `list_documents` *(read-only)*
 

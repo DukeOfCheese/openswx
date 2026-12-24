@@ -84,7 +84,8 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
             raise DocumentError(f"command {i + 1}: unknown command {c.get('name') if isinstance(c, dict) else c!r}")
         if c["name"] in ("batch", "undo", "redo"):
             raise DocumentError(f"command {i + 1}: {c['name']} cannot be used inside a batch")
-    before = {n: (d, json.dumps(d.to_dict()), len(d._undo), list(d._redo), d.dirty, getattr(d, "path", None)) for n, d in APP.documents.items()}
+    before = {n: (d, json.dumps(d.to_dict()), len(d._undo), list(d._redo), d.dirty, getattr(d, "path", None),
+                  getattr(d, "drawing_path", None)) for n, d in APP.documents.items()}
     active = APP.active
     results = []
     try:
@@ -105,16 +106,19 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
     except DocumentError:
         if atomic:
             APP.documents.clear()
-            for n, (d, text, n_undo, redo, dirty, path) in before.items():
+            for n, (d, text, n_undo, redo, dirty, path, drawing_path) in before.items():
                 if json.dumps(d.to_dict()) != text:
                     d.load_dict(json.loads(text))
                 del d._undo[n_undo:]
                 d._redo[:] = redo
                 d.dirty, d.path = dirty, path
+                if getattr(d, "drawing_path", None) != drawing_path:
+                    from openswx.commands.document import _drawing_file
+                    _drawing_file(d, drawing_path)
                 APP.documents[n] = d
             APP.active = active
         raise
-    for n, (d, _text, n_undo, _redo, _dirty, _path) in before.items():  # one Undo step: back to before the batch
+    for n, (d, _text, n_undo, *_) in before.items():  # one Undo step: back to before the batch
         if APP.documents.get(n) is d and len(d._undo) > n_undo + 1:
             del d._undo[n_undo + 1:]
     return {"results": results, "count": len(results)}

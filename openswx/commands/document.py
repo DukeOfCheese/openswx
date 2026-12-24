@@ -172,9 +172,9 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             if doc.dirty and doc.drawing and _same_file(p, getattr(doc, "drawing_path", None)):
                 return {**_already_open(doc), "open_drawing": True}  # (the drawing may be what has the changes)
             if doc.dirty and doc.drawing and doc.drawing != data.get("drawing"):
-                doc._checkpoint()  # (a drawing never saved gives way to the opened one: Undo brings it back)
+                doc._checkpoint()  # (a drawing that may have unsaved changes gives way to this one: Undo brings it back)
         doc.drawing = data.get("drawing") or {}
-        doc.drawing_path = str(p.resolve())
+        _drawing_file(doc, str(p.resolve()))
         return {**doc.summary(), "open_drawing": True}
     if ext == ".oswasm":
         import json as _json
@@ -317,6 +317,31 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
     raise DocumentError(f"unsupported file type {ext}")
 
 
+def _drawing_file(doc, path: str | None) -> None:
+    """The drawing in `doc` is now the one of the file `path` (None: it was never saved). The undo and redo states
+    of the drawing before keep that one's file, so Undo brings both back (see _step) and no drawing is ever saved
+    over another one's file. The files are remembered for as long as the document is open (see _drawing_target)."""
+    was = getattr(doc, "drawing_path", None)
+    if was != path:
+        for s in (*doc._undo, *doc._redo):
+            if not hasattr(s, "drawing_path"):
+                s.drawing_path = was
+            if s.drawing_path == path:
+                del s.drawing_path  # (of this file: it follows when the drawing is saved under another name)
+    doc.drawing_files = {*getattr(doc, "drawing_files", ()), *(f for f in (was, path) if f)}
+    doc.drawing_path = path
+
+
+def _drawing_target(doc, path: str | None) -> Path:
+    """The file to save the drawing of `doc` in: `path`, else its own, else the one named after the model. Refused
+    when that is the file of another drawing that was opened on the document."""
+    own = getattr(doc, "drawing_path", None)
+    dp = Path(path or own or Path(doc.path).with_suffix(".oswdrw")).resolve()
+    if not _same_file(dp, own) and any(_same_file(dp, f) for f in getattr(doc, "drawing_files", ())):
+        raise DocumentError(f"{dp.name} is another drawing of {doc.name}: save this one under another name (path)")
+    return dp
+
+
 def _local_view_only(p: Path, doc) -> dict | None:
     """Why a native file just opened is view only (session.view_only), or None: a newer format than this openswx
     reads (saving it with older rules could lose what the newer version added), or a file this user cannot write."""
@@ -450,7 +475,9 @@ def clear_recent_files(path: str | None = None, doc_id: str | None = None) -> di
 @command(category="document")
 def save_drawing_document(path: str | None = None) -> dict:
     """Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part /
-    assembly file by a relative path (save the model first); opening it opens the model with this drawing."""
+    assembly file by a relative path (save the model first); opening it opens the model with this drawing. Without
+    path it is written to the drawing's own file, else beside the model under its name. The file of another drawing
+    that was opened on this document is never written over."""
     import os
     d = APP.active_doc
     if not getattr(d, "drawing", None):
@@ -458,7 +485,7 @@ def save_drawing_document(path: str | None = None) -> dict:
     if not getattr(d, "path", None):
         raise DocumentError("save the part / assembly first: the drawing refers to its file")
     model = Path(d.path).resolve()
-    dp = Path(path or getattr(d, "drawing_path", None) or model.with_suffix(".oswdrw")).resolve()
+    dp = _drawing_target(d, path)
     try:
         ref = os.path.relpath(model, dp.parent)
     except ValueError:  # another drive: keep the full path
@@ -792,12 +819,16 @@ def _note_links(d, before: dict) -> None:
             d.__dict__.setdefault("_saved_links", {})[i, was] = (link, file)
 
 
-def _step(d, step) -> None:
-    """Undo or redo (`step`) in document `d`. The states it goes through hold the name the document had then, and an
-    assembly's components the names and files of their parts: naming and saving are not undone, so those stay."""
+def _step(d, which: Literal["undo", "redo"]) -> None:
+    """Undo or redo in document `d`. The states it goes through hold the name the document had then, and an
+    assembly's components the names and files of their parts: naming and saving are not undone, so those stay. The
+    drawing of another file comes back with that file."""
     name = d.name
-    step()
+    coming = (d._undo if which == "undo" else d._redo)[-1:]
+    getattr(d, which)()
     d.name = name
+    if coming and hasattr(coming[0], "drawing_path"):
+        _drawing_file(d, coming[0].drawing_path)
     follow = {}
     for c in d._all_components() if getattr(d, "_saved_links", None) else ():
         link, file = d._saved_links.get((c.id, c.link), (None, None))
@@ -818,7 +849,7 @@ def undo() -> dict:
     if alt is not None:
         return alt
     d = APP.active_doc
-    _step(d, d.undo)
+    _step(d, "undo")
     return d.summary()
 
 
@@ -829,7 +860,7 @@ def redo() -> dict:
     if alt is not None:
         return alt
     d = APP.active_doc
-    _step(d, d.redo)
+    _step(d, "redo")
     return d.summary()
 
 
