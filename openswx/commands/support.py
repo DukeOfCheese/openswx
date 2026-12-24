@@ -424,8 +424,10 @@ def _recreate_drawing(drw: dict) -> dict:
                 notes += 1
         for g in drw.get("gdt", []):  # feature control frames
             if g["sheet"] == name:
-                drawing_add_gdt(g["characteristic"], g["tolerance"], g["position"][0], height - g["position"][1],
-                                datums=g["datums"], diameter=g["diameter"])
+                f = drawing_add_gdt(g["characteristic"], g["tolerance"], g["position"][0], height - g["position"][1],
+                                    datums=g["datums"], diameter=g["diameter"], unit=g.get("unit"))["gdt"]
+                if not g.get("unit"):  # (the file does not say: not a guess)
+                    del f["unit"]
                 gdt += 1
     return {"sheets": sheets, "views": made, "scale": scale, "notes": notes, "gdt": gdt}
 
@@ -823,6 +825,13 @@ def _drawing_edit(fn, annotations: bool = False):
     d.revision += 1
     d.dirty = True
     return out
+
+
+def _drawing_unit() -> str:
+    """The active drawing's unit: a number stored with an annotation is in this one unless it says another."""
+    from openswx.drawing.drawing import UNIT_FACTORS
+    units = getattr(APP.active_doc, "units", None)
+    return units if units in UNIT_FACTORS else "mm"
 
 
 def _next_ann(st: dict, prefix: str) -> str:

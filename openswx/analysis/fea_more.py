@@ -241,6 +241,29 @@ def solve_drop(body, material: dict, impact_faces: list, height: float, directio
 INFINITE_LIFE = 1e12
 
 
+def fatigue_by_material(static: dict, materials: dict, cycles: float, loading: str = "reversed", scale: float = 1.0) -> dict:
+    """fatigue_life for a study of several materials ({component: material}): each component's own stress against
+    its own S-N curve. The result is that of the component with the shortest life (at equal life the smallest
+    factor of safety), named in `governing`, with the counts over all of them."""
+    life = np.full(len(static["_grid"]["vm"]), INFINITE_LIFE)
+    rows, unknown = [], []
+    for name, at, vm in static["_materials_at"]:
+        if not len(at):
+            continue
+        if not float(materials[name].get("tensile_strength") or 0) > 0:
+            unknown.append(name)
+            continue
+        r = fatigue_life(vm, materials[name], cycles, loading, scale)
+        np.minimum.at(life, at, r["_life"])
+        rows.append((r["min_life_cycles"] or INFINITE_LIFE, -r["damage"], r["fatigue_safety_factor"] if
+                     r["fatigue_safety_factor"] is not None else (0.0 if r["min_life_cycles"] else math.inf), name, r))
+    if not rows:
+        raise ValueError("no component's material has a tensile strength, which a fatigue study needs")
+    *_, name, r = min(rows, key=lambda q: q[:4])
+    out = {**r, "elements_failing": int((life < cycles).sum()), "governing": name, "_life": life}
+    return {**out, **({"components_without_tensile_strength": sorted(set(unknown))} if unknown else {})}
+
+
 def fatigue_life(vm, material: dict, cycles: float, loading: str = "reversed", scale: float = 1.0) -> dict:
     """Fatigue from a static result's element von Mises stress: S-N curve S = a N^b through 0.9 Su at 10^3
     cycles and the endurance limit Se (ferrous: 0.5 Su, at most 700 MPa, at 10^6; others: 0.35 Su at 5x10^8);

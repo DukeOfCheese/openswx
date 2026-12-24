@@ -226,7 +226,7 @@ def _annotations(state: dict) -> list[str]:
             out.append(f'<path d="M{lx - 1.6 * math.cos(a):.3f},{ly - 1.6 * math.sin(a):.3f} L{lx + 1.6 * math.cos(a):.3f},'
                        f'{ly + 1.6 * math.sin(a):.3f} L{lx + 2.2 * math.cos(a - math.pi / 2):.3f},{ly + 2.2 * math.sin(a - math.pi / 2):.3f} Z" fill="#000"/>')
     for g in state.get("gdt", []):
-        cells = [GDT_SYMBOLS.get(g["characteristic"], "?"), ("⌀" if g.get("diameter") else "") + _fmt(g["tolerance"], raw=True)
+        cells = [GDT_SYMBOLS.get(g["characteristic"], "?"), ("⌀" if g.get("diameter") else "") + unit_text(g["tolerance"], g.get("unit"))
                  + {"MMC": " Ⓜ", "LMC": " Ⓛ"}.get(g.get("modifier") or "", "")] + list(g.get("datums", []))
         x, y, h = g["x"], g["y"], 6.0
         from openswx.drawing.drawing_export import ASCII  # size cells for the PDF fallback text too (e.g. POS, DIA)
@@ -511,6 +511,27 @@ def use_units(doc) -> None:
     """Write dimension text in the document's units from now on (_fmt)."""
     units = getattr(doc, "units", "mm") or "mm"
     _UNIT.update(f=UNIT_FACTORS.get(units, 1.0), name=units if units in UNIT_FACTORS else "mm")
+
+
+def _as_given(v: float) -> str:
+    """A number as it was typed, with all its places: 0.005 is not 0.01."""
+    return f"{float(v):.6f}".rstrip("0").rstrip(".")
+
+
+def unit_text(v: float, unit: str | None, to: str | None = None) -> str:
+    """A number stored with its unit, written in `to` (default the drawing's unit): in its own unit exactly as typed,
+    and as it is when no unit was stored. Converted, every place that is exact is kept (0.005 in is 0.127 mm);
+    a number that has no end in the other unit is rounded one significant digit finer than it was typed, and to no
+    fewer than four (0.1 mm is 0.003937 in)."""
+    from decimal import Context, Decimal
+    to = to or _UNIT["name"]
+    if unit is None or unit == to:
+        return _as_given(v)
+    typed = Decimal(str(v))
+    q = Context(prec=28).divide(typed * Decimal(str(UNIT_FACTORS[unit])), Decimal(str(UNIT_FACTORS[to]))).normalize()
+    if len(q.as_tuple().digits) > 14:
+        q = Context(prec=max(4, len(typed.normalize().as_tuple().digits) + 1)).plus(q).normalize()
+    return f"{q:f}"
 
 
 def _fmt(v: float, raw: bool = False) -> str:

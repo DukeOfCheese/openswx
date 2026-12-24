@@ -216,10 +216,14 @@ def _mesh_kind(mesh: str) -> str:
 @command(mutates=False, category="simulation")
 def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of
-    safety (material yield / max stress), reactions (N). mesh: tetrahedral = quadratic tetrahedra graded to the
+    safety (material yield / max stress), reactions (N). In an assembly the factor of safety is the lowest of
+    each component's own yield strength over the highest stress in it: `governing` names that component with its
+    yield strength and stress, `yield_strength` is its, and `components_without_yield` lists components whose
+    material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the
     faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel =
     hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies,
-    springs, bolts and frictionless contact. auto = tetrahedral when it is installed.
+    springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only
+    pushes, along its normal) is refused, naming the component. auto = tetrahedral when it is installed.
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()
@@ -227,17 +231,19 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     if body is None:
         raise DocumentError("the document has no body")
     fixtures, loads, connectors = _resolve_study(doc)
-    material, regions = getattr(doc, "material", None), None
+    material, regions, yields = getattr(doc, "material", None), None, None
     if getattr(doc, "kind", "part") == "assembly":  # bonded components, each with its own part material
         mats = []
         for c, shape in doc.assembled_shapes(shown=False):
             m = getattr(c.doc(doc.live_docs), "material", {}) or {}
-            if not m.get("elastic_modulus"):
-                raise DocumentError(f"assign a library material to {c.name}'s part first")
+            if not m.get("elastic_modulus") or m.get("poisson") is None:
+                raise DocumentError(f"assign a library material (with elastic modulus and Poisson ratio) to {c.name}'s part first")
             mats.append((c, shape, m))
         material = dict(mats[0][2])
-        material["yield_strength"] = min(m.get("yield_strength") or m.get("tensile_strength") or 1e18 for _, _, m in mats)
-        regions = [(sol, m["elastic_modulus"] / material["elastic_modulus"]) for _, shape, m in mats for sol in shape.solids()]
+        # (the density factor plays no part here)
+        regions = [(sol, m["elastic_modulus"] / material["elastic_modulus"], 1.0, m["poisson"])
+                   for _, shape, m in mats for sol in shape.solids()]
+        yields = [(c.name, m.get("yield_strength") or m.get("tensile_strength") or None) for c, shape, m in mats for _ in shape.solids()]
     from openswx.analysis import fea_tet
     mesh = _mesh_kind(mesh)  # (with connectors both meshes keep the bodies apart: they touch only through them)
     key = _study_key(doc)
@@ -245,13 +251,16 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
         with unlocked():
             if mesh == "tetrahedral":
                 r = fea_tet.solve_static(body, material, fixtures, loads, element_size or doc.study.get("element_size"),
-                                         regions=regions, connectors=connectors)
+                                         regions=regions, connectors=connectors, yields=yields)
             else:
                 r = solve_static(body, material, fixtures, loads, element_size or doc.study.get("element_size"),
-                                 regions=regions, connectors=connectors)
+                                 regions=regions, connectors=connectors, yields=yields)
                 r["mesh"] = "voxel (hexahedral, finite-cell)"
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    if regions:
+        r["_materials"] = {c.name: m for c, _, m in mats}
+        r["_yields"] = [(reg[0], name, ys) for reg, (name, ys) in zip(regions, yields)]
     APP.sim_result = (key, r)
     out = {k: v for k, v in r.items() if not k.startswith("_")}
     if regions:
@@ -294,11 +303,11 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
         mats = []
         for c, shape in doc.assembled_shapes(shown=False):
             m = getattr(c.doc(doc.live_docs), "material", {}) or {}
-            if not (m.get("elastic_modulus") and m.get("density")):
-                raise DocumentError(f"assign a library material to {c.name}'s part first")
+            if not (m.get("elastic_modulus") and m.get("density")) or m.get("poisson") is None:
+                raise DocumentError(f"assign a library material (with elastic modulus, Poisson ratio and density) to {c.name}'s part first")
             mats.append((shape, m))
         material = dict(mats[0][1])
-        regions = [(sol, m["elastic_modulus"] / material["elastic_modulus"], m["density"] / material["density"])
+        regions = [(sol, m["elastic_modulus"] / material["elastic_modulus"], m["density"] / material["density"], m["poisson"])
                    for shape, m in mats for sol in shape.solids()]
     key = _study_key(doc)
     try:

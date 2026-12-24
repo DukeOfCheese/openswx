@@ -89,6 +89,8 @@ def fit_deviations(size: float, fit: str) -> tuple[float, float]:
                 raise ToleranceError(f"hole class {letter}{grade} is not in the table ({letter}6 to {letter}{top})")
             delta = 0 if i == 0 else it - _IT[grade - 1][i]
             hi = -_SHAFT_EI[low][i] + delta
+            if low == "m" and grade == 6 and _SIZES[i] == 315:
+                hi = -9  # the one special case of the standard: M6 over 250 up to 315 mm, instead of -11
             lo = hi - it
     else:
         known = sorted({*_SHAFT_ES, *_SHAFT_EI, "js"})

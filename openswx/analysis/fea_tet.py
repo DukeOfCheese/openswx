@@ -295,6 +295,8 @@ class Model:
         self.tol = max(1e-3 * self.h, 1e-5)
         self.scale = np.ones(self.ne)  # elastic modulus factor per element (bonded multi-material)
         self.rho_scale = np.ones(self.ne)
+        self.nus = None  # Poisson ratio per element, when the regions give their own (nan: as the study's material)
+        self.region = np.full(self.ne, -1)  # which of the regions each element is made of
         if regions:
             self._regions(regions)
 
@@ -304,15 +306,29 @@ class Model:
         from nanocct.TopAbs import TopAbs_IN, TopAbs_ON
         from nanocct.gp import gp_Pnt
         cen = self.X[:, :4].mean(axis=1)
+        self.nus = np.full(self.ne, np.nan)
         for d in np.unique(self.dom):
             e = int(np.nonzero(self.dom == d)[0][0])
-            for reg in regions:
+            for k, reg in enumerate(regions):
                 cls = BRepClass3d_SolidClassifier(reg[0].wrapped)
                 cls.Perform(gp_Pnt(*map(float, cen[e])), 1e-6)
                 if cls.State() in (TopAbs_IN, TopAbs_ON):
+                    self.region[self.dom == d] = k
                     self.scale[self.dom == d] = reg[1]
                     self.rho_scale[self.dom == d] = reg[2] if len(reg) > 2 else reg[1]
+                    if len(reg) > 3:
+                        self.nus[self.dom == d] = reg[3]
                     break
+
+    def elasticity(self, E: float, nu: float, only=slice(None)):
+        """(subscripts, D): the elasticity matrix, one ("kl") or, where Poisson ratios differ, per element ("ekl")."""
+        if self.nus is None:
+            return "kl", _D(E, nu)
+        own = np.where(np.isnan(self.nus), nu, self.nus)
+        kinds, at = np.unique(own, return_inverse=True)
+        if len(kinds) == 1:
+            return "kl", _D(E, float(kinds[0]))
+        return "ekl", np.array([_D(E, v) for v in kinds])[at][only]
 
     def nodes_on(self, face) -> np.ndarray:
         from build123d import Vector
@@ -354,7 +370,8 @@ class Model:
         G, det = _gradients(self.X, GAUSS)
         B = _B(G)
         w = det / 24.0 * self.scale[:, None]
-        Ke = np.einsum("eq,eqki,kl,eqlj->eij", w, B, _D(E, nu), B, optimize=True)
+        kl, D = self.elasticity(E, nu)
+        Ke = np.einsum(f"eq,eqki,{kl},eqlj->eij", w, B, D, B, optimize=True)
         self.edofs = (3 * self.T[:, :, None] + np.arange(3)).reshape(-1, 30).astype(np.int64)
         self.volume = float((det / 24.0).sum())
         return _assemble(Ke, self.edofs, 3 * self.nn)
@@ -376,16 +393,39 @@ class Model:
             nodes.update(self.nodes_on(f).tolist())
         return np.array(sorted(3 * c + d for c in nodes for d in range(3)), int)
 
-    def stresses(self, U: np.ndarray, E: float, nu: float):
-        """Nodal stresses (nn, 6) and von Mises (nn,) averaged from each element's corners."""
-        Gc, _ = _gradients(self.X, CORNERS)
-        sig_c = np.einsum("kl,eqlj,ej->eqk", _D(E, nu), _B(Gc), U[self.edofs], optimize=True) * self.scale[:, None, None]
-        corner = self.T[:, :4].ravel()
+    def element_stress(self, U: np.ndarray, E: float, nu: float, yields: list) -> tuple[np.ndarray, list]:
+        """The highest von Mises stress at each element's nodes, averaged only over elements of the same material:
+        the stress jumps where two materials are bonded, and a mean of both sides is the stress in neither. Also
+        [(name, nodes, von Mises stress there)] per region."""
+        kinds = {}
+        for k, (_name, ys) in enumerate(yields):
+            sel = self.region == k
+            if sel.any():
+                kinds.setdefault((float(self.scale[sel][0]), ys, None if self.nus is None else float(self.nus[sel][0])), []).append(k)
+        out, parts = np.zeros(self.ne), []
+        for regions in kinds.values():
+            sel = np.isin(self.region, regions)
+            _, vm = self.stresses(U, E, nu, sel if len(kinds) > 1 else None)
+            out[sel] = vm[self.T[sel]].max(axis=1)
+            for k in regions:
+                nodes = np.unique(self.T[self.region == k])
+                parts.append((yields[k][0], nodes, vm[nodes]))
+        return out, parts
+
+    def stresses(self, U: np.ndarray, E: float, nu: float, only: np.ndarray | None = None):
+        """Nodal stresses (nn, 6) and von Mises (nn,) averaged from each element's corners (only: a mask of the
+        elements to average)."""
+        T, X, edofs, scale = ((self.T, self.X, self.edofs, self.scale) if only is None else
+                              (self.T[only], self.X[only], self.edofs[only], self.scale[only]))
+        Gc, _ = _gradients(X, CORNERS)
+        kl, D = self.elasticity(E, nu, slice(None) if only is None else only)
+        sig_c = np.einsum(f"{kl},eqlj,ej->eqk", D, _B(Gc), U[edofs], optimize=True) * scale[:, None, None]
+        corner = T[:, :4].ravel()
         acc = np.zeros((self.nn, 6))
         np.add.at(acc, corner, sig_c.reshape(-1, 6))
         sig = acc / np.maximum(np.bincount(corner, minlength=self.nn), 1)[:, None]
         for k, (i, j) in enumerate(TET_EDGES):  # mid-side nodes: the mean of their two corners
-            sig[self.T[:, 4 + k]] = 0.5 * (sig[self.T[:, i]] + sig[self.T[:, j]])
+            sig[T[:, 4 + k]] = 0.5 * (sig[T[:, i]] + sig[T[:, j]])
         sx, sy, sz, txy, tyz, tzx = sig.T
         vm = np.sqrt(0.5 * ((sx - sy) ** 2 + (sy - sz) ** 2 + (sz - sx) ** 2) + 3 * (txy ** 2 + tyz ** 2 + tzx ** 2))
         return sig, vm
@@ -467,7 +507,7 @@ def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
     return coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsc()
 
 
-def _solve_contact(model: Model, K, F, free, contacts: list, E: float, max_iter: int = 30):
+def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, max_iter: int = 30):
     """Frictionless no-penetration contact by node pairs (each node of face a with its nearest node of face b
     across the contact normal): penalty springs active only while the pair is closed, weak springs otherwise so
     a separated body does not drift. Returns the stiffness with the final springs, and the displacements."""
@@ -483,6 +523,7 @@ def _solve_contact(model: Model, K, F, free, contacts: list, E: float, max_iter:
             dvec = cb - model.P[i]
             j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
             pairs.append((int(i), int(j), ax, float(np.dot(model.P[j] - model.P[i], ax))))
+    held(pairs)  # (with every contact closed, the most that can hold it)
     nn, h = model.nn, model.h
     k_pen = 10 * E * h / max(1, len(pairs) ** 0.5)
     k_soft = 1e-7 * E * h
@@ -502,18 +543,19 @@ def _solve_contact(model: Model, K, F, free, contacts: list, E: float, max_iter:
         if np.array_equal(new, active):
             break
         active = new
+    held([p for p, on in zip(pairs, active) if on])
     model.contact_closed = int(active.sum())
     return (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc(), U
 
 
 def solve_static(body, material: dict, fixtures: list, loads: list, element_size: float | None = None,
                  target_elements: int = 12000, regions: list | None = None, connectors: list | None = None,
-                 _keep: bool = False) -> dict:
+                 _keep: bool = False, yields: list | None = None) -> dict:
     """fixtures: Faces (fixed). loads: (Face, total force vector [N]). regions: [(solid, E factor[, density
     factor])] for bonded bodies of different materials. connectors: springs / bolts / frictionless contact as
     in fea.solve_static; with connectors the bodies are meshed apart (they touch only through the connectors).
     Same result keys as fea.solve_static, with the mesh in `_grid` (kind "tet": nodal von Mises `vm` and
-    displacements `U` at `coords`)."""
+    displacements `U` at `coords`). yields: (name, yield strength) of each region, see fea.strength."""
     E, nu = material.get("elastic_modulus"), material.get("poisson")
     if not E or nu is None:
         raise ValueError("assign a library material (with elastic modulus and Poisson ratio) first")
@@ -521,6 +563,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
+    from openswx.analysis.fea import strength
     contacts = [c for c in connectors or [] if c.get("contact")]
     springs = [c for c in connectors or [] if not c.get("contact")]
     model = Model(body, element_size, target_elements, regions, separate=bool(connectors))
@@ -529,27 +572,36 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     for face, force in loads:
         nodes, w = model.face_shares(face)
         F.reshape(-1, 3)[nodes] += np.outer(w, np.asarray(force, float))
+    springs_K = _connector_matrix(model, springs, F) if springs else None
     if springs:
-        K = K + _connector_matrix(model, springs, F)
+        K = K + springs_K
     fdofs = model.fixed_dofs(fixtures)
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
+
+    def held(pairs):
+        if model.solids:
+            from openswx.analysis.fea import body_names, check_held
+            body, at = np.zeros(model.nn, int), np.full(model.nn, -1)
+            body[model.T] = model.dom[:, None] - 1
+            at[model.T] = model.region[:, None]
+            check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), springs_K, pairs, F)
     if contacts:
-        K, U = _solve_contact(model, K, F, free, contacts, E)
+        K, U = _solve_contact(model, K, F, free, contacts, E, held)
     else:
+        held([])
         U = np.zeros(3 * model.nn)
         U[free] = _sym_lu(K[free][:, free]).solve(F[free])
     if not np.all(np.isfinite(U)):
         raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
     reaction = (K @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
     sig, vm = model.stresses(U, E, nu)
+    own, parts = model.element_stress(U, E, nu, yields) if yields else (vm, [])
     disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
-    ys = material.get("yield_strength") or material.get("tensile_strength") or 0.0
     out = {"element_size": model.h, "elements": int(model.ne), "nodes": int(model.nn), "dofs": int(len(free)),
            "mesh": "tetrahedral (quadratic, curvature-based)", "mesh_volume": model.volume,
-           "max_displacement": float(disp.max()), "max_von_mises": float(vm.max()),
-           "factor_of_safety": float(ys / vm.max()) if ys and vm.max() > 0 else None,
-           "yield_strength": ys, "reaction": reaction.tolist(), "applied": F.reshape(-1, 3).sum(axis=0).tolist(),
-           "_grid": model.grid(vm=vm, U=U.reshape(-1, 3), sig=sig)}
+           "max_displacement": float(disp.max()), "max_von_mises": float(own.max()),
+           **strength(material, own, model.region, yields), "reaction": reaction.tolist(), "applied": F.reshape(-1, 3).sum(axis=0).tolist(),
+           "_materials_at": parts, "_grid": model.grid(vm=vm, U=U.reshape(-1, 3), sig=sig)}
     if contacts:
         out["contact_pairs_closed"] = getattr(model, "contact_closed", 0)
     if _keep:

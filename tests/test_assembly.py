@@ -516,7 +516,7 @@ def test_weldment_and_gear_mate():
     assert S.get_mass_properties()["bodies"] == 1 and vol() > 0
     cl = S.weldment_cut_list()
     assert cl["total_members"] == 4
-    assert {(i["length"], i["qty"]) for i in cl["items"]} == {(200, 2), (100, 2)}
+    assert {(i["length"], i["qty"]) for i in cl["items"]} == {(220, 2), (120, 2)}  # to the outer corners
     assert cl["items"][0]["description"] == "SQ TUBE 20 x 20 x 2"
     # gears: two discs on fixed-position axes, ratio 2 (B has twice the teeth)
     S.new_part("GearA")

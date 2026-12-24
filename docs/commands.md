@@ -1805,7 +1805,7 @@ Sheet Metal > Fold: bend back bends laid flat by an earlier Unfold (default: all
 sheet_metal_info()
 ```
 
-Sheet metal parameters, bends (angle, radius, bend allowance BA = angle*(r + K*t)) and flat-pattern bounding box of the active part.
+Sheet metal parameters, bends (angle, inside radius, bend allowance BA = angle*(r + K*t) and, for edge flanges and hems, `length`: the straight part beyond the bend, not the width along the edge) and flat-pattern bounding box of the active part, in mm and degrees.
 
 ### `sheet_metal_gauge` *(read-only)*
 
@@ -1832,7 +1832,7 @@ Weldments > Structural Member: a standard profile (tube, pipe, angle, bar; sizes
 weldment_cut_list()
 ```
 
-Weldment Cut List: every structural member grouped by profile description and length, with quantities.
+Weldment Cut List: the pieces of the structural members grouped by profile description and shape, with quantities. `length` (mm) is the bar to order for one piece: tip to tip along the member as it is after its miters and trims, so a mitered member is longer than its sketch line. `end_angles` are the two cuts in degrees from square (0 = cut square, 45 = a miter for a right-angled corner; null = shaped to fit another member, not one flat cut). `turn` is how far the second angled cut is turned about the bar from the first, clockwise in degrees looking along the bar from either end: 0 = both long points on the same side (a picture frame), 180 = on opposite sides (parallel cuts, a Z), 90 and 270 = left and right hand; null when an end is square or shaped. Pieces share a row only when one can be turned into the other, so two rows with the same numbers are cut across different sides of the profile, or are left and right hand of a shaped end. A member that trimming cut in two is listed as two pieces. Changes made to the members by later features (cuts, holes, moved faces) are not included.
 
 ### `end_cap`
 
@@ -2562,18 +2562,18 @@ Datum Feature symbol (boxed letter, e.g. 'A') at (x, y) with a filled-triangle l
 ### `drawing_add_gdt`
 
 ```
-drawing_add_gdt(characteristic: Literal['straightness', 'flatness', 'circularity', 'cylindricity', 'profile_line', 'profile_surface', 'perpendicularity', 'angularity', 'parallelism', 'position', 'concentricity', 'symmetry', 'circular_runout', 'total_runout'], tolerance: float, x: float, y: float, datums: list[str] | None = None, diameter: bool = False, modifier: Literal['MMC', 'LMC'] | None = None, leader: Vec2 | None = None)
+drawing_add_gdt(characteristic: Literal['straightness', 'flatness', 'circularity', 'cylindricity', 'profile_line', 'profile_surface', 'perpendicularity', 'angularity', 'parallelism', 'position', 'concentricity', 'symmetry', 'circular_runout', 'total_runout'], tolerance: float, x: float, y: float, datums: list[str] | None = None, diameter: bool = False, modifier: Literal['MMC', 'LMC'] | None = None, leader: Vec2 | None = None, unit: AnnotationUnit | None = None)
 ```
 
-Geometric Tolerance (feature control frame): characteristic symbol, tolerance (diameter zone if `diameter`), material modifier and up to three datum references, placed at (x, y) with an optional leader.
+Geometric Tolerance (feature control frame): characteristic symbol, tolerance (diameter zone if `diameter`), material modifier and up to three datum references, placed at (x, y) with an optional leader. unit: what the tolerance is in, by default the document's unit (so 0.005 in an inch document is 0.005 in). It is stored with the frame: when the document's unit is another one, the frame shows the converted value.
 
 ### `drawing_edit_annotation`
 
 ```
-drawing_edit_annotation(id: str, x: float | None = None, y: float | None = None, text: str | None = None)
+drawing_edit_annotation(id: str, x: float | None = None, y: float | None = None, text: str | None = None, tolerance: float | None = None, unit: AnnotationUnit | None = None)
 ```
 
-Move an annotation (note, datum, GD&T frame, surface finish or weld symbol, balloon) or change a note's / balloon's text.
+Move an annotation (note, datum, GD&T frame, surface finish or weld symbol, balloon), change a note's / balloon's text, or change a GD&T frame's tolerance and the unit it is in. A tolerance without a unit is in the frame's stored unit, or the document's when it has none; a unit without a tolerance says what the frame's number is in and does not convert it.
 
 ### `drawing_delete_annotation`
 
@@ -2842,10 +2842,10 @@ Surface finish symbol (ISO 1302) with its tip at (x, y) sheet mm: process any / 
 ### `drawing_add_weld_symbol`
 
 ```
-drawing_add_weld_symbol(x: float, y: float, leader: Vec2, type: Literal['fillet', 'v_groove', 'square', 'bevel', 'plug', 'spot', 'u_groove', 'j_groove'] = 'fillet', side: Literal['arrow', 'other', 'both'] = 'arrow', size: str | float | None = None, length: str | float | None = None, all_around: bool = False, field: bool = False, process: str | None = None, layer: str | None = None)
+drawing_add_weld_symbol(x: float, y: float, leader: Vec2, type: Literal['fillet', 'v_groove', 'square', 'bevel', 'plug', 'spot', 'u_groove', 'j_groove'] = 'fillet', side: Literal['arrow', 'other', 'both'] = 'arrow', size: str | float | None = None, length: str | float | None = None, all_around: bool = False, field: bool = False, process: str | None = None, layer: str | None = None, unit: AnnotationUnit | None = None)
 ```
 
-Weld symbol: reference line from (x, y) sheet mm with an arrow to the joint at `leader`; the weld's symbol on the arrow side, the other side or both; size and length; all-around and field-weld marks; process (e.g. 'MIG') in the tail.
+Weld symbol: reference line from (x, y) sheet mm with an arrow to the joint at `leader`; the weld's symbol on the arrow side, the other side or both; size and length; all-around and field-weld marks; process (e.g. 'MIG') in the tail. A size or length given as a number is in `unit`, by default the document's unit, and is shown converted when the document's unit is another one; one given as text ('1/4', '50-100') is shown as it is.
 
 ### `drawing_add_stacked_balloon`
 
@@ -3169,7 +3169,7 @@ Remove the study's fixtures and/or loads.
 simulation_run(element_size: float | None = None, mesh: Literal['auto', 'tetrahedral', 'voxel'] = 'auto')
 ```
 
-Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of safety (material yield / max stress), reactions (N). mesh: tetrahedral = quadratic tetrahedra graded to the faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel = hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies, springs, bolts and frictionless contact. auto = tetrahedral when it is installed. Smaller element_size = more accurate and slower (default: ~12k elements).
+Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of safety (material yield / max stress), reactions (N). In an assembly the factor of safety is the lowest of each component's own yield strength over the highest stress in it: `governing` names that component with its yield strength and stress, `yield_strength` is its, and `components_without_yield` lists components whose material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel = hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies, springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only pushes, along its normal) is refused, naming the component. auto = tetrahedral when it is installed. Smaller element_size = more accurate and slower (default: ~12k elements).
 
 ### `simulation_results` *(UI only, read-only)*
 
@@ -3297,7 +3297,7 @@ Drop test: the part falls `height` mm along `direction` onto a rigid floor, land
 fatigue_run(cycles: float = 1000000.0, loading: Literal['reversed', 'zero_based'] = 'reversed', scale: float = 1.0)
 ```
 
-Fatigue study on the last static result (simulation_run): the stress cycles `cycles` times, fully reversed or zero-to-peak, scaled by `scale`. S-N curve from the material's tensile strength; returns the shortest life, Miner damage, fatigue factor of safety; fatigue_results plots life per vertex.
+Fatigue study on the last static result (simulation_run): the stress cycles `cycles` times, fully reversed or zero-to-peak, scaled by `scale`. S-N curve from the material's tensile strength; returns the shortest life, Miner damage, fatigue factor of safety; fatigue_results plots life per vertex. In an assembly each component's stress is held against its own material, and the numbers are those of the component with the shortest life, named in `governing`; components_without_tensile_strength lists those that could not be judged.
 
 ### `fatigue_results` *(UI only, read-only)*
 
@@ -3353,7 +3353,7 @@ The last cfd_external / cfd_internal study for the UI: per display-mesh vertex p
 simulation_probe(points: list[Vec3])
 ```
 
-Probe the last static study at points in the model (mm): the von Mises stress (MPa), the displacement vector and its size (mm) at each, and the factor of safety against the material's yield strength there. Values are read from the solution's mesh at the point (inside the part; a point outside takes the nearest material).
+Probe the last static study at points in the model (mm): the von Mises stress (MPa), the displacement vector and its size (mm) at each, and the factor of safety against the yield strength of the material there (in an assembly that of the component at the point, which is named). Values are read from the solution's mesh at the point (inside the part; a point outside takes the nearest material).
 
 ### `simulation_report` *(read-only)*
 
@@ -3380,7 +3380,7 @@ Mesh convergence of the static study: run it at several element sizes (given, or
 cam_generate(setup: Literal['+Z', '-Z', '+X', '-X', '+Y', '-Y'] = '+Z', tool_diameter: float = 6.0, flutes: int = 3, stepdown: float | None = None, stepover: float | None = None, leave: float = 0.3, stock_margin: float = 1.0, stock_top: float = 1.0, material: Literal['aluminum', 'brass', 'plastic', 'mild_steel', 'stainless', 'titanium', 'cast_iron'] = 'aluminum', drill: bool = True, max_drill_diameter: float = 20.0, tolerance: float | None = None)
 ```
 
-CAM (3-axis milling): toolpaths for the active part seen from `setup` (the side the tool comes from). Stock = the part's box + stock_margin on the sides and stock_top on top. Z-level roughing with a flat end mill (stepdown default D/2, stepover 0.45 D) leaving `leave` mm, finishing of the walls and flat floors, and drilling of the holes along the tool axis (canned cycles; peck when deeper than 3 D). Feeds and speeds from the material (carbide, a starting point). A stock-removal check on the toolpath raster reports gouges and the material left (inside corners keep the tool radius). `tolerance` is the raster cell (precision, default D/30 within 0.05-0.25 mm). Then cam_gcode.
+CAM (3-axis milling): toolpaths for the active part seen from `setup` (the side the tool comes from). Stock = the part's box + stock_margin on the sides and stock_top on top. Z-level roughing with a flat end mill (stepdown default D/2, stepover 0.45 D) leaving `leave` mm, finishing of the walls and flat floors, and drilling of the holes along the tool axis (canned cycles; peck when deeper than 3 D). The stock around the outside of the part is cut away down to the part's bottom. Feeds and speeds from the material (carbide, a starting point). A stock-removal check on the toolpath raster reports gouges and the material left; `warnings` gives the amount (mm3) and the reason where it is more than the raster's precision: the tool does not fit (inside corners, narrow gaps, small holes), steps on sloped faces, or material under an overhang that needs another setup. Clamps and fixtures are not modelled. `tolerance` is the raster cell (precision, default D/30 within 0.05-0.25 mm). Then cam_gcode.
 
 ### `cam_finish_3d` *(read-only)*
 
@@ -3388,7 +3388,7 @@ CAM (3-axis milling): toolpaths for the active part seen from `setup` (the side 
 cam_finish_3d(tool_diameter: float = 6.0, tool: Literal['ball', 'bull', 'flat'] = 'ball', corner_radius: float | None = None, stepover: float | None = None, direction: Literal['x', 'y'] = 'x', leave: float = 0.0, flutes: int = 2)
 ```
 
-CAM: add a 3D parallel finishing operation to the last cam_generate - straight passes `stepover` apart (default 0.15 D for a ball mill, 0.4 D otherwise) along x or y, the tool following the part's surface: curved and sloped faces are finished smoothly instead of in Z-level steps. tool: ball, bull (bull nose, with corner_radius, default D/8) or flat. The path lies on the tool's drop-cutter surface, so it cannot cut into the part (to within the raster); for a ball mill the result gives the scallop height the stepover leaves. The operation joins the others in cam_gcode and cam_toolpaths.
+CAM: add a 3D parallel finishing operation to the last cam_generate - straight passes `stepover` apart (default 0.15 D for a ball mill, 0.4 D otherwise) along x or y, the tool following the part's surface: curved and sloped faces are finished smoothly instead of in Z-level steps. tool: ball, bull (bull nose, with corner_radius, default D/8) or flat. The path lies on the tool's drop-cutter surface, so it cannot cut into the part (to within the raster); for a ball mill the result gives the scallop height the stepover leaves. The operation joins the others in cam_gcode and cam_toolpaths, and the stock-removal check and warnings are worked out again with it.
 
 ### `cam_gcode` *(read-only)*
 
