@@ -107,6 +107,7 @@ class App {
     try {
       const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
       error = `openswx could not answer that (error ${r.status}). Details are in the log.`;
+      if (r.status === 503) throw new Error("busy"); // (a command has held openswx for long: no answer, as above)
       return await r.json();
     } catch (err) {
       console.error(path, body?.name || "", err);
@@ -173,6 +174,14 @@ class App {
     if (["open_part", "files_open", "open_component", "activate_document"].includes(name)) {
       args = { include_volume: false, ...args };
     }
+    if (!["open_part", "files_open", "collab_open"].includes(name)) return this.runCommandOrJob(name, args);
+    // (a double-click on a file, or Enter twice: it is opened once, and both get that answer)
+    const key = JSON.stringify([name, args]), opening = (this.opening ||= new Map());
+    if (!opening.has(key)) opening.set(key, this.runCommandOrJob(name, args).finally(() => opening.delete(key)));
+    return opening.get(key);
+  }
+
+  async runCommandOrJob(name, args) {
     if (!LONG_JOBS.has(name)) return this.api("/api/command", { name, args });
     const started = await this.api("/api/command", { name: "start_job", args: { name, args } });
     if (!started.ok) return started;
@@ -247,7 +256,7 @@ class App {
     const was = this.model?.name, now = st.documents.documents, other = this.version >= 0 && was !== st.model.name // (not the same one, renamed)
       && (now.length !== this.docs.documents.length || now.some((d) => d.name === was));
     // a panel or sketch open on the document before belongs to that one (checked before this.model changes)
-    if (other) { if (this.pm.active) this.closePM(); if (this.sk.active) await this.exitSketch(true); }
+    if (other) { this.docSeq = (this.docSeq || 0) + 1; if (this.pm.active) this.closePM(); if (this.sk.active) await this.exitSketch(true); }
     const first = this.version < 0 || (this.model && this.model.name !== st.model.name);
     this.version = st.version; this.model = st.model; this.docs = st.documents; this.mesh = mesh; this.meshVersion = st.version;
     if (UNITS.name !== (this.model.units || "mm")) { UNITS.set(this.model.units || "mm"); if (this.pm?.active) this.pm.render(); }
@@ -280,9 +289,17 @@ class App {
     await this.loadMarks(); // (last: the page is up to date before this asks for more)
   }
 
+  // Taken before an answer is waited for: whether feature `f` is still there afterwards, in the same document. Not
+  // by the document's name, which Save As changes; the feature's id tells when one document took another's place.
+  stillThere(f) {
+    const n = this.docSeq;
+    return () => this.docSeq === n && this.model.features.some((x) => x.id === f.id && x.name === f.name);
+  }
+
   async loadSketch() {
+    const n = this.sketchSeq = (this.sketchSeq || 0) + 1;
     const res = await this.api("/api/command", { name: "get_feature", args: { name: this.sk.name } });
-    if (!res.ok) return;
+    if (!res.ok || !this.sk.active || this.sketchSeq !== n) return; // (left, or asked again since: another sketch, or a part's of the same name)
     const overlay = (this.mesh.sketches || []).find((s) => s.name === this.sk.name);
     this.sk.update(res.result, overlay);
     this.renderSketchPM();
