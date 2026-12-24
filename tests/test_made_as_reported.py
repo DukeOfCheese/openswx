@@ -100,7 +100,10 @@ def test_cam_warns_of_overhangs_and_of_steps_on_slopes():
     assert len(r["warnings"]) == 1 and "sloped" in r["warnings"][0]
     assert float(r["warnings"][0].split()[0]) == pytest.approx(steps, rel=0.03)
     cam.finish_3d(r, 6, "ball", stepover=0.6)
-    assert r["warnings"] == [] and r["verification"]["material_left_mm3"] < 0.02 * steps
+    # nothing is left to say about the slope; the ball goes over the edge of the upright end, which is warned
+    # of whether or not the wall's place on the raster makes it cut in (here it does not)
+    assert len(r["warnings"]) == 1 and "can cut up to" in r["warnings"][0] and "is left" not in r["warnings"][0]
+    assert r["verification"]["material_left_mm3"] < 0.02 * steps
 
 
 def test_cam_cuts_a_floor_just_above_a_level():
