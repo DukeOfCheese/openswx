@@ -91,6 +91,8 @@ formats or commands; files are migrated automatically and the change is listed h
   away is refused too. The order in which the faces are picked no longer changes the answer.
 - Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
   such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
+- In voxel studies with springs, bolts or contact a load acts at the middle of its face. It acted at the middle of the
+  mesh nodes near the face, so a block on springs with its load to one side leaned up to 25% too little or 5% too much.
 - Contact on shallow curves settles, and a contact study that does not settle gives an error instead of a result.
 - Geometric tolerances show all their decimals, keep the unit they were written in and convert. Older frames keep their
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.

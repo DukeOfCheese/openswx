@@ -1446,6 +1446,26 @@ def test_how_far_off_its_middle_a_roller_may_be_loaded(mesh, plate, kind):
                 solve_contacts(*study)
 
 
+@pytest.mark.parametrize("h", [4.0, 3.0, 2.5, 1.5])
+@pytest.mark.parametrize("middle, wide", [(5, 10), (4, 7)])
+def test_a_voxel_load_acts_at_the_middle_of_its_face(h, middle, wide):
+    """A stiff block on soft springs, loaded on a boss off its middle, leans by the moment over the springs' own: F e /
+    (k x^2), with x^2 the mean over n + 1 rows of springs h apart, h^2 ((n + 1)^2 - 1) / 12. The load used to act at the
+    middle of the grid nodes near the face, which lie up to a cell beside it: up to 25% off here."""
+    from build123d import Compound
+    from openswx.analysis import fea
+    low, high = Box(20, 20, 10, align=LOW), Pos(0, 0, 20) * Box(20, 20, 20, align=LOW)
+    high = (high + Pos(middle, 0, 40) * Box(wide, 20, 6, align=LOW)).solids()[0]
+    spring = {"a": side(low, 1), "b": side(high, -1), "kn": 2000.0, "kt": 2000.0, "axis": [0, 0, 1]}
+    r = fea.solve_static(Compound([low, high]), {"elastic_modulus": 200000.0, "poisson": 0.0, "yield_strength": 350.0},
+                         [side(low, -1)], [(side(high, 1), (0, 0, -100))], h, connectors=[spring])
+    P, U = r["_grid"]["sys"]["coords"], r["_grid"]["U"]
+    on = (P[:, 2] > 22) & (P[:, 2] < 38) & (np.abs(P[:, :2]).max(axis=1) < 9.9)
+    lean = -np.polyfit(P[on, 0], U[on, 2], 1)[0]
+    rows = math.ceil(20 / h - 1e-3) + 1
+    assert lean == pytest.approx(100 * middle / (2000 * h ** 2 * (rows ** 2 - 1) / 12), rel=0.005)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])
