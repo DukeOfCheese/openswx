@@ -300,7 +300,7 @@ def _off_axis(group: dict, left: np.ndarray, motion: np.ndarray) -> float:
 
 def _take_off(F: np.ndarray, coords: np.ndarray, body: np.ndarray, n: int, left: np.ndarray, size: float) -> np.ndarray:
     """The loads without a net force and moment on each body, (6 n) as left_over gives them. It is taken off where the body
-    is loaded, by how much."""
+    is loaded, by how much: spread over the few nodes that happen to be held it made peaks of 30,000 MPa."""
     _own, middles, lengths = _own_frames(coords, body, n, size)
     F = F.copy()
     for q in range(n):
@@ -341,7 +341,7 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
     how far (mm) the load may pass from the axis it would turn a body round.
 
     Returns the motions that nothing resists and no load pushes, as the columns of (3 nodes, motions), for the solver
-    has to choose among them, see settled(); and the loads."""
+    has to choose among them, see settled(); and the loads without what was left over along those."""
     loose, groups = left_over(coords, body, names, fixed, ties, B, F, rates)
     noise = ROUND_OFF * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
     for g in groups:
@@ -355,7 +355,9 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
                "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(t / np.linalg.norm(t), 6)) + "]")
         raise ValueError(f"{names[q]} is not held: the loads make it {how}, and no fixture, connector or closed contact stops "
                          "that (contact is frictionless and only pushes): add a fixture or a connector")
-    return loose, F
+    if not groups or tol:
+        return loose, F
+    return loose, _take_off(F, coords, body, len(names), sum(g["slides"] for g in groups), groups[0]["size"])
 
 
 def balanced(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, miss: float) -> np.ndarray:

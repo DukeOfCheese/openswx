@@ -1550,6 +1550,23 @@ def test_rounding_on_one_part_does_not_count_for_another(small, held):
             solve_loads(*study)
 
 
+@pytest.mark.parametrize("mesh, sizes", [("tetrahedral", (10.0,)), ("voxel", (4.0, 5.0, 7.0))])
+@pytest.mark.parametrize("angle", [5, 12.5, 30, 37])
+def test_a_rounded_load_gives_the_same_stress_as_the_exact_one(mesh, sizes, angle):
+    """What the rounding left over was held by the few nodes that keep a loose block in place, one of them in a cell that
+    the block barely enters: 32,000 MPa instead of 57. The two forces differ by a hundred thousandth."""
+    solids, contacts, held, top, up = foot_on_bed(60, angle)
+    solids[1] = Pos(*(np.array([math.cos(math.radians(angle)), 0, -math.sin(math.radians(angle))]) * 3)) * Pos(0, 2, 0) * solids[1]
+    top = max(solids[1].faces(), key=lambda f: np.array([*f.normal_at(f.center())]) @ up)
+    contacts = [(contacts[0][0], max(solids[1].faces(), key=lambda f: -np.array([*f.normal_at(f.center())]) @ up))]
+    for h in sizes:
+        rounded, right = (solve_contacts(mesh, solids, contacts, held, (top, tuple(force)), h)
+                          for force in (np.round(-1000 * up, 2), -1000 * up))
+        assert rounded["max_von_mises"] == pytest.approx(right["max_von_mises"], rel=1e-3)
+        assert rounded["max_displacement"] == pytest.approx(right["max_displacement"], rel=1e-3)
+        assert np.abs(rounded["_grid"]["U"] - right["_grid"]["U"]).max() < 1e-3 * right["max_displacement"]
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])
