@@ -57,7 +57,7 @@ const MIXIN = {
     }
     Object.assign(m, this.markHits(m.loop));
     if (!m.faces.length && !m.edges.length) { m.loop = []; this.renderMarks(); return this.toast("Nothing of the model is in that loop. Draw it round a part of the model."); }
-    m.picture = this.markPicture(m.loop); m.step = "note";
+    m.picture = this.markPicture(m.loop); m.step = "note"; m.doc = this.model.open_id; m.of = this.model.name;
     this.graphics.classList.remove("marking"); this.prompt("");
     this.markForm(m);
   },
@@ -119,7 +119,7 @@ const MIXIN = {
     const count = (n, w) => (n ? `${n} ${w}${n === 1 ? "" : "s"}` : "");
     f.innerHTML = `<label for="mark-note">What should the agent change here?</label>
       <textarea id="mark-note" rows="3" maxlength="2000" placeholder="Round these edges, 3 mm"></textarea>
-      <div class="mark-foot"><span class="muted">${[count(m.faces.length, "face"), count(m.edges.length, "edge")].filter(Boolean).join(", ")} in the loop</span>
+      <div class="mark-foot"><span class="muted">${[count(m.faces.length, "face"), count(m.edges.length, "edge")].filter(Boolean).join(", ")} in the loop<span class="mark-of"></span></span>
       <button type="button" class="btn">Cancel</button><button type="submit" class="btn primary">Add Mark</button></div>`;
     f.querySelector("button").onclick = () => this.markCancel();
     f.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Escape") this.markCancel(); if (e.key === "Enter" && !e.shiftKey && e.target.tagName === "TEXTAREA") { e.preventDefault(); f.requestSubmit(); } };
@@ -128,7 +128,7 @@ const MIXIN = {
       const t = f.querySelector("textarea"), note = t.value.trim(); if (!note) return t.focus();
       if (m.sending) return; // (Enter twice: one mark)
       m.sending = true;
-      const ok = await this.run("add_mark", { note, faces: m.faces, edges: m.edges, point: m.point, loop: m.loop3, picture: m.picture }).catch(() => null);
+      const ok = await this.run("add_mark", { note, faces: m.faces, edges: m.edges, point: m.point, loop: m.loop3, picture: m.picture }, { document: m.doc }).catch(() => null);
       m.sending = false;
       if (!ok) return;
       this.markCancel(); await this.loadMarks();
@@ -140,10 +140,20 @@ const MIXIN = {
     f.querySelector("textarea").focus(); this.renderMarks();
   },
 
+  // A note being written stays, for the part its loop was drawn on, when the page goes to another document: the box
+  // then says which part that is.
+  markFor() {
+    const m = this.marking; if (!m?.form) return;
+    m.of = this.docs?.documents.find((d) => d.open_id === m.doc)?.name || m.of;
+    m.form.querySelector(".mark-of").textContent = m.doc === this.model?.open_id ? "" : `, on ${m.of}`;
+  },
+
   async loadMarks() {
-    const r = await this.api("/api/command", { name: "show_marks", args: {} }).catch(() => null);
+    this.markFor();
+    const doc = this.model?.open_id, r = await this.api("/api/command", { name: "show_marks", args: {}, document: doc }).catch(() => null);
+    if (this.model?.open_id !== doc) return; // (the page has gone to another document: its own are on their way)
     const was = JSON.stringify(this.marks || []);
-    this.marks = r?.ok ? r.result.marks : [];
+    this.marks = r?.ok ? r.result.marks : []; this.marksOf = doc;
     this.renderMarks();
     if (JSON.stringify(this.marks) !== was) this.renderTaskPane();
   },
@@ -156,7 +166,7 @@ const MIXIN = {
     }
     const host = this.overlayMarks, path = (pts) => `M${pts.map((p) => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join("L")}`;
     const parts = [];
-    if (this.marking?.loop.length) { // (once drawn it stays on the model while you turn the view)
+    if (this.marking?.loop.length && (!this.marking.doc || this.marking.doc === this.model?.open_id)) { // (once drawn it stays on the model while you turn the view)
       const m = this.marking, pts = m.loop3 ? m.loop3.map((p) => this.vp.toScreen(p)) : m.loop;
       parts.push(`<path d="${path(pts)}${m.down ? "" : "Z"}"/>`);
     }
@@ -189,7 +199,7 @@ const MIXIN = {
     host.querySelectorAll(".mark-x").forEach((b) => { b.onclick = () => this.markDelete(b.dataset.id); });
   },
 
-  async markDelete(id) { await this.run("delete_mark", { id }).catch(() => null); },
+  async markDelete(id) { await this.run("delete_mark", { id }, { document: this.marksOf }).catch(() => null); },
 };
 
 export function installMarks(App) {

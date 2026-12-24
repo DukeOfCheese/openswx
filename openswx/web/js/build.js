@@ -22,7 +22,7 @@ const MIXIN = {
     const host = $("#tp-build"), key = `${this.model?.name}|${this.version}|${this.buildBed()}`;
     if (this.buildKey !== key) {
       if (this.guide?.document !== this.model?.name) this.buildAt = null;
-      const r = await this.api("/api/command", { name: "build_guide", args: { bed: this.buildBed() } }).catch(() => null);
+      const r = await this.api("/api/command", { document: this.docId(), name: "build_guide", args: { bed: this.buildBed() } }).catch(() => null);
       if (!r?.ok) { host.innerHTML = `<div class="tp-h">${icon("build")} Build it</div><p class="muted">${escapeHtml(r?.error || "No answer from openswx.")}</p>`; return; }
       this.guide = r.result; this.buildKey = key;
       if (this.buildAt !== null && this.buildAt >= this.guide.steps.length) this.buildAt = null;
@@ -69,9 +69,9 @@ const MIXIN = {
   },
 
   async buildSave() {
-    const folder = await this.askPath("save", `${this.model.name}-build`, ["Folder"], "Save Build Files (a folder)");
+    const doc = this.docId(), folder = await this.askPath("save", `${this.model.name}-build`, ["Folder"], "Save Build Files (a folder)");
     if (!folder) return;
-    const r = await this.run("build_files", { folder, bed: this.buildBed() }).catch(() => null);
+    const r = await this.run("build_files", { folder, bed: this.buildBed() }, { document: doc }).catch(() => null);
     if (r) this.toast(`${r.result.files.length} files in ${escapeHtml(r.result.folder)}${r.result.failed.length ? ` (${r.result.failed.length} could not be written: ${escapeHtml(r.result.failed.map((f) => f.file).join(", "))})` : ""}`);
   },
 };

@@ -39,10 +39,19 @@ const TOOL_HINT = {
 export class DrawingEditor {
   constructor(app) { this.app = app; this.pane = null; this.tool = null; this.drag = null; this.pick = null; }
 
-  async open() {
+  async open(doc = this.app.model?.open_id) {
     if (!this.pane) this.build();
+    if (doc !== this.doc) { this.drag = this.sel = null; this.setTool(null); } // (what was picked or held is of the drawing before)
+    this.doc = doc; // (the document whose drawing it is: what every tool here acts on)
     this.pane.classList.remove("hidden");
     await this.load();
+  }
+
+  // another document took the place of the one shown, in its tab (its file was read again, or it became the cloud
+  // assembly): show that one's drawing. One that was closed stays on screen, and what is done to it is refused.
+  follow(docs) {
+    const next = this.isOpen() && docs.find((d) => d.replaces?.includes(this.doc));
+    if (next) this.open(next.open_id);
   }
 
   close() { this.pane?.classList.add("hidden"); this.setTool(null); }
@@ -123,11 +132,12 @@ export class DrawingEditor {
   async cmd(name, args) { try { await this.app.run(name, args); } catch { /* toast shown */ } await this.load(); }
 
   async load() {
-    const st = (await this.app.api("/api/state")).model;
-    this.state = (st && st.drawing) || {};
-    const r = await fetch(`/api/drawing?t=${Date.now()}`);
-    if (!r.ok) { this.host.innerHTML = `<div class="dw-err">${escapeHtml(await r.text())}</div>`; this.svg = null; return; }
-    this.host.innerHTML = await r.text();
+    const doc = this.doc, st = await this.app.api("/api/command", { name: "get_model", args: { include_volume: false }, document: doc });
+    const r = await fetch(`/api/drawing?t=${Date.now()}&document=${encodeURIComponent(doc || "")}`), text = await r.text();
+    if (this.doc !== doc) return; // (another document's drawing was opened meanwhile)
+    this.state = st.result?.drawing || {};
+    if (!r.ok) { this.host.innerHTML = `<div class="dw-err">${escapeHtml(text)}</div>`; this.svg = null; return; }
+    this.host.innerHTML = text;
     this.svg = this.host.querySelector("svg");
     this.svg.removeAttribute("width"); this.svg.removeAttribute("height");
     const sh = this.sheet || {};
@@ -284,7 +294,8 @@ export class DrawingEditor {
     if (p && p.place) { this.setTool("dim"); return this.placeDim(p, at); } // last click: where it goes
     const view = p ? p.view : this.viewAt(e);
     if (!view) { this.hint.textContent = "Click on a view first. " + TOOL_HINT.dim; return; }
-    const r = await this.app.api("/api/command", { name: "drawing_pick", args: { view, p: at } });
+    const doc = this.doc, r = await this.app.api("/api/command", { document: doc, name: "drawing_pick", args: { view, p: at } });
+    if (this.doc !== doc) return;
     const hit = r.ok ? r.result : {};
     if (!p) {
       if (hit.vertex) { this.pick = { view, at: hit.vertex_sheet, v: hit.vertex }; this.hint.textContent = "Now click a second corner."; return; }
@@ -335,7 +346,8 @@ export class DrawingEditor {
     }
     const view = this.viewAt(e);
     if (!view) { this.hint.textContent = "Click on a view first. " + TOOL_HINT.callout; return; }
-    const r = await this.app.api("/api/command", { name: "drawing_pick", args: { view, p: at } });
+    const doc = this.doc, r = await this.app.api("/api/command", { document: doc, name: "drawing_pick", args: { view, p: at } });
+    if (this.doc !== doc) return;
     if (!r.ok || !r.result.circle) { this.hint.textContent = "Click on a hole's edge. " + TOOL_HINT.callout; return; }
     this.pick = { view, at, circle: r.result.circle };
     this.hint.textContent = "Now click where the callout goes.";
@@ -492,15 +504,15 @@ export class DrawingEditor {
   }
 
   async titleDialog() {
-    const tf = (await this.app.api("/api/command", { name: "drawing_info", args: {} })).result?.title_block || {};
+    const doc = this.doc, tf = (await this.app.api("/api/command", { document: doc, name: "drawing_info", args: {} })).result?.title_block || {};
     const F = [["company", "Company"], ["title", "Title (blank: the model's description or name)"], ["dwg_no", "Drawing number"],
       ["material", "Material (blank: the part's)"], ["drawn", "Drawn by"], ["drawn_date", "Date (blank: today)"], ["checked", "Checked by"], ["approved", "Approved by"]];
     this.app.modal("Title Block", F.map(([k, l]) => `<div class="field"><label>${l}</label><input id="dwtb_${k}" value="${escapeHtml(tf[k] || "")}"></div>`).join(""),
-      () => this.cmd("drawing_title_block", Object.fromEntries(F.map(([k]) => [k, document.getElementById(`dwtb_${k}`).value]))), "edit");
+      () => this.cmd("drawing_title_block", Object.fromEntries(F.map(([k]) => [k, document.getElementById(`dwtb_${k}`).value]))), "edit", { document: doc });
   }
 
   async bomDialog() {
-    const info = (await this.app.api("/api/command", { name: "drawing_info", args: {} })).result || {};
+    const doc = this.doc, info = (await this.app.api("/api/command", { document: doc, name: "drawing_info", args: {} })).result || {};
     const tb = (info.sheets || []).flatMap((s) => s.tables || []).find((x) => x.type === "bom");
     const rows = (tb && tb.rows) || [];
     this.app.modal("Bill of Materials", `<table class="dw-bom"><tr><th>Item</th><th>Part number</th><th>Description</th><th>Qty</th></tr>${rows.map((r, i) =>
@@ -514,7 +526,7 @@ export class DrawingEditor {
       }
       for (const [k, [, i]] of order.entries()) await this.app.run("drawing_edit_bom", { part: rows[i].part, item: k + 1 }).catch(() => {});
       await this.load();
-    }, "properties");
+    }, "properties", { document: doc });
   }
 
   place(tool, at) {
@@ -584,7 +596,7 @@ export class DrawingEditor {
   }
 
   async sheetFormatDialog() {
-    const f = (await this.app.api("/api/command", { name: "list_sheet_formats", args: {} })).result || { presets: {}, saved: {} };
+    const doc = this.doc, f = (await this.app.api("/api/command", { document: doc, name: "list_sheet_formats", args: {} })).result || { presets: {}, saved: {} };
     const opts = [...Object.keys(f.presets || {}).map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)} (preset)</option>`),
       ...Object.keys(f.saved || {}).map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`)].join("");
     this.app.modal("Sheet Format", `<div class="field"><label>Use</label><select id="dwsf"><option value="">Standard title block</option>${opts}</select></div>
@@ -593,7 +605,7 @@ export class DrawingEditor {
       await this.app.run("drawing_set_sheet_format", v ? { preset: v } : {}).catch(() => {});
       if (save) await this.app.run("drawing_save_sheet_format", { name: save }).catch(() => {});
       await this.load();
-    }, "edit");
+    }, "edit", { document: doc });
   }
 
   noteDialog(at, note = null, leader = null) {
@@ -607,16 +619,16 @@ export class DrawingEditor {
   }
 
   async saveDocument() {
-    const m = this.app.model || {};
+    const m = (this.app.model?.open_id === this.doc ? this.app.model : this.app.docs?.documents.find((d) => d.open_id === this.doc)) || {};
     if (!m.path) return this.app.toast("Save the part / assembly first: the drawing refers to its file.", "err");
     const def = m.drawing_document || m.path.replace(/\.[^.\\/]+$/, ".oswdrw");
-    const path = await this.app.askPath("save", def, ["openswx drawing (*.oswdrw)"], "Save Drawing");
+    const doc = this.doc, path = await this.app.askPath("save", def, ["openswx drawing (*.oswdrw)"], "Save Drawing");
     if (!path) return;
-    try { const r = await this.app.run("save_drawing_document", { path }); this.app.toast(`Saved ${r.result.saved}`); } catch { /* toast shown */ }
+    try { const r = await this.app.run("save_drawing_document", { path }, { document: doc }); this.app.toast(`Saved ${r.result.saved}`); } catch { /* toast shown */ }
   }
 
   async export(fmt) {
     if (this.app.desk) return this.app.deskCall("export_drawing", fmt);
-    window.open(`/api/drawing_export?format=${fmt}`, "_blank");
+    window.open(this.app.forDoc(`/api/drawing_export?format=${fmt}`), "_blank");
   }
 }

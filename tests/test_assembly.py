@@ -321,13 +321,13 @@ def test_assembly_mates(tmp_path):
     pin = [c for c in S.get_model()["components"] if c["name"].startswith("Pin")][0]
     assert pin["position"][1] == pytest.approx(5, abs=1e-6)
     path = S.save_part(str(tmp_path / "asm.oswasm"))["saved"]
-    S.open_part(path)
+    opened = S.open_part(path)["name"]
     assert S.get_model()["kind"] == "assembly" and len(S.get_model()["mates"]) == 2
     assert S.get_mass_properties()["volume"] == pytest.approx(120000 - PI * 25 * 20 + PI * 25 * 40)
     # editing the open part updates the assembly (linked component)
     S.activate_document("Pin")
     S.edit_feature("Boss-Extrude1", {"depth": 50})
-    S.activate_document("Assem")
+    S.activate_document(opened)
     assert S.get_mass_properties()["volume"] == pytest.approx(120000 - PI * 25 * 20 + PI * 25 * 50)
 
 

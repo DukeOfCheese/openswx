@@ -14,6 +14,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,12 +28,48 @@ SheetSize = Literal["A4", "A3", "A2", "A1", "A0", "A4 portrait", "ANSI A", "ANSI
 Vec2 = list[float]
 Vec3 = list[float]
 
+_TL = threading.local()  # .origin = "ui" for web requests; MCP/tests default to "agent"
+NOT_OPEN = "the document this was for is no longer open, so nothing was changed"
+
+
+def open_id(doc) -> str | None:
+    """What identifies `doc` for as long as it is open here: its own from the first time it is asked for, the same
+    after a rename, a save or an undo, never another document's (one opened later under the same name has another).
+    Not part of the document: nothing of it is saved."""
+    return None if doc is None else doc.__dict__.setdefault("_open_id", uuid.uuid4().hex)
+
+
+def takes_place(doc, was, same: bool = False) -> None:
+    """`doc` is now open in the tab of `was`. With `same` (it holds just what `was` held) it stays that document: it
+    keeps its open_id, and what is open on it goes on. Else it is another one, that says which ones it `replaced`:
+    what only shows the tab (the page's drawing pane) can follow it there; anything else meant for `was` is refused."""
+    gone = replaced(was)
+    if same:
+        doc.__dict__["_open_id"] = open_id(was)
+    else:
+        gone = [*gone, open_id(was)]
+    doc.__dict__["_replaced"] = gone
+
+
+def replaced(doc) -> list[str]:
+    """The open_ids of the documents that were open in the tab of `doc` before it (see takes_place)."""
+    return list(doc.__dict__.get("_replaced", ()))
+
+
+class _Target:
+    """The document a request named, while its command runs (see on_document): `key` is what this thread sees as the
+    active document meanwhile, None once there is none. `shown` is the document that is active for everyone else."""
+
+    def __init__(self, doc, key, shown):
+        self.doc, self.key, self.shown = doc, key, shown
+
 
 class Application:
     def __init__(self):
         self.lock = threading.RLock()
         self.documents: dict[str, PartDocument] = {}
-        self.active: str | None = None
+        self._active: str | None = None
+        self._used: list[str] = []  # (open_id of the documents that were active, the last one last: see next_active)
         self.version = 0
         self.log: list[dict] = []
         self.logged = 0  # (entries ever added to the log, which keeps only the last 200)
@@ -52,6 +89,70 @@ class Application:
         r = list(self.running.values())
         return min(r, key=lambda e: e[1]) if r else None
 
+    @property
+    def active(self) -> str | None:
+        """The name of the active document. In a thread that runs a command for a document it named (on_document),
+        that document: the commands act on it as on the active one, and no other thread sees a difference."""
+        target = getattr(_TL, "target", None)
+        return self._active if target is None else target.key
+
+    @active.setter
+    def active(self, name: str | None) -> None:
+        target = getattr(_TL, "target", None)
+        if target is not None:
+            target.key = name
+            return
+        self._active = name
+        doc = self.documents.get(name)
+        if doc is not None:
+            is_open = {open_id(d) for d in self.documents.values()} - {open_id(doc)}
+            self._used = [i for i in self._used if i in is_open] + [open_id(doc)]
+
+    def name_of(self, doc) -> str | None:
+        """The name `doc` is open under now, or None when it is not open."""
+        return None if doc is None else next((n for n, d in self.documents.items() if d is doc), None)
+
+    def find(self, wanted: str) -> Any:
+        """The open document whose open_id is `wanted`, or None."""
+        return next((d for d in list(self.documents.values()) if d.__dict__.get("_open_id") == wanted), None)
+
+    def next_active(self, at: int = 0) -> str | None:
+        """The document to show when the active one has closed: the last one used before it, else the one now beside
+        its place `at` in the tabs (None: nothing is open)."""
+        names = {open_id(d): n for n, d in self.documents.items()}
+        used = next((names[i] for i in reversed(self._used) if i in names), None)
+        return used or next(iter(list(self.documents)[max(0, min(at, len(self.documents) - 1)):]), None)
+
+    def discard(self, name: str | None) -> None:
+        """Take a document out of the open ones without asking (it was closed, or never came to be). When it was the
+        active one, the next one to show is (next_active); otherwise the active one stays."""
+        if name not in self.documents:
+            return
+        at = list(self.documents).index(name)
+        del self.documents[name]
+        if self.active == name:
+            self.active = self.next_active(at)
+
+    @contextlib.contextmanager
+    def on_document(self, wanted: str | None):
+        """Run the block for the open document whose open_id is `wanted`, whichever is active (None: the active one,
+        as ever). Call with `lock` held. The active document stays what it is for everyone else; it only changes
+        when the command itself goes to another one (opens the part of a component, say). When the document is
+        not open any more, there is no active document in the block: a command that needs one is refused."""
+        if wanted is None or getattr(_TL, "target", None) is not None:
+            yield
+            return
+        doc = self.find(wanted)
+        target = _TL.target = _Target(doc, self.name_of(doc), self.documents.get(self._active))
+        try:
+            yield
+        finally:
+            _TL.target = None
+            if self._active not in self.documents:  # (the active one was renamed or closed meanwhile)
+                self.active = self.name_of(target.shown) or target.key or self.next_active()
+            elif self.documents.get(target.key) is not doc and (doc is None or self.name_of(doc) is not None):
+                self.active = target.key  # (the command went to another document)
+
     def is_throwaway(self, doc) -> bool:
         """The part `active_doc` made on demand, still untouched: no features, no unsaved changes, no file."""
         return (getattr(doc, "_auto", False) and getattr(doc, "kind", "part") == "part" and not doc.features
@@ -62,8 +163,7 @@ class Application:
         a document (from the Home page, say) leaves no stray empty Part1 behind."""
         d = self.documents.get(self.active) if self.active else None
         if d is not None and self.is_throwaway(d):
-            self.documents.pop(self.active, None)
-            self.active = next(iter(self.documents), None)
+            self.discard(self.active)
 
     def new_document(self, name: str | None = None) -> PartDocument:
         self.drop_throwaway()
@@ -81,6 +181,8 @@ class Application:
     @property
     def active_doc(self):
         if self.active is None or self.active not in self.documents:
+            if getattr(_TL, "target", None) is not None:
+                raise DocumentError(NOT_OPEN)  # (never a new part, or another document, in its place)
             self.new_document()._auto = True  # (made on demand: dropped by the next new or opened document while untouched)
         d = self.documents[self.active]
         if getattr(d, "kind", "part") == "assembly":
@@ -125,7 +227,6 @@ def home_at_start() -> bool:
     return len(APP.documents) == 1 and APP.is_throwaway(APP.documents.get(APP.active))
 COMMANDS: dict[str, dict] = {}
 ERRORS = (DocumentError, FeatureError, SketchError, ValueError, KeyError, OSError)
-_TL = threading.local()  # .origin = "ui" for web requests; MCP/tests default to "agent"
 
 
 class CommandError(RuntimeError):
@@ -577,11 +678,15 @@ def unlocked():
         yield  # (let go of already, by an outer `unlocked`: nothing more to let go)
         return
     _TL.let_go = getattr(_TL, "let_go", 0) + 1  # (others may change the document now: see _Before)
+    target = getattr(_TL, "target", None)
+    acting = APP.documents.get(target.key) if target is not None else None
     state = APP.lock._release_save()
     try:
         yield
     finally:
         APP.lock._acquire_restore(state)
+        if target is not None:  # (others may have renamed or closed documents, or gone to another one)
+            target.key, target.shown = APP.name_of(acting), APP.documents.get(APP._active)
 
 
 def _brief(v) -> str:
@@ -647,7 +752,30 @@ def argument_problem(name: str, args: dict) -> str | None:
     return f"bad arguments for {name}: {'; '.join(parts)} (it takes {', '.join(params) or 'no arguments'})"
 
 
-def call(name: str, args: dict | None = None, origin: str | None = None) -> Any:
+# Commands that name the document they are about (or need none): the one a request was sent for does not matter.
+NAMES_ITS_OWN = frozenset({"new_part", "new_assembly", "open_part", "activate_document", "recover_document",
+                           "discard_recovered", "list_documents", "collab_open", "job_status", "cancel_job",
+                           "pdm_check_out"})
+
+
+def for_document() -> str | None:
+    """The open_id of the document this thread's request named (None: it named none), to hand on to a job."""
+    target = getattr(_TL, "target", None)
+    return None if target is None else open_id(target.doc) or ""
+
+
+def call(name: str, args: dict | None = None, origin: str | None = None, document: str | None = None) -> Any:
+    """Run a command. document: the open_id of the document it is for (list_documents, get_model), which it then acts
+    on whichever is active; when that one is no longer open the command is refused. None: the active document."""
+    if document is not None and name not in NAMES_ITS_OWN and not name.startswith("files_"):
+        if not APP.lock.acquire(timeout=30):
+            busy = APP.busy
+            raise CommandError(f"openswx is busy with {busy[0] if busy else 'another command'}; try again")
+        try:
+            with APP.on_document(document):
+                return call(name, args, origin)
+        finally:
+            APP.lock.release()
     if name not in COMMANDS:
         raise CommandError(f"unknown command {name!r}")
     problem = argument_problem(name, args or {})
@@ -693,10 +821,10 @@ def preview_refusal(name: str, args) -> str | None:
     return None
 
 
-def preview(name: str, args: dict | None = None, wait: bool = True) -> dict:
+def preview(name: str, args: dict | None = None, wait: bool = True, document: str | None = None) -> dict:
     """Run a command that makes or changes a feature (see preview_refusal) on a throw-away copy of the active
     document and return its mesh. wait=False: give up at once ({"ok": False, "busy": True}) when another command
-    is running, instead of waiting for it."""
+    is running, instead of waiting for it. document: as in `call`."""
     args = {} if args is None else args
     why = preview_refusal(name, args)
     if why:
@@ -704,7 +832,10 @@ def preview(name: str, args: dict | None = None, wait: bool = True) -> dict:
     if not APP.lock.acquire(blocking=wait, timeout=30 if wait else -1):
         return {"ok": False, "busy": True, "error": "openswx is busy with another command"}
     try:
-        return _preview_locked(name, args)
+        with APP.on_document(document):
+            return _preview_locked(name, args)
+    except DocumentError as exc:
+        return {"ok": False, "error": str(exc)}
     finally:
         APP.lock.release()
 

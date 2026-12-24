@@ -87,16 +87,17 @@ const MIXIN = {
     requestAnimationFrame(() => this.vp.resize());
   },
 
-  async asmCommand(name, args) {
-    const r = await this.api("/api/command", { name, args }).catch((e) => ({ ok: false, error: String(e) }));
+  async asmCommand(name, args, doc = this.docId()) { // doc: the assembly it is for (its open_id)
+    const r = await this.api("/api/command", { name, args, document: doc }).catch((e) => ({ ok: false, error: String(e) }));
     if (!r.ok) { this.toast(r.error || `${name} failed`, "err"); throw new Error(r.error); }
     return r.result;
   },
 
   // ---------------------------------------------------------------- Review and Update
   async asmReview() {
+    const doc = this.docId();
     let res;
-    try { res = await this.asmCommand("collab_updates", {}); } catch { return; }
+    try { res = await this.asmCommand("collab_updates", {}, doc); } catch { return; }
     const docs = res.documents || [];
     if (!docs.length) return this.toast("No part has newer changes");
     const pick = docs.map((e) => e.targets?.length ? 0 : -1);
@@ -110,12 +111,12 @@ const MIXIN = {
         groups.set(key, [...(groups.get(key) || []), ...e.components]);
       }
       let failed = null;
-      try { for (const [key, components] of groups) await this.asmCommand("collab_update", { components, target: key }); }
+      try { for (const [key, components] of groups) await this.asmCommand("collab_update", { components, target: key }, doc); }
       catch (err) { failed = err; } // (asmCommand showed it; what was updated before it still shows)
       await this.refresh();
       this.refreshCollab();
       if (failed) throw failed;
-    }, "refresh");
+    }, "refresh", { document: doc });
     const box = $("#modal-box"); box.classList.add("ar-box");
     const count = () => {
       let n = 0;
@@ -161,8 +162,9 @@ const MIXIN = {
 
   // Update all: the same check first; asks only when mates would fail
   async asmUpdateAll() {
+    const doc = this.docId();
     let res;
-    try { res = await this.asmCommand("collab_updates", {}); } catch { return; }
+    try { res = await this.asmCommand("collab_updates", {}, doc); } catch { return; }
     const docs = (res.documents || []).filter((e) => !e.cannot);
     if (!docs.length) return this.toast("Nothing can be updated now");
     const components = docs.flatMap((e) => e.components);
@@ -170,19 +172,20 @@ const MIXIN = {
       const f = e.failing?.[String(e.head_seq)] || [];
       return f.length ? [`${e.name}: ${f.join(", ")}`] : [];
     });
-    const go = async () => { await this.asmCommand("collab_update", { components, target: "latest" }); await this.refresh(); this.refreshCollab(); };
+    const go = async () => { await this.asmCommand("collab_update", { components, target: "latest" }, doc); await this.refresh(); this.refreshCollab(); };
     if (!would.length) return go().catch(() => {});
     this.modal("Update all", `<p>${would.length === 1 ? "Updating would leave mates failing in one part" : `Updating would leave mates failing in ${would.length} parts`} (they stay in the assembly, and undo takes the update back):</p>
-      <ul>${would.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`, go, "refresh");
+      <ul>${would.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`, go, "refresh", { document: doc });
   },
 
   // ---------------------------------------------------------------- Insert (or Replace) Component from the Cloud
   // replace: the name of the component Replace Component swaps (the chosen document's state, in the same place)
   async asmCloudInsertDialog({ replace } = {}) {
+    const doc = this.docId();
     this.modal(replace ? `Replace ${replace} from the Cloud` : "Insert Component from the Cloud", "<p>Loading the Cloud…</p>", null, "insert_comp");
     const body = $("#modal-box .mb-body");
     let res;
-    try { res = await this.asmCommand("collab_insertable", {}); }
+    try { res = await this.asmCommand("collab_insertable", {}, doc); }
     catch { $("#modal").classList.add("hidden"); return; }
     const docs = res.documents || [];
     const failed = (res.failed || []).map((f) => `<div class="muted">${esc(f.project)}: could not be listed</div>`).join("");
@@ -210,21 +213,21 @@ const MIXIN = {
         const pos = replace ? "" : $("#comppos").value;
         const all = replace ? $("#rca").checked : false;
         let got;
-        try { got = await this.asmCommand("collab_fetch_state", { document_id: d.id }); } // (the latest now, not as listed: it waits for edits still being sent)
+        try { got = await this.asmCommand("collab_fetch_state", { document_id: d.id }, doc); } // (the latest now, not as listed: it waits for edits still being sent)
         catch { return; }
         $("#modal").classList.add("hidden");
         const seq = got.seq ?? d.seq;
-        if (replace) return this.run("replace_component", { name: replace, document_id: d.id, ...(seq != null ? { seq } : {}), all_instances: all });
-        this.startPlacing({ document_id: d.id, ...((got.seq ?? d.seq) != null ? { seq: got.seq ?? d.seq } : {}), name: d.name }, pos);
+        if (replace) return this.run("replace_component", { name: replace, document_id: d.id, ...(seq != null ? { seq } : {}), all_instances: all }, { document: doc });
+        this.startPlacing({ document_id: d.id, ...((got.seq ?? d.seq) != null ? { seq: got.seq ?? d.seq } : {}), name: d.name }, pos, doc);
       };
     });
     $("#ai-filter").focus();
   },
 
   // ---------------------------------------------------------------- dragging a component
-  // take the lock on a component's name for a drag; true when granted (a toast says who holds it otherwise)
-  async asmCloudLock(name) {
-    const doc = this.collabDoc?.()?.document_id || this.model?.cloud_document_id;
+  // take the lock on a component's name for a drag, in the cloud assembly `doc` (its document id); true when granted
+  // (a toast says who holds it otherwise)
+  async asmCloudLock(name, doc) {
     const r = await this.api("/api/command", { name: "collab_lock", args: { features: [name], document: doc, owner: this.cl?.page } })
       .catch((e) => ({ ok: false, error: String(e) }));
     if (!r.ok) { this.toast(`${name} cannot be moved: ${r.error}`, "err"); return false; }
@@ -233,8 +236,7 @@ const MIXIN = {
     return true;
   },
 
-  asmCloudUnlock(name) {
-    const doc = this.collabDoc?.()?.document_id || this.model?.cloud_document_id;
+  asmCloudUnlock(name, doc) {
     return this.api("/api/command", { name: "collab_unlock", args: { features: [name], document: doc, owner: this.cl?.page } }).catch(() => {});
   },
 };

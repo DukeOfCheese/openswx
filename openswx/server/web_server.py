@@ -48,16 +48,26 @@ _INLINE_SCRIPT = re.compile(r'<script(?=[\s>])(?![^>]*\bsrc=)(?![^>]*\bnonce=)',
 
 
 @contextlib.contextmanager
-def _at_rest():
+def _at_rest(document: str | None = None):
     """The command lock, for a route that reads more than one thing or a document itself: no other client's command
     comes between, and no preview's copy stands in for the document. It is the only lock taken here, and the
-    commands called inside take it again (it is re-entrant)."""
+    commands called inside take it again (it is re-entrant). document: the one the page means (its open_id), which is
+    then the active one inside, whatever another client has activated since."""
     if not S.APP.lock.acquire(timeout=30):
         raise HTTPException(status_code=503, detail="openswx is busy, try again")
     try:
-        yield
+        with S.APP.on_document(document):
+            yield
+    except (S.DocumentError, S.CommandError) as exc:  # (it is not open any more, or not of the kind asked for)
+        raise HTTPException(400, str(exc)) from exc
     finally:
         S.APP.lock.release()
+
+
+def _document(body) -> str | None:
+    """The document a request says it is for (its open_id), or None: it says nothing, so the active one."""
+    wanted = body.get("document")
+    return wanted if isinstance(wanted, str) else None
 
 
 def _viewport_mesh() -> bytes:
@@ -163,7 +173,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         if not isinstance(body, dict) or not isinstance(body.get("name"), str):
             return JSONResponse({"ok": False, "error": "a command needs a name"}, status_code=400)
         try:
-            result = await asyncio.to_thread(S.call, body["name"], body.get("args") or {}, "ui")
+            result = await asyncio.to_thread(S.call, body["name"], body.get("args") or {}, "ui", _document(body))
         except S.CommandError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         except Exception:  # noqa: BLE001 - a fault outside the command itself: the page still gets an answer it can show
@@ -176,7 +186,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
     async def run_preview(req: Request):
         body = await req.json()
         try:
-            return await asyncio.to_thread(S.preview, body.get("name"), body.get("args") or {}, not body.get("if_idle"))
+            return await asyncio.to_thread(S.preview, body.get("name"), body.get("args") or {}, not body.get("if_idle"),
+                                           _document(body))
         except Exception:  # noqa: BLE001 - (as above)
             _log.exception("preview of %s failed", body.get("name"))
             return {"ok": False, "error": f"no preview for {body.get('name')}"}
@@ -302,7 +313,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
     @app.post("/api/upload")
     async def upload(req: Request):
         """Open/import a file sent by the browser: {"filename": ..., "data": base64, "mode": "open" | "import" |
-        "stage"}. "stage" only stores it and returns {"path": ...}: the page then opens it as a job, so a long open
+        "stage", "document": the open_id of the part to import into}. "stage" only stores it and returns {"path": ...}: the page then opens it as a job, so a long open
         (a SOLIDWORKS history rebuild) shows its progress."""
         body = await req.json()
         try:
@@ -318,15 +329,15 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             return {"ok": True, "result": {"path": str(tmp)}}
         cmd = "import_file" if body.get("mode") == "import" else "open_part"
         try:
-            result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, "ui")  # (the user's own Open, not an agent)
+            result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, "ui", _document(body))  # (the user's own Open, not an agent)
         except S.CommandError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return {"ok": True, "result": result}
 
     @app.get("/api/download")
-    def download(format: str = "oswprt"):
+    def download(format: str = "oswprt", document: str | None = None):
         if format == "oswprt":
-            with _at_rest():
+            with _at_rest(document):
                 doc = S.APP.doc
                 name, content = doc.name, json.dumps(doc.to_dict(), indent=1)
             return Response(content, media_type="application/json",
@@ -337,7 +348,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             raise HTTPException(400, "format must be oswprt or one of " + ", ".join(f.id for f in formats.all_formats() if f.export))
         format = spec.id
         ext = "igs" if format == "iges" else spec.extensions[0].lstrip(".")
-        with _at_rest():  # (the file is named after the document it is of)
+        with _at_rest(document):  # (the file is named after the document it is of)
             tmp = _temp_path(f"{S.APP.active_doc.name}.{ext}", f"model.{ext}")  # assemblies export too
             try:
                 S.export_file(str(tmp), format)
@@ -346,17 +357,17 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return FileResponse(tmp, filename=tmp.name)
 
     @app.get("/api/drawing")
-    def drawing(sheet: str = "A3", projection: str = "third"):
+    def drawing(sheet: str = "A3", projection: str = "third", document: str | None = None):
         try:
-            res = S.create_drawing(sheet=sheet, projection=projection)
+            res = S.call("create_drawing", {"sheet": sheet, "projection": projection}, document=document)
         except S.CommandError as exc:
             raise HTTPException(400, str(exc)) from exc
         return Response(res["svg"], media_type="image/svg+xml")
 
     @app.get("/api/drawing_export")
-    def drawing_export(format: str = "pdf", inline: bool = False):
+    def drawing_export(format: str = "pdf", inline: bool = False, document: str | None = None):
         fmt = format.lower() if format.lower() in ("pdf", "dxf", "dwg", "svg") else "pdf"
-        with _at_rest():
+        with _at_rest(document):
             tmp = _temp_path(f"{S.APP.active_doc.name}.{fmt}", f"drawing.{fmt}")
             try:
                 S.call("export_drawing", {"path": str(tmp), "format": fmt}, "ui")
@@ -365,8 +376,9 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return FileResponse(tmp, filename=tmp.name, content_disposition_type="inline" if inline else "attachment")
 
     @app.get("/api/image")
-    def image(view: str = "isometric", width: int = 800, height: int = 600):
-        res = S.get_view_image(view=view, width=width, height=height)
+    def image(view: str = "isometric", width: int = 800, height: int = 600, document: str | None = None):
+        with _at_rest(document):
+            res = S.get_view_image(view=view, width=width, height=height)
         return Response(base64.b64decode(res["png_base64"]), media_type="image/png")
 
     return app
