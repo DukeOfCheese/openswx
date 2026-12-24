@@ -220,8 +220,17 @@ def _by_size(motions: np.ndarray, coords: np.ndarray, body: np.ndarray, size: fl
 SIDEWAYS, TIPPING = 1e-5, 1e-6  # the part of the loads that may push a way nothing holds, and that may tip a body
 
 
+def _off_axis(motion: np.ndarray, work: float, F: np.ndarray, size: float) -> float:
+    """How far the loads pass from the axis that a motion turns round (mm): their work on it over how much it turns."""
+    turn = np.linalg.norm(motion.reshape(-1, 6)[:, 3:], axis=1).max() / size
+    return work / (turn * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()) if turn > 0 else math.inf
+
+
+OFF_MIDDLE = 0.01  # of an element: how far off the point it stands on a ball may be loaded, as the mesh places it no better
+
+
 def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, tol: float | None = None,
-               rates=None) -> np.ndarray:
+               rates=None, miss: float = 0.0) -> np.ndarray:
     """Refuse a study when the loads can move one of its bodies freely: such a motion has no answer (the solver's would
     be round-off, 1e11 mm say). Each body is taken as rigid. The fixed nodes and the connectors hold it both ways; a
     contact point only pushes. So the loads are held when pushes of the contact points, none of them a pull, balance
@@ -237,7 +246,8 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
     which is that part of 1000 N; the solver leaves it out, and the least friction would hold it. And TIPPING of what
     has to be held by pushing: the solver has only weak springs for that, and a part past an edge has to be refused, so it
     is as little as the places of the contact points allow (1e-5 mm on a 20 mm block). Moments count over the length of
-    the body, see _by_size(). tol: one number for both instead."""
+    the body, see _by_size(). tol: one number for both instead. miss: how far (mm) the loads may pass from the axis they would
+    turn a body round."""
     from scipy.optimize import nnls
     flat, size = _rigid(coords, body, len(names))
     total = np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
@@ -253,6 +263,8 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
         A = open_ways.T @ (B @ flat if rates is None else rates).T
         left = left + A @ nnls(A, -left, maxiter=max(300, 10 * A.shape[1]))[0]
     if np.linalg.norm(slides) > (tol or SIDEWAYS) * total or np.linalg.norm(left - slides) > (tol or TIPPING) * total:
+        if miss and _off_axis(open_ways @ left, left @ left, F, size) <= miss:
+            return flat @ loose
         q, t, turns = _way(open_ways @ left, coords, body, size)
         how = ("turn or tip over" if turns else
                "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(t / np.linalg.norm(t), 6)) + "]")
@@ -261,20 +273,19 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
     return flat @ loose
 
 
-def balanced(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, h: float) -> np.ndarray:
-    """The loads, put straight above the points B that touch first where they miss them by less than a hundredth of an
-    element. A ball stands on one point, and the mesh does not place the load on it better than that: the ball would
-    roll until another point touched."""
+def balanced(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, miss: float) -> np.ndarray:
+    """The loads, put straight above the points B that touch first where they miss them by less than that (mm). A ball
+    stands on one point, and it would roll until another one touched. A moment does it, so the force stays as it is."""
     flat, size = _rigid(coords, body, len(names))
     V = _unresisted(flat, fixed, ties, B)
     push = V.T @ (flat.T @ F)
-    slip = np.linalg.norm(push)
-    if not V.shape[1] or slip == 0 or slip > 0.01 * h / size * np.linalg.norm(F.reshape(-1, 3), axis=1).sum():
+    if not push.any() or _off_axis(V @ push, push @ push, F, size) > miss or not _way(V @ push, coords, body, size)[2]:
         return F
-    if not _way(V @ push, coords, body, size)[2]:
-        return F
-    W = flat @ V
-    return F - W @ np.linalg.lstsq(W.T @ W, push, rcond=None)[0]
+    turns = [flat[:, 6 * q + 3:6 * q + 6].reshape(-1, 3, 3).copy() for q in range(len(names))]
+    for q, turn in enumerate(turns):  # round the body's own middle: a moment, and no force
+        turn[body == q] -= turn[body == q].mean(axis=0)
+    W = np.concatenate(turns, axis=2).reshape(len(flat), -1)
+    return F - W @ np.linalg.lstsq((flat @ V).T @ W, push, rcond=1e-6)[0]
 
 
 def unit_ties(connectors: list, matrix) -> list:
@@ -990,9 +1001,9 @@ def solve_contact(K, F: np.ndarray, free: np.ndarray, fdofs, con: dict, bodies: 
     are closed in the end. bodies: the first arguments of check_held."""
     loose = check_held(*bodies, con["B"], F)
     rates = rolls_away(con, bodies[0], bodies[1], F)
-    if rates is not None:  # (to the same hundredth of an element as in balanced)
-        check_held(*bodies, con["B"], F, tol=0.01 * h / np.abs(bodies[0] - bodies[0].mean(axis=0)).max(), rates=rates)
-    F = balanced(*bodies, con["B"][first_touch(con, h)], F, h)
+    if rates is not None:
+        check_held(*bodies, con["B"], F, rates=rates, miss=OFF_MIDDLE * h)
+    F = balanced(*bodies, con["B"][first_touch(con, h)], F, OFF_MIDDLE * h)
     U, closed, Kt, steps = close_contact(K, F, settled(free, loose), con, 1e-6 * E * h / len(con["gap"]), factor)
     check_held(*bodies, con["B"][closed], F, tol=1e-3)
     return at_rest(U, loose, fdofs), closed, Kt, steps
