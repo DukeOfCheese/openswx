@@ -383,8 +383,10 @@ const MIXIN = {
   async updateMeasure() {
     const body = $("#measure-panel .mp-body"); if (!body) return;
     const sel = this.selection.filter((x) => ["face", "edge", "vertex"].includes(x.kind)).slice(-2);
+    const n = this.measureSeq = (this.measureSeq || 0) + 1;
     if (!sel.length) { body.innerHTML = `<div class="pm-msg">Select one or two faces, edges or vertices (Ctrl+click). Use the selection filter (V) for vertices.</div>`; return; }
     const r = await this.api("/api/command", { name: "measure_items", args: { items: sel.map((x) => x.kind === "vertex" ? x.point : x.id) } });
+    if (this.measureSeq !== n) return; // (something else was selected meanwhile: its answer is the one to show)
     if (!r.ok) { body.innerHTML = `<div class="pm-msg err">${escapeHtml(r.error)}</div>`; return; }
     const L = (v) => UNITS.fmt(v, 3), rows = [];
     for (const it of r.result.items) {
