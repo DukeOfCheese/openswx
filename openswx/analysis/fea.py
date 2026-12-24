@@ -508,8 +508,8 @@ def look_away(points: dict, con: dict, solids: list) -> bool:
 def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shapes) -> dict:
     """The contacts as equations: B, how fast each contact point opens with the nodes' displacements (points, 3 nodes),
     the gap of each, its stiffness when closed (N/mm: a layer ten times as stiff as an element) and which contact it is
-    of; for a round face on a flat one also what rolls_away() needs. shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each. Contacts
-    whose faces cannot press on each other are refused."""
+    of; for a round face on a flat one also what rolls_away() needs. shapes(face, points, ax) -> (nodes, weights) of the
+    points in the mesh of the face's body, one row each. Contacts whose faces cannot press on each other are refused."""
     from scipy.sparse import csr_matrix
     rows, cols, vals, gaps, stiff, of = [], [], [], [], [], []
     rollers, places = [], []
@@ -545,7 +545,7 @@ def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shape
             which, up = ("b", 1.0) if flat[0] else ("a", -1.0)
             touch = c[which][first].mean(axis=0)
             far = np.abs(((c[which] - touch) * off).sum(axis=1))[lean > 0.01] / lean[lean > 0.01] ** 2
-            rollers.append({"of": k, "side": which, "touch": touch, "up": up * c["ax"], "radius": float(np.median(far)),
+            rollers.append({"of": k, "touch": touch, "up": up * c["ax"], "radius": float(np.median(far)),
                             "node": next(node for j, node, p in reversed(places) if p is c[which])})
         many = len(c["gap"])
         exact["turn"].append(c["turn"])
@@ -558,7 +558,8 @@ def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shape
         stiff.append(np.full(len(c["gap"]), 10 * E / h * c["area"]))
         of.append(np.full(len(c["gap"]), k))
     B = csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, 3 * nn))
-    return {"B": B, **{key: np.concatenate(v) for key, v in exact.items()}, "rollers": rollers, "places": places, "gap": np.concatenate(gaps), "k": np.concatenate(stiff), "of": np.concatenate(of)}
+    return {"B": B, **{key: np.concatenate(v) for key, v in exact.items()}, "rollers": rollers, "places": places,
+            "gap": np.concatenate(gaps), "k": np.concatenate(stiff), "of": np.concatenate(of)}
 
 
 def first_touch(con: dict, h: float) -> np.ndarray:
@@ -569,10 +570,11 @@ def first_touch(con: dict, h: float) -> np.ndarray:
 
 
 def rolls_away(con: dict, coords: np.ndarray, body: np.ndarray, F: np.ndarray):
-    """How fast each contact point opens with the bodies' rigid motions (as in _rigid), with the push of each round face on a flat one along the round face's own normal, where the load on that body
-    acts higher above the plate than the middle of the curve; None if there is no such place. A shaft or a ball turns
-    freely about that middle: on the axis of the contact alone its rim would seem to lift it, and stop it from rolling. A
-    foot with a wide curve and a low load rocks until it is over the load, and is left as it is."""
+    """How fast each contact point opens with the bodies' rigid motions (as in _rigid), with the push of a round face on a
+    flat one along the round face's own normal, where the load on that body acts higher above the plate than the middle
+    of the curve; None if there is no such place. A shaft or a ball turns freely about that middle: on the axis of the
+    contact alone its rim would seem to lift it, and stop it from rolling. A foot with a wide curve and a low load rocks
+    until it stands under the load, and is left as it is."""
     use = np.zeros(len(con["gap"]), bool)
     load = np.linalg.norm(F.reshape(-1, 3), axis=1)
     for r in con["rollers"]:
