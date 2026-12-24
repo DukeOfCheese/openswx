@@ -133,6 +133,37 @@ vp.camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
 vp.camera.position.z = 20;
 vp.camera.updateMatrixWorld();
 compare();
+
+function checkBatches() {
+  const front = "Frame-1/Rail-2", back = "Frame-1/Rail-3";
+  const faces = [{ component: front, id: front + "/Face0", v: [-5,-5,1, 5,-5,1, 0,5,1], t: [0,1,2] }];
+  const edges = Array.from({length: 1001}, (_, i) => ({
+    id: back + "/Edge" + i, p: [-1,0,0, 0,0,0, 1,0,0],
+  }));
+  vp.setMesh({faces, edges});
+  assert.equal(vp.groups.edges.children.length, 1);
+  assert.equal(vp.groups.edges.children[0].geometry.index.count, 4 * edges.length);
+  const surface = vp.batches.get(front).body.geometry.attributes.color;
+  const lines = vp.batches.get(back).lines.geometry.attributes.color;
+  const base = surface.getX(0), lineVersion = lines.version;
+  vp.setSelection([{kind: "component", id: front}]);
+  assert.notEqual(surface.getX(0), base);
+  assert.equal(lines.version, lineVersion);
+  vp.setSelection([{kind: "edge", id: back + "/Edge0"}]);
+  assert.equal(surface.getX(0), base);
+  assert.notEqual(lines.getZ(0), lines.getZ(3)); // The picked edge stands out from the rest of its component.
+  vp.setSelection([]);
+  assert.equal(lines.getZ(0), lines.getZ(3));
+  vp.setHiddenComponents([front]);
+  assert.equal(vp.batches.get(front).body.visible, false);
+  assert.equal(vp.pick(100, 104).id, back + "/Edge0");
+  vp.setHiddenComponents([]);
+  vp.setAnalysis({[front + "/Face0"]: 0x123456});
+  assert.equal(vp.groups.body.children[0].material.color.getHex(), 0x123456);
+  assert.equal(vp.groups.edges.children.length, edges.length);
+  assert.equal(vp.pick(100, 100).id, front + "/Face0");
+}
+checkBatches();
 """
     result = subprocess.run(["node", "--input-type=module"], input=script, cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
