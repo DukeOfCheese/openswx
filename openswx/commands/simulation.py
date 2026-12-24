@@ -170,7 +170,9 @@ def simulation_add_contact(face1: str, face2: str) -> dict:
     """Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or
     components: they may separate but not pass through each other (iterative, compression only). The contact pushes along
     one direction, so one of the faces has to be flat, or both nearly so (within 15 degrees): a block, ball or roller
-    on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there."""
+    on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there.
+    Give the supporting face as face1: when the face of an overhanging part comes first, the study can show a part
+    as held that would tip over the edge. A flat face inside a hollow round one is not solved correctly."""
     r1, r2 = _sim_face(face1), _sim_face(face2)
     return _study_edit(lambda st: st.setdefault("connectors", []).append({"type": "contact", "a": r1, "b": r2}))
 

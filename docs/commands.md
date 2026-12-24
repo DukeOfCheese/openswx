@@ -3145,7 +3145,7 @@ Simulation > Connectors > Spring between two faces of separate bodies/components
 simulation_add_contact(face1: str, face2: str)
 ```
 
-Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or components: they may separate but not pass through each other (iterative, compression only). The contact pushes along one direction, so one of the faces has to be flat, or both nearly so (within 15 degrees): a block, ball or roller on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there.
+Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or components: they may separate but not pass through each other (iterative, compression only). The contact pushes along one direction, so one of the faces has to be flat, or both nearly so (within 15 degrees): a block, ball or roller on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there. Give the supporting face as face1: when the face of an overhanging part comes first, the study can show a part as held that would tip over the edge. A flat face inside a hollow round one is not solved correctly.
 
 ### `simulation_add_bolt`
 
