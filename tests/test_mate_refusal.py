@@ -12,6 +12,10 @@ from openswx.core import assembly as asm_mod
 from openswx.system import snapshots
 
 STOPPED = "stopped by the test"
+# Where contradictory mates settle is known less well than where mates are met. The solver stops once a step lowers the sum
+# of squares by less than 1e-12 of it (ftol). For gaps of 0 and v mm that sum is 2 (v/2)^2 + 2 d^2 at d mm from halfway,
+# so for v = 8 a last step can be sqrt(1e-12 * 32 / 2) = 4e-6 mm, and several such steps can be left. 25 of them:
+HALFWAY = 1e-4  # mm
 SIZES = {"Plate": (30, 20, 6), "Block": (14, 12, 9)}  # x, z, thickness (y) in mm; a hole along y through (6, -5)
 
 
@@ -333,7 +337,7 @@ def test_a_kept_contradiction_moves_no_other_component(asm):
     assert status["failing"] == ["Coincident1", "Kept"] and status["state"] == "over_defined"
     assert status["dof"]["Block-3"] == 6
     # least squares between 0 and 5 mm off the 30 mm plate: 2.5
-    assert after["Block-1"][3] == pytest.approx(30 + 2.5, abs=1e-6)
+    assert after["Block-1"][3] == pytest.approx(30 + 2.5, abs=HALFWAY)
 
 
 def test_solving_a_contradiction_again_moves_nothing(asm):
@@ -343,6 +347,30 @@ def test_solving_a_contradiction_again_moves_nothing(asm):
     for _ in range(3):
         assert asm.solve()["failing"] == ["Coincident1", "Kept"]
         assert poses(asm) == before
+
+
+@pytest.mark.parametrize("change", ["value", "fixed", "part"])
+def test_a_contradiction_settles_anew_once_what_it_depends_on_changes(asm, change):
+    contradict(asm)
+    asm.solve()
+    plate = asm.component("Plate-1")
+    # least squares: Block-1 ends halfway between the two gaps to the plate's far side it is given, 0 and `value`
+    wide, value, x = 30, 5.0, 0.0
+    if change == "value":
+        value = asm.mates[-1]["value"] = 8.0
+    elif change == "fixed":
+        x = 11.0
+        plate.x = plate.x + [0, 0, 0, x, 0, 0]
+    else:
+        wide = 40
+        S.call("new_part", {"name": "Wide"})
+        sk = S.call("create_sketch", {"plane": "Top"})["sketch"]
+        S.call("sketch_rectangle", {"sketch": sk, "corner1": [0, 0], "corner2": [wide, 20]})
+        S.call("extrude", {"sketch": sk, "depth": 6})
+        S.call("activate_document", {"name": asm.name})
+        S.call("replace_component", {"name": "Plate-1", "source": "Wide"})
+    asm.solve()
+    assert asm.component("Block-1").to_world([0, 0, 0])[0] == pytest.approx(x + wide + value / 2, abs=HALFWAY)
 
 
 def test_a_contradiction_between_fixed_components_moves_nothing(asm):
