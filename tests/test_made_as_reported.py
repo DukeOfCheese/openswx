@@ -1,7 +1,11 @@
 """What the shop makes from the numbers openswx gives: toolpaths, cut lists, bend lengths, fits, safety factors
 and tolerances. Every expected value is worked out by hand from the geometry or the standard."""
+import json
 import math
 import re
+import shutil
+import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -436,6 +440,23 @@ def test_a_miter_across_the_other_side_of_a_flat_profile_is_another_piece(profil
 
 
 # --- sheet metal: an edge flange's bend
+
+def test_the_cut_list_dialog_shows_the_end_cuts():
+    """A Z (parallel cuts) and a picture frame's side have the same length and angles: only the turn tells them apart."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    web = Path(S.__file__).parent / "web" / "js"
+    items = [{"end_angles": [45, 45], "turn": 180}, {"end_angles": [45, 45], "turn": 0}, {"end_angles": [0, 22.5], "turn": None},
+             {"end_angles": [0, None], "turn": None}]
+    code = f"import {{ cutEnds }} from {json.dumps((web / 'lib' / 'helpers.js').as_uri())}; console.log(JSON.stringify({json.dumps(items)}.map(cutEnds)))"
+    r = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == ["Ends: 45° and 45°, turned 180°", "Ends: 45° and 45°, turned 0°", "Ends: square and 22.5°",
+                                    "Ends: square and shaped to fit"]
+    dialog = (web / "mixins" / "tree.js").read_text(encoding="utf-8").split("async cutList()")[1].split("rotateComponentDialog")[0]
+    assert "cutEnds(i)" in dialog
+
 
 @pytest.mark.parametrize("angle, radius, length, flip", [(90, 2, 30, False), (60, 3, 12.5, True)])
 def test_the_bend_of_a_flange_on_a_short_edge(angle, radius, length, flip, tmp_path):

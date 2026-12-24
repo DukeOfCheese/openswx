@@ -11,6 +11,12 @@ export function segHitsRect(a, b, x0, y0, x1, y1) { // does the screen segment a
   return c.some((p, i) => cr(a, b, p, c[(i + 1) % 4]));
 }
 
+export function cutEnds(item) { // a cut-list piece's two end cuts in words: degrees from square, and how the second is turned
+  const cut = (a) => a === null || a === undefined ? "shaped to fit" : a === 0 ? "square" : `${+a.toFixed(2)}°`;
+  const turn = item.turn === null || item.turn === undefined ? "" : `, turned ${+item.turn.toFixed(2)}°`;
+  return `Ends: ${(item.end_angles || []).map(cut).join(" and ")}${turn}`;
+}
+
 export function applicableRelations(kinds) {
   const c = (t) => kinds.filter((k) => k === t).length, n = kinds.length;
   const curves = c("circle") + c("arc");
