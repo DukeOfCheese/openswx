@@ -68,6 +68,14 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
   and type how far apart they really are, and sketch over it at real size. Agents see the picture too, so you can ask
   for a part modelled from a photo: `add_reference_photo`, `edit_reference_photo`, `list_reference_photos` and
   `delete_reference_photo`. Photos are saved in the part, without the camera's data such as where they were taken.
+- **Regions.** On a collaboration server that keeps organisations in several regions, openswx sends each
+  organisation's requests to its own region, and `collab_create_org` takes `region` (the New Organisation dialog
+  asks when there is more than one). The Team page shows an organisation's region. The sign-in token goes only to
+  the server you signed in to and to the regions that server lists, over https. When one region cannot be reached,
+  only its organisations are marked offline, and no part is treated as deleted until every region has been asked.
+  An organisation whose region the server no longer lists keeps what is on this computer. A region that answers
+  502, 503 or 504 counts as unreachable for listings and for opening a kept part. Errors name the region.
+  `collab` needs websockets 13.1 or later.
 
 ### Fixed
 

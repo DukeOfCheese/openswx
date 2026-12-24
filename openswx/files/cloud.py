@@ -311,9 +311,14 @@ class Cloud:
                 return s.request(method, path, **kw)
         except DocumentError as exc:
             if cc._unreachable(exc):
-                raise OfflineError(f"{what}: cannot reach {self.host}; this needs a connection to the "
-                                   f"collaboration server") from exc
+                raise OfflineError(f"{what}: cannot reach {self._where(exc.__cause__)}; this needs a connection to "
+                                   f"the collaboration server") from exc
             raise
+
+    def _where(self, cause: BaseException | None) -> str:
+        """The server's address, or the region's that did not answer."""
+        where = _cc()._where(self.host or "", cause)
+        return where if where.startswith("the region ") else str(self.host)
 
     def _answer(self, r, what: str, doc_id: str | None = None):
         """The server's answer, or the error it means: 404 is FileNotFoundError (a document's 404 also forgets
@@ -338,7 +343,8 @@ class Cloud:
             return cc._listing(kind, key, fetch)
         except DocumentError as exc:
             if cc._unreachable(exc):
-                raise OfflineError(f"cannot reach {self.host}, and this was never listed on this computer") from exc
+                raise OfflineError(f"cannot reach {self._where(exc.__cause__)}, and this was never listed on this "
+                                   f"computer") from exc
             raise
 
     def _saved_only(self, kind: str, key: str):
@@ -375,6 +381,8 @@ class Cloud:
                 for p in o.get("projects") or []:
                     if isinstance(p, dict) and p.get("id") == pid:
                         return o, p
+        if any(o.get("unavailable") for o in self._orgs(False)[0]):
+            raise OfflineError(f"project {pid}: an organisation's region cannot be reached, so it cannot be looked up")
         raise FileNotFoundError(f"no project {pid} that you can use")
 
     @staticmethod
@@ -387,15 +395,16 @@ class Cloud:
     def _libs_entry(self, o: dict, extra: dict) -> Entry:
         return Entry(ROOT, key_of("libs", o["id"]), "Libraries", "folder",
                      (str(o.get("name") or o.get("id")), "Libraries"), None, None, role=o.get("role"),
-                     sync=self._offline(extra), can=frozenset({"open"}), library=True)
+                     sync=self._offline(self._org_extra(o, extra)), can=frozenset({"open"}), library=True)
 
     def _org_entry(self, o: dict, extra: dict) -> Entry:
         name = str(o.get("name") or o.get("id"))
         return Entry(ROOT, key_of("org", o["id"]), name, "folder", (name,), None, None, role=o.get("role"),
-                     sync=self._offline(extra), can=frozenset({"open"}))
+                     sync=self._offline(self._org_extra(o, extra)), can=frozenset({"open"}))
 
     def _project_entry(self, o: dict, p: dict, extra: dict) -> Entry:
         name = str(p.get("name") or p.get("id"))
+        extra = self._org_extra(o, extra)
         can = frozenset({"open"}) if extra else _can_project(p.get("role"))
         return Entry(ROOT, key_of("project", p["id"]), name, "folder", self._base(o, p), None, None,
                      role=p.get("role"), sync=self._offline(extra), can=can, library=self._is_library(p))
@@ -407,8 +416,18 @@ class Cloud:
                 str(p.get("name") or p.get("id")))
 
     @staticmethod
+    def _org_extra(o: dict, extra: dict) -> dict:
+        """An organisation whose region did not answer is offline by itself."""
+        if not o.get("unavailable"):
+            return extra
+        return {"offline": True, "saved_at": extra.get("saved_at"), "unavailable": True}
+
+    @staticmethod
     def _offline(extra: dict) -> dict | None:
-        return {"offline": True, "saved_at": extra.get("saved_at")} if extra.get("offline") else None
+        if not extra.get("offline"):
+            return None
+        return {"offline": True, "saved_at": extra.get("saved_at"),
+                **({"unavailable": True} if extra.get("unavailable") else {})}
 
     # ------------------------------------------------------------------------------- folders and documents
     def _fetch_folders(self, s, pid: str) -> list:
@@ -439,7 +458,11 @@ class Cloud:
         """The projects of the organisation that holds project pid, fresh from the server (as saved when it cannot
         be reached: the extra then has offline), and the listing's extra. OfflineError when never listed here."""
         orgs, extra = self._orgs(True)
-        return org_projects(orgs, pid), extra
+        mine = next((o for o in orgs if any(isinstance(p, dict) and p.get("id") == pid
+                                            for p in o.get("projects") or [])), None)
+        # (not found while an organisation could not be asked: it may be that one's)
+        of = mine if mine is not None else next((o for o in orgs if o.get("unavailable")), {})
+        return org_projects(orgs, pid), self._org_extra(of, extra)
 
     def project_folders(self, pid: str) -> tuple[dict[str, dict], dict]:
         """Every folder of a project by id, and the listing's extra (offline: as saved)."""
@@ -555,12 +578,24 @@ class Cloud:
                          for d in sorted(docs, key=lambda d: str(d.get("name") or "").lower())])
         if not extra:
             self._follow_all(docs, folders)
+        if not extra:
+            self._reached(pid)
         if kind == "project":
             o, p = self._project(pid)
             parent = self._project_entry(o, p, extra)
         else:
             parent = self._folder_entry(folders[fid], pid, folders, extra)
         return out, parent
+
+    def _reached(self, pid: str) -> None:
+        """A project's contents were just read online: its organisation's region is back, whatever the
+        organisations listing, kept here and saved, still says."""
+        orgs, extra = self._orgs(False)
+        for o in orgs:
+            if o.get("unavailable") and any(isinstance(p, dict) and p.get("id") == pid for p in o.get("projects") or []):
+                del o["unavailable"]
+                if not extra:
+                    _cc()._save_listing("orgs", "", orgs)
 
     def _check_dropped(self, ids: set) -> set:
         """Documents that left a folder's listing since it was saved and are kept on this computer: asked about
@@ -763,7 +798,9 @@ class Cloud:
             return self._folder_entry(folders[ident], pid, folders, extra)
         try:
             d = self._doc(ident, "looking up the document")
-        except OfflineError:
+        except DocumentError as exc:
+            if not (isinstance(exc, OfflineError) or _cc()._unreachable(exc)):
+                raise
             for data in self._all_contents():
                 for d in data.get("documents") or []:
                     if isinstance(d, dict) and d.get("id") == ident:
