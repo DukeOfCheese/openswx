@@ -153,6 +153,26 @@ def test_double_click_on_a_cloud_part(page):
     assert asked == 1
 
 
+@pytest.mark.parametrize("how", ["app.commandOrJob('files_open', {root: 'cloud', key: 'doc:x'})",
+                                 "app.fbJob('files_open', {root: 'cloud', key: 'doc:x'}, 'Opening')"])
+def test_a_job_cancelled_too_late_says_that_it_was_done(page, how):
+    """It is not shown as cancelled: its result is used, and a message says that what it did was kept."""
+    got = page.evaluate("""async (how) => {
+        document.querySelector('#toasts').replaceChildren();
+        const real = window.fetch;
+        const answers = {start_job: {id: 'j1', state: 'running'}, job_status: {id: 'j1', state: 'done', seconds: 1,
+            cancel_too_late: true, message: 'finished before it could be cancelled; what it did was kept', result: {opened: 'x'}}};
+        window.fetch = async (path, init) => {
+            const name = typeof init?.body === 'string' ? JSON.parse(init.body).name : null;
+            if (!answers[name]) return real(path, init);
+            return new Response(JSON.stringify({ok: true, result: answers[name]}), {headers: {'Content-Type': 'application/json'}});
+        };
+        try { return await eval(how); } finally { window.fetch = real; }
+    }""", how)
+    assert got == {"ok": True, "result": {"opened": "x"}}
+    page.locator("#toasts .toast", has_text="Opening: finished before it could be cancelled; what it did was kept").wait_for()
+
+
 def test_double_click_on_a_recent_file(page, tmp_path):
     f = tmp_path / "Block.step"
     page.evaluate("(p) => T.run('export_file', {path: p})", str(f))

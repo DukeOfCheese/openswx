@@ -2095,7 +2095,7 @@ Edit a mate in full (Edit Feature on a mate): new type, selections (as for add_m
 edit_mate(name: str, value: float | None = None, aligned: bool | None = None)
 ```
 
-Change a mate's value (distance/angle) or alignment.
+Change a mate's value (distance in mm, angle in degrees) or alignment. A value the other mates do not allow is kept: the mate is then listed as failing in the result, and undo restores the old one. (add_mate and redefine_mate refuse such a mate instead and change nothing.)
 
 ### `delete_mate`
 
@@ -3678,7 +3678,7 @@ Tools > Macro > Run: execute a macro (.py, Python using the openswx API as `S`).
 start_job(name: str, args: dict | None = None)
 ```
 
-Start a long command (simulation_run, cfd_external, cfd_internal, plastics_fill, cam_generate, ...) in the background and return at once with a job id. Poll job_status(id) for its progress and, when it is done, its result; cancel_job(id) stops it. The application stays usable meanwhile. Any command can be started this way; the solvers named above also let other commands run while they compute.
+Start a long command (simulation_run, cfd_external, cfd_internal, plastics_fill, cam_generate, ...) in the background and return at once with a job id. Poll job_status(id) for its progress and, when it is done, its result; cancel_job(id) asks it to stop. The application stays usable meanwhile. Any command can be started this way; the solvers named above also let other commands run while they compute.
 
 ### `job_status` *(read-only)*
 
@@ -3686,7 +3686,7 @@ Start a long command (simulation_run, cfd_external, cfd_internal, plastics_fill,
 job_status(id: str | None = None)
 ```
 
-A background job's state (running / done / error / cancelled), progress (0-1, when the solver reports it), seconds so far and - once done - its result. Without an id: every job of this session.
+A background job's state (running / done / error / cancelled), progress (0-1, when the solver reports it), seconds so far and - once done - its result. cancel_too_late: true is there when the job was cancelled but finished first: it is then done (or error), and what it did was kept - the changed document, the file it wrote, or a study's or CAM result that later commands use. cancelled means that it stopped, or that its result was dropped. Without an id: every job of this session.
 
 ### `cancel_job` *(read-only)*
 
@@ -3694,7 +3694,7 @@ A background job's state (running / done / error / cancelled), progress (0-1, wh
 cancel_job(id: str)
 ```
 
-Cancel a running job. Solvers that report progress stop at their next step; others finish their current computation and the result is discarded.
+Ask a running job to stop. One that reports progress stops at its next step and ends as cancelled; any other finishes what it is doing. One that finished all the same ends as done with cancel_too_late: true, and what it did was kept (undo it if it is not wanted); only a calculation that leaves nothing behind (harmonic_run, plastics_gate_advisor, thickness_analysis, ...) ends as cancelled then too, its result dropped. Returns the job's state now and cancel_requested (false: it had ended already); job_status(id) says how it ended.
 
 ### `get_settings` *(UI only, read-only)*
 
@@ -3817,7 +3817,7 @@ The cloud documents in a project (project id or name): [{id, name, kind, seq, up
 collab_enable(project: str, name: str | None = None, changed_files: dict[str, Literal['cloud', 'upload']] | None = None)
 ```
 
-Turn live collaboration on for the active part or assembly: it becomes a cloud document in the given project (id or name; see collab_projects), which others open with collab_open and edit at the same time. From then on every change is sent to the server as you make it (offline, changes wait on disk and go when the connection is back); changes from others appear in the model as they come. Undo takes back only your own changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud document's name (default: the part's or assembly's). A part made with a newer openswx is refused (this version would change it). A part returns the document id and status. An assembly is copied into the project with every part and subassembly it uses, each once, in cloud folders that keep the local layout, each component pinned to the document it became; it goes as it is on screen, unsaved changes included, and so does each open document a component follows (one never saved, or changed since it was saved, becomes a document made from what is on screen). No local file is moved or changed (to move the files, use files_move). The open assembly then becomes the cloud assembly: its tab is replaced by it; its open parts stay local. A file changed since an earlier copy put it in the Cloud must be answered first: the answer is then {needs: "changed_files", shared: false, changed: [{path, name, kind, doc_id}]}; call again with changed_files {path: "cloud" (use the cloud document) or "upload" (a new document from the file)}. An agent's request never reads a file outside the agent workspace (a component whose file is outside it is made from the copy the assembly keeps). An assembly returns {document_id, name, project, items: [{name, source, state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud, shared is false and the items say why (run it again to finish: nothing is made twice).
+Turn live collaboration on for the active part or assembly: it becomes a cloud document in the given project (id or name; see collab_projects), which others open with collab_open and edit at the same time. From then on every change is sent to the server as you make it (offline, changes wait on disk and go when the connection is back); changes from others appear in the model as they come. Undo takes back only your own changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud document's name (default: the part's or assembly's). A part made with a newer openswx is refused (this version would change it). A part returns the document id and status; or opened_meanwhile: true and a message when someone here (another agent, the Cloud list) opened the new cloud document before this part had switched over to it: that one is then the cloud document, and this part stays local, as it was; or closed_meanwhile: true when this part was closed before then (it is in the Cloud all the same). An assembly is copied into the project with every part and subassembly it uses, each once, in cloud folders that keep the local layout, each component pinned to the document it became; it goes as it is on screen, unsaved changes included, and so does each open document a component follows (one never saved, or changed since it was saved, becomes a document made from what is on screen). No local file is moved or changed (to move the files, use files_move). The open assembly then becomes the cloud assembly: its tab is replaced by it; its open parts stay local. A file changed since an earlier copy put it in the Cloud must be answered first: the answer is then {needs: "changed_files", shared: false, changed: [{path, name, kind, doc_id}]}; call again with changed_files {path: "cloud" (use the cloud document) or "upload" (a new document from the file)}. An agent's request never reads a file outside the agent workspace (a component whose file is outside it is made from the copy the assembly keeps). An assembly returns {document_id, name, project, items: [{name, source, state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud, shared is false and the items say why (run it again to finish: nothing is made twice).
 
 ### `collab_open`
 

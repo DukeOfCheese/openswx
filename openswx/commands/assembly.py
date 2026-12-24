@@ -162,28 +162,25 @@ def redefine_mate(name: str, type: str, entity1: str | dict, entity2: str | dict
     if old is None:
         raise DocumentError(f"no mate {name!r}")
     at, counter = asm.mates.index(old), asm.mate_counter
-    asm._checkpoint()
-    asm.mates.remove(old)
-    try:
+    with asm.all_or_nothing():
+        asm._checkpoint()
+        asm.mates.remove(old)
         _S.add_mate(type, entity1, entity2, value, aligned, entity3, entity4, value2)
-    except Exception:
-        asm.mates.insert(at, old)
-        asm._undo.pop()
+        asm._undo.pop()  # (one undo step: the checkpoint before the old mate came out)
+        new = asm.mates.pop()
+        new["name"], asm.mate_counter = name, counter
+        if isinstance(old.get("id"), str):  # (the same mate, edited: it keeps its id)
+            new["id"] = old["id"]
+        asm.mates.insert(at, new)
         asm.solve()
-        raise
-    asm._undo.pop()  # (one undo step: the checkpoint before the old mate came out)
-    new = asm.mates.pop()
-    new["name"], asm.mate_counter = name, counter
-    if isinstance(old.get("id"), str):  # (the same mate, edited: it keeps its id)
-        new["id"] = old["id"]
-    asm.mates.insert(at, new)
-    asm.solve()
     return {"mate": name, "assembly": asm.summary()}
 
 
 @command(category="assembly")
 def edit_mate(name: str, value: float | None = None, aligned: bool | None = None) -> dict:
-    """Change a mate's value (distance/angle) or alignment."""
+    """Change a mate's value (distance in mm, angle in degrees) or alignment. A value the other mates do not allow is
+    kept: the mate is then listed as failing in the result, and undo restores the old one. (add_mate and redefine_mate
+    refuse such a mate instead and change nothing.)"""
     APP.asm.edit_mate(name, value, aligned)
     return APP.asm.summary()
 
@@ -211,12 +208,13 @@ def rotate_component(name: str, axis: Vec3, angle_deg: float) -> dict:
     c = asm.component(name)
     import numpy as _np
     ax = _np.array(axis, float) / _np.linalg.norm(axis)
-    asm._checkpoint()
-    c.place()  # (its own pose from now on)
     steps = max(1, int(_np.ceil(abs(angle_deg) / 30.0)))  # turn in small steps so driven mates follow (stay on branch)
-    for _ in range(steps):
-        c.x[:3] = (_R.from_rotvec(ax * _np.radians(angle_deg / steps)) * _R.from_rotvec(c.x[:3])).as_rotvec()
-        asm.solve(hold={name: c.x[:3].copy()})  # hold the driven angle; the part may still slide (screw, rack)
+    with asm.all_or_nothing():
+        asm._checkpoint()
+        c.place()  # (its own pose from now on)
+        for _ in range(steps):
+            c.x[:3] = (_R.from_rotvec(ax * _np.radians(angle_deg / steps)) * _R.from_rotvec(c.x[:3])).as_rotvec()
+            asm.solve(hold={name: c.x[:3].copy()})  # hold the driven angle; the part may still slide (screw, rack)
     return asm.summary()
 
 
@@ -583,47 +581,48 @@ def smart_fasteners(component: str, kind: Literal["hex_bolt", "socket_cap_screw"
     comp = asm.component(component)
     body = asm._local_body(comp)
     placed = []
-    for face in body.faces():
-        if face.geom_type.name.lower() != "cylinder":
-            continue
-        circles = [e for e in face.edges() if e.geom_type.name.lower() == "circle"]
-        if len(circles) < 2:
-            continue
-        c = face.center()
-        axis_pt = circles[0].arc_center
-        radial = (c - axis_pt) - circles[0].normal() * (c - axis_pt).dot(circles[0].normal())
-        if radial.length < 1e-9 or face_normal(face, c).dot(radial.normalized()) > 0:
-            continue  # outward-facing cylinder: a boss, not a hole
-        dia = 2 * circles[0].radius
-        size = min((s for s in ISO_HOLES if s in HEX_BOLT), key=lambda s: abs(ISO_HOLES[s][0] - dia))
-        if abs(ISO_HOLES[size][0] - dia) > 0.25 * dia:
-            continue  # not a clearance hole for any ISO size
-        ends = sorted(circles[:2], key=lambda e: comp.to_world([e.arc_center.X, e.arc_center.Y, e.arc_center.Z])[1],
-                      reverse=from_top)
-        entry, exit_ = ends[0].arc_center, ends[1].arc_center
-        depth = (entry - exit_).length
-        nominal = float(size[1:])
-        length = next((L for L in _BOLT_LENGTHS if L >= depth + nominal), _BOLT_LENGTHS[-1])
-        out_dir = (entry - exit_).normalized()  # pointing out of the hole at the entry side
-        seat = next((f for f in body.faces() if f.geom_type.name.lower() == "plane"
-                     and any(e.is_same(ends[0]) for e in f.edges())), None)
-        if seat is None:
-            continue
-        P = comp.to_world([entry.X, entry.Y, entry.Z])
-        n_w = comp.dir_to_world([out_dir.X, out_dir.Y, out_dir.Z])
-        rot, _ = Rotation.align_vectors([n_w], [[0, 0, 1]])
-        part = make_fastener(kind, size, length)
-        bolt = asm.insert(part, None, list(P), list(rot.as_euler("xyz", degrees=True)), False)
-        bbody = asm._local_body(bolt)
-        shank = max((f for f in bbody.faces() if f.geom_type.name.lower() == "cylinder"
-                     and abs(next(e for e in f.edges() if e.geom_type.name.lower() == "circle").radius - nominal / 2) < 1e-6),
-                    key=lambda f: f.area)
-        under = next(f for f in bbody.faces() if f.geom_type.name.lower() == "plane" and abs(f.center().Z) < 1e-6
-                     and f.normal_at().Z < -0.99)
-        asm.add_mate("concentric", {"component": component, "face": face_ref(face)}, {"component": bolt.name, "face": face_ref(shank)})
-        asm.add_mate("coincident", {"component": component, "face": face_ref(seat)}, {"component": bolt.name, "face": face_ref(under)})
-        placed.append({"component": bolt.name, "size": size, "length": length, "hole_diameter": round(dia, 4),
-                       "position": [round(float(v), 6) for v in np.asarray(bolt.x[3:])]})
+    with asm.all_or_nothing():
+        for face in body.faces():
+            if face.geom_type.name.lower() != "cylinder":
+                continue
+            circles = [e for e in face.edges() if e.geom_type.name.lower() == "circle"]
+            if len(circles) < 2:
+                continue
+            c = face.center()
+            axis_pt = circles[0].arc_center
+            radial = (c - axis_pt) - circles[0].normal() * (c - axis_pt).dot(circles[0].normal())
+            if radial.length < 1e-9 or face_normal(face, c).dot(radial.normalized()) > 0:
+                continue  # outward-facing cylinder: a boss, not a hole
+            dia = 2 * circles[0].radius
+            size = min((s for s in ISO_HOLES if s in HEX_BOLT), key=lambda s: abs(ISO_HOLES[s][0] - dia))
+            if abs(ISO_HOLES[size][0] - dia) > 0.25 * dia:
+                continue  # not a clearance hole for any ISO size
+            ends = sorted(circles[:2], key=lambda e: comp.to_world([e.arc_center.X, e.arc_center.Y, e.arc_center.Z])[1],
+                          reverse=from_top)
+            entry, exit_ = ends[0].arc_center, ends[1].arc_center
+            depth = (entry - exit_).length
+            nominal = float(size[1:])
+            length = next((L for L in _BOLT_LENGTHS if L >= depth + nominal), _BOLT_LENGTHS[-1])
+            out_dir = (entry - exit_).normalized()  # pointing out of the hole at the entry side
+            seat = next((f for f in body.faces() if f.geom_type.name.lower() == "plane"
+                         and any(e.is_same(ends[0]) for e in f.edges())), None)
+            if seat is None:
+                continue
+            P = comp.to_world([entry.X, entry.Y, entry.Z])
+            n_w = comp.dir_to_world([out_dir.X, out_dir.Y, out_dir.Z])
+            rot, _ = Rotation.align_vectors([n_w], [[0, 0, 1]])
+            part = make_fastener(kind, size, length)
+            bolt = asm.insert(part, None, list(P), list(rot.as_euler("xyz", degrees=True)), False)
+            bbody = asm._local_body(bolt)
+            shank = max((f for f in bbody.faces() if f.geom_type.name.lower() == "cylinder"
+                         and abs(next(e for e in f.edges() if e.geom_type.name.lower() == "circle").radius - nominal / 2) < 1e-6),
+                        key=lambda f: f.area)
+            under = next(f for f in bbody.faces() if f.geom_type.name.lower() == "plane" and abs(f.center().Z) < 1e-6
+                         and f.normal_at().Z < -0.99)
+            asm.add_mate("concentric", {"component": component, "face": face_ref(face)}, {"component": bolt.name, "face": face_ref(shank)})
+            asm.add_mate("coincident", {"component": component, "face": face_ref(seat)}, {"component": bolt.name, "face": face_ref(under)})
+            placed.append({"component": bolt.name, "size": size, "length": length, "hole_diameter": round(dia, 4),
+                           "position": [round(float(v), 6) for v in np.asarray(bolt.x[3:])]})
     if not placed:
         raise DocumentError(f"no clearance holes found in {component}")
     return {"fasteners": placed, "assembly": asm.summary()}
