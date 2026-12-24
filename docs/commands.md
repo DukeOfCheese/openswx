@@ -3737,7 +3737,7 @@ Help > Check for Updates: ask the release feed (the GitHub repository in the upd
 collab_sign_in(server: str, email: str | None = None, password: str | None = None, provider: Literal['google', 'github'] | None = None, invite: str | None = None)
 ```
 
-Sign in to an openswx-collab server for live collaboration (shared cloud documents). Give the server's address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an invitation token, for a first sign-in on a server that needs one). The server and a session token are kept in the openswx home folder, so this is needed once per machine. Returns {server, user}.
+Sign in to an openswx-collab server for live collaboration (shared cloud documents). Give the server's address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an invitation token, for a first sign-in on a server that needs one; a new user signs in at the address in the invite link, as only that address knows the invitation). The server and a session token are kept in the openswx home folder, so this is needed once per machine. Returns {server, user}.
 
 ### `collab_server_info` *(read-only)*
 
@@ -3793,7 +3793,7 @@ Live collaboration status: the server and who is signed in, and for every open c
 collab_projects()
 ```
 
-The organisations and projects you can use on the collaboration server: [{id, name, role, projects: [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be reached, the list last seen here is given, with offline: true and saved_at (the time it was seen).
+The organisations and projects you can use on the collaboration server: [{id, name, role, projects: [{id, name, role, kind}]}]. A project is where collab_enable puts a shared document; kind is "project" or "library" (a library holds the organisation's shared parts: collab_libraries lists them). When the server cannot be reached, the list last seen here is given, with offline: true and saved_at (the time it was seen). On a server with several regions, an organisation whose region cannot be reached has unavailable: true and the projects seen here last; the others are listed as usual.
 
 ### `collab_create_project` *(read-only)*
 
@@ -3886,10 +3886,10 @@ Update components of the active cloud assembly to a newer state of the part or s
 ### `collab_create_org` *(read-only)*
 
 ```
-collab_create_org(name: str)
+collab_create_org(name: str, region: str | None = None)
 ```
 
-Create an organisation on the collaboration server (you become its owner). Organisations hold projects and the people who work in them. Servers may allow only their admin to do this. Returns {id, name, role}.
+Create an organisation on the collaboration server (you become its owner). Organisations hold projects and the people who work in them. Servers may allow only their admin to do this. region: where its data is kept, on a server with several regions (collab_server_info lists them: id or name); it must be given when more than one accepts new organisations, and cannot be changed later. Returns {id, name, role}.
 
 ### `collab_libraries` *(read-only)*
 
@@ -3897,7 +3897,7 @@ Create an organisation on the collaboration server (you become its owner). Organ
 collab_libraries(org: str | None = None)
 ```
 
-The libraries of an organisation that you can open: projects that hold its shared parts, which every member can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default: your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty when there are none, or when the server does not know libraries. When the server cannot be reached, the list last seen here is given, with offline: true and saved_at. Make one with collab_create_project(library=True).
+The libraries of an organisation that you can open: projects that hold its shared parts, which every member can insert into assemblies (collab_insertable lists their parts first). org: organisation id or name; default: your only organisation. Returns {libraries: [{id, name, org_id, role}]} (role: yours in that library); empty when there are none, or when the server does not know libraries. When the server cannot be reached, the list last seen here is given, with offline: true and saved_at. When only the organisation's region cannot be reached, the answer has unavailable: true and the libraries seen here last (an empty list then does not mean none). Make one with collab_create_project(library=True).
 
 ### `collab_set_library` *(read-only)*
 
@@ -3929,7 +3929,7 @@ The assemblies that use a cloud part or subassembly directly (the ones in projec
 collab_members(org: str | None = None)
 ```
 
-The people in an organisation (id or name; default: your only one) with their roles (owner, admin, member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}.
+The people in an organisation (id or name; default: your only one) with their roles (owner, admin, member), and, for owners and admins, the invitations not yet accepted. Returns {org, members, invites}; on a server with several regions, org.region_name says where the organisation's data is kept.
 
 ### `collab_invite` *(read-only)*
 

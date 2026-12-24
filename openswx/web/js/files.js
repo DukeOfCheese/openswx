@@ -315,23 +315,26 @@ const MIXIN = {
     if (res.parent) { fb.info.set(idOf(here), here); fb.trail[fb.trail.length - 1] = here; }
     fb.listing = res;
     const offline = !!here.sync?.offline;
+    const unavailable = !!here.sync?.unavailable; // (only this organisation's region does not answer)
     this.fbBar(here, offline);
-    this.fbBanner(offline ? "offline" : null, offline ? `Offline: showing the listing saved on this computer${here.sync.saved_at ? ` (${esc(new Date(here.sync.saved_at * 1000).toLocaleString())})` : ""}; parts kept here open, and changes wait for the connection` : "");
+    this.fbBanner(offline ? "offline" : null, offline ? `${unavailable ? "This organisation cannot be reached" : "Offline"}: showing the listing saved on this computer${here.sync.saved_at ? ` (${esc(new Date(here.sync.saved_at * 1000).toLocaleString())})` : ""}; parts kept here open, and changes wait for the connection` : "");
     const list = res.entries || [];
     const kind = cloud ? (cur.key || "").split(":")[0] : "local";
     const head = cloud ? "<th>Name</th><th>Status</th><th>Here now</th><th>Changed</th>" : "<th>Name</th><th>Changed</th><th>Size</th>";
     const people = (x) => (x.online || []).slice(0, 8).map((n) => `<span class="cl-av cl-dot" title="${esc(n)}">${esc(initials(n))}</span>`).join("")
       + ((x.online || []).length > 8 ? `<span class="muted">+${x.online.length - 8}</span>` : "");
     const rowHtml = (x) => {
-      const st = stateOf(x.sync), docAttr = x.doc_id ? ` data-doc="${esc(x.doc_id)}"` : "";
+      const st = x.sync?.unavailable ? { s: "offline", words: "Cannot be reached" } : stateOf(x.sync), docAttr = x.doc_id ? ` data-doc="${esc(x.doc_id)}"` : "";
       const name = `<span class="hm-name">${icon(entryIcon(x))}<span class="fb-name">${esc(x.name)}</span></span>`;
       const cells = cloud
         ? `<td>${name}</td><td class="fb-sync"${st ? ` data-s="${st.s}"` : ""}>${st ? `<span class="fb-state"><span class="fb-dot"></span>${esc(st.words)}</span>` : ""}</td><td><div class="cl-here">${people(x)}</div></td><td class="hm-when">${esc(when(x.modified))}</td>`
         : `<td>${name}</td><td class="hm-when">${esc(when(x.modified))}</td><td class="hm-when">${esc(size(x.size))}</td>`;
       return `<tr class="fb-row hm-file${x.key === fb.sel ? " selected" : ""}" data-key="${esc(x.key)}"${docAttr} tabindex="-1" draggable="${can(x, "move") || (cloud && /^(doc|folder):/.test(x.key)) ? "true" : "false"}">${cells}</tr>`;
     };
-    const empty = res.unreadable ? "This folder cannot be read." : kind === "" ? "Your account is not in any organisation on this server yet. Ask its owner for an invitation (and join below), or start one."
+    const empty = res.unreadable ? "This folder cannot be read." : unavailable ? "This organisation cannot be reached, so what is in it cannot be listed." : kind === "" ? "Your account is not in any organisation on this server yet. Ask its owner for an invitation (and join below), or start one."
       : kind === "org" ? "No projects in this organisation that you can open yet." : "Nothing here yet.";
+    const typed = body.querySelector("#cl-code"); // (a code being typed outlives a new listing)
+    const keep = typed?.value ? { value: typed.value, focus: document.activeElement === typed, at: [typed.selectionStart, typed.selectionEnd] } : null;
     body.innerHTML = `${kind === "" && cloud ? this.fbAccountHtml() : ""}
       ${list.length ? `<table class="hm-files fb-list${cloud ? " cloud" : ""}"><thead><tr>${head}</tr></thead><tbody>${list.map(rowHtml).join("")}</tbody></table>` : `<p class="hm-empty fb-empty">${empty}</p>`}
       ${kind === "" && cloud ? `<h2>Join with an invitation</h2><div class="cl-accept"><input id="cl-code" placeholder="Invitation code or link" autocomplete="off" spellcheck="false"><button class="btn" id="cl-join">Join</button></div>` : ""}
@@ -349,6 +352,11 @@ const MIXIN = {
     this.fbDropTarget(body, () => here, (e) => !e.target.closest(".fb-row"));
     body.oncontextmenu = (e) => { if (e.target.closest(".fb-row") || e.target.closest(".cl-team, .cl-acct, .cl-accept")) return; e.preventDefault(); this.fbMenu(e, null); };
     if (kind === "" && cloud) this.fbAccountWire(body);
+    const code = keep && kind === "" && cloud ? body.querySelector("#cl-code") : null;
+    if (code) {
+      code.value = keep.value;
+      if (keep.focus) { code.focus(); code.setSelectionRange(...keep.at); }
+    }
     if (cloud && (kind === "org" || kind === "project")) {
       const org = kind === "org" ? here : fb.trail.find((e) => (e.key || "").startsWith("org:"));
       const proj = kind === "project" ? here : null;
@@ -385,8 +393,26 @@ const MIXIN = {
       const j = await this.collabCmd("collab_accept_invite", { code });
       if (!j) return;
       this.toast(`You joined <b>${esc(j.org?.name)}</b> as ${esc(j.role)}`);
+      const box = body.querySelector("#cl-code"); if (box) box.value = ""; // (used)
       this.fbCloudChanged(false);
+      this.fbAwaitOrg(j.org?.id); // (not waited for: the page stays usable)
     };
+  },
+
+  // an organisation joined in another region is in the server's list about a second later: while the Cloud's top is
+  // shown, it is listed again until the organisation is there, for about five seconds
+  async fbAwaitOrg(id) {
+    for (const wait of [500, 1000, 1500, 2000]) {
+      await new Promise((r) => setTimeout(r, wait));
+      const fb = this.fbState();
+      if (!id || !this.homeOpen || fb.view !== "cloud|") return;
+      if (!$("#home .fb-body #cl-code")) continue; // (still loading, or the sign-in form: nothing to draw over)
+      await this.fbLoad(false);
+      if (fb.listing?.entries?.some((x) => x.key === `org:${id}`)) {
+        for (const k of [...fb.kids.keys()]) if (k.startsWith("cloud|")) fb.kids.delete(k);
+        return this.fbDrawTree();
+      }
+    }
   },
 
   // something in the Cloud changed from this page (signed in or out, an organisation or project made, left): what was

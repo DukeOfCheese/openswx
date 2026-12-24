@@ -12,6 +12,23 @@ formats or commands; files are migrated automatically and the change is listed h
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.
 - Opening a part for display and switching tabs skip uncached part volume calculations.
   Returning to an unchanged assembly reuses its display mesh. Mass Properties still gives exact values.
+- Assembly volume leaves envelopes out, and assemblies follow a part edited in its own tab when it sits in a
+  subassembly, also one that is not open.
+- Interference, clearance and studies use the assembled position, also in an exploded view, and leave envelopes out.
+- Study results are only shown for the model that was solved, and mesh convergence refuses runs of different models.
+  Editing a part while a study runs no longer mixes the two. Toolpaths, fill results and harness lengths no longer
+  outlive the model they came from.
+- The simulation report gives the right Poisson ratio, mass, materials and mesh.
+- The design review reports faces without draft, and Compare notices changes in mass, material and assembly parts.
+- Costing counts holes (also with a keyway or breaking out through an edge) and bends correctly, and uses the given
+  price for printing.
+- The BOM lists a replaced component as its new part, and drawings leave envelopes out of it.
+- H7 limits are right for holes above 180 mm. Inspection reports work out the limits of the fit a hole note names,
+  also for notes saved by earlier versions (above 500 mm, run DimXpert again).
+- Tolerances, angles and hole callouts follow the drawing's units, and the Dimension Tolerances dialog shows and takes
+  values in the document's units.
+- Measure gives the square distance between parallel holes and the angle from the face. The viewer file measures in
+  the unit it names.
 
 ## 0.7.3 (2026-12-24)
 
@@ -68,6 +85,14 @@ sketch over a photo at real size. Many fixes for failures that lost work, change
   and type how far apart they really are, and sketch over it at real size. Agents see the picture too, so you can ask
   for a part modelled from a photo: `add_reference_photo`, `edit_reference_photo`, `list_reference_photos` and
   `delete_reference_photo`. Photos are saved in the part, without the camera's data such as where they were taken.
+- **Regions.** On a collaboration server that keeps organisations in several regions, openswx sends each
+  organisation's requests to its own region, and `collab_create_org` takes `region` (the New Organisation dialog
+  asks when there is more than one). The Team page shows an organisation's region. The sign-in token goes only to
+  the server you signed in to and to the regions that server lists, over https. When one region cannot be reached,
+  only its organisations are marked offline, and no part is treated as deleted until every region has been asked.
+  An organisation whose region the server no longer lists keeps what is on this computer. A region that answers
+  502, 503 or 504 counts as unreachable for listings and for opening a kept part. Errors name the region.
+  `collab` needs websockets 13.1 or later.
 
 ### Fixed
 

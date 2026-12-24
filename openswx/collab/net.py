@@ -1,9 +1,10 @@
 """The network thread: one asyncio loop, in one daemon thread, holding the WebSocket of every open cloud part.
 
-It is the `Network` of doc.py. Per document a task connects to `<server>/api/documents/<id>/ws`, sends the
-client's `hello` first (made by the engine, under the client's own lock, with a token read fresh for each
-connection), hands every frame that arrives to `client.on_frame` (which only queues it, or handles a soft
-frame), sends what `send` is given, pings every 15 s once welcomed, and connects again when the socket drops.
+It is the `Network` of doc.py. Per document a task connects to `<server>/api/documents/<id>/ws` (at the address of
+the document's region, regions.py), sends the client's `hello` first (made by the engine, under the client's own
+lock, with a token read fresh for each connection), hands every frame that arrives to `client.on_frame` (which only
+queues it, or handles a soft frame), sends what `send` is given, pings every 15 s once welcomed, and connects again
+when the socket drops.
 
 What it never does: call the engine (only the client's `hello`, `on_frame`, `on_disconnected` and `on_state`),
 take `APP.lock`, keep frames across a drop (`send` drops a frame while the document has no socket: after the
@@ -91,15 +92,17 @@ def decide(code, error: str | None = None, refused: int = 0) -> tuple[str, str |
 
 
 def default_token(server: str) -> str | None:
-    """The saved session token (auth.py), only for the server that gave it (None for any other, which counts as
-    signed out: a token is never sent to another host)."""
+    """The saved session token (auth.py), only for the server that gave it and the regions it lists (None for any
+    other address, which counts as signed out: a token is never sent to another host)."""
     from openswx.collab import auth
     saved = auth.server()
     if not saved or not server:
         return None
     try:
         if auth.normalise(server).lower() != auth.normalise(saved).lower():
-            return None
+            from openswx.collab import regions
+            if regions.of(auth.normalise(saved)).listed_address(server) is None:
+                return None
     except ValueError:
         return None
     return auth.token()
@@ -379,6 +382,8 @@ class Network:
             else:
                 what = decide(code, error, conn.refused)
                 conn.refused = conn.refused + 1 if code == 4429 and error == "too_many_connections" else 0
+            if what[1] == "gone" and not await self._confirm_gone(conn):
+                what = ("wait", None, None)  # (it may have moved to another region)
             if what[0] == "stop":
                 log.warning("collaboration on %s stopped (%s)", conn.doc_id, code)
                 conn.stopped = True
@@ -420,6 +425,20 @@ class Network:
             return "signed_out", None, False, None
         if conn.stopped:
             return None, None, False, None
+        from openswx.collab import regions
+        home = await asyncio.to_thread(regions.of, client.server)
+        if not await asyncio.to_thread(home.locate, conn.doc_id, token):
+            return None, "could not reach the collaboration server", False, None
+        address = await asyncio.to_thread(home.base_for,
+                                          f"/api/documents/{urllib.parse.quote(conn.doc_id, safe='')}/ws")
+
+        class Connect(connect):
+            def process_redirect(self, exc):  # (the hello carries the token: only to an allowed address)
+                to = super().process_redirect(exc)
+                if isinstance(to, str) and not home.trusted("http" + to.removeprefix("ws")):
+                    return exc
+                return to
+
         await self._call(conn, "on_state", "connecting", None)
         hello_sent = False
         welcomed = False
@@ -430,7 +449,7 @@ class Network:
         ws = None
         writer = pinger = None
         try:
-            async with connect(ws_url(client.server, conn.doc_id), open_timeout=self.open_timeout,
+            async with Connect(ws_url(address, conn.doc_id), open_timeout=self.open_timeout,
                                close_timeout=2, max_size=MAX_FRAME, logger=WS_LOG) as ws:
                 conn.at_once = False  # (a reconnect asked for from here on is for this connection)
                 hello = await self._call(conn, "hello", token, self.app)
@@ -481,6 +500,15 @@ class Network:
             if hello_sent and not conn.stopped:
                 await self._call(conn, "on_disconnected")
         return code, reason, welcomed, error
+
+    async def _confirm_gone(self, conn: _Conn) -> bool:
+        """Before a part is given up as gone (its local copy then goes too): asked once over HTTP."""
+        token = await self._token(conn)
+        if not token:
+            return False
+        from openswx.collab import regions
+        home = await asyncio.to_thread(regions.of, conn.client.server)
+        return await asyncio.to_thread(home.confirm_gone, conn.doc_id, token)
 
     async def _token(self, conn: _Conn) -> str | None:
         try:
