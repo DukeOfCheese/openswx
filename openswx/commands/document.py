@@ -76,8 +76,11 @@ def open_part(path: str, history: bool = True, include_volume: bool = True) -> d
     falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an
     .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm
     saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why):
-    edits are refused, and save_part needs a path (it saves a copy). For display, set include_volume to
-    false to omit an uncached volume_mm3 from a part summary."""
+    edits are refused, and save_part needs a path (it saves a copy). An .oswprt, .oswasm or .oswdrw that is open
+    already and has unsaved changes is not read again: its document is made active as it is, and the result has
+    `already_open` (true) and a `note` that says so. To go back to the saved file, close_document (which gives the
+    changes up, unless local parts are saved automatically) and open it again. For display, set include_volume
+    to false to omit an uncached volume_mm3 from a part summary."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(path)

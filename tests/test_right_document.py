@@ -465,6 +465,22 @@ def test_opening_a_drawing_again_keeps_its_changes(tmp_path):
     assert S.APP.active_doc is doc and json.dumps(doc.drawing) == was and r["already_open"] and r["open_drawing"]
 
 
+def test_open_part_says_how_to_read_a_changed_file_again(tmp_path):
+    """What its description promises an agent: the open document as it is, and closing it first to read the file."""
+    says = " ".join(S.COMMANDS["open_part"]["doc"].split())
+    for word in ("unsaved changes", "`already_open`", "`note`", "close_document"):
+        assert word in says, word
+    doc = block("Bracket")
+    file = str(tmp_path / "Bracket.oswprt")
+    S.call("save_part", {"path": file})
+    S.call("set_custom_property", {"name": "Rev", "value": "7"})
+    r = S.call("open_part", {"path": file})
+    assert r["already_open"] is True and "unsaved changes" in r["note"]
+    assert S.APP.active_doc is doc and doc.properties["Rev"] == "7"
+    S.call("close_document")
+    assert "already_open" not in S.call("open_part", {"path": file}) and "Rev" not in S.APP.active_doc.properties
+
+
 # --- 5. undo and names ------------------------------------------------------------------------------------------
 
 def test_undo_after_a_first_save_keeps_the_name(tmp_path):
