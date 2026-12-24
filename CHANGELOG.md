@@ -62,6 +62,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - A motion study no longer changes how far screws and gears count as turned.
 - Save, features, previews, sketch tools, dialogs, marks, component drags, cloud commands, undo and delete act on the
   document you are looking at, also when an agent switches to another one, and change nothing if it was closed.
+- Check In after Check Out in the PDM dialog checks in the part that was checked out.
+- The drawing pane keeps working when its file is opened again, or when its assembly is shared to the cloud.
 - A dimension typed in inches is no longer read as millimetres when another document comes up.
 - An open sketch closes when its document is replaced by another of the same name.
 - Closing a tab shows the last one used, and closing another tab no longer switches.
