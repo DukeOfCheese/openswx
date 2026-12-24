@@ -101,6 +101,33 @@ def test_an_export_is_in_the_documents_own_unit(before, units, tolerance, width,
     assert f">{width}<" in svg
 
 
+@pytest.mark.parametrize("unit", ["inch", "", "IN", "thou"])
+def test_an_unknown_unit_is_refused_before_it_is_stored(unit):
+    """It was stored, and every drawing of the document failed from then on."""
+    plate("in")
+    g = add(0.005)
+    for name, args in (("drawing_add_gdt", {"characteristic": "flatness", "tolerance": 0.005, "x": 200, "y": 60}),
+                       ("drawing_edit_annotation", {"id": g["id"]}),
+                       ("drawing_add_weld_symbol", {"x": 150, "y": 60, "leader": [140, 80], "size": 0.25})):
+        with pytest.raises(Exception, match="unknown unit .*mm, cm, m, in or ft"):
+            call(name, {**args, "unit": unit})
+    assert frames() == [g] and not S.APP.active_doc.drawing["sheets"][0].get("welds")
+    assert shown(g["id"]) == "0.005"
+
+
+@pytest.mark.parametrize("tolerance", [-0.1, float("nan"), float("inf"), None])
+def test_a_tolerance_that_is_no_size_is_refused(tolerance):
+    plate("mm")
+    g = add(0.1)
+    with pytest.raises(Exception, match="tolerance"):
+        add(tolerance)
+    if tolerance is not None:  # (None: the tolerance is left as it is)
+        with pytest.raises(Exception, match="tolerance"):
+            call("drawing_edit_annotation", {"id": g["id"], "tolerance": tolerance})
+    assert frames() == [g]
+    assert add(0, modifier="MMC")["tolerance"] == 0  # (zero at MMC is a real callout)
+
+
 @pytest.mark.parametrize("value, unit, to, text", [
     (0.005, "in", "mm", "0.127"), (0.0005, "in", "mm", "0.0127"), (0.0001, "in", "mm", "0.00254"),
     (0.0625, "in", "mm", "1.5875"), (0.12345, "in", "mm", "3.13563"), (1, "in", "mm", "25.4"),

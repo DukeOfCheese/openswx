@@ -827,11 +827,23 @@ def _drawing_edit(fn, annotations: bool = False):
     return out
 
 
-def _drawing_unit() -> str:
-    """The active drawing's unit: a number stored with an annotation is in this one unless it says another."""
+def _drawing_unit(given: str | None = None) -> str:
+    """The unit to store with an annotation's number: the one given, which has to be one we know (a drawing with
+    another could not be made any more), else the active drawing's."""
     from openswx.drawing.drawing import UNIT_FACTORS
+    if given is not None:
+        if given not in UNIT_FACTORS:
+            raise DocumentError(f"unknown unit {given!r}: use mm, cm, m, in or ft")
+        return given
     units = getattr(APP.active_doc, "units", None)
     return units if units in UNIT_FACTORS else "mm"
+
+
+def _tolerance_value(v) -> float:
+    """A geometric tolerance: the size of a zone, so zero (as in zero at MMC) or more."""
+    if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        raise DocumentError(f"a geometric tolerance is a size of zero or more, not {v}")
+    return v
 
 
 def _next_ann(st: dict, prefix: str) -> str:

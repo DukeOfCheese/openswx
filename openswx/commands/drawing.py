@@ -13,6 +13,7 @@ from openswx.commands.support import (
     _drawing_edit,
     _drawing_state,
     _drawing_unit,
+    _tolerance_value,
     _hole_callout,
     _line_dimension,
     _new_balloon,
@@ -149,10 +150,13 @@ def drawing_add_gdt(characteristic: Literal["straightness", "flatness", "circula
     `diameter`), material modifier and up to three datum references, placed at (x, y) with an optional leader.
     unit: what the tolerance is in, by default the document's unit (so 0.005 in an inch document is 0.005 in). It is
     stored with the frame: when the document's unit is another one, the frame shows the converted value."""
+    _tolerance_value(tolerance)
+    unit = _drawing_unit(unit)
+
     def f(st):
         g = {"id": _next_ann(st, "GTol"), "characteristic": characteristic, "tolerance": tolerance,
              "datums": [d.upper() for d in (datums or [])][:3], "diameter": diameter, "modifier": modifier,
-             "x": x, "y": y, "leader": leader, "unit": unit or _drawing_unit()}
+             "x": x, "y": y, "leader": leader, "unit": unit}
         st.setdefault("gdt", []).append(g)
         return g
     return {"gdt": _drawing_edit(f, annotations=True)}
@@ -165,6 +169,11 @@ def drawing_edit_annotation(id: str, x: float | None = None, y: float | None = N
     balloon's text, or change a GD&T frame's tolerance and the unit it is in. A tolerance without a unit is in the
     frame's stored unit, or the document's when it has none; a unit without a tolerance says what the frame's number
     is in and does not convert it."""
+    if tolerance is not None:
+        _tolerance_value(tolerance)
+    if unit is not None:
+        _drawing_unit(unit)
+
     def f(st):
         for k in ("notes", "datums", "gdt", "finishes", "welds", "balloons"):
             for a in st.get(k, []):

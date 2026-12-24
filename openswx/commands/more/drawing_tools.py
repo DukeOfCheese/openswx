@@ -36,12 +36,13 @@ def drawing_add_weld_symbol(x: float, y: float, leader: Vec2,
     unit, and is shown converted when the document's unit is another one; one given as text ('1/4', '50-100') is
     shown as it is."""
     from openswx.commands.support import _drawing_edit, _drawing_unit, _next_ann
+    unit = _drawing_unit(unit)
 
     def f(st):
         it = {"id": _next_ann(st, "Weld"), "x": x, "y": y, "leader": leader, "type": type, "side": side, "size": size,
               "length": length, "all_around": all_around, "field": field, "process": process, "layer": layer}
         if any(isinstance(v, (int, float)) for v in (size, length)):
-            it["unit"] = unit or _drawing_unit()
+            it["unit"] = unit
         st.setdefault("welds", []).append(it)
         return it
     return {"weld": _drawing_edit(f, annotations=True)}
