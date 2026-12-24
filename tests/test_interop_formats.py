@@ -503,9 +503,9 @@ def _xt_reader(nodes):
     return _Builder(SimpleNamespace(nodes=nodes))
 
 
-def _quarter_cylinder_cut(past, owner=16):
+def _quarter_cylinder_cut(past, owner=16, vertex=None):
     """Curve 1: a radius 10 quarter cylinder (rational B-surface) cut by z = 5. The saved chart ends `past` mm beyond
-    the patch, at an 'L' limit."""
+    the patch, at an 'L' limit. Its edge ends there too, or at the angle `vertex`."""
     import math
     r, h = .010, .010
     poles = []
@@ -514,8 +514,11 @@ def _quarter_cylinder_cut(past, owner=16):
             poles += [x * w, y * w, z * w, w]
     angles = [i * PI / 16 for i in range(8)] + [PI / 2 + past / 10]
     chart = [(r * math.cos(a), r * math.sin(a), .005) for a in angles]
+    end = chart[-1] if vertex is None else (r * math.cos(vertex), r * math.sin(vertex), .005)
     return _xt_reader({
-        1: (38, {"surface": [2, 3], "chart": 4, "start": 0, "end": 5, "owner": 9, "sense": "+"}), 9: (owner, {}),
+        1: (38, {"surface": [2, 3], "chart": 4, "start": 0, "end": 5, "owner": 9, "sense": "+"}),
+        9: (owner, {"fin": 20}), 20: (17, {"other": 21, "vertex": 22}), 21: (17, {"other": 20, "vertex": 23}),
+        22: (18, {"point": 24}), 23: (18, {"point": 25}), 24: (29, {"pvec": end}), 25: (29, {"pvec": chart[0]}),
         2: (124, {"nurbs": 6}), 3: (50, {"pvec": (0, 0, .005), "normal": (0, 0, 1), "x_axis": (1, 0, 0)}),
         4: (40, {"hvec": chart}), 5: (41, {"type": "L", "hvec": chart[-1:]}),
         6: (126, {"n_u_vertices": 3, "n_v_vertices": 2, "vertex_dim": 4, "bspline_vertices": 7, "rational": "T",
@@ -799,3 +802,14 @@ def test_blend_on_part_of_a_closed_spine_is_a_tube_open_at_both_ends():
     for h in chart:
         on_tube.ValueOfUV(reader._pnt(h), 1e-6)
         assert on_tube.Gap() == pytest.approx(.3, abs=1e-5)
+
+
+def test_limit_beyond_the_vertices_of_its_edge_is_artificial():
+    """The edge ends at 80 degrees; its chart runs on to an 'L' limit 2 mm past the surface. The exact arc is kept."""
+    import math
+    reader = _quarter_cylinder_cut(2., vertex=math.radians(80))
+    curve = reader.curve(1)
+    t0, t1 = curve.FirstParameter(), curve.LastParameter()
+    points = [curve.Value(t0 + (t1 - t0) * k / 200) for k in range(201)]
+    assert max(abs(math.hypot(p.X(), p.Y()) - 10) for p in points) < 1e-6
+    assert not reader.warnings

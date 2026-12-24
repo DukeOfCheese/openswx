@@ -793,14 +793,20 @@ class _Builder:
         from nanocct.GeomAPI import GeomAPI_IntSS, GeomAPI_Interpolate
         from nanocct.NCollection import NCollection_HArray1__gp_Pnt
         pts = [self._pnt(h) for h in self.node(r["chart"])[1]["hvec"] if h]
-        # A limit on an edge can be an actual vertex. Dropping it can select a
-        # disjoint arc on a periodic surface and inflate the vertex tolerance.
+        # An 'L' limit can be an artificial end, off the true curve and far beyond the edge or blend it belongs to:
+        # it is left out of the branch test. On most edges it is a vertex. Dropping that one can select a disjoint
+        # arc on a periodic surface and inflate the vertex tolerance.
+        kind, owner = self.node(r.get("owner"))
+        vertices = [self.node(self.node(v)[1]["point"])[1]["pvec"] for v in self._edge_vertices(owner) if v] \
+            if kind == 16 else []
+
+        def at_vertex(p):
+            return any(p.Distance(self._pnt(v)) < 1e-3 for v in vertices)
         check = list(pts)
-        if self.node(r.get("owner"))[0] != 16:
-            if (self.node(r.get("end"))[1] or {}).get("type") == "L" and len(check) > 2:
-                check = check[:-1]
-            if (self.node(r.get("start"))[1] or {}).get("type") == "L" and len(check) > 2:
-                check = check[1:]
+        if (self.node(r.get("end"))[1] or {}).get("type") == "L" and len(check) > 2 and not at_vertex(check[-1]):
+            check = check[:-1]
+        if (self.node(r.get("start"))[1] or {}).get("type") == "L" and len(check) > 2 and not at_vertex(check[0]):
+            check = check[1:]
         s1, s2 = (self.surface(i) for i in r["surface"])
         if s1 is not None and s2 is not None:
             conic = _cone_intersection(s1, s2, check)
