@@ -299,7 +299,7 @@ const MIXIN = {
       btn("open", "open", "Open…", true, "A part, assembly, drawing or CAD file on this computer"),
     ].join("");
     const act = {
-      part: () => (cloud ? this.fbNewCloudPart(cur) : this.run("new_part").then(() => { this.vp.setView("trimetric"); this.vp.zoomFit(); }).catch(() => {})),
+      part: () => (cloud ? this.fbNewCloudPart(cur) : this.once("new_part", () => this.run("new_part")).then(() => { this.vp.setView("trimetric"); this.vp.zoomFit(); }).catch(() => {})),
       assembly: () => (cloud ? this.fbNewCloudAssembly(cur) : this.newAssembly()), folder: () => this.fbNewFolder(cur), open: () => this.openFile(),
       org: () => this.collabNewOrgDialog(), project: () => this.collabNewProjectDialog({ id: (cur.key || "").slice(4), name: cur.name }),
     };

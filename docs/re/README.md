@@ -259,9 +259,6 @@ SOLIDWORKS' own mass properties as ground truth):
   evaluates B-surfaces there by continuing the end polynomials ("implicit extension", SURFACE_DATA unchanged).
   Contact edges are INTERSECTIONs with BLEND_BOUND (59) surfaces; LIMITs of type `L` at chart ends are real
   vertices for edges but artificial ends for spines.
-- `.sldasm`: `swXmlContents/COMPINSTANCETREE` (plain XML) lists swFile (doc type, absolute path), swModel
-  (configuration id, bounding box in m) and per-component swReference (swTransform: row-major 4x4 in m:
-  three rows of [component axis, 0], then [translation, 1]; nested swModels for subassemblies).
 - A surface-parameter curve (type 137) on a plane stores both coordinates as
   lengths in metres. A cylinder and a cone store angle and axial distance
   (radians, metres). OCCT uses slant distance on a cone, requiring division
@@ -276,6 +273,9 @@ SOLIDWORKS' own mass properties as ground truth):
 - A spindle torus (type 54) can have a negative major radius. For signed radius
   R and minor radius r, the meridian is (R + r cos(v), r sin(v)). Replacing R
   with its magnitude on that sheet maps (u,v) to (u + pi, pi - v), reversing orientation.
+- `.sldasm`: `swXmlContents/COMPINSTANCETREE` (plain XML) lists swFile (doc type, absolute path), swModel
+  (configuration id, bounding box in m) and per-component swReference (swTransform: row-major 4x4 in m:
+  three rows of [component axis, 0], then [translation, 1]; nested swModels for subassemblies).
 - Mates (`Contents/Config-<n>-MatesList`, MFC-style serialisation: a class name is written once, later
   objects of the class follow untagged): per mate a name, then pairs of a UTF-16 face reference such as
   `moFromSktEntSurfIdRep_c,22,3` / `moEndFaceSurfIdRep_c,22,1,0` and a component `name-1@assembly`. The

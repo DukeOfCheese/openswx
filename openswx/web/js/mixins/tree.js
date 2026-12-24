@@ -291,7 +291,7 @@ const MIXIN = {
     }
   },
 
-  async newAssembly() { await this.run("new_assembly"); this.insertComponentDialog(); },
+  async newAssembly() { await this.once("new_assembly", () => this.run("new_assembly")); this.insertComponentDialog(); },
 
   insertComponentDialog() {
     if (this.asmIsCloud()) return this.asmCloudInsertDialog(); // (the Cloud's parts: a local part cannot go in)
@@ -610,8 +610,9 @@ const MIXIN = {
   async faceOwners() {
     if (this.model.kind === "assembly") return {};
     if (this._owners?.version !== this.version) {
+      const version = this.version; // (as asked: the model may have changed when the answer comes)
       const r = await this.api("/api/command", { name: "face_features", args: {} });
-      this._owners = { version: this.version, map: r.ok ? r.result.faces : {} };
+      this._owners = { version, map: r.ok ? r.result.faces : {} };
     }
     return this._owners.map;
   },
@@ -658,7 +659,9 @@ const MIXIN = {
     if (!f || this.sk.active) return;
     const skName = f.type === "sketch" ? f.name : this.model.features.find((k) => k.absorbed_by === f.name && k.type === "sketch")?.name;
     if (!skName) { if (!quiet) this.editFeature(name); return; }
+    const still = this.stillThere(f);
     const res = await this.api("/api/command", { name: "get_feature", args: { name: skName } });
+    if (!still()) return; // (another document meanwhile)
     const ov = (this.mesh.sketches || []).find((s) => s.name === skName);
     if (!res.ok || !ov) { this.sk.showDims = null; return; }
     if (!res.result.sketch?.dimensions?.length && !quiet) { this.sk.showDims = null; this.editFeature(name); return; }

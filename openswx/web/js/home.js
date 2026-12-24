@@ -73,11 +73,12 @@ const MIXIN = {
     const box = $("#home");
     $("#brand").onclick = () => this.homeShow(); // the logo in the title bar opens Home, as File > Home does
     if (box.classList.contains("starting")) { box.classList.remove("starting"); this.homeShow("recent"); }
+    const shown = this.homeShown;
     const [s, st] = await Promise.all([
       this.api("/api/command", { name: "get_settings", args: {} }).catch(() => null),
       this.api("/api/state?include_volume=false").catch(() => null),
     ]);
-    if (this.homeDismissed) return; // (e.g. an agent acted while this was loading)
+    if (this.homeDismissed || this.homeShown !== shown) return; // (an agent acted, or Home was opened, while this was loading)
     const want = !!(s?.ok && s.result.settings.show_home && st?.model?.throwaway && (st.documents?.documents || []).length <= 1);
     if (want && !this.homeOpen) this.homeShow("recent");
     else if (!want && this.homeOpen) this.homeHide();
