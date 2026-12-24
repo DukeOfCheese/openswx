@@ -619,7 +619,7 @@ _WALL = (67, {"section": 40, "sweep": (0, 0, 1), "sense": "+"})  # the wall y = 
 
 
 @pytest.mark.parametrize("support, uv", [
-    ((60, {"surface": 14, "offset": 0., "sense": "+"}), (1, 0, 0, 0)),  # an offset: no parameter mapping is known
+    ((60, {"surface": 14, "offset": 0., "sense": "+"}), (1, 0, 0, 0)),  # an offset, not of a B-surface: not known
     ((56, {}), (1, 0, 0, 0)),  # a blend: the tube built here has parameters of its own
     (_WALL, (1, .015, 0, .015)),  # 15 mm above the edge
     (_WALL, (1, 6e-7, 0, 6e-7)),  # just outside the edge tolerance of 0.5 microns
@@ -649,6 +649,20 @@ def test_second_trim_within_the_edge_tolerance_is_kept(uv, limits):
     assert trim.Value(lo).XY().Coord() == pytest.approx((0., 0.), abs=1e-9)
     assert trim.Value(hi).XY().Coord() == pytest.approx((1., 4e-4), abs=1e-9)
     assert BRep_Tool.Tolerance_s(reader.vertex(4)) < 1e-3
+
+
+def test_second_trim_on_an_offset_b_surface_uses_the_parameters_of_its_base():
+    """The base is the plane y = 1 over (0..1, 0..1), 10 mm by 5 mm, with its normal along -y; the offset is 1 mm."""
+    reader = _tolerant_edge((60, {"surface": 50, "offset": .001, "sense": "+"}), (1, 0, 0, 0), (0., 1.))
+    reader.nodes.update({
+        50: (124, {"nurbs": 51, "sense": "+"}),
+        51: (126, {"n_u_vertices": 2, "n_v_vertices": 2, "vertex_dim": 3, "bspline_vertices": 52, "rational": "F",
+                   "u_knots": 43, "u_knot_mult": 44, "v_knots": 43, "v_knot_mult": 44, "u_degree": 1, "v_degree": 1,
+                   "u_periodic": "F", "v_periodic": "F"}),
+        52: (45, {"vertices": [0, .001, 0, 0, .001, .005, .010, .001, 0, .010, .001, .005]})})
+    trim, lo, hi = _stored_trim(reader, reader.edge(1))
+    assert trim.Value(lo).XY().Coord() == pytest.approx((0., 0.), abs=1e-9)
+    assert trim.Value(hi).XY().Coord() == pytest.approx((1., 0.), abs=1e-9)
 
 
 def test_second_trim_that_cannot_be_built_leaves_the_edge():

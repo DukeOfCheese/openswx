@@ -1196,9 +1196,13 @@ class _Builder:
         self.edges[idx] = e
         return e
 
-    # Supports whose saved parameters are known to map onto OCCT's (_sp_curve). An offset (60) has not been checked,
-    # and a blend (56) is rebuilt here as a tube with parameters of its own.
-    _MAPPED = frozenset({50, 51, 52, 53, 54, 67, 68, 124})
+    def _mapped(self, sidx) -> bool:
+        """Are the saved parameters of this support known to map onto OCCT's (_sp_curve)? An offset has the
+        parameters of its base, seen on B-surfaces only. A blend (56) is rebuilt as a tube with its own."""
+        kind, surface = self.node(sidx)
+        if kind == 60:
+            return self.node(surface["surface"])[0] == 124
+        return kind in (50, 51, 52, 53, 54, 67, 68, 124)
 
     def _fin_trim(self, fin):
         """(SP-curve record, (parm_1, parm_2)) of a fin that carries its own trim on a mapped support, else None."""
@@ -1208,7 +1212,7 @@ class _Builder:
         if kind != 133 or trim.get("parm_1") is None or trim.get("parm_2") is None:
             return None
         kind, curve = self.node(trim["basis_curve"])
-        if kind != 137 or self.node(curve["surface"])[0] not in self._MAPPED:
+        if kind != 137 or not self._mapped(curve["surface"]):
             return None
         return curve, (trim["parm_1"], trim["parm_2"])
 
