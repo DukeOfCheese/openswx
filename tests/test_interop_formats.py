@@ -507,3 +507,28 @@ def test_intersection_ending_just_past_its_surface_stays_exact(past):
     points = [curve.Value(t0 + (t1 - t0) * k / 200) for k in range(201)]
     assert max(abs(math.hypot(p.X(), p.Y()) - 10) for p in points) < 1e-6
     assert not reader.warnings
+
+
+def _spline_2d(first, uv, knots=(0, 1)):
+    """Nodes first..first+4: a degree 1 parameter curve through `uv` pairs."""
+    return {first: (134, {"nurbs": first + 1}),
+            first + 1: (136, {"bspline_vertices": first + 2, "vertex_dim": 2, "n_vertices": len(uv) // 2, "degree": 1,
+                              "knots": first + 3, "knot_mult": first + 4, "rational": "F"}),
+            first + 2: (45, {"vertices": list(uv)}), first + 3: (128, {"knots": list(knots)}),
+            first + 4: (127, {"mult": [2, 2]})}
+
+
+@pytest.mark.parametrize("major", [.007, -.002])
+def test_surface_curve_parameters_on_a_torus(major):
+    """XT: ((R + r cos v) cos u, (R + r cos v) sin u, r sin v), also for the inner sheet with a negative R."""
+    import math
+    from build123d import Edge
+    minor, u, v = .005, .4, .3
+    reader = _xt_reader({
+        1: (54, {"centre": (0, 0, 0), "axis": (0, 0, 1), "x_axis": (1, 0, 0), "major_radius": major, "minor_radius": minor}),
+        **_spline_2d(10, [u, v, u + .5, v])})
+    edge = Edge(reader._sp_edge({"surface": 1, "b_curve": 10}, 0, 0, "+"))
+    for k, angle in ((0, u), (1, u + .5)):
+        ring = 1000 * (major + minor * math.cos(v))
+        expected = (ring * math.cos(angle), ring * math.sin(angle), 1000 * minor * math.sin(v))
+        assert tuple(edge.position_at(k)) == pytest.approx(expected, abs=1e-6)

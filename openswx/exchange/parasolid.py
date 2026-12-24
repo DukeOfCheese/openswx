@@ -1284,6 +1284,7 @@ class _Builder:
 
     def _sp_edge(self, cr, s_idx, e_idx, sense, trim=None):
         """Edge from an SP-curve: a 2D B-curve in a surface's parameter space; OCC rebuilds the 3D curve."""
+        import math
         from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
         from nanocct.BRepLib import BRepLib
         from nanocct.Geom2d import Geom2d_BSplineCurve
@@ -1306,6 +1307,8 @@ class _Builder:
                 v *= SCALE
             elif kind == 52:  # axial distance to slant distance
                 v *= SCALE / surface["cos_half_angle"]
+            elif kind == 54 and surface["major_radius"] < 0:  # surface() builds it with |R|
+                u, v = u + math.pi, math.pi - v
             elif kind == 68:  # OCCT revolves in u
                 u, v = v, u
             poles.SetValue(i, gp_Pnt2d(u, v))
