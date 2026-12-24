@@ -759,3 +759,29 @@ def test_far_limit_counts_for_an_edge_but_not_for_a_spine():
     t0, t1 = curve.FirstParameter(), curve.LastParameter()
     points = [curve.Value(t0 + (t1 - t0) * k / 200) for k in range(201)]
     assert max(abs(math.hypot(p.X(), p.Y()) - 10) for p in points) < 1e-6
+
+
+def test_blend_on_part_of_a_closed_spine_is_a_tube_open_at_both_ends():
+    """A 0.3 mm ball rolls along part of the closed curve where a sphere (radius 5) meets a cylinder (radius 2, axis
+    at x = 1). The chart runs through the curve's start point. A tube round the whole curve closes on itself there,
+    and ShapeFix then laid some edges of the face a whole turn away (area -8e7 mm2 on a sample part)."""
+    import math
+    from nanocct.ShapeAnalysis import ShapeAnalysis_Surface
+    chart = []
+    for k in range(-8, 9):
+        x, y = 1 + 2 * math.cos(k / 8), 2 * math.sin(k / 8)
+        chart.append((x / 1000, y / 1000, math.sqrt(25 - x * x - y * y) / 1000))
+    reader = _xt_reader({
+        1: (56, {"spine": 2, "range": (-.0003, .0003), "surface": [3, 4]}),
+        2: (38, {"surface": [3, 4], "chart": 5, "start": 0, "end": 0, "owner": 1, "sense": "+"}),
+        3: (53, {"centre": (0, 0, 0), "radius": .005, "axis": (0, 0, 1), "x_axis": (1, 0, 0), "sense": "+"}),
+        4: (51, {"pvec": (.001, 0, 0), "axis": (0, 0, 1), "x_axis": (1, 0, 0), "radius": .002, "sense": "+"}),
+        5: (40, {"hvec": chart})})
+    tube = reader.surface(1)
+    assert reader.curve(2).IsPeriodic() and not reader.warnings
+    u, _, start, end = tube.Bounds()
+    assert tube.Value(u, start).Distance(tube.Value(u, end)) > 1.
+    on_tube = ShapeAnalysis_Surface(tube)
+    for h in chart:
+        on_tube.ValueOfUV(reader._pnt(h), 1e-6)
+        assert on_tube.Gap() == pytest.approx(.3, abs=1e-5)

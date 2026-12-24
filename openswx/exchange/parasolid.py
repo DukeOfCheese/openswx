@@ -701,6 +701,7 @@ class _Builder:
         self.nodes = model.nodes
         self.curves, self.surfaces, self.vertices, self.edges = {}, {}, {}, {}
         self.flipped: set = set()  # surfaces whose OCC natural normal is opposite to the XT one
+        self.seam_moved: set = set()  # charts of the closed intersections whose start was moved off the arc in use
         self.warnings: list[str] = []
 
     def node(self, idx):
@@ -828,10 +829,10 @@ class _Builder:
                         if err is None or e < err:
                             best, err = cand, e
                 if best is not None and err < 1e-4:
-                    return _continuous_arc(_along(best, check), pts)
+                    return self._arc(r, _along(best, check), pts)
             joined = _join_chart(original, pts)
             if joined is not None:
-                return _continuous_arc(joined, pts)
+                return self._arc(r, joined, pts)
         contact = self._contact_curve(r, check, pts)
         if contact is not None:
             return contact
@@ -842,6 +843,12 @@ class _Builder:
         it.Perform()
         self.warn("intersection curves interpolated through their chart points")
         return it.Curve()
+
+    def _arc(self, r, curve, pts):
+        arc = _continuous_arc(curve, pts)
+        if arc is not curve:
+            self.seam_moved.add(r["chart"])
+        return arc
 
     def _contact_curve(self, r, check, pts, samples: int = 800):
         """Blend boundary (an intersection with a BLEND_BOUND): the rolling ball touches the supporting surface
@@ -988,13 +995,17 @@ class _Builder:
                 from nanocct.Geom import Geom_Hyperbola, Geom_TrimmedCurve
                 from nanocct.GeomFill import GeomFill_Pipe
                 from nanocct.GeomAbs import GeomAbs_C2
-                if isinstance(spine, Geom_Hyperbola) and self.node(r["spine"])[0] == 38:
+                chart = self.node(r["spine"])[1].get("chart")
+                if chart and (isinstance(spine, Geom_Hyperbola) or chart in self.seam_moved):
                     # Sweeping the entire hyperbola gives the pipe an effectively infinite
                     # parameter range. Keep a margin beyond the blend's chart at both ends.
-                    chart = self.node(r["spine"])[1]["chart"]
+                    # A tube round a whole closed spine meets itself where the spine starts,
+                    # and ShapeFix can lay edges on it a full turn away: use the arc alone.
                     params = [_param_on(spine, self._pnt(h)) for h in self.node(chart)[1]["hvec"] if h]
                     lo, hi = min(params), max(params)
                     pad = 0.1 * (hi - lo)
+                    if spine.IsPeriodic():
+                        pad = min(pad, 0.4 * (spine.Period() - (hi - lo)))
                     if hi > lo:
                         spine = Geom_TrimmedCurve(spine, lo - pad, hi + pad)
                 pipe = GeomFill_Pipe(spine, rad)
