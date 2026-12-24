@@ -170,9 +170,9 @@ def simulation_add_contact(face1: str, face2: str) -> dict:
     """Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or
     components: they may separate but not pass through each other (iterative, compression only). The contact pushes along
     one direction, so one of the faces has to be flat, or both nearly so (within 15 degrees): a block, ball or roller
-    on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there.
-    Give the supporting face as face1: when the face of an overhanging part comes first, the study can show a part
-    as held that would tip over the edge. A flat face inside a hollow round one is not solved correctly."""
+    on a plate. Only the parts of the faces that lie over each other press, and the order of the two does not matter.
+    The study refuses faces that wrap round, such as a pin in its hole (use simulation_add_bolt there), that look away
+    from each other, or that first touch at more than 15 degrees, such as a flat bar in a bore or a block on its edge."""
     r1, r2 = _sim_face(face1), _sim_face(face2)
     return _study_edit(lambda st: st.setdefault("connectors", []).append({"type": "contact", "a": r1, "b": r2}))
 
@@ -226,9 +226,9 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the
     faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel =
     hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies,
-    springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only
-    pushes, along its normal) is refused, naming the component, and so is contact between faces that wrap round, such
-    as a pin in a hole (simulation_add_bolt joins those). auto = tetrahedral when it is installed.
+    springs, bolts and frictionless contact; a study whose loads can push a component away, tip it over an edge or
+    roll it (contact only pushes, along its normal) is refused, naming the component, and so is contact between faces
+    that wrap round, such as a pin in a hole (simulation_add_bolt joins those), or that does not settle. auto = tetrahedral when it is installed.
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()

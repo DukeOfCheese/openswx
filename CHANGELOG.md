@@ -84,9 +84,14 @@ formats or commands; files are migrated automatically and the change is listed h
   divide the height, and a part on frictionless contact no longer drifts sideways.
 - Contact between faces that wrap round, such as a pin in a hole, is refused with a message that names the contact and
   the bolt connector to use. It could move the pin against its load.
-- A contact study with a component that nothing holds is refused, and a soft spring beside a stiff one no longer is.
-  A part that would tip over an edge can still be shown as held when its own face is picked first: pick the supporting
-  face first.
+- A study with a component that nothing holds is refused, with or without connectors, and a soft spring beside a stiff
+  one no longer is.
+- Contact holds a part only where the two faces lie over each other. A beam that hangs too far over an edge is refused
+  as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
+  away is refused too. The order in which the faces are picked no longer changes the answer.
+- Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
+  such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
+- Contact on shallow curves settles, and a contact study that does not settle gives an error instead of a result.
 - Geometric tolerances show all their decimals, keep the unit they were written in and convert. Older frames keep their
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
 - Unknown units and negative tolerances are refused.
