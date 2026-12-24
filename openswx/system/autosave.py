@@ -39,11 +39,12 @@ from pathlib import Path
 
 DEBOUNCE = 2.0  # seconds of quiet after the last command before the file is written (tests shorten it)
 STALE_TEMP = 3600.0  # seconds after which a temp file of ours beside a part is an orphan (its writer was killed)
+TRIES = 3  # times a part is staged when its file keeps changing meanwhile; the last time it is written regardless
 EXIT_WAIT = 5.0  # seconds flush_all waits for the command lock in all, however many parts there are
 
 _LOG = logging.getLogger("openswx")
 _cv = threading.Condition()
-_pending: dict[int, list] = {}  # id(doc) -> [doc, due time]
+_pending: dict[int, list] = {}  # id(doc) -> [doc, due time, times its file was found changed]
 _state = {"thread": None, "busy": 0, "exit": False, "stop": False, "cancelling": 0}
 
 
@@ -74,7 +75,7 @@ def schedule(app, doc) -> None:
         with _cv:
             if _state["cancelling"]:  # (cancel_all is dropping every write: this one too)
                 return
-            _pending[id(doc)] = [doc, time.monotonic() + DEBOUNCE]
+            _pending[id(doc)] = [doc, time.monotonic() + DEBOUNCE, 0]
             _start(app)
             _cv.notify_all()
     except Exception:  # noqa: BLE001 - autosave must never fail a command
@@ -95,7 +96,7 @@ def schedule_changed(app) -> None:
                 return
             due = time.monotonic() + DEBOUNCE
             for doc in docs:
-                _pending[id(doc)] = [doc, due]
+                _pending[id(doc)] = [doc, due, 0]
             _start(app)
             _cv.notify_all()
     except Exception:  # noqa: BLE001 - autosave must never fail a command
@@ -123,17 +124,18 @@ def _loop(app) -> None:
                     _state["thread"] = None
                     return
                 now = time.monotonic()
-                due = [k for k, (_, t) in _pending.items() if t <= now]
+                due = [k for k, (_, t, _n) in _pending.items() if t <= now]
                 if due:
                     break
-                _cv.wait(min(t for _, t in _pending.values()) - now if _pending else None)
-            doc = _pending.pop(due[0])[0]
+                _cv.wait(min(t for _, t, _n in _pending.values()) - now if _pending else None)
+            doc, _, moved = _pending.pop(due[0])
             _state["busy"] += 1
         try:
-            if _save(app, doc) == "later":  # (a command is running: the next quiet moment)
+            did = _save(app, doc) if moved < TRIES - 1 else _save_regardless(app, doc)
+            if did in ("later", "changed"):  # (a command is running, or the file was written: the next quiet moment)
                 with _cv:
                     if not _state["stop"]:  # (stopping: cancel_all dropped it)
-                        _pending.setdefault(id(doc), [doc, time.monotonic() + DEBOUNCE])
+                        _pending.setdefault(id(doc), [doc, time.monotonic() + DEBOUNCE, moved + (did == "changed")])
         except Exception:  # noqa: BLE001 - a failed write leaves the file whole and the part unsaved
             _LOG.warning("autosave: %s not written", getattr(doc, "path", "?"), exc_info=True)
         finally:
@@ -193,13 +195,23 @@ def _lock(app, deadline):
     return app.lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
 
 
+def _stamp(path: str):
+    """What the file at `path` is now, to tell whether it was written since (None: there is none)."""
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size  # (not st_ino: some network and virtual drives give another each time)
+    except OSError:
+        return None
+
+
 def _dump(doc) -> bytes:
     return json.dumps(doc.to_dict(), indent=1).encode("utf-8")
 
 
-def _save(app, doc, force: bool = False, deadline: float | None = None) -> str:
-    """Write `doc` if it still qualifies. Returns "saved", "skipped" or "later" (a command is running; force: the
-    caller holds the lock and is that command, or the program is ending). The temp file is written outside the
+def _save(app, doc, force: bool = False, deadline: float | None = None, regardless: bool = False) -> str:
+    """Write `doc` if it still qualifies. Returns "saved", "skipped", "later" (a command is running; force:
+    do not mind it, the caller holds the lock and is that command, or the program is ending) or "changed" (the file
+    was written meanwhile; regardless: do not mind that, see `_save_regardless`). The temp file is written outside the
     lock; under it the part is checked again (still open, still at that path) and the file must still exist: autosave
     only replaces a file, it never makes one (a file the user trashed or moved away stays gone). `deadline` (a
     time.monotonic() value) bounds the waits for the lock: past it, the part is skipped."""
@@ -213,7 +225,7 @@ def _save(app, doc, force: bool = False, deadline: float | None = None) -> str:
         if not eligible(doc) or not enabled():
             return "skipped"
         path, version = doc.path, app.version
-        data = _dump(doc)  # (the real document, whole: nothing is running)
+        data, was = _dump(doc), _stamp(path)  # (the real document, whole: nothing is running)
     finally:
         app.lock.release()
     tmp = _write(path, data)
@@ -225,6 +237,8 @@ def _save(app, doc, force: bool = False, deadline: float | None = None) -> str:
             if (not any(d is doc for d in app.documents.values()) or doc.path != path or not Path(path).is_file()
                     or not eligible(doc)):
                 return "skipped"  # (closed, renamed, moved or deleted meanwhile: nothing is written)
+            if not regardless and _stamp(path) != was:
+                return "changed"  # (saved meanwhile, and edited again: what is staged is older than the file)
             staged = False  # (_commit removes the temp file itself if the replace fails)
             _commit(tmp, path)
             # (the file has it all only if the part is still what was written: a change that did not run as a
@@ -239,13 +253,45 @@ def _save(app, doc, force: bool = False, deadline: float | None = None) -> str:
     return "saved"
 
 
+def _save_regardless(app, doc, force: bool = False, deadline: float | None = None) -> str:
+    """The last try for a file found changed each time (another program keeps writing it, or its drive gives another
+    time at every look): written all the same, for edits must not be lost over it. The command lock is held from
+    serialising to replacing, so no Save or autosave of this process comes between: what is written is the newest.
+    (The lock is re-entrant, `_save` takes it again.) Commands wait for this one write."""
+    if not _lock(app, deadline):
+        return "skipped"
+    try:
+        did = _save(app, doc, force=force, deadline=deadline, regardless=True)
+    finally:
+        app.lock.release()
+    if did == "saved":
+        _LOG.warning("autosave: %s written without checking whether its file changed meanwhile", Path(doc.path).name)
+    return did
+
+
+def _save_last(app, doc, deadline: float | None = None) -> None:
+    """`_save` with no later pass to rely on (the part closes, openswx ends): when the file was written in between
+    (the autosave thread's older state), serialise and write again. Past the deadline only the last try is left."""
+    did = "changed"
+    for _ in range(TRIES - 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        did = _save(app, doc, force=True, deadline=deadline)
+        if did != "changed":
+            break
+    if did == "changed":
+        did = _save_regardless(app, doc, force=True, deadline=deadline)
+    if did == "skipped" and getattr(doc, "dirty", False):
+        _LOG.warning("autosave: %s not written (busy, or its file is gone)", getattr(doc, "path", "?"))
+
+
 def flush(app, doc) -> None:
     """Write `doc` now if it has unsaved changes (it is being closed). Never raises."""
     with _cv:
         _pending.pop(id(doc), None)
     try:
         if enabled() and eligible(doc):
-            _save(app, doc, force=True)
+            _save_last(app, doc)
     except Exception:  # noqa: BLE001 - closing goes on; the part keeps its recovery copy
         _LOG.warning("autosave: %s not written on close", getattr(doc, "path", "?"), exc_info=True)
 
@@ -269,7 +315,7 @@ def flush_all(app=None) -> None:
         for doc in docs:
             if eligible(doc):
                 try:
-                    _save(app, doc, force=True, deadline=deadline)
+                    _save_last(app, doc, deadline)
                 except Exception:  # noqa: BLE001
                     _LOG.warning("autosave: %s not written on exit", getattr(doc, "path", "?"), exc_info=True)
     except Exception:  # noqa: BLE001

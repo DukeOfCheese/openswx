@@ -47,19 +47,28 @@ _UI_EVAL = os.environ.get("OPENSWX_UI_EVAL", "").strip().lower() not in ("", "0"
 _INLINE_SCRIPT = re.compile(r'<script(?=[\s>])(?![^>]*\bsrc=)(?![^>]*\bnonce=)', re.I)
 
 
-def _viewport_mesh() -> bytes:
-    """Keep one packed frame per open assembly across tab switches."""
+@contextlib.contextmanager
+def _at_rest():
+    """The command lock, for a route that reads more than one thing or a document itself: no other client's command
+    comes between, and no preview's copy stands in for the document. It is the only lock taken here, and the
+    commands called inside take it again (it is re-entrant)."""
     if not S.APP.lock.acquire(timeout=30):
         raise HTTPException(status_code=503, detail="openswx is busy, try again")
     try:
+        yield
+    finally:
+        S.APP.lock.release()
+
+
+def _viewport_mesh() -> bytes:
+    """Keep one packed frame per open assembly across tab switches."""
+    with _at_rest():
         doc = S.APP.active_doc
         key = doc.mesh_key() if getattr(doc, "kind", "part") == "assembly" else None
         cached = getattr(doc, "_packed_mesh", None)
         if key is not None and cached and cached[0] == key:
             return cached[1]
         mesh = S.get_mesh()
-    finally:
-        S.APP.lock.release()
     data = encode_mesh(mesh)
     # Publish the bytes together with the key captured under the lock. A subsequent edit
     # changes that key, even if it happened while the bytes were being packed.
@@ -174,7 +183,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
 
     @app.get("/api/state")
     def state(include_volume: bool = True):
-        return {"version": S.APP.version, "model": S.get_model(include_volume=include_volume), "documents": S.list_documents()}
+        with _at_rest():  # (the model and the list of documents of one moment)
+            return {"version": S.APP.version, "model": S.get_model(include_volume=include_volume), "documents": S.list_documents()}
 
     def collab_module():
         # Home can be importing the optional client on another thread when
@@ -234,6 +244,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return mod is not None and any(not c.closed for c in list(mod.CLIENTS.values()))
 
     pages: dict[str, int] = {}  # a page's id -> its open event streams
+    visits: dict[str, int] = {}  # a page's id -> how many streams it has opened (a later one: not gone after all)
     gone_tasks: set = set()
 
     async def page_gone(page: str) -> None:
@@ -243,9 +254,11 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             grace = float(os.environ.get("OPENSWX_COLLAB_PAGE_GRACE", "15"))
         except ValueError:
             grace = 15.0
+        visit = visits.get(page)
         await asyncio.sleep(max(0.0, grace))
-        if pages.get(page, 0) == 0:
+        if pages.get(page, 0) == 0 and visits.get(page) == visit:  # (back meanwhile and gone again: a new grace)
             pages.pop(page, None)
+            visits.pop(page, None)
             mod = collab_module()
             if mod is not None:
                 await asyncio.to_thread(mod.release_owner, page)
@@ -260,20 +273,22 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             first = True
             if page:
                 pages[page] = pages.get(page, 0) + 1
+                visits[page] = visits.get(page, 0) + 1
             try:
                 while True:
                     if await request.is_disconnected():
                         break
-                    rev = collab_revision()
-                    if S.APP.version != last or rev != last_collab:
+                    # (read once: a change while the status below is awaited is the next event's, not lost)
+                    version, rev = S.APP.version, collab_revision()
+                    if version != last or rev != last_collab:
                         entry = S.APP.log[-1] if S.APP.log else None
-                        event = {"version": S.APP.version, "last": entry}
+                        event = {"version": version, "last": entry}
                         if rev != last_collab:  # (collaboration: only what changed since this stream last said)
                             st = await asyncio.to_thread(collab)
                             event["collab"] = st.get("revision", rev)
                             event["collab_status"] = collab_changes(sent, st, first)
                             first = False
-                        last, last_collab = S.APP.version, rev
+                        last, last_collab = version, rev
                         yield f"data: {json.dumps(event, default=str)}\n\n"
                     await asyncio.sleep(0.05 if collab_live() else 0.15)  # (others' pointers: ~20 a second)
             finally:
@@ -311,21 +326,23 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
     @app.get("/api/download")
     def download(format: str = "oswprt"):
         if format == "oswprt":
-            doc = S.APP.doc
-            return Response(json.dumps(doc.to_dict(), indent=1), media_type="application/json",
-                            headers={"Content-Disposition": f'attachment; filename="{doc.name}.oswprt"'})
+            with _at_rest():
+                doc = S.APP.doc
+                name, content = doc.name, json.dumps(doc.to_dict(), indent=1)
+            return Response(content, media_type="application/json",
+                            headers={"Content-Disposition": f'attachment; filename="{name}.oswprt"'})
         from openswx.exchange import formats
         spec = formats.by_id(format)
         if spec is None or not spec.export:
             raise HTTPException(400, "format must be oswprt or one of " + ", ".join(f.id for f in formats.all_formats() if f.export))
         format = spec.id
-        doc = S.APP.active_doc  # assemblies export too
         ext = "igs" if format == "iges" else spec.extensions[0].lstrip(".")
-        tmp = _temp_path(f"{doc.name}.{ext}", f"model.{ext}")
-        try:
-            S.export_file(str(tmp), format)
-        except S.CommandError as exc:
-            raise HTTPException(400, str(exc)) from exc
+        with _at_rest():  # (the file is named after the document it is of)
+            tmp = _temp_path(f"{S.APP.active_doc.name}.{ext}", f"model.{ext}")  # assemblies export too
+            try:
+                S.export_file(str(tmp), format)
+            except S.CommandError as exc:
+                raise HTTPException(400, str(exc)) from exc
         return FileResponse(tmp, filename=tmp.name)
 
     @app.get("/api/drawing")
@@ -339,11 +356,12 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
     @app.get("/api/drawing_export")
     def drawing_export(format: str = "pdf", inline: bool = False):
         fmt = format.lower() if format.lower() in ("pdf", "dxf", "dwg", "svg") else "pdf"
-        tmp = _temp_path(f"{S.APP.active_doc.name}.{fmt}", f"drawing.{fmt}")
-        try:
-            S.call("export_drawing", {"path": str(tmp), "format": fmt}, "ui")
-        except S.CommandError as exc:
-            raise HTTPException(400, str(exc)) from exc
+        with _at_rest():
+            tmp = _temp_path(f"{S.APP.active_doc.name}.{fmt}", f"drawing.{fmt}")
+            try:
+                S.call("export_drawing", {"path": str(tmp), "format": fmt}, "ui")
+            except S.CommandError as exc:
+                raise HTTPException(400, str(exc)) from exc
         return FileResponse(tmp, filename=tmp.name, content_disposition_type="inline" if inline else "attachment")
 
     @app.get("/api/image")
