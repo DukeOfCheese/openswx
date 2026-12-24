@@ -3145,7 +3145,7 @@ Simulation > Connectors > Spring between two faces of separate bodies/components
 simulation_add_contact(face1: str, face2: str)
 ```
 
-Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or components: they may separate but not pass through each other (iterative, compression only).
+Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or components: they may separate but not pass through each other (iterative, compression only). The contact pushes along one direction, so one of the faces has to be flat, or both nearly so (within 15 degrees): a block, ball or roller on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there.
 
 ### `simulation_add_bolt`
 
@@ -3169,7 +3169,7 @@ Remove the study's fixtures and/or loads.
 simulation_run(element_size: float | None = None, mesh: Literal['auto', 'tetrahedral', 'voxel'] = 'auto')
 ```
 
-Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of safety (material yield / max stress), reactions (N). In an assembly the factor of safety is the lowest of each component's own yield strength over the highest stress in it: `governing` names that component with its yield strength and stress, `yield_strength` is its, and `components_without_yield` lists components whose material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel = hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies, springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only pushes, along its normal) is refused, naming the component. auto = tetrahedral when it is installed. Smaller element_size = more accurate and slower (default: ~12k elements).
+Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of safety (material yield / max stress), reactions (N). In an assembly the factor of safety is the lowest of each component's own yield strength over the highest stress in it: `governing` names that component with its yield strength and stress, `yield_strength` is its, and `components_without_yield` lists components whose material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel = hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies, springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only pushes, along its normal) is refused, naming the component, and so is contact between faces that wrap round, such as a pin in a hole (simulation_add_bolt joins those). auto = tetrahedral when it is installed. Smaller element_size = more accurate and slower (default: ~12k elements).
 
 ### `simulation_results` *(UI only, read-only)*
 

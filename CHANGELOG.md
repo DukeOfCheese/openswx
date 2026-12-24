@@ -68,8 +68,11 @@ formats or commands; files are migrated automatically and the change is listed h
   the end angles and how they are turned.
 - The ISO 286 deviation for M6 over 250 to 315 mm is -9 µm.
 - Studies compare each component with its own yield, Poisson ratio and fatigue strength, and name the one that governs.
-- Contact between touching parts works in both meshes, in assemblies and at any angle. It no longer gives huge false
-  stresses when the element size does not divide the height, and a part on frictionless contact no longer drifts sideways.
+- Contact between parts that touch, or overlap a little, works in both meshes and in assemblies at any angle, when one of
+  the two faces is flat or both are nearly so. It no longer gives huge false stresses when the element size does not
+  divide the height, and a part on frictionless contact no longer drifts sideways.
+- Contact between faces that wrap round, such as a pin in a hole, is refused with a message that names the contact and
+  the bolt connector to use. It could move the pin against its load.
 - A contact study with a component that nothing holds is refused, and a soft spring beside a stiff one no longer is.
 - Geometric tolerances show all their decimals, keep the unit they were written in and convert. Older frames keep their
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.

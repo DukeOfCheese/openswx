@@ -168,7 +168,9 @@ def simulation_add_spring(face1: str, face2: str, normal_stiffness: float, shear
 @command(category="simulation")
 def simulation_add_contact(face1: str, face2: str) -> dict:
     """Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or
-    components: they may separate but not pass through each other (iterative, compression only)."""
+    components: they may separate but not pass through each other (iterative, compression only). The contact pushes along
+    one direction, so one of the faces has to be flat, or both nearly so (within 15 degrees): a block, ball or roller
+    on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there."""
     r1, r2 = _sim_face(face1), _sim_face(face2)
     return _study_edit(lambda st: st.setdefault("connectors", []).append({"type": "contact", "a": r1, "b": r2}))
 
@@ -223,7 +225,8 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel =
     hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies,
     springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only
-    pushes, along its normal) is refused, naming the component. auto = tetrahedral when it is installed.
+    pushes, along its normal) is refused, naming the component, and so is contact between faces that wrap round, such
+    as a pin in a hole (simulation_add_bolt joins those). auto = tetrahedral when it is installed.
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()
