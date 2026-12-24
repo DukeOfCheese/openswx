@@ -199,7 +199,8 @@ def _way(motion: np.ndarray, coords: np.ndarray, body: np.ndarray, size: float) 
     return q, t, bool(np.linalg.norm(each[q, 3:]) > 0.3 * np.linalg.norm(t))
 
 
-def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, tol: float = 1e-6) -> np.ndarray:
+def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, tol: float = 1e-6,
+               rates=None) -> np.ndarray:
     """Refuse a study when the loads can move one of its bodies freely: such a motion has no answer (the solver's would
     be round-off, 1e11 mm say). Each body is taken as rigid. The fixed nodes and the connectors hold it both ways; a
     contact point only pushes. So the loads are held when pushes of the contact points, none of them a pull, balance
@@ -208,7 +209,8 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
     returned, as the columns of (3 nodes, motions): the solver has to choose among them, see settled(). body: the body
     of each node, numbered as names. ties: the matrix of each connector at a stiffness of 1 N/mm, one for each way it
     holds (unit_ties): a soft spring holds a body as surely as a stiff one, it only gives more. B: how fast each contact
-    point opens with the nodes' displacements (None: no contact). tol: the part of the loads that may be left over."""
+    point opens with the nodes' displacements (None: no contact); rates: the same for the bodies' rigid motions, where it
+    is not B's. tol: the part of the loads that may be left over."""
     from scipy.optimize import nnls
     flat, size = _rigid(coords, body, len(names))
     total = np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
@@ -218,7 +220,7 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: l
         open_ways = open_ways @ np.linalg.inv(np.linalg.cholesky(W.T @ W / len(coords))).T
     left = open_ways.T @ (flat.T @ F)
     if open_ways.shape[1] and B is not None and B.shape[0]:
-        A = open_ways.T @ (B @ flat).T
+        A = open_ways.T @ (B @ flat if rates is None else rates).T
         left = left + A @ nnls(A, -left, maxiter=max(300, 10 * A.shape[1]))[0]
     if open_ways.shape[1] and np.linalg.norm(left) > tol * total:
         q, t, turns = _way(open_ways @ left, coords, body, size)
@@ -397,7 +399,7 @@ def contact_points(con: dict, h: float) -> dict:
     a grid, the outlines (their corners decide when a part tips over the edge) and, on a curved face, the crests, where
     it touches first. Nothing is taken beyond the edge of either face, and the places do not depend on which face comes
     first. Returns ax, the points on each face (a, b), the gap between them (negative where they overlap), the angle in
-    degrees between the faces there, and the area each stands for."""
+    degrees between the faces there, the normal of the round face (turn), and the area each stands for."""
     from build123d import Plane
     ax = contact_axis(con)
     line = ax if tuple(np.round(ax, 9)) > (0, 0, 0) else -ax  # (one frame for either order)
@@ -416,7 +418,7 @@ def contact_points(con: dict, h: float) -> dict:
     boxes = [flat.to_local_coords(f).bounding_box() for f in (con["a"], con["b"])]
     lo = np.max([[b.min.X, b.min.Y] for b in boxes], axis=0)
     hi = np.min([[b.max.X, b.max.Y] for b in boxes], axis=0)
-    none = {"ax": ax, "a": np.zeros((0, 3)), "b": np.zeros((0, 3)), "gap": np.zeros(0), "angle": np.zeros(0), "area": h * h / 4}
+    none = {"ax": ax, "a": np.zeros((0, 3)), "b": np.zeros((0, 3)), "gap": np.zeros(0), "angle": np.zeros(0), "turn": np.zeros((0, 3)), "area": h * h / 4}
     if (hi - lo < -1e-6).any():
         return none
     size = np.maximum(hi - lo, 0)
@@ -427,8 +429,11 @@ def contact_points(con: dict, h: float) -> dict:
     us, vs = (np.linspace(lo[c] + inset[c], hi[c] - inset[c], n[c] + 1) for c in (0, 1))
     step = float(max(size / n))
 
+    round_b = con["b"].geom_type.name != "PLANE"
+
     def meet(uv):
-        """[(uv, height on a, height on b, gap, angle)] of the places where the faces look at each other."""
+        """[(uv, height on a, height on b, gap, angle, normal)] of the places where the faces look at each other; the normal
+        is the round face's, if there is one, and points as ax does."""
         if not len(uv):
             return []
         at = np.asarray(uv, float) @ frame[:2]
@@ -437,7 +442,7 @@ def contact_points(con: dict, h: float) -> dict:
             pairs = [(tb - ta, ta, tb, na, nb) for ta, na in ha for tb, nb in hb if na @ ax > 1e-3 and nb @ ax < -1e-3]
             if pairs:
                 g, ta, tb, na, nb = min(pairs, key=lambda c: abs(c[0]))
-                out.append((p, ta, tb, g, math.degrees(math.acos(max(-1.0, min(1.0, -(na @ nb)))))))
+                out.append((p, ta, tb, g, math.degrees(math.acos(max(-1.0, min(1.0, -(na @ nb))))), -nb if round_b else na))
             else:
                 out.append(None)
         return out
@@ -477,7 +482,8 @@ def contact_points(con: dict, h: float) -> dict:
         return none
     base = np.array([c[0] for c in got]) @ frame[:2]
     ta, tb, g, angle = (np.array([c[k] for c in got]) for k in (1, 2, 3, 4))
-    return {"ax": ax, "a": base + ta[:, None] * ax, "b": base + tb[:, None] * ax, "gap": g, "angle": angle,
+    turn = np.array([c[5] for c in got])
+    return {"ax": ax, "a": base + ta[:, None] * ax, "b": base + tb[:, None] * ax, "gap": g, "angle": angle, "turn": turn,
             "area": max(float(np.prod(size / n)), h * h / 16)}
 
 
@@ -502,10 +508,12 @@ def look_away(points: dict, con: dict, solids: list) -> bool:
 def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shapes) -> dict:
     """The contacts as equations: B, how fast each contact point opens with the nodes' displacements (points, 3 nodes),
     the gap of each, its stiffness when closed (N/mm: a layer ten times as stiff as an element) and which contact it is
-    of. shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each. Contacts
+    of; for a round face on a flat one also what rolls_away() needs. shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each. Contacts
     whose faces cannot press on each other are refused."""
     from scipy.sparse import csr_matrix
     rows, cols, vals, gaps, stiff, of = [], [], [], [], [], []
+    rollers, places = [], []
+    exact = {"turn": [], "ax": [], "at": [], "node_a": [], "node_b": []}
     n = 0
     for k, con in enumerate(contacts):
         c = contact_points(con, h)
@@ -516,24 +524,41 @@ def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shape
         if look_away(c, con, solids):
             raise ValueError(f"{name}: the two faces look away from each other, one on the far side of each body, so they cannot "
                              "press on each other: pick the two faces that touch")
-        angle = c["angle"][first_touch({**c, "of": np.zeros(len(c["gap"]), int)}, h)].min()
+        first = first_touch({**c, "of": np.zeros(len(c["gap"]), int)}, h)
+        angle = c["angle"][first].min()
         if angle > ONE_WAY:
             raise ValueError(f"{name}: where the two faces first touch they are {angle:.0f} degrees off each other, an edge against a "
                              f"face, and contact here pushes along one direction only (up to {ONE_WAY:.0f} degrees): turn a part so "
                              "that the faces meet flat, or put the contact on faces that do")
         for face, points, sgn in ((con["b"], c["b"], 1.0), (con["a"], c["a"], -1.0)):
             nodes, w = shapes(face, points, c["ax"])
+            places.append((k, int(nodes[0, 0]), points))
             row = np.repeat(n + np.arange(len(points)), nodes.shape[1])
             for d in range(3):
                 rows.append(row)
                 cols.append(3 * nodes.ravel() + d)
                 vals.append(sgn * w.ravel() * c["ax"][d])
-        n += len(c["gap"])
+        flat = [con[f].geom_type.name == "PLANE" for f in "ab"]
+        off = c["turn"] - (c["turn"] @ c["ax"])[:, None] * c["ax"]
+        lean = np.linalg.norm(off, axis=1)
+        if flat[0] != flat[1] and (lean > 0.01).any():
+            which, up = ("b", 1.0) if flat[0] else ("a", -1.0)
+            touch = c[which][first].mean(axis=0)
+            far = np.abs(((c[which] - touch) * off).sum(axis=1))[lean > 0.01] / lean[lean > 0.01] ** 2
+            rollers.append({"of": k, "side": which, "touch": touch, "up": up * c["ax"], "radius": float(np.median(far)),
+                            "node": next(node for j, node, p in reversed(places) if p is c[which])})
+        many = len(c["gap"])
+        exact["turn"].append(c["turn"])
+        exact["ax"].append(np.tile(c["ax"], (many, 1)))
+        exact["at"].append(c["a" if flat[1] else "b"])  # (on the round face, if there is one)
+        for i, f in ((-2, "node_b"), (-1, "node_a")):
+            exact[f].append(np.full(many, places[i][1]))
+        n += many
         gaps.append(c["gap"])
         stiff.append(np.full(len(c["gap"]), 10 * E / h * c["area"]))
         of.append(np.full(len(c["gap"]), k))
     B = csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, 3 * nn))
-    return {"B": B, "gap": np.concatenate(gaps), "k": np.concatenate(stiff), "of": np.concatenate(of)}
+    return {"B": B, **{key: np.concatenate(v) for key, v in exact.items()}, "rollers": rollers, "places": places, "gap": np.concatenate(gaps), "k": np.concatenate(stiff), "of": np.concatenate(of)}
 
 
 def first_touch(con: dict, h: float) -> np.ndarray:
@@ -543,19 +568,48 @@ def first_touch(con: dict, h: float) -> np.ndarray:
     return con["gap"] <= least[con["of"]] + 1e-6 * h
 
 
-CONTACT_STEPS = 60
+def rolls_away(con: dict, coords: np.ndarray, body: np.ndarray, F: np.ndarray):
+    """How fast each contact point opens with the bodies' rigid motions (as in _rigid), with the push of each round face on a flat one along the round face's own normal, where the load on that body
+    acts higher above the plate than the middle of the curve; None if there is no such place. A shaft or a ball turns
+    freely about that middle: on the axis of the contact alone its rim would seem to lift it, and stop it from rolling. A
+    foot with a wide curve and a low load rocks until it is over the load, and is left as it is."""
+    use = np.zeros(len(con["gap"]), bool)
+    load = np.linalg.norm(F.reshape(-1, 3), axis=1)
+    for r in con["rollers"]:
+        mine = np.nonzero(con["of"] == r["of"])[0]
+        q = body[r["node"]]
+        own = (body == q) & (load > 0)
+        heights = [np.average((coords[own] - r["touch"]) @ r["up"], weights=load[own])] if own.any() else []
+        heights += [float(((p - r["touch"]) @ r["up"]).max()) for k, node, p in con["places"]
+                    if k != r["of"] and body[node] == q]
+        if heights and max(heights) > r["radius"]:
+            use[mine] = True
+    if not use.any():
+        return None
+    way = np.where(use[:, None], con["turn"], con["ax"])
+    size = float(np.abs(coords - coords.mean(axis=0)).max()) or 1.0
+    x = (con["at"] - coords.mean(axis=0)) / size
+    row = np.hstack([way, np.cross(x, way)])
+    out = np.zeros((len(row), int(body.max()) + 1, 6))
+    for side, sgn in (("a", -1.0), ("b", 1.0)):
+        out[np.arange(len(row)), body[con["node_" + side]]] += sgn * row
+    return out.reshape(len(row), -1)
+
+
+CONTACT_STEPS = 200
 
 
 def close_contact(K, F: np.ndarray, free: np.ndarray, con: dict, soft: float, factor) -> tuple:
     """The displacements with the contact points as springs that only push, by Newton's method: solve with the points
-    that are closed now, and go that way as far as the energy falls. The energy is convex, so this settles where closing
-    and opening points in turn can go round in circles. Weak springs (soft) keep a separated body from drifting on the
+    that are closed now, then with those that are closed after it. Where that goes round in circles, go each way only as
+    far as the energy falls: it is convex, so this settles. Weak springs (soft) keep a separated body from drifting on the
     way. factor: a matrix -> a solver. Returns (displacements, which points are closed, stiffness, steps)."""
     from scipy.sparse import diags
     B, gap, k = con["B"], con["gap"], con["k"]
     base = (K + soft * (B.T @ B)).tocsr()
     U = np.zeros(len(F))
-    closed = gap <= 1e-9
+    closed = np.zeros(len(gap), bool)  # (first whether the loads just part them, then from the points that touch)
+    best, seen, plain = (0.5 * (k * np.minimum(gap, 0) ** 2).sum(), U), set(), True
     small = 1e-6 * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
     for it in range(1, CONTACT_STEPS + 1):
         C = B[closed]
@@ -566,6 +620,14 @@ def close_contact(K, F: np.ndarray, free: np.ndarray, con: dict, soft: float, fa
         wrong = (sep <= 0) != closed
         if (k[wrong] * np.abs(sep[wrong])).sum() <= small:
             return new, closed, Kt, it
+        if plain:
+            seen.add(closed.tobytes())
+            energy = 0.5 * new @ (base @ new) - F @ new + 0.5 * (k * np.minimum(sep, 0) ** 2).sum()
+            best = min(best, (energy, new), key=lambda c: c[0])
+            closed, U = gap <= 1e-9 if it == 1 and (gap <= 1e-9).any() else sep <= 0, best[1]
+            if closed.tobytes() in seen:
+                plain, closed = False, gap + B @ U <= 1e-12
+            continue
         d = new - U
         s0, ds = gap + B @ U, B @ d
         a0, a1 = d @ (base @ U - F), d @ (base @ d)
@@ -895,8 +957,11 @@ def solve_contact(K, F: np.ndarray, free: np.ndarray, fdofs, con: dict, bodies: 
     """A study with contact, on either mesh: checked, solved (close_contact) and checked again with only the points that
     are closed in the end. bodies: the first arguments of check_held."""
     loose = check_held(*bodies, con["B"], F)
+    rates = rolls_away(con, bodies[0], bodies[1], F)
+    if rates is not None:  # (to the same hundredth of an element as in balanced)
+        check_held(*bodies, con["B"], F, tol=0.01 * h / np.abs(bodies[0] - bodies[0].mean(axis=0)).max(), rates=rates)
     F = balanced(*bodies, con["B"][first_touch(con, h)], F, h)
-    U, closed, Kt, steps = close_contact(K, F, settled(free, loose), con, 1e-7 * E * h, factor)
+    U, closed, Kt, steps = close_contact(K, F, settled(free, loose), con, 1e-6 * E * h / len(con["gap"]), factor)
     check_held(*bodies, con["B"][closed], F, tol=1e-3)
     return at_rest(U, loose, fdofs), closed, Kt, steps
 

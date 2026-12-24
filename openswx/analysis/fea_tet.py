@@ -508,8 +508,9 @@ def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
 
 def _shapes(model: Model, face, points: np.ndarray, ax: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(nodes, weights) of points on the face: the 6-node triangle over each, seen along ax, the nearest in height where
-    the face folds over itself. Triangles have straight sides here, so a point by a curved edge can lie just outside all
-    of them: it takes the one it is least outside of."""
+    the face folds over itself. The triangle is looked for with straight sides, so a point by a curved edge can lie just
+    outside all of them: it takes the one it is least outside of. Its place in the curved triangle is then found by
+    Newton's method: a contact pushes through the point itself, and the push of a round face through its middle."""
     tr = model.face_tris(face)
     e1 = np.cross(ax, np.eye(3)[int(np.argmin(np.abs(ax)))])
     e1 /= np.linalg.norm(e1)
@@ -529,6 +530,14 @@ def _shapes(model: Model, face, points: np.ndarray, ax: np.ndarray) -> tuple[np.
         off = np.abs(l1 * high[:, 0] + l2 * high[:, 1] + l3 * high[:, 2] - p @ ax) / model.h
         t = int(np.argmin(out + np.where(out > 0.5, np.inf, off))) if (out <= 0.5).any() else int(np.argmin(out))
         nodes[k], L[k] = tr[t], (l2[t], l3[t])
+    at, to = model.P[nodes] @ np.stack([e1, np.cross(ax, e1)], 1), points @ np.stack([e1, np.cross(ax, e1)], 1)
+    step = 1e-4
+    for _ in range(4):
+        N = tri_shape_values(L)
+        miss = to - np.einsum("pn,pnd->pd", N, at)
+        J = np.stack([np.einsum("pn,pnd->pd", (tri_shape_values(L + d) - tri_shape_values(L - d)) / (2 * step), at)
+                      for d in step * np.eye(2)], 2)
+        L = L + np.einsum("pdk,pk->pd", np.linalg.pinv(J), miss)
     return nodes, tri_shape_values(L)
 
 

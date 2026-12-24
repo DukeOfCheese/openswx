@@ -1213,6 +1213,67 @@ def test_a_loose_body_is_refused_without_connectors_too(mesh, h):
     assert np.abs(U[P[:, 2] > 25]).max() < 1e-9
 
 
+def trough():
+    """A shaft of radius 8, flat on top, in a groove with sides at 45 degrees: (groove, shaft), its two contacts."""
+    from build123d import Rot
+    axis = 30 - 10 * math.sqrt(2) + 8 * math.sqrt(2)
+    groove = (Box(60, 30, 30, align=LOW) - Pos(0, 0, 30) * Rot(0, 45, 0) * Box(20, 30, 20)).solids()[0]
+    shaft = (Pos(0, 0, axis) * Rot(90, 0, 0) * Cylinder(8, 30) & Pos(0, 0, 10) * Box(60, 60, axis + 5 - 10, align=LOW)).solids()[0]
+    sides = [f for f in groove.faces() if abs(abs(f.normal_at(f.center()).X) - math.sqrt(0.5)) < 1e-6]
+    round_ = next(f for f in shaft.faces() if f.geom_type.name == "CYLINDER")
+    return groove, shaft, [(f, round_) for f in sides]
+
+
+def solve_contacts(mesh, solids, contacts, fixed, load, h, swap=False):
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    out = []
+    for a, b in contacts:
+        ax = [*a.normal_at(a.center())]
+        out.append({"a": b, "b": a, "axis": [-c for c in ax], "contact": True} if swap else {"a": a, "b": b, "axis": ax, "contact": True})
+    return solve(Compound(list(solids)), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, fixed, [load], h,
+                 connectors=out)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 3.0)])
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_shaft_in_a_groove(mesh, h, swap):
+    """Pressed into the groove it is held. Pushed sideways 5 mm above its middle it would turn on the spot, because the
+    pushes of both sides go through the middle: the rim seemed to stop it after 1.4 mm."""
+    groove, shaft, contacts = trough()
+    r = solve_contacts(mesh, (groove, shaft), contacts, [side(groove, -1)], (side(shaft, 1), (0, 0, -1000)), h, swap)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3) and 0 < r["max_displacement"] < 0.01
+    with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+        solve_contacts(mesh, (groove, shaft), contacts, [side(groove, -1)], (side(shaft, 1), (300, 0, -1000)), h, swap)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 4.0), ("voxel", 3.0)])
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_foot_with_a_wide_curve_rocks_under_its_load(mesh, h, swap):
+    """Radius 100, and the load 15 mm up and 3 mm to one side: it rolls until it stands under the load, by 3 / 100 rad
+    (the points of contact are half an element apart, so give or take h / 4 / 100). The same load on a roller of radius
+    8 is above its middle, and rolls it away."""
+    from build123d import Rot
+    plate = Box(60, 40, 10, align=LOW)
+    drum = Pos(0, 0, 110) * Rot(90, 0, 0) * Cylinder(100, 40)
+    foot = (Pos(3, 0, 10) * Box(30, 20, 15, align=LOW) & drum).solids()[0]
+    curve = next(f for f in foot.faces() if f.geom_type.name == "CYLINDER")
+    r = solve_contacts(mesh, (plate, foot), [(side(plate, 1), curve)], [side(plate, -1)], (side(foot, 1), (0, 0, -1000)), h, swap)
+    g = r["_grid"]
+    P = g["coords"] if mesh == "tetrahedral" else g["sys"]["coords"]
+    on = (P[:, 2] > 14) & (P[:, 2] < 24.9) & (np.abs(P[:, 0] - 3) < 14) & (np.abs(P[:, 1]) < 9.9)
+    slope = np.polyfit(P[on, 0], g["U"][on, 2], 1)[0]
+    assert -slope == pytest.approx(3 / 100, abs=h / 4 / 100)
+
+    roller = (Pos(0, 0, 18) * Rot(90, 0, 0) * Cylinder(8, 20) & Pos(1, 0, 10) * Box(12, 40, 12, align=LOW)).solids()[0]
+    curve = max((f for f in roller.faces() if f.geom_type.name == "CYLINDER"), key=lambda f: -f.bounding_box().min.Z)
+    with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+        solve_contacts(mesh, (plate, roller), [(side(plate, 1), curve)], [side(plate, -1)], (side(roller, 1), (0, 0, -1000)), h, swap)
+
+
 # --- tolerances on drawings
 
 @pytest.mark.parametrize("units", ["mm", "in"])
