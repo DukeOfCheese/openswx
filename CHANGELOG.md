@@ -29,6 +29,10 @@ formats or commands; files are migrated automatically and the change is listed h
   values in the document's units.
 - Measure gives the square distance between parallel holes and the angle from the face. The viewer file measures in
   the unit it names.
+- Large assemblies are much faster to open, mate, solve, move and undo.
+- Interference checks skip components that are too far apart to touch.
+- Selecting many faces in a large assembly is faster.
+- The degrees of freedom shown for a mated component are right also when solving turned it by one or more full turns.
 - A command is recorded in the document it changed, also when another client switches documents as it ends, and a command
   that worked is no longer reported as failed when it cannot be recorded in a macro or script.
 - The page's state and downloads always describe one document at one moment, never an unconfirmed preview, and a change

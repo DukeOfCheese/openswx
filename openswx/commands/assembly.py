@@ -633,13 +633,13 @@ def smart_fasteners(component: str, kind: Literal["hex_bolt", "socket_cap_screw"
 def check_interference() -> dict:
     """Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded
     view is ignored: the components are checked where they are assembled."""
+    from openswx.core.geom import near_pairs
     shapes = APP.asm.assembled_shapes()
     hits = []
-    for i in range(len(shapes)):
-        for j in range(i + 1, len(shapes)):
-            common = shapes[i][1].intersect(shapes[j][1])
-            items = common if isinstance(common, (list, tuple)) else [common]
-            v = sum(s.volume for it in items if it is not None for s in it.solids())
-            if v > 1e-6:
-                hits.append({"a": shapes[i][0].name, "b": shapes[j][0].name, "volume": v})
+    for i, j in near_pairs([s for _, s in shapes]):  # (a boolean for every pair took minutes in a large assembly)
+        common = shapes[i][1].intersect(shapes[j][1])
+        items = common if isinstance(common, (list, tuple)) else [common]
+        v = sum(s.volume for it in items if it is not None for s in it.solids())
+        if v > 1e-6:
+            hits.append({"a": shapes[i][0].name, "b": shapes[j][0].name, "volume": v})
     return {"interferences": hits}
