@@ -159,12 +159,13 @@ def material_stresses(vm: np.ndarray, region: np.ndarray, yields: list | None) -
     return [(name, np.nonzero(region == k)[0], vm[region == k]) for k, (name, _ys) in enumerate(yields or [])]
 
 
-def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pairs: list, F: np.ndarray) -> None:
+def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pairs: list, F: np.ndarray) -> np.ndarray:
     """Refuse a study of bodies that touch only through connectors and contact when a load can move one of them
     freely. What holds each body as a rigid one is collected: the fixed nodes, the connectors' stiffness K (None
     without any) and the closed contact pairs, along their normal only. A motion nothing resists has no answer
-    (the solver's would be round-off, 1e11 mm say) if the loads push that way; one they do not push is left be.
-    body: the body of each node, numbered as names."""
+    (the solver's would be round-off, 1e11 mm say) if the loads push that way. The ones they do not push are returned,
+    as the columns of (3 nodes, motions): the solver has to choose among them, see settled(). body: the body of each
+    node, numbered as names."""
     n = len(names)
     x = coords - coords.mean(axis=0)
     size = float(np.abs(x).max()) or 1.0
@@ -190,7 +191,7 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pair
     P = F.reshape(-1, 3)
     push = free.T @ np.einsum("nik,ni->k", R, P)
     if not free.shape[1] or np.linalg.norm(push) <= 1e-6 * np.linalg.norm(P, axis=1).sum():
-        return
+        return R.reshape(-1, 6 * n) @ free
     way = (free @ push).reshape(n, 6)
     q = int(np.argmax(np.linalg.norm(way, axis=1)))
     t, turn = way[q, :3], way[q, 3:]
@@ -198,6 +199,27 @@ def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, K, pair
            "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(t / np.linalg.norm(t), 6)) + "]")
     raise ValueError(f"{names[q]} is not held: the loads make it {how}, and no fixture, connector or closed contact stops "
                      "that (contact is frictionless and only pushes): add a fixture or a connector")
+
+
+def settled(free: np.ndarray, loose: np.ndarray) -> np.ndarray:
+    """The unknowns to solve for when the model has loose motions (check_held): without friction a block pressed on a
+    plate may as well lie anywhere on it, the matrix is singular, and what came out sideways was round-off. As many
+    unknowns are left out (held at zero) as there are motions, the ones that pin them best. Nothing pushes those
+    ways, so this holds no load; at_rest() then takes the motion out of the answer."""
+    if not loose.shape[1]:
+        return free
+    from scipy.linalg import qr
+    _, order = qr(loose[free].T, mode="r", pivoting=True)
+    return np.delete(free, order[:loose.shape[1]])
+
+
+def at_rest(U: np.ndarray, loose: np.ndarray, fixed_dofs) -> np.ndarray:
+    """The displacements with the least movement among those that differ by a loose motion: the bodies stay put."""
+    if not loose.shape[1]:
+        return U
+    U = U - loose @ np.linalg.lstsq(loose, U, rcond=None)[0]
+    U[fixed_dofs] = 0.0
+    return U
 
 
 def body_names(body: np.ndarray, node_region, yields: list | None) -> list[str]:
@@ -433,14 +455,16 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     springs_K = Kg - bodies_K
 
     def held(pairs):
-        if m.get("parts"):
-            body = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]])
-            at = np.full(nn, -1)
-            at[conn] = m["region"][:, None]
-            check_held(coords, body, body_names(body, at, yields), fixed, springs_K, pairs, F)
-    held(contact_pairs)  # (with every contact closed, the most that can hold it)
+        if not m.get("parts"):
+            return np.zeros((3 * nn, 0))
+        body = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]])
+        at = np.full(nn, -1)
+        at[conn] = m["region"][:, None]
+        return check_held(coords, body, body_names(body, at, yields), fixed, springs_K, pairs, F)
+    loose = held(contact_pairs)  # (with every contact closed, the most that can hold it)
     if contact_pairs:
-        return _solve_contact(m, Kg, F, free, fdofs, contact_pairs, E, nu, material, fixed, held, yields=yields)
+        return _solve_contact(m, Kg, F, free, fdofs, contact_pairs, E, nu, material, fixed, held, loose, yields=yields)
+    free = settled(free, loose)
     Kff = Kg[free][:, free]
     if len(free) <= 90000:  # direct: symmetric minimum-degree ordering is ~10x faster than the default here
         from scipy.sparse.linalg import splu
@@ -457,6 +481,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         U[free] = sol
     if not np.all(np.isfinite(U)):
         raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
+    U = at_rest(U, loose, fdofs)
     reaction = (Kg @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
     sig, vm = stresses(m, U, E)
     disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
@@ -485,7 +510,7 @@ def _pair_matrix(pairs, k_each, nn):
     return coo_matrix((vals, (rows, cols)), shape=(3 * nn, 3 * nn)).tocsr()
 
 
-def _solve_contact(m, Kg, F, free, fdofs, pairs, E, nu, material, fixed, held, max_iter: int = 30, yields: list | None = None) -> dict:
+def _solve_contact(m, Kg, F, free, fdofs, pairs, E, nu, material, fixed, held, loose, max_iter: int = 30, yields: list | None = None) -> dict:
     """Frictionless no-penetration contact by node pairs: penalty springs active only while closed
     (separation along the normal <= 0); weak springs keep separated bodies from drifting."""
     from scipy.sparse.linalg import splu
@@ -494,6 +519,7 @@ def _solve_contact(m, Kg, F, free, fdofs, pairs, E, nu, material, fixed, held, m
     k_soft = 1e-7 * E * h
     active = np.zeros(len(pairs), bool)
     U = np.zeros(3 * nn)
+    solve = settled(free, loose)
     for it in range(max_iter):
         k_each = np.where(active, k_pen, k_soft)
         Kt = Kg + _pair_matrix(pairs, k_each, nn)
@@ -503,11 +529,11 @@ def _solve_contact(m, Kg, F, free, fdofs, pairs, E, nu, material, fixed, held, m
             if act:
                 Fc[3 * i: 3 * i + 3] += k_pen * g * ax  # spring force -k (g + (uj - ui).ax) on j: constant part
                 Fc[3 * j: 3 * j + 3] -= k_pen * g * ax
-        A = Kt[free][:, free].tocsc()
+        A = Kt[solve][:, solve].tocsc()
         A = (A + A.T) * 0.5
         lu = splu(A, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True})
         U = np.zeros(3 * nn)
-        U[free] = lu.solve(Fc[free])
+        U[solve] = lu.solve(Fc[solve])
         Uv = U.reshape(-1, 3)
         sep = np.array([g + np.dot(Uv[j] - Uv[i], ax) for (i, j, ax, g) in pairs])
         new = sep <= 1e-9
@@ -515,6 +541,7 @@ def _solve_contact(m, Kg, F, free, fdofs, pairs, E, nu, material, fixed, held, m
             break
         active = new
     held([p for p, on in zip(pairs, active) if on])
+    U = at_rest(U, loose, fdofs)
     Kt = Kg + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)
     reaction = (Kt @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
     sig, vm = stresses(m, U, E)

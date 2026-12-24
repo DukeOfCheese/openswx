@@ -627,7 +627,7 @@ def test_fatigue_uses_each_components_own_material():
     assert [n.split("-")[0] for n in f["components_without_tensile_strength"]] == ["Steel"]
 
 
-def stacked(mesh, force, connector="contact", kn=1e5):
+def stacked(mesh, force, connector="contact", kn=1e5, h=5.0):
     """A 10 mm wide block 20 high standing on a 20 mm cube that is held below, pushed at its top."""
     from build123d import Compound
     from openswx.analysis import fea, fea_tet
@@ -641,7 +641,7 @@ def stacked(mesh, force, connector="contact", kn=1e5):
     con |= {"contact": True} if connector == "contact" else {"kn": kn, "kt": kn}
     solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
     return solve(Compound([low, high]), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0},
-                 [end(low, -1)], [(end(high, 1), force)], 5.0, connectors=[con])
+                 [end(low, -1)], [(end(high, 1), force)], h, connectors=[con])
 
 
 @pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
@@ -654,6 +654,17 @@ def test_a_block_only_pushed_on_by_contact_is_held_when_the_load_presses_it_down
     # a spring holds it sideways too: 100 N / 1e4 N/mm, and it leans by 100 x 20 / (1e4 x 10^2 / 12) over 20 mm
     r = stacked(mesh, (100, 0, 0), "spring", kn=1e4)
     assert r["reaction"] == pytest.approx([-100, 0, 0], abs=1e-3) and 0.01 < r["max_displacement"] < 0.01 + 0.48
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("tetrahedral", 5.0), ("tetrahedral", 3.5), ("voxel", 5.0), ("voxel", 2.5)])
+def test_a_block_pressed_straight_down_does_not_slide(mesh, h):
+    """Nothing holds the upper block sideways and nothing pushes it there, so where it ends up was left to round-off:
+    0.0011 mm at 6 mm elements, 0.017 mm on another machine. The model is symmetric: its middle stays on the axis."""
+    r = stacked(mesh, (0, 0, -1000), h=h)
+    g = r["_grid"]
+    P = g["coords"] if mesh == "tetrahedral" else g["sys"]["coords"]
+    sideways = g["U"][P[:, 2] > 20.01][:, :2].mean(axis=0)
+    assert np.abs(sideways).max() < 0.01 * 1000 / 100 * 20 / 200000  # 1% of what the load squashes it by
 
 
 @pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])

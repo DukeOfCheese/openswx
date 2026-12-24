@@ -507,11 +507,11 @@ def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
     return coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsc()
 
 
-def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, max_iter: int = 30):
+def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, fdofs, max_iter: int = 30):
     """Frictionless no-penetration contact by node pairs (each node of face a with its nearest node of face b
     across the contact normal): penalty springs active only while the pair is closed, weak springs otherwise so
     a separated body does not drift. Returns the stiffness with the final springs, and the displacements."""
-    from openswx.analysis.fea import _pair_matrix
+    from openswx.analysis.fea import _pair_matrix, at_rest, settled
     pairs = []
     for con in contacts:
         ax = np.asarray(con["axis"], float)
@@ -523,7 +523,8 @@ def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, max
             dvec = cb - model.P[i]
             j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
             pairs.append((int(i), int(j), ax, float(np.dot(model.P[j] - model.P[i], ax))))
-    held(pairs)  # (with every contact closed, the most that can hold it)
+    loose = held(pairs)  # (with every contact closed, the most that can hold it)
+    free = settled(free, loose)
     nn, h = model.nn, model.h
     k_pen = 10 * E * h / max(1, len(pairs) ** 0.5)
     k_soft = 1e-7 * E * h
@@ -545,7 +546,7 @@ def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, max
         active = new
     held([p for p, on in zip(pairs, active) if on])
     model.contact_closed = int(active.sum())
-    return (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc(), U
+    return (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc(), at_rest(U, loose, fdofs)
 
 
 def solve_static(body, material: dict, fixtures: list, loads: list, element_size: float | None = None,
@@ -563,7 +564,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
-    from openswx.analysis.fea import strength
+    from openswx.analysis.fea import at_rest, body_names, check_held, settled, strength
     contacts = [c for c in connectors or [] if c.get("contact")]
     springs = [c for c in connectors or [] if not c.get("contact")]
     model = Model(body, element_size, target_elements, regions, separate=bool(connectors))
@@ -579,18 +580,20 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
 
     def held(pairs):
-        if model.solids:
-            from openswx.analysis.fea import body_names, check_held
-            body, at = np.zeros(model.nn, int), np.full(model.nn, -1)
-            body[model.T] = model.dom[:, None] - 1
-            at[model.T] = model.region[:, None]
-            check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), springs_K, pairs, F)
+        if not model.solids:
+            return np.zeros((3 * model.nn, 0))
+        body, at = np.zeros(model.nn, int), np.full(model.nn, -1)
+        body[model.T] = model.dom[:, None] - 1
+        at[model.T] = model.region[:, None]
+        return check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), springs_K, pairs, F)
     if contacts:
-        K, U = _solve_contact(model, K, F, free, contacts, E, held)
+        K, U = _solve_contact(model, K, F, free, contacts, E, held, fdofs)
     else:
-        held([])
+        loose = held([])
+        solve = settled(free, loose)
         U = np.zeros(3 * model.nn)
-        U[free] = _sym_lu(K[free][:, free]).solve(F[free])
+        U[solve] = _sym_lu(K[solve][:, solve]).solve(F[solve])
+        U = at_rest(U, loose, fdofs)
     if not np.all(np.isfinite(U)):
         raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
     reaction = (K @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
