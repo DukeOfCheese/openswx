@@ -3560,7 +3560,7 @@ PDM Check In: store the file (default the active document, which must be saved) 
 pdm_check_out(name: str, dest_dir: str | None = None, open: bool = True)
 ```
 
-PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local workspace); opens it unless open=False. Others can view but not check in until you check it back in.
+PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local workspace); opens it unless open=False. Others can view but not check in until you check it back in. Returns {name, path, version}, and the open_id of the document that was opened (see list_documents).
 
 ### `pdm_undo_check_out` *(read-only)*
 

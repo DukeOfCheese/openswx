@@ -835,7 +835,10 @@ const MIXIN = {
     $("#pdvs").onclick = async () => { await this.run("pdm_set_vault", { path: $("#pdv").value }).catch(() => {}); this.pdmDialog("", doc); };
     $("#pdqs").onclick = () => this.pdmDialog($("#pdq").value.trim(), doc);
     $("#pdci").onclick = async () => { const r = await this.run("pdm_check_in", { comment: $("#pdc").value, keep_checked_out: $("#pdk").checked }).catch(() => null); if (r) { this.toast(`Checked in ${escapeHtml(r.result.name)} version ${r.result.version}`); again(); } };
-    document.querySelectorAll("[data-po]").forEach((b) => b.onclick = async () => { await this.run("pdm_check_out", { name: b.dataset.po }).catch(() => null); again(); });
+    document.querySelectorAll("[data-po]").forEach((b) => b.onclick = async () => { // (it opens the file: the list is for that document from then on)
+      const r = await this.run("pdm_check_out", { name: b.dataset.po }).catch(() => null);
+      this.pdmDialog(filter, r?.result.open_id || doc);
+    });
     document.querySelectorAll("[data-pu]").forEach((b) => b.onclick = async () => { await this.run("pdm_undo_check_out", { name: b.dataset.pu }).catch(() => null); again(); });
     document.querySelectorAll("[data-pg]").forEach((b) => b.onclick = async () => { const r = await this.run("pdm_get_version", { name: b.dataset.pg }).catch(() => null); if (r) this.toast(`Copied to ${escapeHtml(r.result.path)}`); });
     document.querySelectorAll("[data-ps]").forEach((s) => s.onchange = async () => { if (s.value) await this.run("pdm_change_state", { name: s.dataset.ps, state: s.value }).catch(() => null); again(); });

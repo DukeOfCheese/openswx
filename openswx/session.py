@@ -754,7 +754,8 @@ def argument_problem(name: str, args: dict) -> str | None:
 
 # Commands that name the document they are about (or need none): the one a request was sent for does not matter.
 NAMES_ITS_OWN = frozenset({"new_part", "new_assembly", "open_part", "activate_document", "recover_document",
-                           "discard_recovered", "list_documents", "collab_open", "job_status", "cancel_job"})
+                           "discard_recovered", "list_documents", "collab_open", "job_status", "cancel_job",
+                           "pdm_check_out"})
 
 
 def for_document() -> str | None:

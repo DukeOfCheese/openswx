@@ -496,6 +496,24 @@ def test_a_file_changed_meanwhile_is_another_document_that_says_which_it_replace
     assert ids()["Bracket"][1] is None  # (closed, then opened: it took nothing's place)
 
 
+def test_check_out_says_which_document_it_opened(tmp_path):
+    block("Bracket")
+    S.call("save_part", {"path": str(tmp_path / "Bracket.oswprt")})
+    S.call("pdm_set_vault", {"path": str(tmp_path / "vault")})
+    S.call("pdm_check_in", {})
+    S.call("close_document")
+    block("Other")
+    other = ids()["Other"][0]
+    r = S.call("pdm_check_out", {"name": "Bracket.oswprt"}, document=other)
+    assert S.APP.active == "Bracket" and r["open_id"] == ids()["Bracket"][0]
+    S.call("pdm_undo_check_out", {"name": "Bracket.oswprt"})
+    S.call("activate_document", {"name": "Other"})  # (an agent, while the dialog is for Bracket)
+    again = S.call("pdm_check_out", {"name": "Bracket.oswprt"}, document=r["open_id"])
+    assert S.APP.active == "Bracket" and again["open_id"] == ids()["Bracket"][0]
+    S.call("pdm_undo_check_out", {"name": "Bracket.oswprt"})
+    assert "open_id" not in S.call("pdm_check_out", {"name": "Bracket.oswprt", "open": False})
+
+
 def test_opening_a_drawing_again_keeps_its_changes(tmp_path):
     block("Bracket")
     S.call("save_part", {"path": str(tmp_path / "Bracket.oswprt")})

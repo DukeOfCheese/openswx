@@ -697,6 +697,49 @@ def test_an_import_goes_into_the_document_it_was_chosen_for(page, tmp_path):
 
 # --- 3c. a command that opens or replaces a document -----------------------------------------------------------------
 
+def vault(page, tmp_path):
+    """Short checked in to a vault and closed; Long, saved, is shown with the PDM dialog open."""
+    page.evaluate("""async (folder) => { for (const n of ['Long', 'Short']) { await T.run('activate_document', {name: n}); await T.run('save_part', {path: `${folder}/${n}.oswprt`}); }
+        await T.run('pdm_set_vault', {path: `${folder}/vault`}); await T.run('pdm_check_in', {comment: 'first'}); await T.run('close_document', {name: 'Short'});
+        await app.refresh(); await app.pdmDialog(); }""", tmp_path.as_posix())
+
+
+def check_out(page):
+    page.click("[data-po='Short.oswprt']")
+    page.locator("[data-pu='Short.oswprt']").wait_for()  # (listed again, as checked out)
+    page.wait_for_function("app.model.name === 'Short' && !app.refreshing && app.dialogOpen() && app.dialog.doc === app.model.open_id")
+
+
+def in_vault(page):
+    """Its files, and whether each is checked out."""
+    return {f["name"]: bool(f["checked_out"]) for f in page.evaluate("T.run('pdm_list')")["files"]}
+
+
+def test_check_in_after_check_out_is_for_the_part_that_was_opened(page, tmp_path):
+    vault(page, tmp_path)
+    check_out(page)
+    assert in_vault(page) == {"Short.oswprt": True}
+    page.click("#pdci")
+    page.wait_for_function("[...document.querySelectorAll('.toast')].some((t) => /Checked in Short/.test(t.textContent))")
+    assert in_vault(page) == {"Short.oswprt": False}
+    # and again: the part is open now, without changes, so its file is read again
+    page.locator("[data-po='Short.oswprt']").wait_for()
+    check_out(page)
+    page.evaluate("document.querySelectorAll('.toast').forEach((t) => t.remove())")
+    page.click("#pdci")
+    page.wait_for_function("document.querySelector('.toast')")
+    assert "Checked in Short" in page.inner_text(".toast") and in_vault(page) == {"Short.oswprt": False}
+
+
+def test_a_check_out_that_is_refused_leaves_the_dialog_for_its_document(page, tmp_path):
+    vault(page, tmp_path)
+    page.evaluate("async () => { for (const state of ['Pending Approval', 'Released']) await T.run('pdm_change_state', {name: 'Short.oswprt', state}); }")
+    page.evaluate("T.was = app.dialog; 0")
+    page.click("[data-po='Short.oswprt']")
+    page.wait_for_function("document.querySelector('.toast.err') && app.dialog !== T.was")
+    assert page.evaluate("app.dialogOpen() && app.dialog.doc === app.model.open_id && app.model.name") == "Long"
+
+
 def add_note(page):
     """A note added in the drawing pane, then Save (both for the pane's document): what the page said."""
     page.evaluate("""async () => { document.querySelectorAll('.toast').forEach((t) => t.remove());
