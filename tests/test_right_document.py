@@ -595,3 +595,26 @@ def test_closing_without_a_name_closes_the_document_it_was_for():
         S.call("new_part", {"name": name})
     S.call("close_document", {}, document=ident("A"))
     assert S.APP.active == "C" and set(S.APP.documents) == {"B", "C"}
+def test_a_locked_old_copy_does_not_stop_the_new_ones(monkeypatch):
+    """Windows: a virus scanner or a backup has the old copy open, so it cannot be deleted for now."""
+    block("Old")
+    recovery.save_now(S.APP)
+    old = recovery.session_dir() / "Old.oswprt"
+    S.call("close_document")
+    block("New")
+    unlink = Path.unlink
+
+    def locked(self, *a, **k):
+        if self.name == old.name:
+            raise PermissionError(13, "in use", str(self))
+        return unlink(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", locked)
+        assert recovery.save_now(S.APP) == ["New"]
+        assert old.exists() and old.with_name("New.oswprt").is_file()
+    recovery.save_now(S.APP)  # (free again: it goes with the next copies)
+    assert not old.exists()
+    assert [e["name"] for e in crashed()] == ["New"]
+
+

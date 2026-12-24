@@ -136,8 +136,11 @@ def save_now(app, stop: threading.Event | None = None) -> list[str]:
         (d / HEARTBEAT).write_text(str(os.getpid()), encoding="ascii")
         copies = _state["written"]  # {open_id: (file name without extension, digest)}: a copy of its own per document
         for i in [i for i in copies if i not in live]:  # saved or closed: nothing to recover
-            for ext in (".json", ".oswprt", ".oswasm"):
-                (d / (copies[i][0] + ext)).unlink(missing_ok=True)
+            try:
+                for ext in (".json", ".oswprt", ".oswasm"):
+                    (d / (copies[i][0] + ext)).unlink(missing_ok=True)
+            except OSError:  # (held open by another program, on Windows: tried again with the next copies)
+                continue
             del copies[i]
         for i, name, kind, path, text in snaps:
             digest = hashlib.sha256(json.dumps([name, path, text]).encode("utf-8")).hexdigest()
