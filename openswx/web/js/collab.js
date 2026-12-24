@@ -1186,7 +1186,8 @@ const MIXIN = {
         this.toast(`${r.result.name} is not shared yet${why ? `: ${why}` : ""}. Share it again to finish; nothing is made twice.`, "err");
         throw new Error("not shared");
       }
-      this.toast(`<b>${esc(r.result.name)}</b> is shared in ${esc(r.result.project)}`);
+      if (r.result.opened_meanwhile) this.toast(r.result.message, "warn"); // (this part stayed local: the other tab is the cloud part)
+      else this.toast(`<b>${esc(r.result.name)}</b> is shared in ${esc(r.result.project)}`);
       this.refreshCollab();
     }, "open");
     const sel = $("#cl-proj"), syncNew = () => $("#cl-newp").classList.toggle("hidden", sel.value !== "__new");

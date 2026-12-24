@@ -1598,28 +1598,30 @@ def _stored_content(cloud, doc_id: str, noun: str = "part") -> dict:
     from openswx_collab_core import Engine
 
     from openswx.collab import blobs as B, store
+    from openswx.collab.states import store_gate
     host = cloud._host_dir()
     if doc_id not in store.kept_documents(host):
         raise DocumentError(f"the collaboration server cannot be reached, and this {noun} is not on this computer "
                             "(it was never opened here): it can be copied once the server is back")
-    try:
-        st = store.DocStore(host, doc_id)
-    except store.StoreInUse as exc:
-        raise DocumentError(f"this {noun} is open in another openswx window: copy it from there") from exc
-    try:
-        loaded = st.load()
-        if loaded is None:
-            raise DocumentError(f"this {noun} is not on this computer yet; it can be copied once the server is back")
-        live = Engine.load(*loaded).live()
-        b = B.Blobs(st.blob_folder)
+    with store_gate(host, doc_id):  # (an open of it meanwhile waits for this short read)
         try:
-            return b.internalize(live)
-        except B.MissingBlob as exc:
-            raise DocumentError(f"an imported body of this {noun} is not on this computer; it can be copied once the "
-                                "server is back") from exc
+            st = store.DocStore(host, doc_id)
+        except store.StoreInUse as exc:
+            raise DocumentError(f"this {noun} is open in another openswx window: copy it from there") from exc
+        try:
+            loaded = st.load()
+            if loaded is None:
+                raise DocumentError(f"this {noun} is not on this computer yet; it can be copied once the server is back")
+            live = Engine.load(*loaded).live()
+            b = B.Blobs(st.blob_folder)
+            try:
+                return b.internalize(live)
+            except B.MissingBlob as exc:
+                raise DocumentError(f"an imported body of this {noun} is not on this computer; it can be copied once "
+                                    "the server is back") from exc
+            finally:
+                b.close()
+        except store.StoreCorrupt as exc:
+            raise DocumentError(f"what is kept of this {noun} on this computer is damaged ({exc})") from exc
         finally:
-            b.close()
-    except store.StoreCorrupt as exc:
-        raise DocumentError(f"what is kept of this {noun} on this computer is damaged ({exc})") from exc
-    finally:
-        st.close()
+            st.close()

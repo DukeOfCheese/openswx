@@ -392,20 +392,23 @@ _GATES_MU = threading.Lock()
 
 
 def store_gate(host: str, doc_id: str) -> threading.Lock:
-    """One in-process mutex per (host, document) for taking its store: a short read (`from_store`) and an open
-    (`DocClient._open_store`) take turns here, so an open never meets the read's store lock and goes online only."""
+    """One in-process mutex per (host, document) for taking its store: an open (`DocClient._open_store`) and whatever
+    else takes a store for a moment (a read of it, an edit of its meta, its removal), which holds the gate until it has
+    let the store go. So an open never meets another's store lock and goes online only. Nothing under it takes the
+    command lock, waits for the server or takes a gate again."""
     with _GATES_MU:
         return _GATES.setdefault((host, doc_id), threading.Lock())
 
 
 def from_open_client(host: str, doc_id: str) -> tuple[int, dict] | None:
     """A kept document's confirmed seq and content (blobs back in) from its open client's engine; None when it is not
-    open here. Memory only: it never touches the disk, so the command lock may be held."""
+    open here, or still waits for the server's answer. Memory only: it never touches the disk, so the command lock may
+    be held."""
     if not (isinstance(doc_id, str) and asmform.valid_ref({"document": doc_id, "seq": 0})):
         return None
     try:
         for c in _open_clients(host):
-            if c.doc_id == doc_id and getattr(c, "engine", None) is not None:
+            if c.doc_id == doc_id and getattr(c, "engine", None) is not None and getattr(c, "loaded", True):
                 with c.mu:
                     seq, content = c.engine.seq, _plain(c.engine.confirmed())
                 return seq, _internalized(content, getattr(c, "blobs", None))
