@@ -467,3 +467,43 @@ def test_spherical_zone_strips_retraced_seam_and_preserves_rings():
     surface, cleaned = _Builder._spherical_zone(sphere, rings)
     assert surface.Position().Direction().Coord() == pytest.approx((1, 0, 0))
     assert [Wire(w).length for w in cleaned] == pytest.approx([8 * PI, 8 * PI])
+
+
+def _xt_reader(nodes):
+    from types import SimpleNamespace
+    from openswx.exchange.parasolid import _Builder
+    return _Builder(SimpleNamespace(nodes=nodes))
+
+
+def _quarter_cylinder_cut(past, owner=16):
+    """Curve 1: a radius 10 quarter cylinder (rational B-surface) cut by z = 5. The saved chart ends `past` mm beyond
+    the patch, at an 'L' limit."""
+    import math
+    r, h = .010, .010
+    poles = []
+    for x, y, w in ((r, 0, 1), (r, r, 2 ** -.5), (0, r, 1)):
+        for z in (0, h):
+            poles += [x * w, y * w, z * w, w]
+    angles = [i * PI / 16 for i in range(8)] + [PI / 2 + past / 10]
+    chart = [(r * math.cos(a), r * math.sin(a), .005) for a in angles]
+    return _xt_reader({
+        1: (38, {"surface": [2, 3], "chart": 4, "start": 0, "end": 5, "owner": 9, "sense": "+"}), 9: (owner, {}),
+        2: (124, {"nurbs": 6}), 3: (50, {"pvec": (0, 0, .005), "normal": (0, 0, 1), "x_axis": (1, 0, 0)}),
+        4: (40, {"hvec": chart}), 5: (41, {"type": "L", "hvec": chart[-1:]}),
+        6: (126, {"n_u_vertices": 3, "n_v_vertices": 2, "vertex_dim": 4, "bspline_vertices": 7, "rational": "T",
+                  "u_knots": 8, "u_knot_mult": 10, "v_knots": 8, "v_knot_mult": 11, "u_degree": 2, "v_degree": 1,
+                  "u_periodic": "F", "v_periodic": "F"}),
+        7: (45, {"vertices": poles}), 8: (128, {"knots": [0, 1]}),
+        10: (127, {"mult": [3, 3]}), 11: (127, {"mult": [2, 2]})})
+
+
+@pytest.mark.parametrize("past", [0., 1e-8, 1e-6, 1e-5])
+def test_intersection_ending_just_past_its_surface_stays_exact(past):
+    """The exact arc passes through the chart, so every point stays 10 mm from the axis."""
+    import math
+    reader = _quarter_cylinder_cut(past)
+    curve = reader.curve(1)
+    t0, t1 = curve.FirstParameter(), curve.LastParameter()
+    points = [curve.Value(t0 + (t1 - t0) * k / 200) for k in range(201)]
+    assert max(abs(math.hypot(p.X(), p.Y()) - 10) for p in points) < 1e-6
+    assert not reader.warnings

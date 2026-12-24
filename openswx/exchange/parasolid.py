@@ -789,7 +789,7 @@ class _Builder:
     def _intersection(self, r):
         """INTERSECTION curve: intersect its two surfaces exactly and keep the branch through the chart points
         (the chart is only a polyline); interpolate the chart when that fails."""
-        from nanocct.GeomAPI import GeomAPI_IntSS, GeomAPI_Interpolate, GeomAPI_ProjectPointOnCurve
+        from nanocct.GeomAPI import GeomAPI_IntSS, GeomAPI_Interpolate
         from nanocct.NCollection import NCollection_HArray1__gp_Pnt
         pts = [self._pnt(h) for h in self.node(r["chart"])[1]["hvec"] if h]
         # A limit on an edge can be an actual vertex. Dropping it can select a
@@ -823,8 +823,8 @@ class _Builder:
                 if inter.IsDone():
                     for k in range(1, inter.NbLines() + 1):
                         cand = inter.Line(k)
-                        e = max(GeomAPI_ProjectPointOnCurve(p, cand).LowerDistance()
-                                if GeomAPI_ProjectPointOnCurve(p, cand).NbPoints() else 1e9 for p in check)
+                        # (the ends count too: a saved end point can lie a hair past the curve)
+                        e = max(_dist_on(cand, p) for p in check)
                         if err is None or e < err:
                             best, err = cand, e
                 if best is not None and err < 1e-4:
