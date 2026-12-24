@@ -136,6 +136,15 @@ def _share_rebuild(doc: PartDocument, part: dict) -> None:
     doc._rb_cache = same.__dict__.setdefault("_rb_cache", {})
 
 
+@functools.lru_cache(maxsize=8192)
+def _rotation(rotvec: bytes) -> np.ndarray:
+    """The matrix of a rotation vector (its three numbers as bytes), read-only. Solving asks for the same few many times:
+    a derivative turns one component at a time, and a mate asks for each side's twice."""
+    R = Rotation.from_rotvec(np.frombuffer(rotvec)).as_matrix()
+    R.flags.writeable = False
+    return R
+
+
 class Component:
     # bumped by every rename of any component: an assembly's name index (`AssemblyDocument._names`) is made again then
     names_changed = 0
@@ -259,7 +268,7 @@ class Component:
 
     def matrix(self, x=None):
         x = self.x if x is None else x
-        return Rotation.from_rotvec(x[:3]).as_matrix(), x[3:]
+        return _rotation(np.asarray(x[:3], float).tobytes()), x[3:]
 
     def to_world(self, p, x=None):
         R, t = self.matrix(x)
@@ -442,30 +451,78 @@ def _error(eq: _Equations, X) -> tuple[float, float]:
     return float(np.abs(r).max(initial=0.0)), float(r @ r)
 
 
+# A run ends when so many evaluations lowered its sum of squares by less than this fraction of it: anywhere, and sooner
+# close to 0, which a solution within reach is not long in coming to (one that is not stays out of reach: a part pulled
+# where its mates do not let it go, say, can be let there by a tilt that gets ever smaller, the parts ever further away).
+STALL = (100, 1e-5, np.inf), (200, 1.0, 1e-2)  # (evaluations, fraction, for sums below)
+
+
+class _Stalled(Exception):
+    """A least-squares run no longer gets anywhere (raised through least_squares, which has no such limit itself)."""
+
+
 def _run(eq: _Equations, start) -> tuple:
-    """One least-squares run from `start`: (poses, largest residual, sum of squares)."""
-    s = least_squares(lambda X: eq(X)[0], start, jac=eq.jacobian, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
-                      max_nfev=200 * (len(start) + 1))
-    return s.x, *_error(eq, s.x)
+    """One least-squares run from `start`: (poses, largest residual, sum of squares). Mates that contradict each other
+    leave a valley where the sum creeps down for thousands of evaluations and never reaches the solver's own tolerances:
+    such a run ends at its best poses once it stalls."""
+    best: list = [np.inf, start]
+    sums: list[float] = []  # the lowest sum of squares after each evaluation
+
+    def residuals(X):
+        r = eq(X)[0]
+        total = float(r @ r)
+        if total < best[0]:
+            best[:] = total, np.array(X, float)
+        sums.append(best[0])
+        for count, least, below in STALL:
+            if len(sums) > count and sums[-1] < below and sums[-1 - count] - sums[-1] < least * sums[-1]:
+                raise _Stalled
+        return r
+    try:
+        X = least_squares(residuals, start, jac=eq.jacobian, method="trf", xtol=1e-12, ftol=1e-12, gtol=1e-12,
+                          max_nfev=200 * (len(start) + 1)).x
+    except _Stalled:
+        X = best[1]
+    return X, *_error(eq, X)
 
 
-def _solve_mates(eq: _Equations, x0) -> np.ndarray:
-    """The poses that meet the mates, starting at x0; components no term depends on stay exactly there."""
+def _solve_mates(eq: _Equations, x0, known: dict | None = None) -> np.ndarray:
+    """The poses that meet the mates, starting at x0; components no term depends on stay exactly there. known: what
+    islands that cannot be met came to, by all that went in ({_island_inputs: poses}): looked up and added to."""
     islands = eq.islands()
     if not islands:
         return x0
+    known = {} if known is None else known
+    inputs = [_island_inputs(eq, x0, *island) for island in islands]
     # Everything at once first. A partly free component has many answers, and which one the solver ends at depends on
     # all the poses it is given (its first step is as long as they are), so this keeps the answers what they were.
-    first = _run(eq, x0)
+    # (Not when one island is known to fail from here: then all of them would.)
     X = x0.copy()
-    if first[1] <= MET:
+    first = None if any(i in known for i in inputs) else _run(eq, x0)
+    if first is not None and first[1] <= MET:
         held = _numbers([i for comps, _terms in islands for i in comps])
         X[held] = first[0][held]
         return X
-    for comps, terms in islands:  # each on its own: mates that cannot be met disturb no others
-        at, part = _numbers(comps), eq.island(x0, comps, terms)
-        X[at] = _solve_island(part, x0[at], first if part is eq else _run(part, x0[at]))
+    for (comps, terms), given in zip(islands, inputs):  # each on its own: mates that cannot be met disturb no others
+        at = _numbers(comps)
+        if given not in known:
+            part = eq.island(x0, comps, terms)
+            X[at] = _solve_island(part, x0[at], first if part is eq else _run(part, x0[at]))
+            if _error(part, X[at])[0] <= MET:
+                continue
+            known[given] = X[at].copy()
+            while len(known) > KNOWN:
+                del known[next(iter(known))]
+        X[at] = known[given]
     return X
+
+
+KNOWN = 64  # how many islands that cannot be met an assembly remembers
+
+
+def _island_inputs(eq: _Equations, x0, comps: list[int], terms: list[int]) -> tuple:
+    """Everything the solution of one of the islands() depends on: where it starts, and what its terms are made of."""
+    return x0[_numbers(comps)].tobytes(), tuple(eq.terms[k][1].given() for k in terms)
 
 
 def _solve_island(eq: _Equations, x0, first: tuple) -> np.ndarray:
@@ -1766,17 +1823,23 @@ class AssemblyDocument:
                 return _mate_residual(m, ea, eb, comp_x(ea[0], X), comp_x(eb[0], X), extra,
                                       (comp_x(extra[0][0], X), comp_x(extra[1][0], X) if extra[1] else None) if extra else None)
             on = [ea[0], eb[0], *(e[0] for e in extra or () if e)]
+            value.given = lambda: (  # (all it reads but X: the mate, its entities and the components that are not free)
+                repr({k: v for k, v in m.items() if k != "_pending"}),
+                *((c.name, kind, p.tobytes(), n.tobytes(), r, None if c.name in idx else np.asarray(c.x, float).tobytes())
+                  for c, kind, p, n, r in (ea, eb, *(e for e in extra or () if e))))
             return m["name"], value, tuple(dict.fromkeys(idx[c.name] for c in on if c.name in idx))
 
+        def held_term(name, at, count):
+            def value(X, c=self.component(name)):
+                return list((comp_x(c, X)[:count] - at) * 100.0)
+            value.given = lambda: ("(held)", name, at.tobytes())
+            return "(held)", value, (idx[name],)
+
         terms = [mate_term(m, ea, eb, extra) for m, ea, eb, extra in ents if ea is not None]
-        for name, rv in hold.items():
-            if name in idx:
-                terms.append(("(held)", lambda X, c=self.component(name), rv=np.asarray(rv, float):
-                              list((comp_x(c, X)[:3] - rv) * 100.0), (idx[name],)))
-        for name, xp in hold_pose.items():
-            if name in idx:
-                terms.append(("(held)", lambda X, c=self.component(name), xp=np.asarray(xp, float):
-                              list((comp_x(c, X) - xp) * 100.0), (idx[name],)))
+        for held_at, count in ((hold, 3), (hold_pose, 6)):
+            for name, x in held_at.items():
+                if name in idx:
+                    terms.append(held_term(name, np.array(x, float), count))
         residuals = _Equations(terms, len(free))
         return free, idx, x0, ents, comp_x, residuals
 
@@ -1829,7 +1892,7 @@ class AssemblyDocument:
         self._solved_for = self._followed()
         free, idx, x0, ents, comp_x, residuals = self._mate_system(hold or {}, hold_pose or {})
         residuals(x0)  # (a mate its entities cannot take is refused here, before anything moves)
-        X = _solve_mates(residuals, x0)
+        X = _solve_mates(residuals, x0, self.__dict__.setdefault("_unmet", {}))
         for m in self.mates:  # trial evaluations must not move the unwrapped angles
             m.pop("_pending", None)
         residuals(X)
@@ -2095,6 +2158,12 @@ class AssemblyDocument:
         return cache[c.name][1]
 
 
+def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """np.cross of two 3-vectors, the same numbers in a twentieth of the time: solving takes thousands."""
+    (ax, ay, az), (bx, by, bz) = a.tolist(), b.tolist()
+    return np.array((ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx))
+
+
 def _mate_residual(m, ea, eb, xa, xb, extra=None, xextra=None) -> list[float]:
     ca, ka, pa, na, ra = ea
     cb, kb, pb, nb, rb = eb
@@ -2109,7 +2178,7 @@ def _mate_residual(m, ea, eb, xa, xb, extra=None, xextra=None) -> list[float]:
     Pa, Na = ca.to_world(pa, xa), ca.dir_to_world(na, xa)
     Pb, Nb = cb.to_world(pb, xb), cb.dir_to_world(nb, xb)
     if t == "connection":  # magnetic mate: the connection points meet, their directions face each other
-        return list(Pb - Pa) + list(np.cross(Na, Nb) * 10.0) + [float(np.dot(Na, Nb) + 1.0) * 10.0]
+        return list(Pb - Pa) + list(_cross(Na, Nb) * 10.0) + [float(np.dot(Na, Nb) + 1.0) * 10.0]
     if t == "gear":  # rotation of B about its axis = -(1/ratio) x rotation of A about its axis
         def spin(x, rv0, axis):
             rel = Rotation.from_rotvec(x[:3]) * Rotation.from_rotvec(rv0).inv()
@@ -2124,7 +2193,7 @@ def _mate_residual(m, ea, eb, xa, xb, extra=None, xextra=None) -> list[float]:
         Pa2 = ca2.to_world(pa2, xextra[0])
         Pb2 = cb2.to_world(pb2, xextra[1])
         mid_a, mid_b = (Pa + Pa2) / 2, (Pb + Pb2) / 2
-        return list(np.cross(Na, Nb)) + [float(np.dot(mid_b - mid_a, Na))]
+        return list(_cross(Na, Nb)) + [float(np.dot(mid_b - mid_a, Na))]
     if t in ("cam", "path"):
         from build123d import Vector
         from openswx.core.geom import closest_point, face_normal
@@ -2151,7 +2220,7 @@ def _mate_residual(m, ea, eb, xa, xb, extra=None, xextra=None) -> list[float]:
             refl_d = Na - 2 * np.dot(Na, Ns) * Ns
             refl_p = Pa - 2 * np.dot(Pa - Ps, Ns) * Ns
             w = Pb - refl_p
-            return list(np.cross(refl_d, Nb)) + list(w - refl_d * np.dot(w, refl_d))
+            return list(_cross(refl_d, Nb)) + list(w - refl_d * np.dot(w, refl_d))
         raise DocumentError("symmetric mates need two planar or two cylindrical faces")
     if t == "slot":  # pin (cylinder B) centred between the slot's parallel side faces A and extra[0], free along it
         if kb != "axis" or ka != "plane":
@@ -2164,7 +2233,7 @@ def _mate_residual(m, ea, eb, xa, xb, extra=None, xextra=None) -> list[float]:
     if t == "limit_distance":  # gap between planar faces kept within [value, value2]
         gap = float(np.dot(Pb - Pa, Na))
         lo, hi = float(m["value"]), float(m["value2"])
-        return list(np.cross(Na, Nb)) + [min(0.0, gap - lo) + max(0.0, gap - hi)]
+        return list(_cross(Na, Nb)) + [min(0.0, gap - lo) + max(0.0, gap - hi)]
     if t == "limit_angle":
         ang = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(Na, Nb))))))
         lo, hi = float(m["value"]), float(m["value2"])
@@ -2179,14 +2248,14 @@ def _mate_residual(m, ea, eb, xa, xb, extra=None, xextra=None) -> list[float]:
     if t == "concentric":
         if ka != "axis" or kb != "axis":
             raise DocumentError("concentric mates need cylindrical faces")
-        r = list(np.cross(Na, Nb))
+        r = list(_cross(Na, Nb))
         w = Pb - Pa
         r += list(w - Na * np.dot(w, Na))
         return r
     if ka == "axis" or kb == "axis":
         raise DocumentError(f"{t} mates need planar faces")
     if t == "parallel":
-        return list(np.cross(Na, Nb))
+        return list(_cross(Na, Nb))
     if t == "perpendicular":
         return [float(np.dot(Na, Nb))]
     if t == "angle":
@@ -2222,16 +2291,16 @@ def _edge_point_residual(t: str, m: dict, a, b) -> list[float]:
             return [float(np.dot(Nb, Na)), float(np.dot(w, Na)) - want]
         if ka == "line" and kb == "line":
             o = off_line(w, Na)
-            return list(np.cross(Na, Nb)) + (list(o) if t == "coincident" else [float(np.linalg.norm(o)) - want])
+            return list(_cross(Na, Nb)) + (list(o) if t == "coincident" else [float(np.linalg.norm(o)) - want])
         if ka == "line" and kb == "vertex":
             o = off_line(w, Na)
             return list(o) if t == "coincident" else [float(np.linalg.norm(o)) - want]
         if ka == "vertex" and kb == "vertex":
             return list(w) if t == "coincident" else [float(np.linalg.norm(w)) - want]
     if t == "parallel" and "vertex" not in (ka, kb):
-        return [float(np.dot(Na, Nb))] if ka == "plane" and kb == "line" else list(np.cross(Na, Nb))
+        return [float(np.dot(Na, Nb))] if ka == "plane" and kb == "line" else list(_cross(Na, Nb))
     if t == "perpendicular" and "vertex" not in (ka, kb):
-        return list(np.cross(Na, Nb)) if ka == "plane" and kb == "line" else [float(np.dot(Na, Nb))]
+        return list(_cross(Na, Nb)) if ka == "plane" and kb == "line" else [float(np.dot(Na, Nb))]
     raise DocumentError(f"{t} mates are not defined between a {ka} and a {kb}")
 
 
@@ -2262,7 +2331,7 @@ def _mechanical_residual(m, ea, eb, xa, xb, extra, xextra) -> list[float]:
         if ka != "axis" or kb != "axis":
             raise DocumentError("hinge mates need two cylindrical faces (entity1, entity2) and two planar faces")
         w = Pb - Pa
-        conc = list(np.cross(Na, Nb)) + list(w - Na * np.dot(w, Na))
+        conc = list(_cross(Na, Nb)) + list(w - Na * np.dot(w, Na))
         (c3, _, p3, n3, _), (c4, _, p4, n4, _) = extra
         P3, N3 = c3.to_world(p3, xextra[0]), c3.dir_to_world(n3, xextra[0])
         P4, _N4 = c4.to_world(p4, xextra[1]), c4.dir_to_world(n4, xextra[1])
@@ -2295,7 +2364,7 @@ def _mechanical_residual(m, ea, eb, xa, xb, extra, xextra) -> list[float]:
     axis = Na / np.linalg.norm(Na)
     if t == "screw":
         w = Pb - Pa
-        conc = list(np.cross(Na, Nb)) + list(w - Na * np.dot(w, Na))
+        conc = list(_cross(Na, Nb)) + list(w - Na * np.dot(w, Na))
         advance = float(np.dot((np.asarray(xb[3:]) - np.asarray(xa[3:])) - (xb0[3:] - xa0[3:]), axis))
         turn = _spin(xb, xb0, axis, m, "b") - _spin(xa, xa0, axis, m, "a")
         return conc + [advance - turn / (2 * math.pi) * float(m["value"])]

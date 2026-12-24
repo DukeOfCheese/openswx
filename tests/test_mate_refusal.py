@@ -291,6 +291,73 @@ def test_editing_a_mate_to_a_value_it_cannot_meet_keeps_it_as_failing(asm):
     assert poses(S.APP.asm) == before
 
 
+def contradicting_chain(asm) -> None:
+    """Five components side by side, each parallel to the one before and level with it; the third also has to be 5 mm
+    above the second."""
+    names = [c.name for c in asm.components]
+    for a, b in zip(names, names[1:]):
+        for kind in ("parallel", "distance"):
+            mate(asm, kind, (a, (0, 1, 0)), (b, (0, 1, 0)), aligned=True, **({"value": 0.0} if kind == "distance" else {}))
+    level = next(m for m in asm.mates if m["type"] == "distance" and m["b"]["component"] == names[2])
+    asm.mates.append({**copy.deepcopy(level), "id": "kept", "name": "Kept", "value": 5.0})
+
+
+def test_moving_a_part_among_mates_that_contradict_ends(asm, monkeypatch):
+    asm.component("Block-3").x = np.array([0, 0, 0, 240.0, 0, 0])
+    contradicting_chain(asm)
+    evaluations, call = [0], asm_mod._Equations.__call__
+
+    def counted(self, X):
+        evaluations[0] += 1
+        assert evaluations[0] < 12000  # (one run alone took 6200 before, each of its 12 retries 5000, and then all again)
+        return call(self, X)
+    monkeypatch.setattr(asm_mod._Equations, "__call__", counted)
+    S.call("move_component", {"name": asm.components[2].name, "position": [130, 30, 5]})
+    # the least-squares answer to "0 mm and 5 mm" is halfway, and nothing else has to give
+    up = {c.name: c.to_world([0, 0, 0])[1] for c in asm.components}
+    tops = [up[c.name] + SIZES[c.name.rsplit("-", 1)[0]][2] for c in asm.components]
+    assert abs(tops[2] - tops[1]) == pytest.approx(2.5, abs=0.05)
+    assert "Kept" in asm.status["failing"]
+
+
+def test_a_contradiction_already_solved_is_not_solved_again(asm, monkeypatch):
+    contradict(asm)
+    asm.solve()
+    asm.solve()
+    before, runs, run = poses(asm), [], asm_mod._run
+    monkeypatch.setattr(asm_mod, "_run", lambda eq, start: runs.append(list(start)) or run(eq, start))
+    S.call("move_component", {"name": "Block-3", "position": [1, 2, 3]})
+    assert [start[3:] for start in runs] == [[1, 2, 3]] and asm.status["failing"]  # (only what is moved)
+    assert {**poses(asm), "Block-3": before["Block-3"]} == before
+    mate(asm, "coincident", ("Plate-2", (1, 0, 0)), ("Block-2", (-1, 0, 0)))  # (another group is still solved)
+    assert len(runs) > 1 and "Coincident2" not in asm.status["failing"]
+
+
+@pytest.mark.parametrize("change", ["value", "fixed", "part"])
+def test_a_contradiction_is_solved_again_once_what_it_depends_on_changes(asm, change):
+    contradict(asm)
+    asm.solve()
+    asm.solve()
+    plate = asm.component("Plate-1")
+    # least squares: Block-1 ends halfway between the two gaps to the plate's far side it is given, 0 and `value`
+    wide, value, x = 30, 5.0, 0.0
+    if change == "value":
+        value = asm.mates[-1]["value"] = 8.0
+    elif change == "fixed":
+        x = 11.0
+        plate.x = plate.x + [0, 0, 0, x, 0, 0]
+    else:
+        wide = 40
+        S.call("new_part", {"name": "Wide"})
+        sk = S.call("create_sketch", {"plane": "Top"})["sketch"]
+        S.call("sketch_rectangle", {"sketch": sk, "corner1": [0, 0], "corner2": [wide, 20]})
+        S.call("extrude", {"sketch": sk, "depth": 6})
+        S.call("activate_document", {"name": asm.name})
+        S.call("replace_component", {"name": "Plate-1", "source": "Wide"})
+    asm.solve()
+    assert asm.component("Block-1").to_world([0, 0, 0])[0] == pytest.approx(x + wide + value / 2, abs=1e-6)
+
+
 def test_a_motion_study_leaves_the_turns_as_they_were(asm):
     busy(asm)
     name = mate(asm, "distance", ("Plate-1", (0, 1, 0)), ("Plate-2", (0, -1, 0)), value=5)
