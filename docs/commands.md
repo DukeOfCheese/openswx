@@ -360,7 +360,7 @@ Which feature made each face of the part: {"Face3": "Boss-Extrude1", ...} (assem
 measure_items(items: list[str | Vec3])
 ```
 
-Measure: one item gives its size (face area, radius/diameter, edge length, vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders, dX/dY/dZ and the angle between planar faces or straight edges. Items: Face#/Edge# ids (Component/Face# in an assembly) or [x, y, z] vertices.
+Measure: one item gives its size (face area, radius/diameter, edge length, vertex XYZ); two give the minimum distance, the centre distance of circles/cylinders (parallel cylinders: square to their axes), dX/dY/dZ and the angle in degrees between planar faces, straight edges and cylinder axes (an edge or axis against a face: from the face, 90 = perpendicular to it). Items: Face#/Edge# ids (Component/Face# in an assembly) or [x, y, z] vertices.
 
 ### `list_materials` *(read-only)*
 
@@ -392,7 +392,7 @@ Render the active part to a PNG (base64) from a standard view, for visual checks
 get_dimension_tolerances(all_dimensions: bool = False)
 ```
 
-The model dimensions that carry a tolerance, each with its value, deviations, limits and display text (all_dimensions=True also lists the untoleranced ones). A tolerance whose dimension no longer exists is reported under `orphaned`.
+The model dimensions that carry a tolerance, each with its value, unit ("mm" whatever the document's units, "deg" for an angle, "" for a count), deviations, limits and display text (all_dimensions=True also lists the untoleranced ones). A tolerance whose dimension no longer exists is reported under `orphaned`.
 
 ### `fit_calculator` *(read-only)*
 
@@ -2279,7 +2279,7 @@ Smart Fasteners: find the cylindrical holes of `component`, pick the ISO size wh
 check_interference()
 ```
 
-Interference Detection: volumes where components overlap (envelopes are left out).
+Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded view is ignored: the components are checked where they are assembled.
 
 ### `hole_series`
 
@@ -2458,7 +2458,7 @@ Delete a saved display state.
 electrical_connector(name: str, component: str, pins: int | None = None, point: Vec3 | None = None)
 ```
 
-Electrical: make a component a connector `name` (e.g. 'J1') with `pins` pins. Wires attach at `point` (assembly coordinates), else at the component's first connection point, else its centre.
+Electrical: make a component a connector `name` (e.g. 'J1') with `pins` pins. Wires attach at `point` (assembly coordinates, fixed there), else at the component's first connection point, else its centre: these two move with the component.
 
 ### `electrical_route_segment`
 
@@ -2998,7 +2998,7 @@ Evaluate > Undercut Detection: for a mold pulled along +/- direction ('X'/'Y'/'Z
 clearance_verification(min_clearance: float = 1.0, components: list[str] | None = None)
 ```
 
-Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those listed); pairs closer than min_clearance mm - touching or interfering included - are reported.
+Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those listed); pairs closer than min_clearance mm - touching or interfering included - are reported. Envelopes are left out unless listed, and an exploded view is ignored.
 
 ### `curvature_analysis` *(read-only)*
 
@@ -3062,7 +3062,7 @@ Sustainability: carbon footprint (kg CO2e), total energy (MJ) and water (L) of t
 compare_documents(a: str, b: str | None = None)
 ```
 
-What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass, surface area and bounding box. For parts it also gives the volume of material added and removed.
+What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass and surface area (and a part's bounding box). For parts it also gives the volume of material added and removed. identical: none of these differ.
 
 ### `check_requirements` *(read-only)*
 

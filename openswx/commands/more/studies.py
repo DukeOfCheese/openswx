@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Literal
 
 from openswx.core.document import DocumentError
-from openswx.commands.support import _face
+from openswx.commands.support import _face, _study_body, _study_key, _where_solved
 from openswx.session import APP, Vec3, command, unlocked
 
 
@@ -35,13 +35,14 @@ def nonlinear_run(steps: int = 10, hardening: float = 0.05, element_size: float 
     from openswx.commands.simulation import _mesh_kind
     from openswx.analysis.fea_more import solve_nonlinear
     doc, (fixtures, loads, _con) = _part_study()
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
             solver = fea_tet.solve_nonlinear if _mesh_kind(mesh) == "tetrahedral" else solve_nonlinear
-            r = solver(doc.body, doc.material, fixtures, loads, steps, hardening, element_size or doc.study.get("element_size"))
+            r = solver(body, doc.material, fixtures, loads, steps, hardening, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.sim_result = (doc.revision, r)
+    APP.sim_result = (key, r)
     return {"study": "nonlinear", **_public(r)}
 
 
@@ -95,13 +96,14 @@ def drop_test_run(height: float, impact_faces: list[str], direction: Vec3 = (0, 
     if not impact_faces:
         raise DocumentError("pick the faces the part lands on")
     faces = [resolve_face(doc.body, _face(doc, f)) for f in impact_faces]
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
             solver = fea_tet.solve_drop if _mesh_kind(mesh) == "tetrahedral" else solve_drop
-            r = solver(doc.body, doc.material, faces, height, direction, element_size or doc.study.get("element_size"))
+            r = solver(body, doc.material, faces, height, direction, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.sim_result = (doc.revision, r)
+    APP.sim_result = (key, r)
     return {"study": "drop_test", **_public(r)}
 
 
@@ -114,13 +116,14 @@ def fatigue_run(cycles: float = 1e6, loading: Literal["reversed", "zero_based"] 
     from openswx.commands.support import _sim_doc
     cached = getattr(APP, "sim_result", None)
     doc = _sim_doc()
-    if not cached or cached[0] != doc.revision or "_grid" not in cached[1]:
+    if not cached or cached[0] != _study_key(doc) or "_grid" not in cached[1]:
         raise DocumentError("run the static study first (the model changed since the last run)")
+    key = _study_key(doc)
     try:
         r = fatigue_life(cached[1]["_grid"]["vm"], doc.material or {}, cycles, loading, scale)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.fatigue_result = (doc.revision, cached[1], r)
+    APP.fatigue_result = (key, cached[1], r)
     return {"study": "fatigue", "cycles": cycles, "loading": loading, **_public(r)}
 
 
@@ -131,12 +134,12 @@ def fatigue_results() -> dict:
     from openswx.analysis.fea import map_to_mesh, refine_mesh
     from openswx.commands.support import _sim_doc
     cached = getattr(APP, "fatigue_result", None)
-    if not cached or cached[0] != _sim_doc().revision:
+    if not cached or cached[0] != _study_key(_sim_doc()):
         raise DocumentError("run the fatigue study first")
     static, r = cached[1], cached[2]
     g = dict(static["_grid"], vm=np.log10(np.maximum(r["_life"], 1.0)))
     mesh = refine_mesh(_sim_doc().mesh(), 2 * static["element_size"])
-    out = map_to_mesh({"_grid": g}, mesh)
+    out = map_to_mesh({"_grid": g}, _where_solved(_sim_doc(), mesh))
     return {"faces": mesh["faces"], "log_life": out["stress"], **_public(r)}
 
 
@@ -150,15 +153,17 @@ def flow_simulation(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Lit
     from openswx.analysis.analysis_more import flow_study
     from openswx.commands.support import _sim_doc
     doc = _sim_doc()
-    if doc.body is None:
+    body = _study_body(doc)
+    if body is None:
         raise DocumentError("the document has no body")
     if speed <= 0:
         raise DocumentError("speed must be positive")
+    key = _study_key(doc)
     try:
-        r = flow_study(doc.body, direction, speed, fluid, cells_across)
+        r = flow_study(body, direction, speed, fluid, cells_across)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.flow_result = (doc.revision, r)
+    APP.flow_result = (key, r)
     return {"study": "flow", **_public(r)}
 
 
@@ -168,10 +173,10 @@ def flow_results() -> dict:
     from openswx.analysis.analysis_more import flow_surface_values
     from openswx.commands.support import _sim_doc
     cached = getattr(APP, "flow_result", None)
-    if not cached or cached[0] != _sim_doc().revision:
+    if not cached or cached[0] != _study_key(_sim_doc()):
         raise DocumentError("run the flow simulation first")
     mesh = _sim_doc().mesh()
-    return {"faces": mesh["faces"], "cp": flow_surface_values(cached[1], mesh), **_public(cached[1])}
+    return {"faces": mesh["faces"], "cp": flow_surface_values(cached[1], _where_solved(_sim_doc(), mesh)), **_public(cached[1])}
 
 
 def _cfd_body():
@@ -194,12 +199,13 @@ def cfd_external(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Litera
     doc = _cfd_body()
     if speed <= 0:
         raise DocumentError("speed must be positive")
+    key, body = _study_key(doc), _study_body(doc)  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
-            r = external_flow(doc.body, direction, speed, fluid, cells_across, budget=max_seconds)
+            r = external_flow(body, direction, speed, fluid, cells_across, budget=max_seconds)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.cfd_result = (doc.revision, r)
+    APP.cfd_result = (key, r)
     return {"study": "cfd_external", **_public(r)}
 
 
@@ -214,12 +220,13 @@ def cfd_internal(axis: Literal["X", "Y", "Z"] = "X", speed: float = 1.0, fluid: 
     doc = _cfd_body()
     if speed <= 0:
         raise DocumentError("speed must be positive")
+    key, body = _study_key(doc), _study_body(doc)  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
-            r = internal_flow(doc.body, axis, speed, fluid, cells_across, budget=max_seconds)
+            r = internal_flow(body, axis, speed, fluid, cells_across, budget=max_seconds)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.cfd_result = (doc.revision, r)
+    APP.cfd_result = (key, r)
     return {"study": "cfd_internal", **_public(r)}
 
 
@@ -230,13 +237,13 @@ def cfd_results() -> dict:
     from openswx.analysis.cfd import surface_values
     doc = _cfd_body()
     cached = getattr(APP, "cfd_result", None)
-    if not cached or cached[0] != doc.revision:
+    if not cached or cached[0] != _study_key(doc):
         raise DocumentError("run the flow simulation first")
     r = cached[1]
     out = {**_public(r), "slice": r["_slice"]}
     if "_surface" in r:
         mesh = doc.mesh()
-        out.update(faces=mesh["faces"], cp=surface_values(r, mesh))
+        out.update(faces=mesh["faces"], cp=surface_values(r, _where_solved(doc, mesh)))
     return out
 
 

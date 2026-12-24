@@ -23,7 +23,7 @@ from openswx.drawing.drawing_sheets.helpers import (
     to2d,
     view_scale,
 )
-from openswx.drawing.drawing_sheets.tables import _sheet_tables
+from openswx.drawing.drawing_sheets.tables import _sheet_tables, hole_callout_text
 from openswx.drawing.drawing_sheets.views import (
     LABELS,
     _project,
@@ -103,7 +103,8 @@ def _render_view(doc, st, v, cache) -> list[str]:
     out += _render_balloons(doc, sheet_of(st, v["id"]), v, t)
     if v.get("dims") and getattr(doc, "kind", "part") == "part" and v["kind"] in ("model", "projected", "auxiliary"):
         out += _model_dims(doc, g["frame"], t)
-    dims = DM.layered_dims(st, sheet_of(st, v["id"]), v, lambda sh: _render_dims(st, sh, v, g, t))
+    dims = DM.layered_dims(st, sheet_of(st, v["id"]), v, lambda sh: _render_dims(
+        st, sh, v, g, t, lambda c, r: hole_callout_text(doc, st, v, c, r, cache)))
     out += dims
     out += _child_marks(doc, st, v, t, cache)
     label = v.get("label") or _default_label(st, v)

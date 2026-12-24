@@ -5,12 +5,14 @@ and first-article reports), electrical harness routing and Composer-style animat
 from __future__ import annotations
 
 import csv
+import json
 import math
+import weakref
 from pathlib import Path
 from typing import Literal
 
-import numpy as np
 
+from openswx.commands.support import _study_key
 from openswx.core.document import DocumentError
 from openswx.session import APP, Vec3, command, unlocked
 from openswx.system import safefile
@@ -46,13 +48,14 @@ def cam_generate(setup: Literal["+Z", "-Z", "+X", "-X", "+Y", "-Y"] = "+Z", tool
     `tolerance` is the raster cell (precision, default D/30 within 0.05-0.25 mm). Then cam_gcode."""
     from openswx.manufacturing.cam import generate
     doc = _part()
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         with unlocked():
-            r = generate(doc.body, setup, tool_diameter, flutes, stepdown, stepover, leave, stock_margin, stock_top,
+            r = generate(body, setup, tool_diameter, flutes, stepdown, stepover, leave, stock_margin, stock_top,
                          material, drill, max_drill_diameter, tolerance)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.cam_result = (doc.name, doc.revision, r)
+    APP.cam_result = (doc.name, key, r)
     return _cam_summary(r)
 
 
@@ -87,11 +90,11 @@ def plastics_gate_advisor(candidates: int = 6, points: list | None = None, mater
         mat = plastic(material, None, None)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    rows = []
+    rows, body = [], doc.body  # (one body for every candidate: it can be edited while this runs)
     with unlocked():
         for pt, why in unique:
             try:
-                r = fill(doc.body, [pt], mat, fill_time, max_pressure, None, max_cells=6000, clamp_axis=clamp_axis)
+                r = fill(body, [pt], mat, fill_time, max_pressure, None, max_cells=6000, clamp_axis=clamp_axis)
             except ValueError as exc:
                 rows.append({"gate": pt, "from": why, "error": str(exc)})
                 continue
@@ -143,7 +146,7 @@ def _cam_summary(r: dict) -> dict:
 def _cam():
     cached = getattr(APP, "cam_result", None)
     doc = APP.active_doc
-    if not cached or cached[0] != doc.name or cached[1] != doc.revision:
+    if not cached or cached[1] != _study_key(doc):
         raise DocumentError("generate the toolpaths first (cam_generate)")
     return doc, cached[2]
 
@@ -209,13 +212,14 @@ def plastics_fill(gates: list, material: str = "ABS", melt_temperature: float | 
             gs.append(shape)
         else:
             gs.append([float(v) for v in g])
+    key, body = _study_key(doc), doc.body  # (read before the lock is let go: it can be edited while this runs)
     try:
         mat = plastic(material, melt_temperature, mold_temperature)
         with unlocked():
-            r = fill(doc.body, gs, mat, fill_time, max_pressure, element_size, clamp_axis=clamp_axis)
+            r = fill(body, gs, mat, fill_time, max_pressure, element_size, clamp_axis=clamp_axis)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.plastics_result = (doc.name, doc.revision, r, gates)
+    APP.plastics_result = (doc.name, key, r, gates)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
 
@@ -226,7 +230,7 @@ def plastics_results(field: Literal["fill_time", "pressure", "thickness", "weld"
     from openswx.manufacturing.plastics import surface_values
     doc = APP.active_doc
     cached = getattr(APP, "plastics_result", None)
-    if not cached or cached[0] != doc.name or cached[1] != doc.revision:
+    if not cached or cached[1] != _study_key(doc):
         raise DocumentError("run the fill analysis first")
     r = cached[2]
     vals = surface_values(r, doc.mesh(), field)
@@ -329,7 +333,16 @@ def _elec():
     e.setdefault("connectors", {})
     e.setdefault("wires", [])
     e.setdefault("routes", [])
+    for con in e["connectors"].values():  # a connector is where its component is now
+        c = next((c for c in asm.components if c.name == con["component"]), None)
+        if c is not None and con.get("local"):
+            con["point"] = [round(float(v), 9) for v in c.to_world(con["local"])]
     return asm, e
+
+
+def _harness_key(asm, e) -> tuple:
+    """What a routed harness was made from: this assembly's connectors, wires and routes as they are now."""
+    return weakref.ref(asm), json.dumps([e["connectors"], e["wires"], e["routes"]], sort_keys=True)
 
 
 def _changed(asm):
@@ -341,22 +354,26 @@ def _changed(asm):
 @command(category="routing")
 def electrical_connector(name: str, component: str, pins: int | None = None, point: Vec3 | None = None) -> dict:
     """Electrical: make a component a connector `name` (e.g. 'J1') with `pins` pins. Wires attach at `point`
-    (assembly coordinates), else at the component's first connection point, else its centre."""
+    (assembly coordinates, fixed there), else at the component's first connection point, else its centre: these
+    two move with the component."""
     from openswx.commands.more import _component_infos
     asm, e = _elec()
     c = asm.component(component)
+    local = None
     if point is None:
         cps = _component_infos(c, "connection_point")
         if cps:
-            point = c.to_world(np.array(cps[0][1]["point"], float)).tolist()
+            local = [float(v) for v in cps[0][1]["point"]]
         else:
-            shape = next((s for cc, s in asm.world_shapes() if cc.name == c.name), None)
-            if shape is None:
+            body = asm._local_body(c)
+            if body is None:
                 raise DocumentError(f"{component} has no geometry: give the point")
-            bb = shape.bounding_box()
-            point = [(bb.min.X + bb.max.X) / 2, (bb.min.Y + bb.max.Y) / 2, (bb.min.Z + bb.max.Z) / 2]
+            bb = body.bounding_box()
+            local = [(bb.min.X + bb.max.X) / 2, (bb.min.Y + bb.max.Y) / 2, (bb.min.Z + bb.max.Z) / 2]
+        point = c.to_world(local).tolist()
     _changed(asm)
-    e["connectors"][name] = {"component": component, "pins": pins, "point": [float(v) for v in point]}
+    e["connectors"][name] = {"component": component, "pins": pins, "point": [float(v) for v in point],
+                              **({"local": local} if local else {})}
     return {"connector": name, **e["connectors"][name]}
 
 
@@ -424,7 +441,7 @@ def electrical_harness(build: bool = True, slack: float = 0.05, end_allowance: f
         r = route(e["connectors"], e["wires"], e["routes"], slack, end_allowance, current)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
-    APP.electrical_result = (asm.name, r)
+    APP.electrical_result = (_harness_key(asm, e), r)
     out = public(r)
     if build and r["segments"]:
         old = e.get("component")
@@ -454,7 +471,7 @@ def electrical_formboard(path: str) -> dict:
     electrical_harness first."""
     from openswx.manufacturing.electrical import formboard_svg
     cached = getattr(APP, "electrical_result", None)
-    if not cached or cached[0] != APP.asm.name:
+    if not cached or cached[0] != _harness_key(*_elec()):
         raise DocumentError("route the harness first (electrical_harness)")
     p = Path(path)
     if p.suffix.lower() != ".svg":

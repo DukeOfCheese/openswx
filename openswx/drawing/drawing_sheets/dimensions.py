@@ -14,14 +14,17 @@ from openswx.drawing.drawing_sheets.views import line_gap, lines_angle, pick_lin
 
 
 def dim_text(d: dict, base: str, value: float | None = None) -> str:
-    """What a dimension shows: its override text, else the value (`base`) with the dimension's tolerance."""
+    """What a dimension shows: its override text, else the value (`base`) with the dimension's tolerance, both in
+    the drawing's units. value: an angle's degrees (no unit to convert)."""
     if d.get("text"):
         return d["text"]
     if not d.get("tol"):
         return base
     from openswx.analysis import tolerance
     try:
-        return tolerance.text(base, dim_value(d) if value is None else value, d["tol"])
+        if value is not None:
+            return tolerance.text(base, value, d["tol"])
+        return tolerance.text(base, dim_value(d), d["tol"], unit_mm=D._UNIT["f"])
     except tolerance.ToleranceError:
         return base
 
@@ -96,7 +99,8 @@ def match_dimension(g: dict, kind: str, value: float, tol: float) -> dict | None
     return best
 
 
-def _render_dims(st, sheet, v, g, t) -> list[str]:
+def _render_dims(st, sheet, v, g, t, callout=None) -> list[str]:
+    """callout(centre, radius): a hole's callout as the model is now (else the text kept with the dimension)."""
     out = []
     span = max(g["box"][2] - g["box"][0], g["box"][3] - g["box"][1], 1e-6)
     for d in sheet.get("dims", []):
@@ -116,7 +120,8 @@ def _render_dims(st, sheet, v, g, t) -> list[str]:
             if d["kind"] == "diameter":  # the leader runs across the circle
                 out.append(f'<line x1="{ex:.3f}" y1="{ey:.3f}" x2="{2 * cx - ex:.3f}" y2="{2 * cy - ey:.3f}" stroke="#000" stroke-width="0.18"/>')
             if d["kind"] == "callout":  # Hole Callout: the hole's size and depth, a line per item
-                lines = (d.get("text") or d.get("callout") or "⌀" + D._fmt(dim_value(d))).split("\n")
+                lines = (d.get("text") or (callout and callout(d["c"], d["r"])) or d.get("callout")
+                         or "⌀" + D._fmt(dim_value(d))).split("\n")
             else:
                 lines = [dim_text(d, ("⌀" if d["kind"] == "diameter" else "R") + D._fmt(dim_value(d)))]
             anchor = "start" if math.cos(ang) >= 0 else "end"
@@ -187,7 +192,7 @@ def _render_angle(st, v, d, t) -> list[str]:
             out.append(f'<line x1="{a0[0]:.3f}" y1="{a0[1]:.3f}" x2="{a1[0]:.3f}" y2="{a1[1]:.3f}" stroke="#000" stroke-width="0.13"/>')
     tm = th1 + delta / 2
     tx, ty = P[0] + (R + 2.5) * math.cos(tm), P[1] + (R + 2.5) * math.sin(tm)
-    text = dim_text(d, f"{D._fmt(deg)}°", deg)
+    text = dim_text(d, f"{D._fmt(deg, raw=True)}°", deg)
     out.append(f'<text data-dim="{escape(d["id"])}" x="{tx:.3f}" y="{ty + 1.1:.3f}" font-size="3.2" text-anchor="middle">{escape(text)}</text>')
     return out
 
