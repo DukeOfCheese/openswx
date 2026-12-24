@@ -106,8 +106,8 @@ const MIXIN = {
 
   // the collaboration state of the active document, by its cloud document id (null: it is not a cloud document);
   // never by name: two open parts may have the same one
-  collabDoc() {
-    const id = this.model?.cloud_document_id;
+  collabDoc(m = this.model) {
+    const id = m?.cloud_document_id;
     return (id && this.cl?.byId.get(id)) || null;
   },
 
@@ -168,7 +168,7 @@ const MIXIN = {
     const cl = this.cl, v = this.version;
     if (cl.names?.version === v) return Promise.resolve(cl.names);
     if (cl.namesP?.version === v) return cl.namesP.p;
-    const p = this.api("/api/command", { name: "get_topology", args: {} }).then((r) => {
+    const p = this.api("/api/command", { name: "get_topology", args: {}, document: this.model?.open_id }).then((r) => {
       const f2n = new Map(), n2f = new Map();
       for (const x of r.ok ? [...r.result.faces, ...r.result.edges] : []) if (x.name) { f2n.set(x.id, x.name); n2f.set(x.name, x.id); }
       cl.names = { version: v, f2n, n2f };
@@ -769,28 +769,28 @@ const MIXIN = {
   },
 
   collabNameVersionDialog() {
-    const d = this.collabDoc();
+    const d = this.collabDoc(), doc = this.model?.open_id;
     if (!d) return;
     this.modal("Name Version", `<div class="field"><label>Name</label><input id="cl-vname" placeholder="e.g. Rev A" maxlength="200"></div>
       <div class="field"><label>Note</label><input id="cl-vnote" placeholder="Optional" maxlength="2000"></div>
       <p class="muted">Names the current state of <b>${esc(d.cloud_name || d.document)}</b> for everyone: assemblies can use it, and History can go back to it.</p>`, async () => {
       const name = $("#cl-vname").value.trim();
       if (!name) { this.toast("Give the version a name", "err"); throw new Error("no name"); }
-      const v = await this.collabCmd("collab_name_version", { name, note: $("#cl-vnote").value.trim() });
+      const v = await this.collabCmd("collab_name_version", { name, note: $("#cl-vnote").value.trim() }, doc);
       if (!v) throw new Error("refused");
       this.toast(`Version <b>${esc(v.name)}</b> is the state after change ${esc(v.seq)}`);
-    }, "history");
+    }, "history", { document: doc });
   },
 
-  // Save on a cloud part: there is nothing to save (the server keeps every change); Save As writes a local copy
-  collabSave(as) {
+  // Save on a cloud part `m`: there is nothing to save (the server keeps every change); Save As writes a local copy
+  collabSave(as, m = this.model) {
     if (!as) return this.toast("Cloud parts save automatically: every change goes to the server. File › Save As saves a local copy.");
-    if (this.desk) return this.deskCall("save_as").then((r) => { if (r?.result?.saved) this.toast(`Saved a local copy: ${esc(r.result.saved)}`); });
-    this.modal("Save a Local Copy", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${esc(`${this.model.name}.oswprt`)}"></div>
+    if (this.desk) return this.deskCallFor(m.open_id, "save_as").then((r) => { if (r?.result?.saved) this.toast(`Saved a local copy: ${esc(r.result.saved)}`); });
+    this.modal("Save a Local Copy", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${esc(`${m.name}.oswprt`)}"></div>
       <p class="muted">The copy is an ordinary local part. This part stays the cloud part, shared with the others.</p>`, async () => {
       const r = await this.run("save_part", { path: $("#savepath").value });
       this.toast(`Saved a local copy: ${esc(r.result.saved)}`);
-    }, "save");
+    }, "save", { document: m.open_id });
   },
 
   // Home, when it is up: the Cloud listed again (after signing in or out, say)
@@ -1041,8 +1041,9 @@ const MIXIN = {
     return true;
   },
 
-  async collabCmd(name, args = {}) { // a query: its result, or null after a toast
-    const r = await this.api("/api/command", { name, args }).catch((e) => ({ ok: false, error: String(e) }));
+  // its result, or null after a toast. doc: the open_id of the document it is for (null: it is about none)
+  async collabCmd(name, args = {}, doc = null) {
+    const r = await this.api("/api/command", { name, args, document: doc }).catch((e) => ({ ok: false, error: String(e) }));
     if (!r.ok) { this.toast(r.error, "err"); return null; }
     return r.result;
   },
@@ -1153,16 +1154,17 @@ const MIXIN = {
 
   async collabShareDialog() {
     if (this.collabDoc()) return this.toast(`${esc(this.model.name)} is already shared`);
+    const m = this.model, doc = m.open_id;
     const orgs = await this.collabProjects();
     if (!orgs) return;
-    const what = (this.model?.kind || "part") === "assembly" ? "Assembly" : "Part";
+    const what = (m.kind || "part") === "assembly" ? "Assembly" : "Part";
     if (!orgs.length) return this.modal(`Share This ${what}`, "<p>Your account is not in any organisation on this server yet: ask its owner for an invitation.</p>", null, "help");
     const orgSel = orgs.length > 1 ? `<div class="field"><label>Organisation</label><select id="cl-org">${orgs.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select></div>` : "";
     this.modal(`Share This ${what}`, `
       <div class="field"><label>Project</label><select id="cl-proj">${this.collabProjectOptions(orgs, '<option value="__new">New project...</option>', true)}</select></div>
       <div id="cl-newp" class="hidden"><div class="field"><label>New project name</label><input id="cl-pname"></div>${orgSel}
         <label class="pm-check"><input id="cl-plib" type="checkbox"> Library (its parts are shared with the whole organisation)</label></div>
-      <div class="field"><label>Name in the cloud</label><input id="cl-dname" value="${esc(this.model.name)}"></div>
+      <div class="field"><label>Name in the cloud</label><input id="cl-dname" value="${esc(m.name)}"></div>
       <p class="muted">Everyone in the project can open it and edit it at the same time. Changes go to the server as you make them;
         a sketch or feature you have open is locked for the others.</p>`, async () => {
       let project = $("#cl-proj").value;
@@ -1175,11 +1177,11 @@ const MIXIN = {
         project = made.result.id;
       }
       const args = { project, name: $("#cl-dname").value.trim() || null };
-      let r = await this.run("collab_enable", args);
+      let r = await this.run("collab_enable", args, { document: doc });
       if (r.result?.needs === "changed_files") { // files changed since they were copied: ask, then share with the answers
         const picked = await this.fbAskChanged(r.result.changed);
         if (!picked) throw new Error("cancelled");
-        r = await this.run("collab_enable", { ...args, changed_files: picked });
+        r = await this.run("collab_enable", { ...args, changed_files: picked }, { document: doc });
       }
       if (r.result.shared === false) { // an assembly that stopped early: say why, not that it is shared
         const why = (r.result.items || []).filter((i) => i.state !== "ok").map((i) => `${i.name}: ${i.state}${i.reason ? ` (${i.reason})` : ""}`).join("; ");
@@ -1189,7 +1191,7 @@ const MIXIN = {
       if (r.result.opened_meanwhile) this.toast(r.result.message, "warn"); // (this part stayed local: the other tab is the cloud part)
       else this.toast(`<b>${esc(r.result.name)}</b> is shared in ${esc(r.result.project)}`);
       this.refreshCollab();
-    }, "open");
+    }, "open", { document: doc });
     const sel = $("#cl-proj"), syncNew = () => $("#cl-newp").classList.toggle("hidden", sel.value !== "__new");
     sel.onchange = syncNew; syncNew();
   },
@@ -1228,9 +1230,9 @@ const MIXIN = {
   },
 
   async collabHistoryDialog() {
-    const d = this.collabDoc();
+    const d = this.collabDoc(), doc = this.model?.open_id;
     if (!d) return this.toast("The active document is not a cloud document", "err");
-    const h = await this.collabCmd("collab_history", { limit: 100 });
+    const h = await this.collabCmd("collab_history", { limit: 100 }, doc);
     if (!h) return;
     const N = (v) => (Number.isFinite(Number(v)) ? Number(v) : "?"); // (numbers from the server: only numbers go in)
     const rows = (h.history || []).map((x) => `<tr><td>${N(x.seq)}</td><td>${esc(when(x.time))}</td><td>${esc(x.author?.name || "")}</td>
@@ -1244,12 +1246,14 @@ const MIXIN = {
       <h4>Named versions</h4>
       <table class="dw-bom">${vers ? `<tr><th>Version</th><th>State</th><th>By</th><th>Named</th><th></th></tr>${vers}` : '<tr><td class="muted">None yet</td></tr>'}</table>
       <div class="cl-name-version"><input id="cl-vname" placeholder="Name the current state, e.g. Rev A"><input id="cl-vnote" placeholder="Note (optional)">
-        <button class="btn" id="cl-vbtn">Name Version</button></div>`, null, "history");
+        <button class="btn" id="cl-vbtn">Name Version</button></div>`, null, "history", { document: doc });
     $("#cl-vbtn").onclick = async () => {
       const name = $("#cl-vname").value.trim();
       if (!name) return this.toast("Give the version a name", "err");
-      const v = await this.collabCmd("collab_name_version", { name, note: $("#cl-vnote").value.trim() });
-      if (v) { this.toast(`Version <b>${esc(v.name)}</b> is the state after change ${esc(v.seq)}`); this.collabHistoryDialog(); }
+      const v = await this.collabCmd("collab_name_version", { name, note: $("#cl-vnote").value.trim() }, doc);
+      if (!v) return;
+      this.toast(`Version <b>${esc(v.name)}</b> is the state after change ${esc(v.seq)}`);
+      if (this.model?.open_id === doc) this.collabHistoryDialog(); else $("#modal").classList.add("hidden");
     };
     for (const b of document.querySelectorAll("#modal-box .cl-revert")) {
       b.onclick = () => this.modal("Undo a Change", `<p>Take back ${esc(b.dataset.label)}, for everyone?</p>

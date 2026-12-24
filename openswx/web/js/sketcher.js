@@ -101,13 +101,13 @@ export class Sketcher {
 
   // relations the clicks inferred, added once the entity exists: onto an entity or a midpoint, or coincident with
   // an existing point that the tool took only as a position (rectangle corners, polygon and slot centres...)
-  async attach(clicks, before) {
+  async attach(clicks, before, run) {
     const P = this.pts(), fresh = Object.keys(P).filter((id) => !before.has(id));
     const at = (uv) => fresh.find((id) => Math.abs(P[id][0] - uv[0]) < 1e-3 && Math.abs(P[id][1] - uv[1]) < 1e-3);
     for (const c of clicks) {
       const rel = typeof c.ref === "string" ? { type: "coincident", target: c.ref } : c.rel;
       const np = rel && at(c.uv); if (!np) continue;
-      await this.app.run("sketch_relation", { sketch: this.name, relation: rel.type, refs: [np, rel.target] }).catch(() => {});
+      await run("sketch_relation", { relation: rel.type, refs: [np, rel.target] }).catch(() => {});
     }
   }
 
@@ -149,7 +149,9 @@ export class Sketcher {
     this.clicks.push(loc);
     const before = new Set(Object.keys(this.pts())), placed = this.clicks.slice(), gen = this.gen;
     let ran = false;
-    const c = this.clicks, S = this.name, run = (n, a) => { ran = true; return this.app.run(n, { sketch: S, ...a }); };
+    // (every step of it in this sketch of this document, wherever the page goes meanwhile)
+    const c = this.clicks, S = this.name, doc = this.app.docId(), visit = this.visit;
+    const run = (n, a) => { ran = true; return this.app.run(n, { sketch: S, ...a }, { document: doc }); };
     try {
       if (t === "line" || t === "centerline") {
         if (c.length === 2) {
@@ -223,7 +225,7 @@ export class Sketcher {
           await run("sketch_text", { position: at, text: q("sktx"), height: parseFloat(q("skth")), angle: parseFloat(q("skta")) || 0, font: q("sktf") || "Arial" });
         }, "sk_text");
       }
-      if (ran) await this.attach(placed, before);
+      if (ran && this.visit === visit) await this.attach(placed, before, run);
     } catch (err) { this.reset(); }
     this.preview();
     return true;
@@ -367,6 +369,7 @@ export class Sketcher {
   }
   async up() {
     const d = this.dragging; this.dragging = null;
+    if (!this.name) return false;
     if (!d) return false;
     this.vp.setTemp([]);
     if (!d.moved) return false;
@@ -454,11 +457,12 @@ export class Sketcher {
     const spec = this.dimSpec(uv);
     this.dimPick = []; this.dimPreview = null; this.vp.setSelection([]); this.vp.setTemp([]); this.vp.dirty = true;
     if (!spec) return;
-    const r = await this.app.run("sketch_dimension", { sketch: this.name, kind: spec.type, refs: spec.refs,
+    const doc = this.app.docId(), r = await this.app.run("sketch_dimension", { sketch: this.name, kind: spec.type, refs: spec.refs,
       position: spec.pos.map(r4), supplement: !!spec.supplement }).catch(() => null);
     const res = r?.result?.result; if (!res) return;
+    if (this.app.docId() !== doc) return; // (the page has gone to another document: its dimension of that name is not this one)
     if (res.driven) { this.app.toast("This dimension would over-define the sketch, so it was added as a driven (reference) dimension."); return; }
-    this.openModify(e.x, e.y, res.dimension, res.value, spec.type === "angle", (v, sc) => this.app.run("set_dimension", { dimension: res.dimension, value: v, configurations: sc }), res.dimension);
+    this.openModify(e.x, e.y, res.dimension, res.value, spec.type === "angle", (v, sc, doc) => this.app.run("set_dimension", { dimension: res.dimension, value: v, configurations: sc }, { document: doc }), res.dimension);
   }
 
   parallel(a, b) {
@@ -490,7 +494,7 @@ export class Sketcher {
   dragDimLabel(ev, d) {
     if (ev.button !== 0) return;
     ev.stopPropagation();
-    const start = [ev.clientX, ev.clientY]; let moved = false;
+    const start = [ev.clientX, ev.clientY], doc = this.app.docId(); let moved = false;
     const mv = (m) => {
       if (!moved && Math.hypot(m.clientX - start[0], m.clientY - start[1]) < 4) return;
       moved = true;
@@ -500,7 +504,7 @@ export class Sketcher {
     const up = async () => {
       document.removeEventListener("pointermove", mv); document.removeEventListener("pointerup", up);
       const dd = this.dimDrag;
-      if (moved && dd) {
+      if (moved && dd && this.app.docId() === doc) {
         this.labelDragged = true; setTimeout(() => { this.labelDragged = false; });
         await this.app.run("sketch_move_dimension", { sketch: this.name, dimension: `${d.label || d.id}@${this.name}`, position: dd.uv.map(r4) }).catch(() => {});
       }
@@ -514,7 +518,7 @@ export class Sketcher {
   openModify(x, y, title, value, isAngle, onOK, target = null) {
     if (this.app.editBlocked?.()) return; // (view only: a dimension shown on the model is not changed)
     if (typeof isAngle === "function") { onOK = isAngle; isAngle = false; }
-    if (!isAngle && UNITS.f !== 1) { const cb = onOK; onOK = (v) => cb(UNITS.toMM(v)); value = UNITS.len(+value); title = `${title} (${UNITS.name})`; }
+    if (!isAngle && UNITS.f !== 1) { const cb = onOK, f = UNITS.f; onOK = (v, ...rest) => cb(v * f, ...rest); value = UNITS.len(+value); title = `${title} (${UNITS.name})`; }
     this.closeModify();
     const box = el("div", ""); box.id = "modify";
     box.style.left = `${Math.min(x + 12, this.vp.w - 190)}px`; box.style.top = `${Math.min(y + 12, this.vp.h - 80)}px`;
@@ -534,12 +538,13 @@ export class Sketcher {
       box.append(sel, pick);
     }
     this.app.graphics.append(box); inp.focus(); inp.select();
+    const doc = this.app.docId();
     const apply = async (close) => {
       if (target && inp.value.trim().startsWith("=")) { // an equation
-        await this.app.run("set_equation", { target, expression: inp.value.trim() }).catch(() => {}); if (close) this.closeModify(); return;
+        await this.app.run("set_equation", { target, expression: inp.value.trim() }, { document: doc }).catch(() => {}); if (close) this.closeModify(); return;
       }
       const v = evalExpr(inp.value, isAngle); if (v === null) { inp.style.outlineColor = "red"; return; }
-      await onOK(v, scope ? scope() : undefined); if (close) this.closeModify();
+      await onOK(v, scope ? scope() : undefined, doc); if (close) this.closeModify();
     };
     ok.onclick = () => apply(true); cancel.onclick = () => this.closeModify(); rebuild.onclick = () => apply(false);
     inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") apply(true); if (e.key === "Escape") this.closeModify(); };
@@ -683,7 +688,7 @@ export class Sketcher {
       if (d.preview) { host.append(label); continue; }
       label.title = `${d.label || d.id}@${skName}`;
       if (this.app.selDims?.has(d.id)) label.classList.add("sel");
-      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.label || d.id}@${skName}`, value, d.type === "angle", (v, sc) => this.app.run("set_dimension", { dimension: `${d.label || d.id}@${skName}`, value: v, configurations: sc }), `${d.label || d.id}@${skName}`); };
+      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.label || d.id}@${skName}`, value, d.type === "angle", (v, sc, doc) => this.app.run("set_dimension", { dimension: `${d.label || d.id}@${skName}`, value: v, configurations: sc }, { document: doc }), `${d.label || d.id}@${skName}`); };
       if (this.displayOnly) { label.onclick = (e) => { e.stopPropagation(); edit(); }; host.append(label); continue; }
       label.onpointerdown = (e) => this.dragDimLabel(e, d);
       label.onclick = (e) => { e.stopPropagation(); if (this.labelDragged) return; if (this.tool === "smart_dim") edit(); else this.app.selectDim(d.id, e.ctrlKey); };

@@ -68,16 +68,16 @@ const MIXIN = {
   camGcode() {
     const posts = [["fanuc", "Fanuc (G43, canned cycles)"], ["linuxcnc", "LinuxCNC"], ["grbl", "GRBL (hobby machines)"]];
     this.modal("CAM - Save G-code", `<div class="field"><label>Post processor</label><select id="cam_post">${posts.map(([v, l]) => `<option value="${v}">${escapeHtml(l)}</option>`).join("")}</select></div>`, () => {
-      const post = $("#cam_post").value;
+      const post = $("#cam_post").value, doc = this.docId();
       setTimeout(async () => {
         if (this.desk) {
           const path = await this.askPath("save", `${this.model.name}.nc`, ["G-code (*.nc;*.tap;*.gcode)"], "Save G-code");
           if (!path) return;
-          const r = await this.run("cam_gcode", { post, path }).catch(() => null);
+          const r = await this.run("cam_gcode", { post, path }, { document: doc }).catch(() => null);
           if (r) this.toast(`Saved ${r.result.lines} lines to ${escapeHtml(r.result.path)}`);
           return;
         }
-        const r = await this.evalCall("cam_gcode", { post }); if (r) download(`${this.model.name}.nc`, r.gcode);
+        const r = await this.evalCall("cam_gcode", { post }, { document: doc }); if (r) download(`${this.model.name}.nc`, r.gcode);
       });
     }, "export");
   },
@@ -118,7 +118,7 @@ const MIXIN = {
   },
 
   async inspectionDialog() {
-    const r = await this.evalCall("inspection_characteristics"); if (!r) return;
+    const of = this.docId(), r = await this.evalCall("inspection_characteristics"); if (!r) return;
     const s = r.summary;
     const res = (c) => (c.result ? `<b style="color:${c.result === "pass" ? "#16a34a" : "#dc2626"}">${c.result.toUpperCase()}</b>` : "");
     const rows = r.characteristics.map((c) => `<tr>${td(c.number)}${td([c.sheet, c.zone].filter(Boolean).join(" "))}${td(c.designator)}${td(c.requirement)}`
@@ -132,22 +132,22 @@ const MIXIN = {
       <div style="max-height:55vh;overflow:auto">${table(["#", "Location", "Characteristic", "Requirement", "Min", "Max", "Measured", "Result"], rows)}</div>`;
     const before = Object.fromEntries(r.characteristics.map((c) => [c.source, c.measured.join(" ")]));
     this.modal("Inspection - Characteristics", html, () => {
-      const gen2 = $("#ins_gen").value, bal = $("#ins_bal").checked;
+      const doc = this.docId(), gen2 = $("#ins_gen").value, bal = $("#ins_bal").checked;
       const edits = [...document.querySelectorAll("[data-ic]")].filter((e) => e.value.trim() !== before[e.dataset.ic]).map((e) => [e.dataset.ic, e.value]);
       setTimeout(async () => {
         const settings = gen2 !== r.general_tolerance || bal !== r.balloons;
-        if (settings) await this.run("inspection_settings", { general_tolerance: gen2, balloons: bal }).catch(() => null);
+        if (settings) await this.run("inspection_settings", { general_tolerance: gen2, balloons: bal }, { document: doc }).catch(() => null);
         for (const [src, v] of edits) {
           const measured = v.split(/[\s,;]+/).filter(Boolean).map(Number).filter((x) => !isNaN(x));
-          await this.run("inspection_set", { characteristic: src, measured }).catch(() => null);
+          await this.run("inspection_set", { characteristic: src, measured }, { document: doc }).catch(() => null);
         }
-        if (edits.length || settings) this.inspectionDialog();
+        if ((edits.length || settings) && this.docId() === doc) this.inspectionDialog();
       });
-    }, "check");
+    }, "check", { document: of });
     const save = async (format) => {
-      const path = await this.askPath("save", `${this.model.name}-inspection.${format}`, [format === "html" ? "Inspection report (*.html)" : "CSV (*.csv)"], "Save Inspection Report");
+      const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-inspection.${format}`, [format === "html" ? "Inspection report (*.html)" : "CSV (*.csv)"], "Save Inspection Report");
       if (!path) return;
-      const r2 = await this.run("inspection_report", { path, format }).catch(() => null);
+      const r2 = await this.run("inspection_report", { path, format }, { document: doc }).catch(() => null);
       if (r2) this.toast(`Saved ${escapeHtml(r2.result.path)}`);
     };
     $("#ins_rep").onclick = () => save("html");
@@ -171,15 +171,15 @@ const MIXIN = {
   },
 
   async fromToDialog() {
-    const info = await this.evalCall("electrical_info"); if (!info) return;
+    const of = this.docId(), info = await this.evalCall("electrical_info"); if (!info) return;
     const lines = info.wires.map((w) => [w.id, w.from, w.to, w.gauge, w.color].join(", ")).join("\n");
     this.modal("Electrical - From-To List", `<p class="muted">One wire per line: id, from (connector-pin), to, gauge (e.g. 22 AWG, 0.5 mm2), colour (RD, BK, BU...).
       Connectors: ${escapeHtml(Object.keys(info.connectors).join(", ") || "none yet")}.</p>
       <textarea id="ft_list" rows="12" style="width:100%;font-family:monospace">${escapeHtml(lines || "W1, J1-1, J2-1, 22 AWG, RD")}</textarea>`, () => {
-      const wires = $("#ft_list").value.split("\n").map((l) => l.split(",").map((x) => x.trim())).filter((p) => p.length >= 3 && p[1])
+      const doc = this.docId(), wires = $("#ft_list").value.split("\n").map((l) => l.split(",").map((x) => x.trim())).filter((p) => p.length >= 3 && p[1])
         .map(([id, from, to, gauge, color]) => ({ id, from, to, gauge: gauge || "22 AWG", color: color || "" }));
-      setTimeout(async () => { const r = await this.run("electrical_wires", { wires, replace: true }).catch(() => null); if (r) this.toast(`${r.result.wires.length} wires in the from-to list.`); });
-    }, "properties");
+      setTimeout(async () => { const r = await this.run("electrical_wires", { wires, replace: true }, { document: doc }).catch(() => null); if (r) this.toast(`${r.result.wires.length} wires in the from-to list.`); });
+    }, "properties", { document: of });
   },
 
   async harnessBuild() {
@@ -192,17 +192,17 @@ const MIXIN = {
   },
 
   async formboardSave() {
-    const path = await this.askPath("save", `${this.model.name}-formboard.svg`, ["SVG drawing (*.svg)"], "Save Formboard Drawing");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-formboard.svg`, ["SVG drawing (*.svg)"], "Save Formboard Drawing");
     if (!path) return;
-    const r = await this.run("electrical_formboard", { path }).catch(() => null);
+    const r = await this.run("electrical_formboard", { path }, { document: doc }).catch(() => null);
     if (r) this.toast(`Saved ${escapeHtml(r.result.path)}`);
   },
 
   composerAuto() {
     this.modal("Composer - Steps from Exploded View", `<label class="pm-check"><input type="radio" name="cmo" value="assembly" checked> Assembly instructions (parts laid out, then put together)</label>
       <label class="pm-check"><input type="radio" name="cmo" value="disassembly"> Disassembly (assembled, then taken apart)</label>`, () => {
-      const order = document.querySelector("input[name=cmo]:checked").value;
-      setTimeout(async () => { const r = await this.run("composer_auto", { order }).catch(() => null); if (r) this.toast(`${r.result.steps.length} steps: ${escapeHtml(r.result.steps.join(" › "))}`); });
+      const doc = this.docId(), order = document.querySelector("input[name=cmo]:checked").value;
+      setTimeout(async () => { const r = await this.run("composer_auto", { order }, { document: doc }).catch(() => null); if (r) this.toast(`${r.result.steps.length} steps: ${escapeHtml(r.result.steps.join(" › "))}`); });
     }, "explode");
   },
 
@@ -217,9 +217,9 @@ const MIXIN = {
   },
 
   async composerExport() {
-    const path = await this.askPath("save", `${this.model.name}-instructions.html`, ["Interactive instructions (*.html)"], "Publish Composer Instructions");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-instructions.html`, ["Interactive instructions (*.html)"], "Publish Composer Instructions");
     if (!path) return;
-    const r = await this.run("composer_export", { path }).catch(() => null);
+    const r = await this.run("composer_export", { path }, { document: doc }).catch(() => null);
     if (r) this.toast(`Published ${r.result.steps} steps to ${escapeHtml(r.result.path)}`);
   },
 };

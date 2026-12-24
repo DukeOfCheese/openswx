@@ -53,7 +53,7 @@ Create a new, empty part document (like File > New > Part) and make it active; i
 open_part(path: str, history: bool = True, include_volume: bool = True)
 ```
 
-Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features, checked against the file's embedded Parasolid body. A feature that cannot be rebuilt ends the editable history there (partial open): the features before it stay editable and the stored body comes in as one imported feature for the rest; feature_history.partial says where it stopped and why, and feature_history.notes why other features were imported or left out. When not even the first solid feature can be rebuilt, the stored body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the stored body as an imported part instead; reading the stored body or an assembly's components (component N of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why): edits are refused, and save_part needs a path (it saves a copy). For display, set include_volume to false to omit an uncached volume_mm3 from a part summary.
+Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features, checked against the file's embedded Parasolid body. A feature that cannot be rebuilt ends the editable history there (partial open): the features before it stay editable and the stored body comes in as one imported feature for the rest; feature_history.partial says where it stopped and why, and feature_history.notes why other features were imported or left out. When not even the first solid feature can be rebuilt, the stored body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the stored body as an imported part instead; reading the stored body or an assembly's components (component N of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why): edits are refused, and save_part needs a path (it saves a copy). An .oswprt, .oswasm or .oswdrw that is open already and has unsaved changes is not read again: its document is made active as it is, and the result has `already_open` (true) and a `note` that says so. To go back to the saved file, close_document (which gives the changes up, unless local parts are saved automatically) and open it again. For display, set include_volume to false to omit an uncached volume_mm3 from a part summary.
 
 ### `save_part`
 
@@ -85,7 +85,7 @@ Forget one recent file (path), one recent cloud part (doc_id), or the whole list
 save_drawing_document(path: str | None = None)
 ```
 
-Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part / assembly file by a relative path (save the model first); opening it opens the model with this drawing.
+Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part / assembly file by a relative path (save the model first); opening it opens the model with this drawing. Without path it is written to the drawing's own file, else beside the model under its name. The file of another drawing that was opened on this document is never written over.
 
 ### `list_documents` *(read-only)*
 
@@ -93,7 +93,7 @@ Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that r
 list_documents()
 ```
 
-List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it)}]}, in the order they were opened.
+List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document)}]}, in the order they were opened.
 
 ### `activate_document`
 
@@ -109,7 +109,7 @@ Make an open document the active one (its tab in the window): the one later comm
 close_document(name: str | None = None)
 ```
 
-Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes.
+Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents does.
 
 ### `import_file`
 
@@ -288,7 +288,7 @@ Show a Local file or folder in the system's file manager (Show in Explorer on Wi
 get_model(include_volume: bool = True)
 ```
 
-Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status. view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format" | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them. open_marks: spots the user circled for you that are not dealt with yet (see list_marks). reference_photos: ids of the photos to model from (list_reference_photos). Set include_volume to false for display to omit an uncached part volume_mm3.
+Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies, volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status. open_id tells the document from every other one for as long as it is open. view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format" | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them. open_marks: spots the user circled for you that are not dealt with yet (see list_marks). reference_photos: ids of the photos to model from (list_reference_photos). Set include_volume to false for display to omit an uncached part volume_mm3.
 
 ### `get_feature` *(read-only)*
 
@@ -427,7 +427,7 @@ The photos the user (or you) put on the part's planes to model from: for each it
 undo()
 ```
 
-Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since.
+Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone.
 
 ### `redo`
 
@@ -3560,7 +3560,7 @@ PDM Check In: store the file (default the active document, which must be saved) 
 pdm_check_out(name: str, dest_dir: str | None = None, open: bool = True)
 ```
 
-PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local workspace); opens it unless open=False. Others can view but not check in until you check it back in.
+PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local workspace); opens it unless open=False. Others can view but not check in until you check it back in. Returns {name, path, version}, and the open_id of the document that was opened (see list_documents).
 
 ### `pdm_undo_check_out` *(read-only)*
 

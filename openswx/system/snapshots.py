@@ -29,8 +29,9 @@ _store: "weakref.WeakValueDictionary[str, _Blob]" = weakref.WeakValueDictionary(
 
 
 class Snapshot:
-    """An opaque undo entry: `snapshots.unpack(s)` gives the dictionary back."""
-    __slots__ = ("text", "refs")
+    """An opaque undo entry: `snapshots.unpack(s)` gives the dictionary back. `drawing_path` is only there when the
+    state has the drawing of another .oswdrw file than the document has now: that file, or None (never saved)."""
+    __slots__ = ("text", "refs", "drawing_path")
 
     def __init__(self, text: str, refs: dict[str, _Blob]):
         self.text, self.refs = text, refs

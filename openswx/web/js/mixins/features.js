@@ -65,7 +65,7 @@ const MIXIN = {
 
   openPM(spec, { initial = {}, edit = null } = {}) {
     if (this.editBlocked()) return; // (view only: ui.js)
-    this.editing = edit;
+    this.editing = edit; this.pmDoc = this.docId();
     this.pm.open(spec, {
       initial, title: edit ? `${edit}` : spec.title,
       onChange: (args) => this.schedulePreview(args), onOK: (args) => this.pmOK(args), onCancel: () => this.pmCancel(),
@@ -85,7 +85,7 @@ const MIXIN = {
       if (spec.noPreview) return; // commands that are not model features (or add several) have no preview
       const cmd = spec.commandFor ? spec.commandFor(this.pm.values) : spec.command;
       const req =this.editing ? { name: "redefine_feature", args: { name: this.editing, command_name: cmd, args } } : { name: cmd, args };
-      const res = await this.api("/api/preview", req);
+      const res = await this.api("/api/preview", { ...req, document: this.pmDoc });
       if (!this.pm.active || this.pm.session !== session || this.previewSeq !== n) return; // (another panel, or newer values)
       // like SOLIDWORKS: until something is picked the PropertyManager shows its prompt, not an error
       const selFields = (spec.groups || []).flatMap((g) => (g.fields || []).filter((f) => f.type === "selection"));
@@ -104,8 +104,8 @@ const MIXIN = {
     this.pmBusy = session;
     try {
       const cmd = spec.commandFor ? spec.commandFor(this.pm.values) : spec.command;
-      if (this.editing) await this.run("redefine_feature", { name: this.editing, command_name: cmd, args }, { quiet: true });
-      else await this.run(cmd, args, { quiet: true });
+      if (this.editing) await this.run("redefine_feature", { name: this.editing, command_name: cmd, args }, { quiet: true, document: this.pmDoc });
+      else await this.run(cmd, args, { quiet: true, document: this.pmDoc });
     } catch (err) {
       if (this.pm.session === session && this.pm.active) this.pm.setMessage(String(err.message || err), true);
       else this.toast(String(err.message || err), "err"); // (its panel was closed meanwhile)
@@ -130,7 +130,7 @@ const MIXIN = {
     if (!key) return this.toast(`${f.type} features cannot be edited in the UI yet`, "err");
     const still = this.stillThere(f);
     if (!(await this.collabLock(name, "pm"))) return; // (a cloud document: the panel is yours alone while open)
-    const res = await this.api("/api/command", { name: "get_feature", args: { name } });
+    const res = await this.api("/api/command", { name: "get_feature", args: { name }, document: this.docId() });
     if (!still()) { // (another document meanwhile: its feature of that name is not this one)
       if (!this.pm.active) this.collabRelease("pm", name);
       return;
@@ -177,8 +177,10 @@ const MIXIN = {
   },
 
   async startSketch(plane) {
+    const doc = this.docId();
     try {
-      const res = await this.run("create_sketch", { plane });
+      const res = await this.run("create_sketch", { plane }, { document: doc });
+      if (this.model.open_id !== doc) { this.pendingTool = null; return; } // (the page has gone to another document: its sketch of that name is not this one)
       this.newSketch = res.result.sketch;
       await this.enterSketch(res.result.sketch);
       const t = this.pendingTool || "select"; this.pendingTool = null;
@@ -188,7 +190,9 @@ const MIXIN = {
 
   async enterSketch(name) {
     if (this.editBlocked()) return; // (view only: ui.js)
+    const seq = this.docSeq;
     if (!(this.sk.active && this.sk.name === name) && !(await this.collabLock(name, "sketch"))) return; // (a cloud document: yours alone while open)
+    if (this.docSeq !== seq) return this.collabRelease("sketch", name); // (another document meanwhile: its sketch of that name is not this one)
     if (this.pm.active) this.closePM();
     this.hideFeatureDims();
     if (this.sk.active && this.sk.name !== name) await this.exitSketch(true);
@@ -323,7 +327,7 @@ const MIXIN = {
     const pts = this.sk.pts(), E = sk.entities;
     for (const r of shown) {
       const row = el("div", "pm-sel-item" + (failing.has(r.id) ? " err" : "") + (isDangling(r) ? " dangling" : ""), `<span>${cap(r.type)} - ${escapeHtml(r.refs.join(", "))}${isDangling(r) ? " (dangling)" : ""}</span>`); const x = el("span", "x", "&#10005;");
-      x.onclick = async () => { await this.run("sketch_delete", { sketch: this.sk.name, item: r.id }); this.deleteRelationsPM(); };
+      x.onclick = async () => { await this.run("sketch_delete", { sketch: this.sk.name, item: r.id }); if (this.sk.active) this.deleteRelationsPM(); };
       row.onmouseenter = () => { // show what the relation is on
         this.vp.setSelection(r.refs.filter((id) => E[id]).map((id) => ({ kind: "sketch", id, sketch: this.sk.name })));
         this.vp.setTemp(r.refs.filter((id) => pts[id]).map((id) => ({ pts: this.sk.w(...pts[id]), point: true, color: 0x2f7be0, size: 10 })));
@@ -332,17 +336,22 @@ const MIXIN = {
       row.append(x); b.append(row);
     }
     const all = el("button", "btn", "Delete All"); all.style.margin = "6px 0";
-    all.onclick = async () => { for (const r of shown) await this.run("sketch_delete", { sketch: this.sk.name, item: r.id }).catch(() => {}); this.deleteRelationsPM(); };
+    all.onclick = async () => { await this.deleteSketchItems(shown.map((r) => r.id)); if (this.sk.active) this.deleteRelationsPM(); };
     b.append(all);
     g.append(b); pm.append(g); this.showPane("pm");
+  },
+
+  // one after another, all of them in the sketch and document open now
+  async deleteSketchItems(ids) {
+    const doc = this.docId(), sketch = this.sk.name;
+    for (const item of ids) await this.run("sketch_delete", { sketch, item }, { document: doc }).catch(() => {});
   },
 
   async deleteSelection() {
     if (this.editBlocked()) return; // (view only: ui.js)
     if (this.sk.active) {
-      for (const id of this.selDims) await this.run("sketch_delete", { sketch: this.sk.name, item: id }).catch(() => {});
+      await this.deleteSketchItems([...this.selDims, ...this.selection.filter((x) => x.kind === "sketch").map((s) => s.id)]);
       this.selDims.clear();
-      for (const s of this.selection.filter((x) => x.kind === "sketch")) await this.run("sketch_delete", { sketch: this.sk.name, item: s.id }).catch(() => {});
       this.setSelection([]); return;
     }
     const f = this.selection.find((s) => s.kind === "feature");
