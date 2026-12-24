@@ -1367,7 +1367,9 @@ class _Builder:
             if sphere is not None:
                 surf, reversed_axes = sphere, not self._outward_profile(self.node(sidx)[1])
         if any(self._ring(w) for w in wires):
-            surf = self._periodic(surf)
+            stored, surf = surf, self._periodic(surf)
+            if surf is not stored:
+                self._carry_trims(wires, stored, surf)
         # XT loops keep the face on their left seen from the face normal; OCC reads wires against the
         # surface's natural normal, so build on the natural side and flip the whole face afterwards
         flip = (fr["sense"] != self.node(sidx)[1].get("sense", "+")) != reversed_axes
@@ -1532,6 +1534,26 @@ class _Builder:
                 except Exception:  # (poles that only nearly meet: left as it is)
                     pass
         return out
+
+    @staticmethod
+    def _carry_trims(wires, stored, used):
+        """A parameter curve belongs to one surface object. Give the edges the same curves on the periodic copy the
+        face is built on (its parameters are unchanged), or ShapeFix projects the edges anew."""
+        from nanocct.BRep import BRep_Builder, BRep_Tool
+        from nanocct.TopAbs import TopAbs_EDGE
+        from nanocct.TopExp import TopExp_Explorer
+        from nanocct.TopLoc import TopLoc_Location
+        from nanocct import TopoDS
+        builder, location = BRep_Builder(), TopLoc_Location()
+        for wire in wires:
+            ex = TopExp_Explorer(wire, TopAbs_EDGE)
+            while ex.More():
+                edge = TopoDS.Edge(ex.Current())
+                pcurve, lo, hi = BRep_Tool.CurveOnSurface_s(edge, stored, location)
+                if pcurve is not None:
+                    builder.UpdateEdge(edge, pcurve, used, location, BRep_Tool.Tolerance_s(edge))
+                    builder.Range(edge, used, location, lo, hi)
+                ex.Next()
 
     def _filled_face(self, wires):
         from nanocct.BRepFill import BRepFill_Filling

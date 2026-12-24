@@ -358,19 +358,17 @@ def test_tolerant_edge_keeps_distinct_face_trims():
     assert second.Value(1.).XY().Coord() == pytest.approx((1., .0002))
 
 
-@pytest.mark.parametrize("first", [2, 3])
-def test_tolerant_ring_uses_planar_outline_and_wall_trim(first):
+def _capped_wall(first, wall_radius=1.001, wall_limits=(1., 0.)):
+    """The rim between a planar cap (z = 0, radius 1 mm) and the wall below it, a tolerant ring with no vertices. The
+    two fins run round it in opposite directions; `first` is the edge's own fin (2 the cap's, 3 the wall's). Face 40
+    is the wall down to a plain circle at z = -1."""
     from types import SimpleNamespace
-    from nanocct.BRep import BRep_Tool
     from nanocct.Geom import Geom_Circle
     from nanocct.GeomConvert import GeomConvert
-    from nanocct.TopLoc import TopLoc_Location
     from nanocct.gp import gp_Ax2
     from openswx.exchange.parasolid import _Builder
-    # The wall radius is 1 micron larger than the planar cap. Opposing fins
-    # traverse the two circles in opposite directions, with no end vertices.
-    circle = GeomConvert.CurveToBSplineCurve_s(Geom_Circle(gp_Ax2(), 1.001))
-    circle.SetNotPeriodic()
+    circle = GeomConvert.CurveToBSplineCurve_s(Geom_Circle(gp_Ax2(), wall_radius))
+    circle.SetNotPeriodic()  # a wall that is closed but not marked periodic
     wall = _Builder._bspline_extrusion(circle, (0, 0, 1), 1.)
     weight = 2 ** -.5
     poles = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
@@ -380,9 +378,10 @@ def test_tolerant_ring_uses_planar_outline_and_wall_trim(first):
         vertices.extend([.001 * x * w, .001 * y * w, w])
     nodes = {
         1: (16, {"curve": 0, "fin": first, "tolerance": 2e-6}),
-        2: (17, {"other": 3, "vertex": 0, "curve": 8}), 3: (17, {"other": 2, "vertex": 0, "curve": 9}),
+        2: (17, {"other": 3, "vertex": 0, "curve": 8}),
+        3: (17, {"other": 2, "vertex": 0, "curve": 9, "edge": 1, "forward": 3, "sense": "+" if first == 3 else "-"}),
         8: (133, {"basis_curve": 10, "parm_1": 0., "parm_2": 4.}),
-        9: (133, {"basis_curve": 11, "parm_1": 1., "parm_2": 0.}),
+        9: (133, {"basis_curve": 11, "parm_1": wall_limits[0], "parm_2": wall_limits[1]}),
         10: (137, {"surface": 12, "b_curve": 14}), 11: (137, {"surface": 13, "b_curve": 15}),
         12: (50, {"pvec": (0, 0, 0), "normal": (0, 0, 1), "x_axis": (1, 0, 0)}), 13: (124, {}),
         14: (134, {"nurbs": 16}), 15: (134, {"nurbs": 17}),
@@ -393,14 +392,43 @@ def test_tolerant_ring_uses_planar_outline_and_wall_trim(first):
         18: (45, {"vertices": vertices}), 19: (45, {"vertices": [0, 0, 2 * PI, 0]}),
         20: (128, {"knots": [0, 1, 2, 3, 4]}), 21: (127, {"mult": [3, 2, 2, 2, 3]}),
         22: (128, {"knots": [0, 1]}), 23: (127, {"mult": [2, 2]}),
+        40: (14, {"loop": 41, "surface": 13, "sense": "+"}), 41: (15, {"fin": 3, "next": 42}),
+        42: (15, {"fin": 43, "next": 0}),
+        43: (17, {"edge": 44, "vertex": 0, "other": 0, "forward": 43, "sense": "+", "curve": 0}),
+        44: (16, {"curve": 45, "fin": 43, "tolerance": None}),
+        45: (31, {"centre": (0, 0, -.001), "normal": (0, 0, 1), "x_axis": (1, 0, 0), "radius": wall_radius / 1000,
+                  "sense": "+"}),
     }
     reader = _Builder(SimpleNamespace(nodes=nodes))
     reader.surfaces[13] = wall
+    return reader, wall
+
+
+@pytest.mark.parametrize("first", [2, 3])
+def test_tolerant_ring_uses_planar_outline_and_wall_trim(first):
+    from build123d import Face
+    from nanocct import TopoDS
+    from nanocct.BRep import BRep_Tool
+    from nanocct.ShapeFix import ShapeFix_Face
+    from nanocct.TopLoc import TopLoc_Location
+    # The wall radius is 1 micron larger than the planar cap.
+    reader, wall = _capped_wall(first)
     edge = reader.edge(1)
     assert BRep_Tool.Curve_s(edge)[0].Value(1).XYZ().Coord() == pytest.approx((0., 1., 0.), abs=1e-7)
     trim, _, _ = BRep_Tool.CurveOnSurface_s(edge, wall, TopLoc_Location())
     assert trim.Value(.25).XY().Coord() == pytest.approx((PI / 2, 0.))
     assert edge.Orientation().name == ("TopAbs_FORWARD" if first == 2 else "TopAbs_REVERSED")
+    # The face is built on a periodic copy of the wall, and the trim has to be on that copy.
+    face = TopoDS.Face(reader.face(40))
+    surface = BRep_Tool.Surface_s(face)
+    assert surface.IsUPeriodic()
+    trim, _, _ = BRep_Tool.CurveOnSurface_s(edge, surface, TopLoc_Location())
+    assert trim is not None and trim.Value(.25).XY().Coord() == pytest.approx((PI / 2, 0.))
+    fix = ShapeFix_Face(face)
+    fix.Perform()
+    fixed = Face(fix.Face())
+    assert fixed.area == pytest.approx(2 * PI * 1.001, rel=1e-2)  # (OCC integrates rational B-splines to about 0.3 %)
+    assert fixed.normal_at((1.001, 0, -.5)).X == pytest.approx(1., abs=1e-6)
 
 
 def test_revolved_half_circle_has_regular_spherical_chart():
