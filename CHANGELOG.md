@@ -60,6 +60,15 @@ formats or commands; files are migrated automatically and the change is listed h
 - A mate that cannot be met leaves the assembly exactly as it was: no part moves or turns, and Undo and Redo are kept.
 - Mates that contradict each other no longer move, turn or mark as failing components that have nothing to do with them.
 - A motion study no longer changes how far screws and gears count as turned.
+- Save, features, previews, sketch tools, dialogs, marks, component drags, cloud commands, undo and delete act on the
+  document you are looking at, also when an agent switches to another one, and change nothing if it was closed.
+- A dimension typed in inches is no longer read as millimetres when another document comes up.
+- An open sketch closes when its document is replaced by another of the same name.
+- Closing a tab shows the last one used, and closing another tab no longer switches.
+- Opening a file that is already open with unsaved changes shows its tab and says so.
+- Undo and redo no longer bring back a document name from before saving, and undo after opening a second drawing no
+  longer lets Save write one drawing over the other's file.
+- Documents named "A B" and "A_B" keep their own recovery copies, and a locked old copy no longer stops new ones.
 
 ## 0.7.3 (2026-12-24)
 
