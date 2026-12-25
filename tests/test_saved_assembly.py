@@ -310,19 +310,123 @@ def test_a_part_left_out_of_the_bom_is_left_out_everywhere(tmp_path):
 # ------------------------------------------------------------------------------------------------------------- mates
 
 
+def _tag(name: bytes) -> bytes:
+    return b"\xff\xff\x01\x00" + struct.pack("<H", len(name)) + name
+
+
+def _text(s: str) -> bytes:
+    return b"\x05" + s.encode("utf-16-le")
+
+
+def _cap(end: int) -> str:
+    """A cap of the cylinder (30 mm high along Y from its origin): 0 at the bottom, 1 on top."""
+    return f"moEndFaceSurfIdRep_c,32,{end},0, "
+
+
+def _cylinders(folder: Path, mates: bytes, refs: list[str], name="asm", config=0) -> str:
+    """An assembly of the test cylinder, `refs` in it, with a stored list of mates."""
+    from test_open_feedback import _good_part
+    _good_part(folder, "cyl")
+    return _write(folder / f"{name}.SLDASM", _xml({"a": f"{name}.SLDASM", "p": "cyl.SLDPRT"}, [
+        ("part", "p", {}, []), ("top", "a", {}, refs)], [(config, "Saved", "top", True)]),
+        **{f"Contents/Config-{config}-MatesList": mates})
+
+
 @pytest.mark.parametrize("config", [0, 6])
 def test_a_mate_to_a_face_that_is_not_there_does_not_stop_the_open(tmp_path, config):
     """One side only (the other is the assembly's own plane), and that face is not in the part."""
-    _part(tmp_path, "block", {0: "cut_thru"})
-
-    def tag(name: bytes) -> bytes:
-        return b"\xff\xff\x01\x00" + struct.pack("<H", len(name)) + name
-
-    def text(s: str) -> bytes:
-        return b"\x05" + s.encode("utf-16-le") + b"\x01"
-    tree = _xml({"a": "asm.SLDASM", "p": "block.SLDPRT"}, [("part", "p", {}, []), ("top", "a", {}, [_ref("block", "part")])],
-                [(config, "Saved", "top", True)])
-    mates = tag(b"moMateCoincident") + text("Coincident1") + text("moEndFaceSurfIdRep_c,9999,1,0, ") + text("block-1@asm")
-    path = _write(tmp_path / "asm.SLDASM", tree, **{f"Contents/Config-{config}-MatesList": mates})
+    path = _cylinders(tmp_path, _tag(b"moMateCoincident") + _text("Coincident1") + _text("moEndFaceSurfIdRep_c,9999,1,0, ")
+                      + _text("cyl-1@asm"), [_ref("cyl", "part")], config=config)
     r = S.call("open_part", {"path": path}, "ui")
-    assert r["warning"] == "0 of 1 mates imported" and _volumes() == {"block-1": pytest.approx(THROUGH)}
+    assert r["warning"] == "0 of 1 mates imported" and len(r["model"]["components"]) == 1
+
+
+@pytest.mark.parametrize("stale,count", [(0, 1), (32, 1), (33, 0)])
+def test_an_earlier_reference_names_the_face_when_the_last_does_not(tmp_path, stale, count):
+    """Several references can stand before one component; at most 32 before the last one are kept."""
+    old = b"".join(_text(f"moEndFaceSurfIdRep_c,{900 + i},0,0, ") for i in range(stale))
+    path = _cylinders(tmp_path, _tag(b"moMateCoincident") + _text("Coincident1") + _text(_cap(1)) + _text("cyl-1@asm")
+                      + _text(_cap(0)) + old + _text("cyl-2@asm"), [_ref("cyl", "part"), _ref("cyl", "part", 2, at=(0, 30, 0))])
+    r = S.call("open_part", {"path": path}, "ui")
+    assert [(m["type"], m["aligned"]) for m in r["model"]["mates"]] == [("coincident", False)] * count
+    assert [c["position"] for c in r["model"]["components"]] == [[0, 0, 0], [0, 30, 0]]
+
+
+def test_a_long_run_of_references_takes_linear_time():
+    """What each reference keeps does not grow with the run."""
+    refs = b"".join(_text(f"moEndFaceSurfIdRep_c,{i},0,0, ") for i in range(3000))
+    path = Path("many.SLDASM")
+    raw = {"Contents/Config-0-MatesList": _tag(b"moMateCoincident") + _text("Coincident1") + refs + _text("cyl-1@asm")}
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sldprt, "read_streams", lambda p: raw)
+        [ref] = sldprt.assembly_mates(str(path))[0]["refs"]
+    assert ref["numbers"] == [2999, 0, 0] and [n[0] for n, _ in ref["previous"]] == list(range(2998, 2966, -1))
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2, 3), (0, 2, 1, 3)])
+def test_a_width_mate_centres_two_parts(tmp_path, order):
+    """Two cylinders side by side, each named by its two caps: their middle planes are the same. Both orders are in files."""
+    def width(second: int) -> bytes:
+        faces = [[(1, 0), (1, 1), (2, 0), (2, second)][i] for i in order]
+        return _tag(b"moMateWidth") + _text("Width1") + b"".join(_text(_cap(e)) + _text(f"cyl-{i}@asm") for i, e in faces)
+    refs = [_ref("cyl", "part"), _ref("cyl", "part", 2, at=(200, 0, 0))]
+    r = S.call("open_part", {"path": _cylinders(tmp_path, width(1), refs)}, "ui")
+    assert [m["type"] for m in r["model"]["mates"]] == ["width"] and not r["model"]["errors"] and "warning" not in r
+    S.call("move_component", {"name": "cyl-2", "position": [200, 12, 0]})
+    assert S.APP.asm.component("cyl-2").x[4] == pytest.approx(0, abs=1e-6)  # (solving brings it back)
+    S.call("close_document", {})
+    r = S.call("open_part", {"path": _cylinders(tmp_path, width(0), refs)}, "ui")  # (one face named twice)
+    assert r["model"]["mates"] == [] and r["warning"] == "0 of 1 mates imported"
+
+
+def test_a_mate_inside_a_subassembly(tmp_path):
+    """Its path names every level; the names it held come again as text, which is no mate."""
+    from test_open_feedback import _good_part
+    _good_part(tmp_path, "cyl")
+    mates = (_tag(b"moMateCoincident") + _text("Coincident1") + _text(_cap(1)) + _text("group-1@asm/cyl-2@group") + _text("cyl-2")
+             + _text("group-1") + _text(_cap(0)) + _text("cyl-1@asm") + _text("Coincident2") + _text("Front@cyl-1@asm"))
+    path = _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "g": "group.SLDASM", "p": "cyl.SLDPRT"}, [
+        ("part", "p", {}, []), ("group", "g", {}, [_ref("cyl", "part", 2, at=(0, 5, 0))]),
+        ("top", "a", {}, [_ref("group", "group", at=(0, 5, 0)), _ref("cyl", "part", at=(0, 40, 0))])]),
+        **{"Contents/Config-0-MatesList": mates})
+    r = S.call("open_part", {"path": path}, "ui")
+    assert [(m["name"], m["a"]["component"], m["b"]["component"]) for m in r["model"]["mates"]] == [
+        ("Coincident1", "group-1/cyl-2", "cyl-1"), ("Coincident2", "cyl-1", "(assembly)")]
+
+
+def _placed(at: tuple, scale=1.0) -> bytes:
+    return struct.pack("<IIB13d", 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, *(v / 1000 for v in at), scale)
+
+
+@pytest.mark.parametrize("third,scale,count", [((90, 0, 0), 1, 1), ((0, 30, 0), 1, 0), ((90, 0, 0), 2, 0)])
+def test_a_renamed_component_is_found_where_it_was(tmp_path, third, scale, count):
+    """A mate names a component as it was called before, and where it is: the only one there is meant, never one of two."""
+    mates = (_tag(b"moMateCoincident") + _text("Coincident1") + _text(_cap(1)) + _text("cyl-1@asm") + b"\x01" + _text(_cap(0))
+             + _text("old-7@asm") + _placed((0, 30, 0), scale))
+    path = _cylinders(tmp_path, mates, [_ref("cyl", "part"), _ref("cyl", "part", 2, at=(0, 30, 0)), _ref("cyl", "part", 3, at=third)])
+    r = S.call("open_part", {"path": path}, "ui")
+    assert [m["b"]["component"] for m in r["model"]["mates"]] == ["cyl-2"] * count
+    assert count or "mate Coincident1: old-7 not placed with a body" in r["notes"]
+
+
+def test_only_a_sibling_that_is_alone_takes_an_old_name():
+    from openswx.core.assembly import Component
+    def at(name, x, turn=0.0):
+        return Component(name, {}, None, [0, 0, turn, x, 0, 0], True)
+    axes = (0, 1, 0, -1, 0, 0, 0, 0, 1)  # its X axis along Y: a quarter turn about Z
+    parts = [at("other-1/new-1", 25, math.pi / 2), at("group-1/new-1", 25, math.pi / 2), at("group-1/new-2", 25)]
+    find = support._Renamed(parts)
+    place = (*axes, 0.025, 0, 0, 1)
+    assert find.name("group-1/old-1", place) == "group-1/new-1" and find.name("old-1", place) == "old-1"
+    assert find.name("group-1/new-2", place) == "group-1/new-2"  # (a component has that name)
+    assert support._Renamed([*parts, at("group-1/new-3", 25, math.pi / 2)]).name("group-1/old-1", place) == "group-1/old-1"
+    assert find.name("group-1/old-1", (*axes, float("nan"), 0, 0, 1)) == "group-1/old-1"
+
+
+def test_a_face_made_from_another_one_is_told_from_it():
+    """Code 55 and the feature that made it come first in a derived face's number."""
+    text = _tag(b"moMateCoincident") + _text("Coincident1") + _text("moDerivedSurfIdRep_c,31,<moEndFaceSurfIdRep_c,32,0,0>, ")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sldprt, "read_streams", lambda p: {"Contents/Config-0-MatesList": text + _text("cyl-1@asm")})
+        [ref] = sldprt.assembly_mates("a.SLDASM")[0]["refs"]
+    assert (ref["derived"], ref["numbers"], ref["previous"]) == (31, [32, 0, 0], [])

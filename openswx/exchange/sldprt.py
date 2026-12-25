@@ -420,13 +420,21 @@ _NAME_CLASS = [("LimitDistance", "moMateLimitDistanceDim_c"), ("Perpendicular", 
                ("Width", "moMateWidth"), ("Lock", "moMateLock_c")]
 
 
+MAX_PREVIOUS = 32  # references kept from before the last one of a mated entity (the 12th is the furthest that was needed)
+_PLACED = struct.pack("<IIB", 0, 1, 1)  # after a component's path: its position in the assembly follows
+
+
 def assembly_mates(path: str, config: int = 0) -> list[dict]:
     """Mates of a .sldasm from Contents/Config-<n>-MatesList: type, name and, per mated entity, the face
-    reference (kind and numbers) and component name. Values are not decoded: the saved positions satisfy
-    the mates, so they are measured from the geometry instead."""
+    reference (kind and numbers) and component name, as in `assembly_tree`. Values are not decoded: the saved
+    positions satisfy the mates, so they are measured from the geometry instead. A reference can also have `derived` (the
+    feature that made the face from the one the numbers name), `previous` (references written just before it, which
+    may still name the face when it does not: [(numbers, derived)], the nearest first) and `transform` (where the component was:
+    three axes, a translation in metres and a scale)."""
     raw = read_streams(path).get(f"Contents/Config-{config}-MatesList", b"")
     pat = re.compile(rb"\xff\xff\x01\x00..([A-Za-z_][A-Za-z0-9_]+)|((?:[\x20-\x7e]\x00){3,})", re.S)
     mates, cur, pending, skip, entity = [], None, None, 0, "face"
+    instances: set[str] = set()  # component names met in paths: they come again on their own
     for m in pat.finditer(raw):
         if m.group(1):
             cls = m.group(1).decode()
@@ -448,18 +456,30 @@ def assembly_mates(path: str, config: int = 0) -> list[dict]:
             continue
         if text.startswith("mo") and "," in text:  # face reference; its component follows
             kind, *nums = [x for x in text.split(",") if x.strip()]
+            derived = re.fullmatch(r"moDerivedSurfIdRep_c,(\d+),<\w+,([-\d,]+)>,\s*", text)
+            previous = [(pending["numbers"], pending["derived"]), *pending["previous"]][:MAX_PREVIOUS] if pending else []
             try:
-                pending = {"kind": kind, "numbers": [int(x) for x in nums], "entity": entity}
-            except ValueError:
-                pending = None
+                pending = {"kind": kind, "numbers": [int(x) for x in (derived[2].split(",") if derived else nums)],
+                           "entity": entity, "previous": previous, "derived": int(derived[1]) if derived else None}
+            except ValueError:  # (kept: without this side the mate would look like one to the assembly's own plane)
+                pending = {"kind": kind, "numbers": [], "entity": entity, "previous": previous, "derived": None}
         elif "@" in text:
             parts = text.split("@")
+            path_names = [x.split("@")[0] for x in text.split("/")]  # 'sub-1@asm/part-2@sub': part-2 in sub-1
+            instances.update(path_names)
             if pending is not None:
-                cur["refs"].append({**pending, "component": parts[0]})
+                at = m.end()
+                if raw.startswith(_PLACED, at) and len(raw) >= at + len(_PLACED) + 104:
+                    placed = struct.unpack_from("<13d", raw, at + len(_PLACED))
+                    if placed[12] == 1.0:
+                        pending["transform"] = placed
+                cur["refs"].append({**pending, "component": "/".join(path_names)})
                 pending, entity = None, "face"
-            elif len(parts) == 3:  # a component's reference plane / origin: 'Front@block-1@asm'
+            elif len(parts) == 3 and "/" not in text:  # a component's reference plane / origin: 'Front@block-1@asm'
                 cur["refs"].append({"kind": "refgeom", "numbers": [], "name": parts[0], "component": parts[1]})
             # 'comp-1@asm' alone introduces the component of a reference geometry entity that follows
+        elif text in instances:
+            continue
         elif cur["name"] is None:
             cur["name"] = text
         else:  # a class name is written only once: a later mate starts with just its name, so its class is

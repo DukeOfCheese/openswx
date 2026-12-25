@@ -41,6 +41,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - A component whose part has no body stored stays in the tree and the bill of materials, with a mark that says so. Parts
   made of surfaces are shown. A message says which components are not as in SOLIDWORKS.
 - SOLIDWORKS assemblies that stopped with "list index out of range" open.
+- More mates come along from a SOLIDWORKS assembly: those of parts in subassemblies, width mates, and mates to a part that
+  was renamed. A mate whose second face is not found is left out; it used to be tied to the assembly's planes instead.
 - A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either.
 - A document no longer takes the place of another open one of the same name. Defeature used twice, New Assembly, opening
   a file named like an open document and Save As under such a name now give the document a name with a number.

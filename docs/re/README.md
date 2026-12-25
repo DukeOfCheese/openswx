@@ -331,6 +331,17 @@ SOLIDWORKS' own mass properties as ground truth):
   numbers are a feature id and payload that match the `FACE_ID_2001` Parasolid attribute on the part's
   faces: records of (code, feature id, time stamp, 0, payload...), e.g. 74 = face from sketch entity k,
   40 = end cap; prefixed records mark later modifying features (a shell's inner copies).
+  Checked by reading the 173 assemblies of the SOLIDWORKS 2025 samples:
+  - A component in a subassembly is named by its path, `sub-1@asm/part-2@sub`: each step ends in the document that holds
+    it (all 103). The names in a path can come again on their own right after it (20 times).
+  - After a component's path there can be 9 bytes (u32 0, u32 1, byte 1) and 13 doubles: three axes, a translation in
+    metres and a scale, here always 1. They are the component's position in the assembly (all 1593 agree with the
+    tree, the ones in subassemblies too).
+  - Several face references can stand before one component (317 times, up to 111). Where the last one names no face of the
+    part, an earlier one often does: the nearest in most files, the 12th in one.
+  - `moDerivedSurfIdRep_c,<feature>,<moEndFaceSurfIdRep_c,...>` is a face made from another one. The face's attribute
+    starts with 55 and that feature id (22 of 22) and holds the record of the inner reference (20 of 22).
+  - A width mate names four faces, two of each component, as a, a, b, b or as a, b, a, b (both occur).
 - Helix forms: type 163 is the SURFACE helix form (axis_pt, axis_dir, hand, turns, pitch, gap, tol) and 184 the
   CURVE form (axis_pt, axis_dir, point, hand, turns, pitch, tol): the reference has the two swapped.
 - B-surfaces flagged periodic are stored unwrapped; faces bounded only by ring edges need them treated as
