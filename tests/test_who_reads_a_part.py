@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,21 @@ from test_who_follows_what import _recoverable, _total
 
 MARK = "only in the file that is not read"
 COPY, HELD = 10 ** 3, 20 ** 3  # (mm3: the part as the assembly has it, and as its file does)
+
+LIBRARY = {Path.resolve.__code__.co_filename, os.path.realpath.__code__.co_filename}
+
+
+def _follows_links() -> bool:
+    """Whether the call being noted is made by Path.resolve or realpath itself: Python 3.12 ends each resolve with a stat."""
+    f = sys._getframe(2)
+    while f is not None:
+        name, file = f.f_code.co_name, f.f_code.co_filename
+        if file in LIBRARY and name in ("resolve", "realpath"):
+            return True
+        if file not in LIBRARY and not (name == "call" and Path(file).parent == Path(__file__).parent):  # (`call`: what notes the calls)
+            return False
+        f = f.f_back
+    return False
 
 
 class Kit:
@@ -68,7 +84,7 @@ class Kit:
             real = getattr(owner, name)
 
             def call(*a, _real=real, _name=name, **kw):
-                if any(isinstance(p, (str, Path)) and os.path.normcase(p) == key for p in a[:2]):
+                if any(isinstance(p, (str, Path)) and os.path.normcase(p) == key for p in a[:2]) and not _follows_links():
                     self.looked.append(_name)
                 return _real(*a, **kw)
             self.monkeypatch.setattr(owner, name, call)
@@ -193,6 +209,26 @@ def test_a_part_that_was_not_read_stays_as_the_assembly_has_it(tmp_path, monkeyp
 def _close_the_parts(k: Kit) -> None:
     for n in [n for n, d in S.APP.documents.items() if getattr(d, "kind", "part") == "part"]:
         k.do("close_document", name=n)
+
+
+def test_the_table_sees_a_look_at_the_file(tmp_path, monkeypatch, share):  # noqa: F811
+    """What it leaves out is only following links, however the disk is asked."""
+    k = Kit(tmp_path, monkeypatch, share, "outside", 0, "ui")
+
+    def resolve(self, strict=False, _real=Path.resolve):  # (as in Python 3.12, whichever this is)
+        got = _real(self, strict)
+        got.stat()
+        return got
+    resolve.__code__ = resolve.__code__.replace(co_filename=min(LIBRARY))
+    monkeypatch.setattr(Path, "resolve", resolve)
+    k.far.resolve()
+    os.path.realpath(k.far)
+    assert k.looked == []
+    for look in (k.far.exists, k.far.is_file, k.far.stat, lambda: os.stat(k.far), lambda: os.path.exists(k.far),
+                 lambda: os.access(k.far, os.R_OK), lambda: sources.same_place(k.far, k.path)):
+        k.looked.clear()
+        look()
+        assert k.looked
 
 
 @pytest.mark.parametrize("depth", [0, 1, 2])
@@ -415,3 +451,115 @@ def test_a_folder_is_followed_once_until_a_document_gets_another_file(tmp_path, 
     for _ in range(3):
         top._followed()
     assert not asked
+
+
+# ------------------------------------------------------------------- the grant follows the file, not what is put in its place
+
+
+def _named(folder: Path, monkeypatch) -> Path:
+    """An assembly the user has open, outside the agent workspace; its part is in the folder `sub`."""
+    monkeypatch.setenv("OPENSWX_DOCUMENTS", str(folder))
+    ui("files_roots")
+    path = _rig(folder / "A", _file(folder / "A" / "sub" / "P.oswprt", 10))
+    (folder / "ws").mkdir()
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(folder / "ws"))
+    ui("open_part", path=str(path))
+    return path
+
+
+@pytest.mark.parametrize("key,name,then", [("A/sub/P.oswprt", "Q.oswprt", "A/sub/Q.oswprt"), ("A/sub", "parts", "A/parts/P.oswprt")])
+def test_edit_part_opens_the_file_of_a_renamed_part(tmp_path, monkeypatch, key, name, then):
+    _named(tmp_path, monkeypatch)
+    ui("files_rename", root="local", key=key, name=name)
+    got = ui("edit_in_context", component="P-1")
+    assert "warning" not in got and Path(S.APP.doc.path).samefile(tmp_path / then)
+    ui("close_document")  # (and it is read again)
+    assert S.APP.active_doc.components[0].source.may_be_read()
+
+
+def test_a_rename_gives_no_grant(tmp_path, monkeypatch):
+    _named(tmp_path, monkeypatch)
+    s = S.APP.asm.components[0].source
+    s.granted = None
+    ui("files_rename", root="local", key="A/sub/P.oswprt", name="Q.oswprt")
+    assert Path(s.file).name == "Q.oswprt" and not s.may_be_read()
+
+
+def _link(link: Path, folder: Path) -> None:
+    """A link to `folder`, as a junction on Windows (those need no setting)."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(folder), str(link))
+    else:
+        link.symlink_to(folder, target_is_directory=True)
+
+
+@pytest.mark.parametrize("then", ["close", "rename", "save as"])
+@pytest.mark.parametrize("depth", [0, 1])
+def test_a_folder_that_became_a_link_is_not_read(tmp_path, monkeypatch, depth, then):
+    ws, far = tmp_path / "ws", _file(tmp_path / "far" / "P.oswprt", 20)
+    monkeypatch.setenv("OPENSWX_DOCUMENTS", str(tmp_path))
+    ui("files_roots")
+    path = _rig(ws, _file(ws / "in" / "sub" / "P.oswprt", 10))
+    if depth:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        d["components"][0]["file"] = str(ws / "in" / "sub" / "P.oswprt")
+        path.write_text(json.dumps({**d, "components": [{"name": "S-1", "part": d, "x": [0.0] * 6}]}), encoding="utf-8")
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
+    S.call("open_part", {"path": str(path)}, "agent")
+    asm = S.APP.asm
+    S.call("open_part", {"path": str(ws / "in" / "sub" / "P.oswprt")}, "agent")
+    shares._parts.clear()
+    shutil.rmtree(ws / "in" / "sub")
+    _link(ws / "in" / "sub", far.parent)
+    if then == "rename":
+        ui("files_rename", root="local", key="ws/in", name="on")
+    elif then == "save as":
+        ui("save_part", path=str(ws / "Other.oswprt"))
+    ui("close_document")
+    assert asm.components[0].doc(S.APP.documents).body.volume == pytest.approx(10 ** 3)
+    assert os.path.normcase(far.resolve()) not in shares._parts
+
+
+@pytest.mark.parametrize("depth", [0, 1])
+def test_a_part_reached_through_a_link_is_read_again(tmp_path, depth):
+    block = _file(tmp_path / "real" / "P.oswprt", 10)
+    _link(tmp_path / "link", block.parent)
+    path = _naming(tmp_path / "a", tmp_path / "link" / "P.oswprt")
+    if depth:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**d, "components": [{"name": "S-1", "part": d, "x": [0.0] * 6}]}), encoding="utf-8")
+    ui("open_part", path=str(path))
+    asm = S.APP.asm
+    ui("open_part", path=str(tmp_path / "link" / "P.oswprt"))
+    _deeper(30)
+    ui("save_part")
+    ui("close_document")
+    assert asm.components[0].doc(S.APP.documents).body.volume == pytest.approx(10 * 10 * 30)
+
+
+@pytest.mark.parametrize("late", ["Rig.oswasm", "Block.oswprt", "Peg.oswprt"])
+def test_a_file_that_appears_while_packing_is_not_replaced(rig, tmp_path, monkeypatch, late):  # noqa: F811
+    ui("open_part", path=str(rig))
+    out, real = tmp_path / "out", Path.mkdir
+
+    def mkdir(self, *a, **kw):  # (the folder is made after the check, before the first file)
+        real(self, *a, **kw)
+        if self == out:
+            (out / late).write_text("mine", encoding="utf-8")
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    with pytest.raises(S.CommandError, match=rf"nothing was packed: {late} in .*Choose another folder, or give a prefix or suffix"):
+        ui("pack_and_go", folder=str(out))
+    assert _files(out) == [late] and (out / late).read_text(encoding="utf-8") == "mine"
+
+
+def test_a_part_shows_its_file_again_once_its_document_is_saved_elsewhere(rig):  # noqa: F811
+    parts = rig.parent / "parts"
+    ui("open_part", path=str(rig))
+    ui("open_part", path=str(parts / "Block.oswprt"))
+    _deeper(30)
+    ui("save_part")
+    _deeper(50)
+    ui("save_part", path=str(parts / "Other.oswprt"))
+    ui("activate_document", name="Rig")
+    assert _total() == pytest.approx(2 * 10 * 10 * 30 + 5 ** 3)

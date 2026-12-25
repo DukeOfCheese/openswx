@@ -973,7 +973,7 @@ class AssemblyDocument(sources.HasPath):
                     self.__dict__.pop("_ent_cache", None)
                     self.__dict__.pop("_cut_cache", None)
                 if s.may_be_read():
-                    x.grant()
+                    x.grant(s.granted[1])
                 return x
         return s
 
@@ -1209,11 +1209,11 @@ class AssemblyDocument(sources.HasPath):
         self.solve()
         return missing
 
-    def _read_own_file(self, s: Source, within: Path | None, cache: dict | None = None, newer: bool = True) -> tuple[bool, str | None]:
+    def _read_own_file(self, s: Source, within: Path | None, cache: dict | None = None, again: bool = False) -> tuple[bool, str | None]:
         """The one way the file of a part is read for this assembly: gives `s` what it holds now, or leaves it to the
         document open from it. Returns (whether it did, why the file was not looked for or used). `within`: the agent
-        workspace, when an agent asks. newer=False: a file of a newer openswx is not taken."""
-        f, why = self._permit(s, within)
+        workspace, when an agent asks. again: only the very file that was granted, and not one of a newer openswx."""
+        f, why = self._permit(s, within, again)
         if f is None:
             return False, why
         if s.open_in(self.live_docs) is not None:
@@ -1229,12 +1229,12 @@ class AssemblyDocument(sources.HasPath):
             if cache[f] is not None:
                 shares.note_file(f)
         d = cache[f]
-        if d is None or not newer and (migrate.newer(d, PART_FORMAT) or migrate.newer(d, FORMAT)):
+        if d is None or again and (migrate.newer(d, PART_FORMAT) or migrate.newer(d, FORMAT)):
             return False, NOT_OURS
         s.part = d
         return True, None
 
-    def _permit(self, s: Source, within: Path | None) -> tuple[Path | None, str | None]:
+    def _permit(self, s: Source, within: Path | None, again: bool = False) -> tuple[Path | None, str | None]:
         """The one place that says whether the file of `s` may be read for whoever acts (`within`: see _read_own_file); if
         so, `s` gets the grant that later reading asks for, also while there is no such file. Returns (the file, links
         followed, or None when it may not be looked at, why it may not be read)."""
@@ -1246,6 +1246,8 @@ class AssemblyDocument(sources.HasPath):
             s.file = os.path.abspath(f)
             return None, shares.why_not(f)
         f = f.resolve()
+        if again and (s.granted is None or sources.path_key(f) != s.granted[1]):  # (a folder in its path is a link to another place now)
+            return None, None
         s.file = str(f)
         if not shares.inside(f, within) and not shares.may_insert(str(f)):  # (or one the user loaded)
             return f, shares.OUTSIDE
@@ -1269,7 +1271,7 @@ class AssemblyDocument(sources.HasPath):
         """Read the file of `s`, which has a grant, again as `refresh_from_files` does; the copy stays when that may or can
         not be done."""
         from openswx.session import agent_workspace
-        read, _ = self._read_own_file(s, agent_workspace(), newer=False)
+        read, _ = self._read_own_file(s, agent_workspace(), again=True)
         s.missing = s.missing and not read
 
     def _followed(self) -> dict:

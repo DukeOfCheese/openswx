@@ -73,6 +73,11 @@ def file_keys(doc) -> set[str]:
     return got[1]
 
 
+def _real_of(path, keys: set[str]) -> str:
+    """Of the `file_keys` of a document whose file was `path`: the one with links followed, as they were at that time."""
+    return next(iter(keys - {path_key(path)}), path_key(path))
+
+
 def _index(docs) -> tuple[dict, dict]:
     """({id of an open document: its tab name}, {file key: the document open from it})."""
     stamp = (docs.changes, HasPath.paths_changed) if isinstance(docs, OpenDocs) else None
@@ -172,22 +177,23 @@ class Source:
         self.loaded = None  # the document made from `part`, to show it while none is open
         self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self.unsaved = False  # `part` has changes that `file` does not have (a recovered assembly)
-        self.granted = None  # the one file that may be read again for it (see `grant`); None: no file may
+        self.granted: tuple | None = None  # the one file that may be read again for it (see `grant`); None: no file may
         self.holder = None  # (a weak reference to the assembly: it never follows itself)
         self._found: tuple = (None, None, ())
         with _MU:
             _ALL.add(self)
 
-    def grant(self) -> None:
+    def grant(self, real: str | None = None) -> None:
         """Its file, as it is now, may be read again later: only for who may read it as the assembly is opened or the part is put
         in it (AssemblyDocument._permit), or once that very file has been open in a tab. With another `file` or `base` the
-        grant is gone, and a source has none to begin with, wherever it comes from."""
+        grant is gone, and a source has none to begin with, wherever it comes from. `real`: the key of that file with the
+        links followed that were there at the time (None: its path has none); a re-read that ends elsewhere is not made."""
         p = whole(self.file, self.base)
-        self.granted = path_key(p) if p is not None else None
+        self.granted = (path_key(p), real or path_key(p)) if p is not None else None
 
     def may_be_read(self) -> bool:
         p = whole(self.file, self.base) if self.granted is not None else None
-        return p is not None and self.granted == path_key(p)
+        return p is not None and self.granted[0] == path_key(p)
 
     def keys(self) -> tuple:
         if self._found[:2] != (self.file, self.base):
@@ -260,6 +266,8 @@ def saved(doc, was: str | None) -> None:
     """`doc` was written to its `path`; `was`: the file it had before. What followed it while it had no file has that
     file now. A copy edited in place of a part, or a part saved under another name, goes its own way: what it was of
     keeps its own file and shows that."""
+    before = doc.__dict__.get("_file_keys")  # (of the file it had, unless it was asked for since)
+    real = _real_of(was, before[1]) if was and before is not None and before[0] == str(was) else None
     keys = file_keys(doc)
     for s in every():
         if s.doc is doc:
@@ -273,7 +281,8 @@ def saved(doc, was: str | None) -> None:
         old = set(_keys(str(was), None)) - keys
         for s in every() if old else ():
             if not s.unsaved and old & set(s.keys()):
-                s.grant()  # (it was open here)
+                if real is not None:  # (it was open here)
+                    s.grant(real)
                 _reread(s)
 
 
@@ -298,7 +307,7 @@ def closed(doc) -> None:
             elif not s.unsaved:  # (the file can be there again)
                 _reread(s)
         elif keys and not s.unsaved and keys & set(s.keys()):
-            s.grant()
+            s.grant(_real_of(doc.path, keys))
             _reread(s)
 
 
@@ -345,11 +354,15 @@ def moved(old: Path, new: Path) -> None:
             s.doc = None  # (a tab with an unchanged copy stands for nothing now; a changed one is saved to a new file)
             _reread(s)
             s.missing = False
+    links = [path_key(p.parent.resolve() / p.name) for p in (old, new)]
     for s in every():
         k = next((k for k in s.keys() if k == was or k.startswith(was.rstrip("/") + "/")), None)
         if k is not None:
             rest = k[len(was):].strip("/")
+            real = s.granted[1] if s.may_be_read() else None
             s.file, s.base = str(new / _cased(s, rest)) if rest else str(new), None
+            if real is not None:  # (it is the same file, in its new place)
+                s.grant(links[1] + real[len(links[0]):] if (real + "/").startswith(links[0] + "/") else real)
             s._changed()
 
 

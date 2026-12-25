@@ -345,18 +345,34 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
     ready = {name for name, what in files if (out / name).is_file() and there(out / name, what)}
     taken = [name for name, _ in files if {sources.path_key(out / name), sources.path_key(shares.real(out / name, doc))} & its_own
              or name not in ready and os.path.lexists(out / name)]
-    if taken:
+
+    def refuse(taken):
         more = f" and {len(taken) - 5} more" if len(taken) > 5 else ""
-        raise DocumentError(f"nothing was packed: {', '.join(taken[:5])}{more} in {out} would be replaced, and may be a part's own file "
-                            f"or hold something else. Choose another folder, or give a prefix or suffix")
+        return DocumentError(f"nothing was packed: {', '.join(taken[:5])}{more} in {out} would be replaced, and may be a part's own file "
+                             f"or hold something else. Choose another folder, or give a prefix or suffix")
+    if taken:
+        raise refuse(taken)
     out.mkdir(parents=True, exist_ok=True)
-    for name, what in files:
-        if name in ready:
-            continue
-        if isinstance(what, Path):
-            shutil.copyfile(what, out / name)
-        else:
-            safefile.write_text(out / name, what)
+    made = []
+    try:
+        for name, what in files:
+            if name in ready:
+                continue
+            try:
+                new = open(out / name, "xb")
+            except FileExistsError:  # (it came there since the check)
+                raise refuse([name]) from None
+            made.append(out / name)
+            with new:
+                if isinstance(what, Path):
+                    with open(what, "rb") as held:
+                        shutil.copyfileobj(held, new)
+                else:
+                    new.write(what.replace("\n", os.linesep).encode("utf-8"))
+    except BaseException:
+        for p in made:
+            p.unlink(missing_ok=True)
+        raise
     written = [str(out / name) for name, _ in files]
     if zip_file:
         base = str(safefile.with_ext(zip_file, ".zip"))[:-4]
