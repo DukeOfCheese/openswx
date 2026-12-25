@@ -130,7 +130,7 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
               "<h2>Mesh</h2>", _table([("Mesh", kind), ("Element size", f"{_num(r.get('element_size'))} mm"), ("Elements", r.get("elements")),
                                        ("Nodes", r.get("nodes")), ("Degrees of freedom", r.get("dofs"))]),
               f"<p class='muted'>{about} Halve the element size and compare before relying on a peak value.</p>",
-              "<h2>Results</h2>", _table([("Maximum displacement", f"{_num(r.get('max_displacement'))} mm"),
+              "<h2>Results</h2>", f"<p><b>Warning:</b> {html.escape(r['warning'])}</p>" if r.get("warning") else "", _table([("Maximum displacement", f"{_num(r.get('max_displacement'))} mm"),
                                           ("Maximum von Mises stress", f"{_num(r.get('max_von_mises'))} MPa"),
                                           ("Result", verdict),
                                           ("Applied load", f"{[round(a, 4) for a in applied]} N"),
