@@ -764,7 +764,7 @@ def _build_structural_separate(body, E: float, nu: float, element_size, target_e
 
     def shapes(face, points, _ax):
         """(nodes, weights) of points on a face in its own body's grid, which moves them as the cell they lie in. A cell
-        that is less than a third filled is too soft to be pushed on: the nearest one that is filled is carried on there."""
+        that is less than 35% filled is too soft to be pushed on: the nearest one that is filled is carried on there."""
         from scipy.spatial import cKDTree
         q = body_of(face, solids)
         m, at = subs[q], lookup[q]
