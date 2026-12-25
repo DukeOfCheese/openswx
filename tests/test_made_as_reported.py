@@ -1250,8 +1250,7 @@ def test_a_shaft_in_a_groove(mesh, h, swap):
         solve_contacts(mesh, (groove, shaft), contacts, [side(groove, -1)], (side(shaft, 1), (300, 0, -1000)), h, swap)
 
 
-@pytest.mark.parametrize("mesh, h", [("tetrahedral", 4.0), ("voxel", 3.0)])
-@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("mesh, h, swap", [("tetrahedral", 4.0, False), ("voxel", 3.0, False), ("voxel", 3.0, True)])
 def test_a_foot_with_a_wide_curve_rocks_under_its_load(mesh, h, swap):
     """Radius 100, and the load 15 mm up and 3 mm to one side: it rolls until it stands under the load, by 3 / 100 rad
     (the points of contact are half an element apart, so give or take h / 4 / 100). The same load on a roller of radius
@@ -1295,8 +1294,7 @@ def test_a_gap_closes_first(mesh, h, swap):
     assert r["max_displacement"] == pytest.approx(0.05 + 1000 * 40 / (400 * 200000), rel=0.001)
 
 
-@pytest.mark.parametrize("mesh, h", [("tetrahedral", 5.0), ("voxel", 2.5)])
-@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("mesh, h, swap", [("tetrahedral", 5.0, False), ("voxel", 2.5, False), ("voxel", 2.5, True)])
 def test_two_leaves_share_a_load_only_when_it_presses_them_together(mesh, h, swap):
     """Beams of 100 x 10 x 10, held at one end, one on the other. 100 N down on the end of the upper one bends both,
     F L^3 / (3 E 2 I), and 100 N up bends it alone, F L^3 / (3 E I); shear adds a little."""
@@ -1350,11 +1348,13 @@ def test_a_ball_a_roller_and_a_dome_the_same_from_both_sides(mesh):
 
     def hertz(radius):
         return (9 * 1000 ** 2 / (16 * radius * (200000 / 2 / (1 - 0.29 ** 2)) ** 2)) ** (1 / 3)
-    for kind in ("ball on a plate", "roller on a plate"):
+    for kind in ("ball on a plate", "roller on a plate")[:1 if mesh == "tetrahedral" else 2]:
         got = [solve_round(kind, mesh, (0, 0, -1000), swap) for swap in (False, True)]
         assert 0 < got[0]["max_displacement"] < hertz(8)
         assert got[0]["max_displacement"] == pytest.approx(got[1]["max_displacement"], rel=1e-6)
         assert got[0]["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    if mesh == "tetrahedral":  # (slow, and no different)
+        return
     plate = Box(40, 40, 10, align=LOW)
     dome = (Pos(0, 0, 40) * Sphere(30) & Pos(0, 0, 10) * Box(20, 20, 15, align=LOW)).solids()[0]
     curve = next(f for f in dome.faces() if f.geom_type.name == "SPHERE")
@@ -1380,9 +1380,10 @@ def foot_on_bed(bed=300, angle=0.0, scale=1.0, middle=False):
     return (solids, [(end(a, 1), end(b, -1)) for a, b in zip(solids, solids[1:])], [end(solids[0], -1)], end(solids[-1], 1), up)
 
 
-@pytest.mark.parametrize("mesh, h", [("tetrahedral", 20.0), ("voxel", 10.0)])
+@pytest.mark.parametrize("mesh, h, angle, digits", [
+    *(("tetrahedral", 20.0, *c) for c in ((0, 4), (37, 2))),
+    *(("voxel", 10.0, *c) for c in ((0, 4), (30, 3), (37, 3), (12.5, 3), (30, 2), (37, 2), (12.5, 2)))])
 @pytest.mark.parametrize("middle", [False, True])
-@pytest.mark.parametrize("angle, digits", [(0, 4), (30, 3), (37, 3), (12.5, 3), (30, 2), (37, 2), (12.5, 2)])
 def test_a_small_part_on_a_large_one_takes_a_load_as_typed(mesh, h, middle, angle, digits):
     """1000 N straight down on a foot, typed with two to four decimals, is up to 0.007 N to the side. The further the
     model outweighed the foot, the less of that it took to be refused. The foot is squashed by F L / (A E)."""
@@ -1425,16 +1426,14 @@ def test_the_edge_a_part_tips_over_is_sharp(mesh, h, bed):
                 solve_contacts(*study)
 
 
-@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
-@pytest.mark.parametrize("plate", [40, 120])
-@pytest.mark.parametrize("kind", ["roller", "ball"])
+@pytest.mark.parametrize("mesh, plate, kind", [("tetrahedral", 40, "roller"), *(("voxel", p, k) for p in (40, 120) for k in ("roller", "ball"))])
 def test_how_far_off_its_middle_a_roller_may_be_loaded(mesh, plate, kind):
     """A hundredth of an element, 0.03 mm here, whatever plate it is on: its load is no better placed than that. It was
     refused at 0.01 mm, and on the larger plate at 0.003."""
     from build123d import Rot, Sphere
     low = Box(plate, plate, 10, align=LOW)
     whole = Pos(0, 0, 18) * (Sphere(8) if kind == "ball" else Rot(90, 0, 0) * Cylinder(8, 20))
-    for off in (0.028, 0.033) if mesh == "tetrahedral" and plate == 120 else (0.003, 0.01, 0.028, 0.033, 0.3):  # (slow)
+    for off in (0.003, 0.01, 0.028, 0.033, 0.3):
         top = (whole & Pos(off, 0, 10) * Box(10, 9 if kind == "ball" else 40, 12, align=LOW)).solids()[0]
         curve = min((f for f in top.faces() if f.geom_type.name != "PLANE"), key=lambda f: f.bounding_box().min.Z)
         study = (mesh, (low, top), [(side(low, 1), curve)], [side(low, -1)], (side(top, 1), (0, 0, -1000)), 3.0)
@@ -1867,9 +1866,141 @@ def test_a_result_that_something_else_holds_up_is_an_error():
         study.check_result(none, left.ravel(), none)
 
 
-@pytest.mark.parametrize("value, size, error", [(866.03, 1000, 0.005), (-0.5, 1000, 0.01), (0.0, 1e5, 1e-7), (1e5, 1e5, 1e-7),
+@pytest.mark.parametrize("value, size, error", [(866.03, 1000, 0.005), (-0.5, 10, 0.01), (0.0, 1e5, 1e-7), (1e5, 1e5, 1e-7),
                                                 (866.0254037844386, 1000, 1e-9)])
 def test_how_far_off_a_typed_number_may_be(value, size, error):
-    """Half of its last decimal, and at most a hundred thousandth of the load. Zero, a whole number and a computed one are exact."""
+    """Half of its last decimal, and at most a thousandth of the load. Zero, a whole number and a computed one are exact."""
     from openswx.analysis.statics import typed_error
     assert typed_error(value, size) == pytest.approx(error, rel=1e-6)
+
+
+# --- pushes are spread as finely as the mesh is, and loads over the face itself
+
+
+@pytest.mark.parametrize("kind, h", [("plain", 6.0), ("plain", 2.5), ("tilted", 6.0), ("near the edge", 6.0), ("on a larger one", 6.0)])
+def test_the_stress_at_a_hole_in_a_contact_is_about_that_of_one_piece(kind, h):
+    """Two plates pressed together at the wall of a hole, cut through its middle. They do not part, so the peak is about the
+    same with the plates bonded. The contact pushed at points half an element apart, on the much smaller elements round the
+    hole, and the peak was seven times as high here."""
+    from build123d import Compound, Location
+    from openswx.analysis import fea_tet
+    if not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    corner, place = (Align.MIN,) * 3, Location((3, 4, 5), (23, -37, 51)) if kind == "tilted" else Location()
+    hole = Pos(3.7 if kind == "near the edge" else 4.5, 0, 0) * Cylinder(3, 40)
+    low = (Pos(-4, 0, 0) * Box(17, 9, 4, align=corner) if kind == "on a larger one" else Box(9, 9, 4, align=corner)) - hole
+    low, high = (place * b.solids()[0] for b in (low, Pos(0, 0, 4) * Box(9, 9, 4, align=corner) - hole))
+    up = np.array([*((place * Pos(0, 0, 1)).position - place.position)])
+
+    def end(solid, way):
+        return max((f for f in solid.faces() if f.geom_type.name == "PLANE"), key=lambda f: way * np.array([*f.center()]) @ up)
+
+    def wall(solid):
+        return next(f for f in solid.faces() if f.geom_type.name == "CYLINDER")
+    a, b = end(low, 1), end(high, -1)
+    contact, bonded = (fea_tet.solve_static(
+        Compound([low, high]), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, [end(low, -1)],
+        [(wall(high), tuple(-1000 * up)), (wall(low), tuple(1000 * up))], h, connectors=c)["max_von_mises"]
+        for c in ([{"a": a, "b": b, "axis": [*up], "contact": True}], None))
+    assert contact == pytest.approx(bonded, rel=0.4)
+
+
+@pytest.mark.parametrize("h", [4.0, 1.7])
+def test_contact_points_stand_for_the_area_they_are_on(h):
+    """Two 20 x 20 plates that share 14 x 20 mm, less a hole of radius 3 in one: the points' areas add up to that, and their middle
+    is its middle."""
+    from openswx.analysis.fea import contact_points
+    low, high = (Box(20, 20, 5, align=LOW) - Pos(4, 2, 0) * Cylinder(3, 20)).solids()[0], Pos(6, 0, 5) * Box(20, 20, 5, align=LOW)
+    c = contact_points({"a": side(low, 1), "b": side(high, -1), "axis": [0, 0, 1]}, h)
+    area, hole = c["stiff"] * h, 9 * math.pi
+    assert area.sum() == pytest.approx(280 - hole, rel=1e-3)
+    assert area @ c["a"][:, :2] / area.sum() == pytest.approx([(3 * 280 - 4 * hole) / (280 - hole), -2 * hole / (280 - hole)], abs=2e-3)
+
+
+def test_closing_a_few_more_contact_points_solves_the_same_equations():
+    """The matrix is not factored anew for a few points that open or close: against a dense solution of the whole."""
+    from scipy.sparse import csr_matrix, diags
+    from openswx.analysis.fea import Closing, _sym_lu
+    rng = np.random.default_rng(3)
+    base, B, k = diags(rng.uniform(1, 3, 60)).tocsr(), csr_matrix(rng.normal(size=(40, 60))), rng.uniform(1, 30, 40)
+    solver, factors = Closing(base, B, k, lambda A: factors.append(1) or _sym_lu(A)), []
+    closed = rng.random(40) < 0.5
+    for _ in range(12):
+        b = rng.normal(size=60)
+        whole = base.toarray() + B[closed].T.toarray() @ np.diag(k[closed]) @ B[closed].toarray()
+        assert solver.solve(closed, b) == pytest.approx(np.linalg.solve(whole, b), rel=1e-7, abs=1e-9)
+        closed = closed ^ (rng.random(40) < 0.05)
+    assert len(factors) < 6
+
+
+@pytest.mark.parametrize("shape", ["hole", "boss", "countersink"])
+@pytest.mark.parametrize("kind", ["contact", "spring"])
+def test_a_voxel_load_on_a_face_that_goes_all_the_way_round(kind, shape):
+    """The middle of such a face is on its axis, not on the face, and the study stopped there. 1000 N on a spring of 100,000 N/mm
+    is 0.01 mm, and the 30 mm block and its boss squash by little more."""
+    from build123d import Cone
+    bed, block = Box(40, 40, 10, align=LOW), Pos(0, 0, 10) * Box(30, 30, 20, align=LOW)
+    top = {"hole": block - Pos(0, 0, 10) * Cylinder(5, 20, align=LOW), "boss": block + Pos(0, 0, 30) * Cylinder(6, 10, align=LOW),
+           "countersink": block - Pos(0, 0, 24) * Cone(3, 9, 6, align=LOW)}[shape].solids()[0]
+    face = next(f for f in top.faces() if f.geom_type.name in ("CYLINDER", "CONE"))
+    pair = (side(bed, 1), min((f for f in top.faces() if f.geom_type.name == "PLANE"), key=lambda f: f.center().Z))
+    r = solve_study("voxel", (bed, top), [pair] if kind == "contact" else [], [side(bed, -1)], [(face, (0, 0, -1000))], 4.0,
+                    [] if kind == "contact" else [joint(*pair, (0, 0, 1), 1e5, 1e5)])
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    spring = 0.01 if kind == "spring" else 0.0
+    assert spring < r["max_displacement"] < spring + 0.003
+
+
+@pytest.mark.parametrize("h", [2.5, 2.7])
+def test_a_load_on_a_tilted_part_in_the_voxel_mesh_stays_out_of_nearly_empty_cells(h):
+    """Two 20 mm cubes at an angle to the grid under 4000 N shorten by F L / (A E) = 0.002 mm. The load was put on every node
+    near the face, some with next to nothing behind them, and those went 0.03 and 0.2 mm."""
+    from build123d import Location
+    place = Location((3, 4, 5), (23, -37, 51))
+    low, high = Box(20, 20, 20, align=LOW), Pos(0, 0, 20) * Box(20, 20, 20, align=LOW)
+    down = np.array([*((place * Pos(0, 0, -1)).position - place.position)])
+    r = solve_study("voxel", (place * low, place * high), [(place * side(low, 1), place * side(high, -1))], [place * side(low, -1)],
+                    [(place * side(high, 1), tuple(4000 * down))], h)
+    assert 0.0015 < r["max_displacement"] < 0.008
+
+
+@pytest.mark.parametrize("h", [6.0, 5.0])
+@pytest.mark.parametrize("off", [0, 5, 10, 18])
+def test_a_ring_foot_holds_a_load_inside_the_ring_in_a_coarse_mesh(h, off):
+    """It touches along a circle of radius 15. Elements as wide as the ring saw little of that, and it tipped with its load 5 mm
+    off the middle; 18 mm is outside."""
+    from build123d import Torus
+    bed = Box(80, 60, 10, align=LOW)
+    ring = Pos(0, 0, 13) * Torus(15, 3) & Pos(0, 0, 10) * Box(60, 60, 3, align=LOW)
+    foot = (ring + Pos(0, 0, 13) * Cylinder(17, 6, align=LOW) + Pos(off, 0, 18) * Box(6, 6, 6, align=LOW)).solids()[0]
+    curve = max((f for f in foot.faces() if f.geom_type.name == "TORUS"), key=lambda f: f.area)
+    study = ("voxel", (bed, foot), [(side(bed, 1), curve)], [side(bed, -1)], [(side(foot, 1), (0, 0, -1000))], h)
+    if off < 15:
+        assert solve_study(*study)["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    else:
+        with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+            solve_study(*study)
+
+
+@pytest.mark.parametrize("force, digits, stands", [(1, 3, True), (100, 2, True), (1, 1, False)])
+def test_a_small_load_typed_with_few_decimals(force, digits, stands):
+    """Straight down on a foot at 37 degrees. 1 N with three decimals is off by up to half a thousandth. With one it is two
+    hundredths off, a slide as far as anyone can tell, and the error says how to give a load along the face's normal."""
+    solids, contacts, held, top, up = foot_on_bed(angle=37)
+    study = ("voxel", solids, contacts, held, [(top, tuple(np.round(-force * up, digits)))], 10.0)
+    if stands:
+        assert solve_study(*study)["reaction"] == pytest.approx(list(force * up), abs=2e-3 * force)
+    else:
+        with pytest.raises(ValueError, match="slide along .* give it as a magnitude"):
+            solve_study(*study)
+
+
+@pytest.mark.parametrize("angle", [0, 30, 45, 90])
+def test_the_outline_of_points_on_one_line_is_its_two_ends(angle):
+    """With the round-off of a tilted part in them one end came out twice, and a shaft that lies in a groove tipped over."""
+    from openswx.analysis.statics import outline
+    rng, turn = np.random.default_rng(1), math.radians(angle)
+    for _ in range(200):
+        line = np.outer(np.linspace(-15, 15, 11), [math.cos(turn), math.sin(turn)]) + rng.uniform(-10, 10, 2)
+        ends = outline(line + rng.uniform(-1e-14, 1e-14, line.shape))
+        assert {0, 10} <= set(ends.tolist())

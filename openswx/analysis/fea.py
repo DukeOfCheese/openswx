@@ -338,17 +338,95 @@ def _lowest(f, lo: float, mid: float, hi: float) -> float:
     return x[1]
 
 
-def contact_points(con: dict, h: float) -> dict:
-    """The places where the two faces of a contact lie over each other, seen along its axis, half an element apart:
-    a grid, the outlines (their corners decide when a part tips over the edge) and, on a curved face, the crests, where
-    it touches first. Nothing is taken beyond the edge of either face, and the places do not depend on which face comes
-    first. Returns ax, the points on each face (a, b), the gap between them (negative where they overlap), the angle in
-    degrees between the faces there, the outward normals of both (na, nb), and the area each stands for."""
+def clip(poly: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """What is left of each convex polygon (P, corners, 2) on the left of its line a to b. A corner may be there more than once,
+    so that all have as many."""
+    after, along = np.roll(poly, -1, axis=1), (b - a)[:, None]
+    d, d1 = (along[..., 0] * (q[..., 1] - a[:, None, 1]) - along[..., 1] * (q[..., 0] - a[:, None, 0]) for q in (poly, after))
+    cross = d * d1 < 0
+    at = poly + np.where(cross, d / np.where(cross, d - d1, 1.0), 0.0)[..., None] * (after - poly)
+    keep = np.stack([d >= 0, cross], 2).reshape(len(poly), -1)
+    most = max(1, int(keep.sum(axis=1).max(initial=1)))
+    order = np.argsort(~keep, axis=1, kind="stable")[:, :most]
+    order = np.where(np.arange(most) < keep.sum(axis=1)[:, None], order, order[:, :1])  # (filled up with its first corner)
+    return np.take_along_axis(np.stack([poly, at], 2).reshape(len(poly), -1, 2), order[..., None], axis=1)
+
+
+def fans(poly: np.ndarray, middle: np.ndarray) -> np.ndarray:
+    """The areas of the triangles between the middle of each polygon (P, corners, 2) and its sides."""
+    v = poly - middle[:, None]
+    w = np.roll(v, -1, axis=1)
+    return 0.5 * (v[..., 0] * w[..., 1] - v[..., 1] * w[..., 0])
+
+
+def overlaps(A: np.ndarray, B: np.ndarray) -> tuple:
+    """Where the convex polygons A (n, corners, 2) and B lie over each other: (polygons, which of A, which of B)."""
+    A, B = (np.where((fans(T, T[:, 0]).sum(axis=1) < 0)[:, None, None], T[:, ::-1], T) for T in (A, B))
+    (alo, ahi), (blo, bhi) = ((T.min(axis=1), T.max(axis=1)) for T in (A, B))
+    pairs = [np.zeros((0, 2), int)]
+    for k in range(0, len(A), 500):
+        i, j = np.nonzero(((alo[k:k + 500, None] < bhi) & (ahi[k:k + 500, None] > blo)).all(axis=2))
+        pairs.append(np.column_stack([i + k, j]))
+    i, j = np.concatenate(pairs).T
+    poly = A[i]
+    for c in range(B.shape[1]):
+        poly = clip(poly, B[j, c], B[j, (c + 1) % B.shape[1]])
+    area, whole = fans(poly, poly[:, 0]).sum(axis=1), np.minimum(fans(A, A[:, 0]).sum(axis=1)[i], fans(B, B[:, 0]).sum(axis=1)[j])
+    on = area > 1e-9 * whole
+    return poly[on], i[on], j[on]
+
+
+def middles(poly: np.ndarray) -> np.ndarray:
+    """The centre of area of polygons (P, corners, 2)."""
+    part = fans(poly, poly[:, 0])[..., None]
+    return (part * (poly[:, :1] + poly + np.roll(poly, -1, axis=1))).sum(axis=1) / (3 * part.sum(axis=1))
+
+
+def outline_triangles(face) -> tuple:
+    """A face as triangles (n, 3, 3), for a mesh that does not have the face in it."""
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from build123d import Face
+    size = face.bounding_box().diagonal  # (of a copy: the triangles it is shown with may be coarser)
+    points, tri = Face(BRepBuilderAPI_Copy(face.wrapped, True, False).Shape()).tessellate(1e-4 * size, 0.1)
+    return np.array([[*p] for p in points])[np.array(tri)], None
+
+
+def spread_over(face, h: float) -> tuple[np.ndarray, np.ndarray]:
+    """Points over a face, at most h apart, and the part of its area each stands for: (points, weights). Their middle is the
+    face's own: whether a part tips over depends on where its load is."""
+    from build123d import CenterOf
+    T, _ = outline_triangles(face)
+    while True:  # halve the triangles across their longest side until none is longer than h
+        side = np.linalg.norm(np.roll(T, -1, axis=1) - T, axis=2)
+        k, row = np.argmax(side, axis=1), np.arange(len(T))
+        long = side[row, k] > h
+        if not long.any():
+            break
+        a, b, c = (T[row, (k + n) % 3][long] for n in range(3))
+        T = np.concatenate([T[~long], np.stack([a, 0.5 * (a + b), c], 1), np.stack([0.5 * (a + b), b, c], 1)])
+    at, w = T.mean(axis=1), np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1)
+    w = w / w.sum()
+    off = at - w @ at
+    miss = np.array([*face.center(CenterOf.MASS)]) - w @ at  # (of a curved face, whose triangles are flat)
+    return at, w * (1 + off @ (np.linalg.pinv(off.T @ (w[:, None] * off), rcond=1e-9) @ miss))
+
+
+def contact_points(con: dict, h: float, triangles=outline_triangles) -> dict:
+    """The places where the two faces of a contact lie over each other, seen along its axis, as close together as the mesh is
+    there: the corners and middles of the pieces that the faces' mesh triangles cut out of each other (their outline decides
+    when a part tips over the edge) and, on a curved face, the crests, where it touches first. Nothing is taken beyond the edge
+    of either face, and the places do not depend on which face comes first. triangles(face) -> (corners (n, 3, 3), the size of
+    the elements they are of, or None to cut the face up half an element apart). Returns ax, the points on each face (a, b), the
+    gap between them (negative where they overlap), the angle in degrees between the faces there, the outward normals of both
+    (na, nb), and the area each stands for over the size of the elements there (stiff)."""
     from build123d import Plane
+    from scipy.spatial import cKDTree
+    from openswx.analysis.statics import outline
     ax = contact_axis(con)
     line = ax if tuple(np.round(ax, 9)) > (0, 0, 0) else -ax  # (one frame for either order)
+    faces = (con["a"], con["b"]) if ax is line else (con["b"], con["a"])  # (in one order too, to the last digit)
     ways = []
-    for f in (con["a"], con["b"]):  # along the longest straight edge across the axis
+    for f in faces:  # along the longest straight edge across the axis
         for e in f.edges():
             if e.geom_type.name == "LINE":
                 t = np.array([*e.tangent_at(0)])
@@ -359,73 +437,114 @@ def contact_points(con: dict, h: float) -> dict:
     e1 /= np.linalg.norm(e1)
     frame = np.stack([e1, np.cross(line, e1), line])
     flat = Plane(origin=(0, 0, 0), x_dir=tuple(frame[0]), z_dir=tuple(frame[2]))
-    boxes = [flat.to_local_coords(f).bounding_box() for f in (con["a"], con["b"])]
+    boxes = [flat.to_local_coords(f).bounding_box() for f in faces]
     lo = np.max([[b.min.X, b.min.Y] for b in boxes], axis=0)
     hi = np.min([[b.max.X, b.max.Y] for b in boxes], axis=0)
-    none = {"ax": ax, "a": np.zeros((0, 3)), "b": np.zeros((0, 3)), "gap": np.zeros(0), "angle": np.zeros(0), "area": h * h / 4}
-    if (hi - lo < -1e-6).any():
+    none = {"ax": ax, "a": np.zeros((0, 3)), "b": np.zeros((0, 3)), "gap": np.zeros(0), "angle": np.zeros(0), "stiff": np.zeros(0)}
+    if (hi - lo < 1e-6).any():
         return none
-    size = np.maximum(hi - lo, 0)
-    n = np.maximum(4, np.ceil(size / (h / 2) - 1e-6)).astype(int)
-    while np.prod(n + 1) > 6000:
-        n = np.maximum(4, n * 0.8).astype(int)
-    inset = np.minimum(1e-5, size / 4)
-    us, vs = (np.linspace(lo[c] + inset[c], hi[c] - inset[c], n[c] + 1) for c in (0, 1))
-    step = float(max(size / n))
+    size = hi - lo
+    flats = [(np.array([*f.center()]), np.array([*f.normal_at(f.center())])) if f.geom_type.name == "PLANE" else None for f in faces]
 
-    def meet(uv):
-        """[(uv, height on a, height on b, gap, angle, normal of a, of b)] of the places where the faces look at each other."""
-        if not len(uv):
-            return []
-        at = np.asarray(uv, float) @ frame[:2]
-        out = []
-        for p, ha, hb in zip(uv, crossings(con["a"], ax, at), crossings(con["b"], ax, at)):
-            pairs = [(tb - ta, ta, tb, na, nb) for ta, na in ha for tb, nb in hb if na @ ax > 1e-3 and nb @ ax < -1e-3]
+    def meet(uv, known=True) -> list:
+        """(place, height on the first face, on the second, gap, angle, normal of the first, of the second) at each place where
+        the faces look at each other, else None. known: the places are on both faces, so a flat one does not have to be asked."""
+        uv = np.asarray(uv, float).reshape(-1, 2)
+        at, both, out = uv @ frame[:2], [], []
+        for f, p in zip(faces, flats):
+            both.append([[(t, p[1])] for t in ((p[0] - at) @ p[1]) / (line @ p[1])] if p and known else crossings(f, line, at))
+        for p, ha, hb in zip(uv, *both):
+            pairs = [(tb - ta, ta, tb, na, nb) for ta, na in ha for tb, nb in hb if na @ line > 1e-3 and nb @ line < -1e-3]
             if pairs:
                 g, ta, tb, na, nb = min(pairs, key=lambda c: abs(c[0]))
                 out.append((p, ta, tb, g, math.degrees(math.acos(max(-1.0, min(1.0, -(na @ nb))))), na, nb))
             else:
                 out.append(None)
         return out
-    edge = []
-    for f in (con["a"], con["b"]):
-        for e in f.edges():
-            k = max(4, math.ceil(e.length / (h / 2)))
-            edge += [frame[:2] @ np.array([*e.position_at(t)]) for t in np.linspace(0, 1, k + 1)]
-    edge = np.unique(np.round([p for p in edge if ((p > lo - 1e-5) & (p < hi + 1e-5)).all()] or np.zeros((0, 2)), 5), axis=0)
-    got = [c for c in meet(edge) if c] if len(edge) else []
-    from scipy.spatial import cKDTree
-    grid = np.array([(u, v) for u in us for v in vs])
-    on_grid = meet(grid)
-    beside = cKDTree(np.array([c[0] for c in got])).query(grid)[0] if got else np.full(len(grid), np.inf)
-    got += [c for c, d in zip(on_grid, beside) if c and d > step / 4]
-    if any(f.geom_type.name != "PLANE" for f in (con["a"], con["b"])):
-        high = np.array([c[3] if c else np.nan for c in on_grid]).reshape(len(us), len(vs))
-        gap = lambda u, v: next((c[3] for c in meet([np.array([u, v])]) if c), math.nan)  # noqa: E731
-        crests = []
-        for i in range(len(us)):
-            for j in range(len(vs)):
-                g = high[i, j]
-                if 0 < i < len(us) - 1 and g <= high[i - 1, j] and g <= high[i + 1, j] and g < max(high[i - 1, j], high[i + 1, j]) - 1e-9:
-                    crests.append((_lowest(lambda u, v=vs[j]: gap(u, v), us[i - 1], us[i], us[i + 1]), vs[j]))
-                if 0 < j < len(vs) - 1 and g <= high[i, j - 1] and g <= high[i, j + 1] and g < max(high[i, j - 1], high[i, j + 1]) - 1e-9:
-                    crests.append((us[i], _lowest(lambda v, u=us[i]: gap(u, v), vs[j - 1], vs[j], vs[j + 1])))
-        found = [c for c in meet([np.array(c) for c in crests]) if c]
+
+    seen = []
+    for f in faces:
+        T, element = triangles(f)
+        P, z = T @ frame[:2].T, T @ line
+        wide = np.abs(fans(P, P[:, 0]).sum(axis=1)) > 1e-6 * np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1)
+        P, z = P[wide], z[wide]  # (not those seen edge on)
+        slope = np.einsum("nij,nj->ni", np.linalg.inv(P[:, 1:] - P[:, :1]), z[:, 1:] - z[:, :1])
+        if element is None:
+            n = np.ceil(size / (h / math.sqrt(2)) - 1e-6).astype(int)
+            while np.prod(n) > 3000:
+                n = np.maximum(1, n * 0.8).astype(int)
+            u, v = (np.linspace(lo[c], hi[c], n[c] + 1) for c in (0, 1))
+            cells = np.array([[(a, c), (b, c), (b, d), (a, d)] for a, b in zip(u, u[1:]) for c, d in zip(v, v[1:])])
+            pieces, i, patch = overlaps(P, cells)
+            element = np.full(len(pieces), h)
+        else:
+            pieces, i, element, patch = P, np.arange(len(P)), element[wide], None
+        seen.append((pieces, element, patch, lambda p, k, P=P, z=z, slope=slope, i=i: z[i[k], 0] + (slope[i[k]] * (p - P[i[k], 0])).sum(axis=1)))
+    poly, i, j = overlaps(seen[0][0], seen[1][0])
+    middle, local = middles(poly), np.minimum(seen[0][1][i], seen[1][1][j])
+    # (of a face that folds over itself, or goes all the way round, only what looks at the other face)
+    za, zb = seen[0][3](middle, i), seen[1][3](middle, j)
+    on = np.array([c is not None and max(abs(c[1] - a), abs(c[2] - b)) < 0.5 * e for c, a, b, e in zip(meet(middle), za, zb, local)], bool)
+    if not on.any():
+        return none
+    poly, middle, local, patch = poly[on], middle[on], local[on], (np.arange(len(poly)) if seen[0][2] is None else seen[0][2][i])[on]
+    patch = np.unique(patch, return_inverse=True)[1]  # (all pieces in a cell are one patch: a face's own triangles are long and thin)
+    corners = []
+    for k in np.split(np.argsort(patch, kind="stable"), np.cumsum(np.bincount(patch))[:-1]):
+        c = poly[k].reshape(-1, 2)
+        c = c[(c != np.roll(c, 1, axis=0)).any(axis=1)]
+        corners.append(c if len(k) == 1 else c[outline(c)])
+    part = fans(poly, middle).sum(axis=1)
+    area = np.bincount(patch, part)
+    local = np.bincount(patch, part * local) / area
+    middle = np.column_stack([np.bincount(patch, part * middle[:, c]) / area for c in (0, 1)])
+    # a sixth on the corners and the rest where an even pressure keeps its middle; on a triangle one that varies evenly does too
+    many = np.array([len(c) for c in corners])
+    of, corner = np.repeat(np.arange(len(many)), many), np.concatenate(corners)
+    mean = np.column_stack([np.bincount(of, corner[:, c]) / many for c in (0, 1)])
+    at = np.concatenate([(middle - mean / 6) * 6 / 5, corner])
+    share = np.concatenate([area * 5 / 6 / local, (area / local / 6 / many)[of]])
+    inward = np.concatenate([middle, middle[of]])
+    _, one, same = np.unique(np.round(at / (1e-6 * h)), axis=0, return_index=True, return_inverse=True)
+    share, inward = np.bincount(same.ravel(), share), inward[one]
+    got = meet(at[one])
+    missed = [k for k, c in enumerate(got) if c is None]  # (a corner of the mesh may be a hair beyond the edge of the face)
+    for k, c in zip(missed, meet(at[one][missed] + 1e-3 * (inward[missed] - at[one][missed]))):
+        got[k] = c
+    stiff = share[[c is not None for c in got]]
+    got = [c for c in got if c]
+    if not all(flats):
+        inset = np.minimum(1e-5, size / 4)
+
+        def along(c, step):
+            n = max(4, math.ceil(size[c] / step - 1e-6))
+            return np.linspace(lo[c] + inset[c], hi[c] - inset[c], min(n, 77) + 1)
+        gap = lambda p: next((c[3] for c in meet([p], known=False) if c), math.nan)  # noqa: E731
+        crests, step = [], h / 2
+        for c in (0, 1):  # in rows half an element apart, each looked at closely enough to see a narrow ring
+            rows, fine = along(1 - c, h / 2), along(c, min(h / 2, size.max() / 40))
+            place = lambda t, r, c=c: (t, r) if c == 0 else (r, t)  # noqa: E731
+            high = np.array([q[3] if q else np.nan for q in meet([place(t, r) for r in rows for t in fine], known=False)]).reshape(len(rows), -1)
+            for r, g in zip(rows, high):
+                for k in range(1, len(fine) - 1):
+                    if g[k] <= g[k - 1] and g[k] <= g[k + 1] and g[k] < max(g[k - 1], g[k + 1]) - 1e-9:
+                        crests.append(place(_lowest(lambda t, r=r, place=place: gap(place(t, r)), fine[k - 1], fine[k], fine[k + 1]), r))
+        found = [c for c in meet(crests, known=False) if c]
         if found:  # and the lowest of all: down each way in turn from the lowest crest
             u, v = min(found, key=lambda c: c[3])[0]
             for _ in range(4):
-                u = _lowest(lambda c: gap(c, v), u - step / 2, u, u + step / 2)
-                v = _lowest(lambda c: gap(u, c), v - step / 2, v, v + step / 2)
-            found += [c for c in meet([np.array([u, v])]) if c]
-            crests = np.array([c[0] for c in found])
-            got = [c for c in got if np.linalg.norm(crests - c[0], axis=1).min() > step / 20] + found
-    if not got:
-        return none
+                u = _lowest(lambda c: gap((c, v)), u - step / 2, u, u + step / 2)
+                v = _lowest(lambda c: gap((u, c)), v - step / 2, v, v + step / 2)
+            found += [c for c in meet([(u, v)], known=False) if c]
+            crests = np.array([c[0] for c in found])  # (each for the places up to a quarter of an element beside it)
+            beside = [len(c) for c in cKDTree(crests).query_ball_point(crests, h / 4)]
+            far = cKDTree(crests).query([c[0] for c in got])[0] > h / 4
+            got, stiff = [c for c, f in zip(got, far) if f] + found, np.concatenate([stiff[far], h / 4 / np.array(beside)])
     base = np.array([c[0] for c in got]) @ frame[:2]
-    ta, tb, g, angle = (np.array([c[k] for c in got]) for k in (1, 2, 3, 4))
-    na, nb = (np.array([c[k] for c in got]) for k in (5, 6))
-    return {"ax": ax, "a": base + ta[:, None] * ax, "b": base + tb[:, None] * ax, "gap": g, "angle": angle, "na": na, "nb": nb,
-            "area": max(float(np.prod(size / n)), h * h / 16)}
+    ta, tb, g, angle, na, nb = (np.array([c[k] for c in got]) for k in range(1, 7))
+    a, b = (base + ta[:, None] * line, na), (base + tb[:, None] * line, nb)
+    (a, na), (b, nb) = (a, b) if ax is line else (b, a)
+    return {"ax": ax, "a": a, "b": b, "gap": g, "angle": angle, "na": na, "nb": nb, "stiff": stiff}
 
 
 def look_away(points: dict, con: dict, solids: list) -> bool:
@@ -446,19 +565,19 @@ def look_away(points: dict, con: dict, solids: list) -> bool:
     return both < len(deep) / 2
 
 
-def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shapes) -> dict:
+def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shapes, triangles=outline_triangles) -> dict:
     """The contacts as equations: B, how fast each contact point opens with the nodes' displacements (points, 3 nodes),
     the gap of each, its stiffness when closed (N/mm: a layer ten times as stiff as an element), which contact it is of, and
     where it is (at); and for the statics (Study) the pairs, one for each contact: its rows, the two bodies and faces, the axis,
     which points touch first and the middle of them (touch), whether a face is curved (round), how far that one's
     normal leans off the axis at each point, and the radius of each face (negative: hollow, inf: flat).
-    shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each. Contacts whose
-    faces cannot press on each other are refused."""
+    shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each. triangles: see
+    contact_points(). Contacts whose faces cannot press on each other are refused."""
     from scipy.sparse import csr_matrix
     rows, cols, vals, gaps, stiff, of, at, pairs = [], [], [], [], [], [], [], []
     n = 0
     for k, con in enumerate(contacts):
-        c = contact_points(con, h)
+        c = contact_points(con, h, triangles)
         name = con.get("name") or f"contact {k + 1}"
         many = len(c["gap"])
         if not many:
@@ -496,7 +615,7 @@ def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shape
                       "first": first, "touch": touch, "round": min(map(abs, radius)) < math.inf, "lean": leans[most], "radius": radius})
         n += many
         gaps.append(c["gap"])
-        stiff.append(np.full(many, 10 * E / h * c["area"]))
+        stiff.append(10 * E * c["stiff"])
         of.append(np.full(many, k))
         at.append(middle)
     B = csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, 3 * nn))
@@ -514,6 +633,47 @@ def let_go(pull: float, before: float, total: float) -> bool:
 CONTACT_STEPS = 200
 
 
+class Closing:
+    """Solves base + the springs k of the closed contact points (rows of B) for one set of closed points after another. From one
+    to the next few points change, so a matrix that is factored is kept, and the points that are different since are put
+    into the solution by Woodbury's formula: a solution for each, against a new factor for the whole. It is checked, and
+    factored anew when the result is not as good."""
+
+    def __init__(self, base, B, k: np.ndarray, factor):
+        self.base, self.B, self.k, self.factor = base, B, k, factor
+        self.closed, self.lu, self.most = None, None, min(max(20, base.shape[0] // 30), 10 ** 7 // max(1, base.shape[0]))  # (80 MB)
+
+    def matrix(self, closed: np.ndarray):
+        from scipy.sparse import diags
+        C = self.B[closed]
+        return (self.base + C.T @ diags(self.k[closed]) @ C).tocsr()
+
+    def solve(self, closed: np.ndarray, b: np.ndarray) -> np.ndarray:
+        if self.lu is not None:
+            other = np.nonzero(closed != self.closed)[0]
+            new = [p for p in other if p not in self.moves]
+            if len(self.moves) + len(new) <= self.most:
+                if new:
+                    self.moves.update(zip(new, self.lu.solve(self.B[new].T.toarray()).T))
+                x = self.changed(other, closed, self.lu.solve(b))
+                left = b - self.times(closed, x)
+                x = x + self.changed(other, closed, self.lu.solve(left))
+                if np.abs(b - self.times(closed, x)).max() <= 1e-11 * np.abs(b).max():
+                    return x
+        self.lu, self.closed, self.moves = self.factor(self.matrix(closed).tocsc()), closed.copy(), {}
+        return self.lu.solve(b)
+
+    def times(self, closed: np.ndarray, x: np.ndarray) -> np.ndarray:
+        return self.base @ x + self.B.T @ (np.where(closed, self.k, 0.0) * (self.B @ x))
+
+    def changed(self, other: np.ndarray, closed: np.ndarray, x: np.ndarray) -> np.ndarray:
+        """x, solved with the matrix that is factored, for the matrix with the `other` points the other way."""
+        if not len(other):
+            return x
+        Z, C = np.array([self.moves[p] for p in other]), self.B[other]
+        return x - np.linalg.solve(np.diag(np.where(closed[other], 1.0, -1.0) / self.k[other]) + C @ Z.T, C @ x) @ Z
+
+
 def close_contact(K, ground, F: np.ndarray, free: np.ndarray, con: dict, soft: float, factor) -> tuple:
     """The displacements with the contact points as springs that only push, by Newton's method: solve with the points
     that are closed now, then with those that are closed after it. Where that goes round in circles, go each way only as
@@ -521,7 +681,6 @@ def close_contact(K, ground, F: np.ndarray, free: np.ndarray, con: dict, soft: f
     way, as ground does, see solve_loads(). They pull towards the last place the contact settled at, and it is solved again from
     there until they pull no more, so they hold nothing in the result. factor: a matrix -> a solver. Returns (displacements,
     which points are closed, steps)."""
-    from scipy.sparse import diags
     B, gap, k = con["B"], con["gap"], con["k"]
     weak = (ground + soft * (B.T @ B)).tocsr()
     base = (K + weak).tocsr()
@@ -530,13 +689,11 @@ def close_contact(K, ground, F: np.ndarray, free: np.ndarray, con: dict, soft: f
     rest, U, load = np.zeros(len(F)), np.zeros(len(F)), F
     closed = np.zeros(len(gap), bool)  # (first whether the loads just part them, then from the points that touch)
     best, seen, plain = (0.5 * (k * np.minimum(gap, 0) ** 2).sum(), U), set(), True
-    lu, of_lu, pulled = None, None, math.inf
+    lu, pulled = Closing(base[free][:, free], B[:, free], k, factor), math.inf
     for it in range(1, CONTACT_STEPS + 1):
         C = B[closed]
-        if of_lu != closed.tobytes():
-            lu, of_lu = factor((base + C.T @ diags(k[closed]) @ C).tocsr()[free][:, free].tocsc()), closed.tobytes()
         new = np.zeros(len(F))
-        new[free] = lu.solve((load - C.T @ (k[closed] * gap[closed]))[free])
+        new[free] = lu.solve(closed, (load - C.T @ (k[closed] * gap[closed]))[free])
         sep = gap + B @ new
         wrong = (sep <= 0) != closed
         off, on = (np.bincount(con["of"], k * np.abs(sep) * w) for w in (wrong, closed & ~wrong))
@@ -607,12 +764,12 @@ def _build_structural_separate(body, E: float, nu: float, element_size, target_e
 
     def shapes(face, points, _ax):
         """(nodes, weights) of points on a face in its own body's grid, which moves them as the cell they lie in. A cell
-        that the body barely enters is too soft to be pushed on: the nearest one that is filled is carried on there."""
+        that is less than a third filled is too soft to be pushed on: the nearest one that is filled is carried on there."""
         from scipy.spatial import cKDTree
         q = body_of(face, solids)
         m, at = subs[q], lookup[q]
         x = (points - m["origin"]) / h
-        filled = m["fr"] >= min(0.25, m["fr"].max())
+        filled = m["fr"] >= min(0.35, m["fr"].max())
         cell = np.full(len(points), -1)
         for step in np.stack(np.meshgrid(*[(-1e-4, 1e-4)] * 3), -1).reshape(-1, 3):  # (on a side: of either cell)
             c = np.floor(x + step).astype(int)
@@ -762,7 +919,6 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     "preload": N}] - each node of face a is tied to its nearest node of face b by a share of the stiffness
     (kn along the axis, kt across it), so the connection also carries moments. yields: (name, yield strength) of
     each region, see strength(). Units: mm, N, MPa."""
-    from build123d import CenterOf
     from openswx.analysis.statics import Study
     E, nu = material.get("elastic_modulus"), material.get("poisson")
     if not E or nu is None:
@@ -784,25 +940,25 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("no mesh nodes found on the fixed faces; reduce element_size")
     F, typed = np.zeros(3 * nn), []
     adj = np.bincount(conn.ravel(), minlength=nn).astype(float)  # tributary weight: elements sharing the node
-    firm = np.zeros(nn, bool)
-    firm[conn[fr >= SLIVER]] = True
+
+    def put(face, points, share, force) -> int:
+        """Add a force at points of a face to F, as the cells there carry it. Returns a node of its body."""
+        nodes, shape = m["shapes"](face, points, None)
+        np.add.at(F.reshape(-1, 3), nodes.ravel(), np.outer((share[:, None] * shape).ravel(), force))
+        return nodes[0, 0]
     for face, force in loads:
+        force = np.asarray(force, float)
+        if m.get("parts"):  # (on the nodes near the face it would be beside its place, and part of it on nearly empty cells)
+            points, share = spread_over(face, h / 2)
+            typed.append((put(face, points, share, force), share @ points, force))
+            continue
         nodes = nodes_near(face)
         if not nodes:
             raise ValueError("no mesh nodes found on a loaded face; reduce element_size")
-        if m.get("parts") and firm[nodes].any():  # (a node with next to nothing behind it only flies off with its share)
-            nodes = [c for c in nodes if firm[c]]
         w = adj[nodes] / adj[nodes].sum()
-        if m.get("parts"):  # whether a part tips depends on where its load is: at the middle of the face, not of its nodes
-            off = coords[nodes] - w @ coords[nodes]
-            middle = np.array([*face.center(CenterOf.MASS)])
-            w = w * (1 + off @ (np.linalg.pinv(off.T @ (w[:, None] * off), rcond=1e-9) @ (middle - w @ coords[nodes])))
-            out, miss = np.array([*face.normal_at(face.center(CenterOf.MASS))]), w @ coords[nodes] - middle
-            if np.linalg.norm(miss - (miss @ out) * out) > 1e-6 * h:  # (too few nodes to reach it: on the cell that the middle is in)
-                nodes, w = (v[0] for v in m["shapes"](face, middle[None], None))
         for c, wc in zip(nodes, w):
-            F[3 * c: 3 * c + 3] += np.asarray(force, float) * wc
-        typed.append((nodes, w @ coords[nodes], np.asarray(force, float)))
+            F[3 * c: 3 * c + 3] += force * wc
+        typed.append((nodes[0], w @ coords[nodes], force))
     contacts = [c for c in connectors or [] if c.get("contact")]
     springs = []
     for con in connectors or []:  # spring / bolt connectors between faces of separate bodies
@@ -819,12 +975,10 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
             to.append(nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))])
         springs.append(connector_rows(con, coords, np.array(na), np.full(len(na), 1 / len(na)), np.array(to)[:, None], np.ones((len(na), 1))))
         if con.get("preload"):  # bolt pretension: equal and opposite clamping forces along the axis
-            wa, wb = adj[na] / adj[na].sum(), adj[nb] / adj[nb].sum()
-            sgn = np.sign(np.dot(coords[nb].mean(0) - coords[na].mean(0), ax)) or 1.0
-            for c, wc in zip(na, wa):
-                F[3 * c: 3 * c + 3] += ax * sgn * con["preload"] * wc
-            for c, wc in zip(nb, wb):
-                F[3 * c: 3 * c + 3] -= ax * sgn * con["preload"] * wc
+            (pa, wa), (pb, wb) = spread_over(con["a"], h / 2), spread_over(con["b"], h / 2)
+            pull = ax * (np.sign((wb @ pb - wa @ pa) @ ax) or 1.0) * con["preload"]
+            put(con["a"], pa, wa, pull)
+            put(con["b"], pb, wb, -pull)
     fdofs = np.array(sorted(3 * c + d for c in fixed for d in range(3)))
     free = np.setdiff1d(np.arange(3 * nn), fdofs)
 
@@ -832,7 +986,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     at = np.full(nn, -1)
     at[conn] = m["region"][:, None]
     contact = contacts_of(contacts, list(body.solids()), h, E, nn, m["shapes"]) if contacts else None
-    study = Study(coords, of, body_names(of, at, yields), fixed, springs, F, [(of[nodes[0]], p, f) for nodes, p, f in typed], h, contact)
+    study = Study(coords, of, body_names(of, at, yields), fixed, springs, F, [(of[c], p, f) for c, p, f in typed], h, contact)
     if springs:
         Kg = Kg + connector_stiffness(study.springs, nn)
     U, reaction, info = solve_loads(Kg, m["ground"], study, free, fdofs, E, _sym_lu if contacts else _factor)

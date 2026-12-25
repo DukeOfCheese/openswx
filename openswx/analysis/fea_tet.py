@@ -495,6 +495,17 @@ def _preload(model: Model, con: dict, F: np.ndarray) -> None:
     F.reshape(-1, 3)[nb] -= np.outer(wb, pull)
 
 
+def _contact_triangles(model: Model, face) -> tuple[np.ndarray, np.ndarray]:
+    """The mesh on a face as flat triangles (n, 3, 3) and the size of the element each is of. One with a curved side is cut into
+    four, through the nodes in the middle of its sides, which lie on the curve."""
+    tr = model.face_tris(face)
+    X = model.P[tr]
+    size = np.sqrt(np.linalg.norm(np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]), axis=1))
+    bent = np.linalg.norm(X[:, 3:] - 0.5 * (X[:, [1, 0, 0]] + X[:, [2, 2, 1]]), axis=2).max(axis=1) > 1e-6 * model.h
+    four = X[bent][:, [[0, 5, 4], [5, 1, 3], [4, 3, 2], [3, 4, 5]]].reshape(-1, 3, 3)
+    return np.concatenate([X[~bent][:, :3], four]), np.concatenate([size[~bent], np.repeat(size[bent], 4)])
+
+
 def _shapes(model: Model, face, points: np.ndarray, ax: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(nodes, weights) of points on the face: the 6-node triangle over each, seen along ax, the nearest in height where
     the face folds over itself. The triangle is looked for with straight sides, so a point by a curved edge can lie just
@@ -511,15 +522,19 @@ def _shapes(model: Model, face, points: np.ndarray, ax: np.ndarray) -> tuple[np.
     if not len(tr):
         raise ValueError("no mesh found on a contact face; reduce element_size")
     nodes, L = np.empty((len(points), 6), int), np.empty((len(points), 2))
-    for k, p in enumerate(points):
-        x = np.array([p @ e1, p @ np.cross(ax, e1)]) - a
-        l2, l3 = (x[:, 0] * v[:, 1] - x[:, 1] * v[:, 0]) / den, (u[:, 0] * x[:, 1] - u[:, 1] * x[:, 0]) / den
+    flat = np.stack([e1, np.cross(ax, e1)], 1)
+    for k in range(0, len(points), 200):
+        p = points[k:k + 200]
+        x = (p @ flat)[:, None] - a
+        l2, l3 = (x[..., 0] * v[:, 1] - x[..., 1] * v[:, 0]) / den, (u[:, 0] * x[..., 1] - u[:, 1] * x[..., 0]) / den
         l1 = 1 - l2 - l3
         out = np.maximum(0, -np.minimum(np.minimum(l1, l2), l3) - 1e-6)
-        off = np.abs(l1 * high[:, 0] + l2 * high[:, 1] + l3 * high[:, 2] - p @ ax) / model.h
-        t = int(np.argmin(out + np.where(out > 0.5, np.inf, off))) if (out <= 0.5).any() else int(np.argmin(out))
-        nodes[k], L[k] = tr[t], (l2[t], l3[t])
-    at, to = model.P[nodes] @ np.stack([e1, np.cross(ax, e1)], 1), points @ np.stack([e1, np.cross(ax, e1)], 1)
+        off = np.abs(l1 * high[:, 0] + l2 * high[:, 1] + l3 * high[:, 2] - (p @ ax)[:, None]) / model.h
+        near = (out <= 0.5).any(axis=1)[:, None]
+        t = np.argmin(np.where(near, out + np.where(out > 0.5, np.inf, off), out), axis=1)
+        row = np.arange(len(p))
+        nodes[k:k + 200], L[k:k + 200] = tr[t], np.column_stack([l2[row, t], l3[row, t]])
+    at, to = model.P[nodes] @ flat, points @ flat
     step = 1e-4
     for _ in range(4):
         N = tri_shape_values(L)
@@ -566,7 +581,8 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
     at = np.full(model.nn, -1)
     at[model.T] = model.region[:, None]
-    contact = contacts_of(contacts, list(body.solids()), model.h, E, model.nn, lambda *a: _shapes(model, *a)) if contacts else None
+    contact = contacts_of(contacts, list(body.solids()), model.h, E, model.nn, lambda *a: _shapes(model, *a),
+                          lambda face: _contact_triangles(model, face)) if contacts else None
     study = Study(model.P, of, body_names(of, at, yields), np.unique(fdofs // 3), springs, F, typed, model.h, contact)
     if springs:
         K = K + connector_stiffness(study.springs, model.nn)

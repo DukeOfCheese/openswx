@@ -27,6 +27,7 @@ from scipy.sparse.csgraph import connected_components
 
 SIDEWAYS = 1e-5  # how far the load on a body may be off, as a part of it: 0.005 N on each of the axes at 1000 N, typed with
 # two decimals, is within that
+DECIMALS = 1e-3  # the same for a component typed with few decimals: 1 N along a tilted normal, typed with three, is off by half of that
 OFF_LINE = 5e-5  # of an element: how far the load on a body may be beside the line it was typed on
 OFF_MIDDLE = 0.01  # of an element: the same for a body that touches with a round face. It stands on a point or a line, and
 # a mesh places its load no better
@@ -39,10 +40,11 @@ ROUND_OFF = 1e-6  # of the forces on a body: what the solution itself may leave 
 
 
 def typed_error(value: float, size: float) -> float:
-    """How far a component may be off because it was typed with a few decimals: half of the last one, and at most SIDEWAYS
-    of the load's size. A zero, a whole number and a computed number with all its digits are taken as they are."""
+    """How far a component may be off because it was typed with a few decimals: half of the last one, and at most DECIMALS
+    of the load's size. That is less than the component itself, so a side load that was typed is never taken for a typing error.
+    A zero, a whole number and a computed number with all its digits are taken as they are."""
     places = -Decimal(repr(float(value))).normalize().as_tuple().exponent
-    return max(min(0.5 * 10.0 ** -places, SIDEWAYS * size) if places > 0 else 0.0, 1e-12 * size)
+    return max(min(0.5 * 10.0 ** -places, DECIMALS * size) if places > 0 else 0.0, 1e-12 * size)
 
 
 def outline(points: np.ndarray) -> np.ndarray:
@@ -51,14 +53,15 @@ def outline(points: np.ndarray) -> np.ndarray:
     size = float(np.ptp(points, axis=0).max()) if len(points) else 0.0
     if size == 0.0:
         return np.arange(min(1, len(points)))
-    order = np.lexsort(np.round(points / size, 12).T[::-1])
+    points = np.round((points - points.min(axis=0)) / size, 9)  # (or round-off puts points on one line in the wrong order)
+    order = np.lexsort(points.T[::-1])
 
     def half(row):
         out = []
         for k in row:
             while len(out) > 1:
                 (ax, ay), (bx, by) = points[out[-1]] - points[out[-2]], points[k] - points[out[-1]]
-                if ax * by - ay * bx > 1e-12 * size * size:
+                if ax * by - ay * bx > 1e-12:
                     break
                 out.pop()
             out.append(k)
@@ -330,10 +333,10 @@ class Study:
         what it can of them (least squares)."""
         from scipy.optimize import nnls
         A = np.vstack([P, Q, -Q]).T
-        motion = np.zeros(6 * self.n)
+        motion, nearly = np.zeros(6 * self.n), False
         try:
             left = b - A @ nnls(A, b, maxiter=max(300, 30 * A.shape[1]))[0] if A.shape[1] else b
-            motion[rows] = -left / unit
+            motion[rows], nearly = -left / unit, np.abs(left).max() < 0.01
         except RuntimeError:
             pass  # (it did not finish: the study is refused all the same, without the way it moves)
         if not motion.any():
@@ -345,7 +348,8 @@ class Study:
         how = ("turn or tip over" if np.linalg.norm(turn) > 0.3 * np.linalg.norm(slide) else
                "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(slide / np.linalg.norm(slide), 6)) + "]")
         raise ValueError(f"{self.names[q]} is not held: the loads make it {how}, and no fixture, connector or closed contact stops "
-                         "that (contact is frictionless and only pushes): add a fixture or a connector")
+                         "that (contact is frictionless and only pushes): add a fixture or a connector"
+                         + (", or, if its load is meant to go straight into a tilted face, give it as a magnitude" if nearly else ""))
 
     def spread(self, wrench: np.ndarray) -> np.ndarray:
         """Nodal loads with that force and moment on each body (6 bodies), put where the body is loaded and by how much."""

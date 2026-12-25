@@ -169,12 +169,16 @@ formats or commands; files are migrated automatically and the change is listed h
   load that tips or rolls it. A wide dome that rocks a little and then stands is no longer refused.
 - The forces of every such study are added up when it is done. When they do not balance the loads it gives an error, for
   example for a bolt in a hole smaller than the elements, which could report a reaction of 95 N for a load of 10 N.
-- In voxel studies with several parts a load on a sloping face no longer goes to cells that the part barely fills. That
-  could give displacements of many millimetres for a few newtons; where it still would, the study gives an error.
+- Contact presses evenly on the area that the two faces share, as finely as the mesh is there. It pressed node on node,
+  which gave peaks in the stress: 450 MPa for a block that carries about 125.
+- Loads typed with few decimals, such as 1 N at an angle with three, count as straight when they are as near to
+  it as their decimals allow.
 - Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
   such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
-- In voxel studies with springs, bolts or contact a load acts at the middle of its face. It acted at the middle of the
-  mesh nodes near the face, so a block on springs with its load to one side leaned up to 25% too little or 5% too much.
+- In voxel studies with springs, bolts or contact a load is spread over its face, and acts at the middle of it. It was put
+  on the mesh nodes near the face, so a block on springs with its load to one side leaned up to 25% too little or 5% too
+  much. On a sloping face some of it went to cells that the part barely fills, and a few newtons could move them by many
+  millimetres; where that still happens, the study gives an error.
 - Contact on shallow curves settles, and a contact study that does not settle gives an error instead of a result.
 - Geometric tolerances show all their decimals, keep the unit they were written in and convert. Older frames keep their
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
