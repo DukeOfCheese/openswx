@@ -366,8 +366,12 @@ def test_a_file_is_read_once_for_all_its_configurations(tmp_path, monkeypatch):
     read = []
     real = sldprt.read_streams
     monkeypatch.setattr(sldprt, "read_streams", lambda p, *a: read.append(Path(p).name) or real(p, *a))
+    looked = []
+    refs = sldprt._TreeFile.parts
+    monkeypatch.setattr(sldprt._TreeFile, "parts", lambda self, m: looked.append(self) or refs(self, m))
     tree = sldprt.assembly_tree(path)
     assert len(tree["components"]) == n and sorted(read) == ["asm.SLDASM", "group.SLDASM"]
+    assert len({id(f) for f in looked}) == 2  # (and what a use asks of the file is worked out once)
     assert len(tree["notes"]) == 6 and tree["notes"][5] == "and 995 more like these" and max(map(len, tree["notes"])) < 200
     monkeypatch.setattr(limits, "MAX_TREE_XML", (tmp_path / "asm.SLDASM").stat().st_size)
     with pytest.raises(ValueError, match="bytes of XML"):

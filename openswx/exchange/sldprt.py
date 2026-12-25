@@ -631,13 +631,12 @@ class _TreeSize:
         self.files: list[Path] = []  # the assembly files being read, from the top down
         self.found: dict = {}  # (stored path, folder) -> what `_find_component` said
         self.trees: dict = {}  # (assembly file, how deep, configuration) -> (its tree, how many were counted)
-        self.parsed: dict[Path, tuple] = {}  # assembly file -> what `read` gave, the first limits.MAX_XML bytes of it
+        self.parsed: dict[Path, _TreeFile] = {}  # assembly file -> what `read` gave, the first limits.MAX_XML bytes of it
         self.xml = self.kept = 0
         self.unpacked = limits.Budget(limits.MAX_OPENED)
         self.notes: dict[str, None] = {}  # what to say of the files, each once
 
-    def read(self, file: Path) -> tuple:
-        """(the component tree's XML, its models by id, its files by id) of the assembly `file`."""
+    def read(self, file: Path) -> _TreeFile:
         if file in self.parsed:
             return self.parsed[file]
         jobs.progress(None)  # (raises when the open was cancelled)
@@ -647,9 +646,7 @@ class _TreeSize:
         self.xml += len(limits.check_xml(raw))
         if self.xml > limits.MAX_TREE_XML:
             raise ValueError(f"the assembly's files hold more than {limits.MAX_TREE_XML} bytes of XML, which is over the limit")
-        root = ET.fromstring(raw.lstrip(b"\x86").decode("utf-8", "replace"))
-        out = (root, {el.get("id"): el for el in root.findall(".//{*}swModel")},
-               {el.get("id"): el for el in root.findall(".//{*}swFile")})
+        out = _TreeFile(ET.fromstring(raw.lstrip(b"\x86").decode("utf-8", "replace")), file.name)
         if self.kept + len(raw) <= limits.MAX_XML:  # (parsed XML takes many times its size)
             self.kept += len(raw)
             self.parsed[file] = out
@@ -675,39 +672,65 @@ def _number(text: str | None) -> int | None:
     return int(text) if text else None
 
 
-def _saved_root(root, models: dict, files: dict, here: Path, wanted: str | None):
-    """(top model, its configuration's name, its id, a note or None) of the assembly file `here`: of the configuration
-    `wanted`, else of the one it was saved in. The file's own list links each configuration to its model."""
-    listed = [(c, models.get(c.get("swModelRef"))) for c in root.findall(".//{*}swConfigurationList/{*}swConfiguration")]
-    listed = [(c, m) for c, m in listed if m is not None]
-    note = None
-    if listed:
-        pick = [x for x in listed if wanted and (x[0].get("swName") or "").casefold() == wanted.casefold()]
-        if wanted and not pick:
-            note = f"{shareask.shown(here.name)} has no configuration {shareask.shown(wanted)}; it is shown as it was saved"
-        c, m = (pick or [x for x in listed if x[0].get("swMostRecentConfiguration") == "YES"] or listed)[0]
-        return m, c.get("swName"), _number(c.get("swID")) or 0, note
-    # no list: the model of the file itself, one that no other model holds before one that is held
-    held = {r.get("swModelRef") for m in models.values() for r in m.findall("{*}swReference")}
+class _TreeFile:
+    """The component tree of an assembly file, and what each use of the file asks of it, worked out once."""
 
-    def is_assembly(m):
-        f = files.get(m.get("swFileRef"))
-        return f is not None and f.get("swDocType") == "ASSEMBLY"
+    def __init__(self, root, name: str):
+        self.name = name
+        self.models = {el.get("id"): el for el in root.findall(".//{*}swModel")}
+        self.files = {el.get("id"): el for el in root.findall(".//{*}swFile")}
+        self._parts: dict = {}  # a model's id -> (its references, the ids of the files that its own cuts may go through)
+        self.saved = 0  # which of `choices` the file was saved in
+        # its configurations: (name, id, top model). The file's own list links each one to its model
+        listed = [(c, self.models.get(c.get("swModelRef"))) for c in root.findall(".//{*}swConfigurationList/{*}swConfiguration")]
+        listed = [(c, m) for c, m in listed if m is not None]
+        self.listed = bool(listed)
+        if listed:
+            self.choices = [(c.get("swName"), c.get("swID"), m) for c, m in listed]
+            self.saved = next((i for i, (c, _) in enumerate(listed) if c.get("swMostRecentConfiguration") == "YES"), 0)
+        else:
+            self.choices = [(m.get("swConfigurationName"), m.get("swConfigurationId"), m) for m in self._unlisted()]
+        self.by_name: dict[str, int] = {}
+        for i, (called, _, _) in enumerate(self.choices):
+            self.by_name.setdefault((called or "").casefold(), i)
 
-    def own(m):
-        return PureWindowsPath(files[m.get("swFileRef")].get("swPath", "")).name.casefold() == here.name.casefold()
+    def _unlisted(self) -> list:
+        """Without a list: the models of the file itself, those that no other model holds before those that are held."""
+        models, files = self.models.values(), self.files
+        held = {r.get("swModelRef") for m in models for r in m.findall("{*}swReference")}
 
-    found = [m for m in models.values() if is_assembly(m)]
-    free = [m for k, m in models.items() if k not in held and is_assembly(m)]
-    for group in ([m for m in free if own(m)], [m for m in found if own(m)], free,
-                  [m for m in models.values() if m.find("{*}swReference") is not None]):
-        pick = [m for m in group if wanted and (m.get("swConfigurationName") or "").casefold() == wanted.casefold()] or group
-        if pick:
-            if len(pick) > 1:
-                note = (f"{shareask.shown(here.name)} does not say which configuration it was saved in; "
-                        f"{shareask.shown(pick[0].get('swConfigurationName') or 'the first one')} is shown")
-            return pick[0], pick[0].get("swConfigurationName"), max(_number(pick[0].get("swConfigurationId")) or 0, 0), note
-    raise ValueError("no top-level assembly model in the component tree")
+        def is_assembly(m):
+            f = files.get(m.get("swFileRef"))
+            return f is not None and f.get("swDocType") == "ASSEMBLY"
+
+        def own(m):
+            return PureWindowsPath(files[m.get("swFileRef")].get("swPath", "")).name.casefold() == self.name.casefold()
+
+        found = [m for m in models if is_assembly(m)]
+        free = [m for k, m in self.models.items() if k not in held and is_assembly(m)]
+        return ([m for m in free if own(m)] or [m for m in found if own(m)] or free
+                or [m for m in models if m.find("{*}swReference") is not None])
+
+    def parts(self, model) -> tuple[list, set]:
+        key = model.get("id")
+        if key not in self._parts:
+            self._parts[key] = (model.findall("{*}swReference"), set((model.get(_CUT_SCOPE) or "").split()))
+        return self._parts[key]
+
+    def top(self, wanted: str | None) -> tuple:
+        """(top model, its configuration's name, its id, a note or None) of the configuration `wanted`, else of the one the
+        file was saved in."""
+        if not self.choices:
+            raise ValueError("no top-level assembly model in the component tree")
+        at = self.by_name.get(wanted.casefold()) if wanted else None
+        note = None
+        if self.listed and wanted and at is None:
+            note = f"{shareask.shown(self.name)} has no configuration {shareask.shown(wanted)}; it is shown as it was saved"
+        called, number, model = self.choices[self.saved if at is None else at]
+        if not self.listed and at is None and len(self.choices) > 1:
+            note = (f"{shareask.shown(self.name)} does not say which configuration it was saved in; "
+                    f"{shareask.shown(called or 'the first one')} is shown")
+        return model, called, max(_number(number) or 0, 0), note
 
 
 def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None = None,
@@ -728,8 +751,9 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
     here = Path(path).resolve()
     if here in size.files:
         raise ValueError(f"the assembly {here.name} contains itself")
-    root, models, files = size.read(here)
-    top, config, config_id, note = _saved_root(root, models, files, here, configuration)
+    tree = size.read(here)
+    models, files = tree.models, tree.files
+    top, config, config_id, note = tree.top(configuration)
     if note:
         size.notes[note] = None
     out, subs = [], []
@@ -751,8 +775,8 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
         return size.trees[key][0]
 
     def walk(model, R0, t0, prefix, holders, owner, skip0, hide0):
-        scope = (model.get(_CUT_SCOPE) or "").split()
-        for ref in model.findall("{*}swReference"):
+        references, scope = tree.parts(model)
+        for ref in references:
             size.add()
             jobs.progress(None)
             sub = models.get(ref.get("swModelRef"))
@@ -786,7 +810,7 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
             if len(file["virtual"]) > limits.MAX_EMBEDDED_DEPTH:
                 entry["error"] = f"virtual components are nested more than {limits.MAX_EMBEDDED_DEPTH} deep"
                 out.append(entry)
-            elif sub is not None and sub.find("{*}swReference") is not None:
+            elif sub is not None and tree.parts(sub)[0]:
                 walk(sub, Rw, tw, name + "/", [*holders, sub], file, skip, hide)  # a subassembly: its own references follow, in world coordinates
             elif entry["type"] == "ASSEMBLY" and entry["path"] and not file["virtual"] and not skip and len(size.files) <= 8:
                 inner = held(entry["path"], cfg)  # subassembly in its own file
