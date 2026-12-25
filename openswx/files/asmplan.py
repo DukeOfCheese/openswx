@@ -136,7 +136,7 @@ class Plan:
 
 def followed(asm):
     """The open documents the components of the open local assembly `asm` follow, as `Component.doc` follows them
-    (by the name in a component's `link`, a document of the component's kind with a body, not a cloud component):
+    (by the name in a component's `link`: see `Component.linked`; a document of the component's kind with a body, not a cloud component):
     (link name, document) pairs, each link once. Command lock held."""
     live = getattr(asm, "live_docs", None) or {}
     met: set[str] = set()
@@ -144,7 +144,7 @@ def followed(asm):
         link = c.link
         if not isinstance(link, str) or link in met or c.ref is not None or c.follows is not None:
             continue
-        d = live.get(link)
+        d = c.linked(live)
         if d is None or d is asm or not c._shows(d):
             continue
         met.add(link)

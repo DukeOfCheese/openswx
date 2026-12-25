@@ -76,13 +76,19 @@ def _follow_local(found: list[tuple], old: Path, new: Path) -> None:
     takes the new one."""
     from openswx.system import recent
     for doc, attr, p in found:
+        shown = [c for a in APP.documents.values() if getattr(a, "kind", "part") == "assembly" for c in a._all_components()
+                 if c.linked(APP.documents) is doc] if attr == "path" else []
         setattr(doc, attr, str(new / p.relative_to(old)) if p != old else str(new))
+        for c in shown:  # (the open assemblies that show it refer to the file where it is now)
+            c.file = doc.path if c.file else c.file
         if attr == "path" and p == old and doc.name == old.stem and new.stem != old.stem:
             key = next((k for k, v in APP.documents.items() if v is doc), None)
             name, n = new.stem, 2
             while name in APP.documents and name != key:
                 name, n = f"{new.stem} ({n})", n + 1
             if key is not None and name != key:
+                for c in shown:
+                    c.link = name
                 items = [(name if k == key else k, v) for k, v in APP.documents.items()]
                 APP.documents.clear()
                 APP.documents.update(items)  # (in place, in the same order: others hold this dict)

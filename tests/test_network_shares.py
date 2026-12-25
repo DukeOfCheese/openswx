@@ -964,3 +964,27 @@ def test_the_file_tree_and_check_out_ask_too(kit, tmp_path, share, monkeypatch):
     assert r["needs"] == "network_shares" and share.touched == [] and "kit" not in S.APP.documents
     r = ui("files_open", root="local", key="kit.oswasm", network_shares={PARTS: "once"})
     assert r["opened"] == "kit.oswasm" and _component_volume() == pytest.approx(20 ** 3)
+
+
+# ------------------------------------------------------------------------------- the link to a part that was left out
+
+
+@pytest.mark.parametrize("answer,side,edit", [("once", 20, False), ("skip", 10, False), ("skip", 10, True)])
+def test_a_part_on_a_share_keeps_its_link(kit, tmp_path, share, answer, side, edit):  # noqa: F811
+    """Edit Part and Save: an unchanged part stays the one on the share; one that was left out and is changed goes into a
+    new file, which is said, and the share is not looked at for it."""
+    ui("open_part", path=kit, network_shares={PARTS: answer})
+    share.touched.clear()
+    r = ui("edit_in_context", component="Block-1")
+    assert S.APP.doc.body.volume == pytest.approx(side ** 3) and ("warning" in r) == (answer == "skip")
+    if edit:
+        ui("edit_feature", name="Boss-Extrude1", params={"depth": 7})
+    ui("activate_document", name="kit")
+    saved = ui("save_part")
+    file = json.loads(Path(kit).read_text(encoding="utf-8"))["components"][0]["file"]
+    if edit:
+        assert "Block-1" in saved["warning"] and Path(tmp_path / file).is_file() and "Block (2)" in file
+    else:
+        assert Path(file) == Path(HOST + "/Block.oswprt") and "warning" not in saved
+        assert sorted(p.name for p in tmp_path.glob("Block*")) == ["Block.oswprt"]
+    assert bool(share.touched) == (answer == "once")

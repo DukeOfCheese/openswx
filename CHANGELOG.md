@@ -38,6 +38,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 - A document no longer takes the place of another open one of the same name. Defeature used twice, New Assembly, opening
   a file named like an open document and Save As under such a name now give the document a name with a number.
+- Edit Part (in context) keeps the link to the part's file. Your changes are saved to that file. When it is missing or
+  was left out, you edit the copy stored in the assembly, and a message says so: unchanged, the part keeps its file;
+  changed, it is saved as a new file beside the assembly, and the message names it. The old file is never written over.
+- An assembly no longer takes another part of the same name for its own, keeps following a part through its first save, a
+  rename in Files and an undo, and keeps the file it has when a part is saved under another name. Saving an assembly
+  lists the part files it wrote.
 - A script hears when a file was not opened, and saving with no document open no longer replaces a file with an empty part.
 - A recovered document says what could not be loaded with it.
 - A view-only link opens in a browser that has used openswx before.

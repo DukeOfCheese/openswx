@@ -384,9 +384,11 @@ def _open_component(component: str, include_volume: bool, ask) -> dict:
             return waiting
         asm.shares_once |= shares.allowed_now()
     may = file is None or shares.may_read(file, folder)
-    if file is not None and may and file.is_file():
+    there = file is not None and may and file.is_file()
+    if there and not _recovered_changes(asm, c, file):
         return _open_component_file(asm, file.resolve(), include_volume)
-    missing = {} if file is None else {"warning": f"{file.name} was not found{'' if may else f' ({shares.why_not(file)})'}: "
+    missing = {"warning": f"{file.name} was not opened: {RECOVERED}. This is a copy of the part as recovered with the "
+                          f"assembly"} if there else {} if file is None else {"warning": f"{file.name} was not found{'' if may else f' ({shares.why_not(file)})'}: "
                                                   f"this is a copy of the part as stored in the assembly"}
     if source.body is None:
         raise DocumentError("the component has no stored body")
@@ -445,11 +447,15 @@ def _open_component_file(asm, file: Path, include_volume: bool) -> dict:
 def edit_in_context(component: str) -> dict:
     """Edit Part in the context of the assembly: make the component's part the active document, with the
     other components shown around it (ghosted, in the part's coordinates). Changes update the assembly.
-    return_to_assembly goes back. In a cloud assembly the component's part opens as its cloud document (live, at
+    return_to_assembly goes back. A part with its own .oswprt file opens from that file: saving the part, or the
+    assembly, writes your changes there. When that file is missing or was not loaded, a copy of the part as stored in the
+    assembly is edited, and `warning` says so: left unchanged, the component keeps its file; changed, saving the assembly
+    puts it in a new file beside the assembly that the component uses from then on, and never writes over the old
+    one. In a cloud assembly the component's part opens as its cloud document (live, at
     its latest state; view only when you may only view it), and every component pinned to the same state shows
     the open part while you edit it; nothing is written to the assembly until return_to_assembly re-pins them.
-    Returns {editing: the part's document name, component, model, view_only (cloud: why it is view only, or
-    None), document_id (cloud)}."""
+    Returns {editing: the part's document name, component, model, warning (see above), view_only (cloud: why it is
+    view only, or None), document_id (cloud)}."""
     asm = APP.asm
     c = asm.component(component)
     if c.is_subassembly:
@@ -460,20 +466,143 @@ def edit_in_context(component: str) -> dict:
     if asm.cloud:
         from openswx.collab.commands_collab import edit_cloud_in_context
         return edit_cloud_in_context(asm, c)
-    if not (c.link and c.link in APP.documents):  # inserted from a file: open its part as a linked document
-        doc = c.doc(asm.live_docs)
-        name = c.source_name
-        while name in APP.documents and APP.documents[name] is not doc:
-            name += "_1"
-        APP.documents[name] = doc
-        for other in asm.components:  # every instance of that part follows the open document
-            if other.part is c.part:
-                other.link = name
+    here = APP.active
+    name = _part_tab(asm, c)
+    part = APP.documents[name]
+    if not asm.dirty:
+        asm._clean = None  # (what its components are linked to is no change to save)
+    APP.context = {"assembly": here, "component": component, "part": name,
+                   "local": {"assembly": asm, "part": part, "component": c.id}}
+    APP.active = name
+    why = None if part.path else (getattr(part, "stands_for", None) or {}).get("why")
+    return {"editing": name, "component": component, "model": APP.active_doc.summary(), **({"warning": why} if why else {})}
+
+
+def _part_tab(asm, c) -> str:
+    """The tab in which the part of component `c` of a local assembly is edited, opened when it is not open: the part's
+    own file, else a copy of the part as the assembly has it."""
+    name = APP.name_of(c.linked(APP.documents) or c.doc(APP.documents))
+    if name is not None:
         c.link = name
-    APP.context = {"assembly": APP.active, "component": component, "part": c.link,
-                   "local": {"assembly": asm, "part": APP.documents[c.link], "component": c.id}}
-    APP.active = c.link
-    return {"editing": c.link, "component": component, "model": APP.active_doc.summary()}
+        return name
+    file, why = _own_file(asm, c)
+    if file is not None:
+        try:
+            with shares.allowing(asm.shares_once):
+                name = _file_tab(asm, file)
+        except (DocumentError, OSError, ValueError) as exc:
+            why = f"it could not be read: {exc}"
+        else:
+            c.link = name
+            return name
+    return _copy_tab(asm, c, why)
+
+
+def _own_file(asm, c) -> tuple[Path | None, str | None]:
+    """(the file of the component's part, None) when it is there and may be read for this request, else (None, why)."""
+    from openswx.core.assembly import component_file
+    folder = Path(asm.path).parent if asm.path else Path.cwd()
+    file = component_file({"file": c.file}, folder)
+    if file is None:
+        return None, None
+    with shares.allowing(asm.shares_once):
+        if not shares.may_read(file, folder):
+            return None, shares.why_not(file)
+        if not shares.inside(file, _S.agent_workspace()):
+            return None, shares.OUTSIDE
+        if not file.is_file():
+            return None, "it was not found"
+        if _recovered_changes(asm, c, file):
+            return None, RECOVERED
+        return file.resolve(), None
+
+
+RECOVERED = "the recovered assembly has changes to the part that the file does not have"
+
+
+def _recovered_changes(asm, c, file: Path) -> bool:
+    """Whether component `c` of a recovered assembly shows a part that its file does not hold."""
+    from openswx.core.assembly import content_of
+    if not getattr(asm, "recovered", False):
+        return False
+    try:
+        return content_of(PartDocument.open(str(file), newer_ok=True)) != content_of(c.doc(APP.documents))
+    except (DocumentError, OSError, ValueError):
+        return False  # (said when it is opened)
+
+
+def _file_tab(asm, file: Path) -> str:
+    """The tab of the part file `file`, opened when it is not open. The components of `asm` that refer to it follow it."""
+    from openswx.commands.document import _open, _open_from
+    open_doc = _open_from(file)
+    if open_doc is None:
+        _open(file, True, include_volume=False)
+        open_doc = APP.active_doc
+    name = APP.name_of(open_doc)
+    asm.follow_file(file, name)
+    return name
+
+
+def _copy_tab(asm, c, why: str | None) -> str:
+    """A tab with the part as the assembly has it, which the components of that part follow. `why`: why the part's own
+    file is not used, when it has one."""
+    from openswx.core.assembly import content_of
+    source = c.doc(APP.documents)
+    same = [o for o in asm._all_components() if o.ref is None and o.file == c.file and (o.part is c.part or (c.file and o.part == c.part))]
+    doc = source  # (a part that only the assembly has: closing the tab leaves the changes in the assembly)
+    if c.file:
+        doc = PartDocument()
+        doc.newer_format = getattr(source, "newer_format", None)
+        if doc.newer_format:
+            doc.newer_source = c.part
+        doc._rb_cache = source._rb_cache.copy()
+        doc.load_dict(source.to_dict())
+        doc.dirty = False
+    was = doc.name
+    links = {o.link for a in APP.documents.values() if getattr(a, "kind", "part") == "assembly" for o in a._all_components()
+             if not any(o is x for x in (c, *same))}
+    doc.name = APP.free_name(doc.name, taken=links)
+    who = c.name if len(same) < 2 else "the components of this part"
+    doc.stands_for = {"file": c.file, "name": was, "part": c.part, "content": content_of(doc),
+                      "links": {o.id: o.link for o in (c, *same)},
+                      "why": f"{Path(shares.ordinary(c.file)).name} was not opened: {why}. This is the copy of the part stored in "
+                             f"the assembly. If you change it, saving the assembly makes a new file for it beside the "
+                             f"assembly, and {who} will use that one." if c.file else None}
+    APP.documents[doc.name] = doc
+    for o in (c, *same):
+        o.link = doc.name
+        if not c.file:
+            o._doc = doc
+    return doc.name
+
+
+def follow_again(asm) -> None:
+    """After an undo or redo in `asm`: its components follow the open parts they followed before it, for what a part's tab
+    holds is not undone. A state from before the part was opened has another link, or none."""
+    copies = [d for d in APP.documents.values() if getattr(d, "stands_for", None)]
+    files = {n: d for n, d in APP.documents.items() if getattr(d, "path", None) and d is not asm}
+    changed = False
+    for c in asm._all_components():
+        if c.ref is not None or c.linked(APP.documents) is not None:
+            continue
+        name = None
+        if c.file:
+            was, name = c.link, None
+            for n in files:
+                c.link = n
+                if c.linked(APP.documents) is not None:
+                    name = n
+                    break
+            c.link = was
+        for d in copies if name is None else ():
+            s = d.stands_for
+            if c.id in s["links"] and c.file == s["file"] and (c.file or c.part == s["part"]):
+                name = APP.name_of(d)
+                c.file = d.path or c.file
+        if name is not None:
+            c.link, changed = name, True
+    if changed:
+        asm._parts_changed([])
 
 
 @command(category="assembly")

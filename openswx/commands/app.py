@@ -49,6 +49,7 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
         doc.load_dict(data)
         doc.path, doc.dirty = entry["path"], True
         doc._undo.clear()
+        doc.recovered = True  # (the parts of an assembly can have changes that their files do not: see edit_in_context)
         model = doc.summary()
         APP.documents[name] = doc
         APP.active = name

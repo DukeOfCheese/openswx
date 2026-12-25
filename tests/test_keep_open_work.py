@@ -121,3 +121,306 @@ def test_a_solidworks_assembly_opened_beside_a_document_of_its_name(tmp_path):
     mine = _cube("asm", 10)
     ui("open_part", path=f)
     assert S.APP.documents["asm"] is mine and S.APP.active_doc is not mine and S.APP.active == S.APP.active_doc.name
+
+
+# ------------------------------------------------------------------------------------- a part keeps its file and link
+
+
+def _rig(folder: Path, *files: Path) -> Path:
+    """An assembly with one component of each file, saved and closed."""
+    ui("new_assembly", name="Rig")
+    for i, f in enumerate(files):
+        ui("insert_component", source=str(f), position=[100 * i, 0, 0])
+    path = folder / "Rig.oswasm"
+    ui("save_part", path=str(path))
+    ui("close_document")
+    return path
+
+
+def _stored(path: Path) -> list[dict]:
+    return json.loads(path.read_text(encoding="utf-8"))["components"]
+
+
+def _files(folder: Path) -> list[str]:
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+
+
+def _deeper(depth: float) -> None:
+    ui("edit_feature", name="Boss-Extrude1", params={"depth": depth})
+
+
+@pytest.fixture
+def rig(tmp_path):
+    """Two components of parts/Block.oswprt (a 10 mm cube) and one of parts/Peg.oswprt (5 mm)."""
+    block, peg = _file(tmp_path / "parts" / "Block.oswprt", 10), _file(tmp_path / "parts" / "Peg.oswprt", 5)
+    return _rig(tmp_path, block, block, peg)
+
+
+def _missing(rig: Path) -> None:
+    (rig.parent / "parts" / "Block.oswprt").rename(rig.parent / "gone")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("back", ["activate_document", "return_to_assembly"])
+def test_a_part_looked_at_in_context_keeps_its_file(rig, missing, back):
+    if missing:
+        _missing(rig)
+    ui("open_part", path=str(rig))
+    before, there = _stored(rig), _files(rig.parent)
+    r = ui("edit_in_context", component="Block-1")
+    assert ("warning" in r) == missing and S.APP.doc.body.volume == pytest.approx(10 ** 3)
+    ui(back, **({"name": "Rig"} if back == "activate_document" else {}))
+    saved = ui("save_part")
+    assert "warning" not in saved and "parts" not in saved
+    after = _stored(rig)
+    if missing:
+        assert [c["link"] for c in after] == [c["link"] for c in before]
+    assert [c["file"] for c in after] == [c["file"] for c in before] and _files(rig.parent) == there
+    for a, b in zip(after, before):
+        assert {k: (v, b["part"].get(k)) for k, v in a["part"].items() if v != b["part"].get(k)} == {}
+
+
+def test_a_part_edited_in_context_is_saved_to_its_own_file(rig):
+    ui("open_part", path=str(rig))
+    before, there = _stored(rig), _files(rig.parent)
+    ui("edit_in_context", component="Block-1")
+    _deeper(30)
+    ui("return_to_assembly")
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 * 10 * 30 + 5 ** 3)  # (both components of the part)
+    saved = ui("save_part")
+    assert [Path(p).name for p in saved["parts"]] == ["Block.oswprt"] and "warning" not in saved
+    assert [c["file"] for c in _stored(rig)] == [c["file"] for c in before] and _files(rig.parent) == there
+    S.APP.documents.clear()
+    assert ui("open_part", path=str(rig.parent / "parts" / "Block.oswprt"))["volume_mm3"] == pytest.approx(10 * 10 * 30)
+
+
+@pytest.mark.parametrize("comes_back", [False, True])
+def test_a_part_edited_while_its_file_is_missing_goes_into_a_new_file_and_says_so(rig, comes_back):
+    _missing(rig)
+    old = rig.parent / "parts" / "Block.oswprt"
+    ui("open_part", path=str(rig))
+    said = ui("edit_in_context", component="Block-1")["warning"]
+    assert "Block.oswprt" in said and "new file" in said
+    _deeper(30)
+    ui("activate_document", name="Rig")
+    if comes_back:
+        (rig.parent / "gone").rename(old)
+    saved = ui("save_part")
+    assert "Block-1, Block-2" in saved["warning"] and str(rig.parent / "Block.oswprt") in saved["warning"]
+    assert [c["file"] for c in _stored(rig)] == ["Block.oswprt", "Block.oswprt", "parts/Peg.oswprt"]
+    assert old.exists() == comes_back
+    if comes_back:
+        assert json.loads(old.read_text(encoding="utf-8"))["features"][1]["params"]["depth"] == 10
+    assert "warning" not in ui("save_part")  # (said once)
+    S.APP.documents.clear()
+    ui("open_part", path=str(rig))
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 * 10 * 30 + 5 ** 3)
+
+
+def test_a_new_file_takes_no_name_that_is_in_use(tmp_path):
+    """Neither a file beside the assembly, nor the name of the missing file, which can come back."""
+    block = _file(tmp_path / "Block.oswprt", 10)
+    rig = _rig(tmp_path, block)
+    block.unlink()
+    (tmp_path / "Block (2).oswprt").write_text("somebody's", encoding="utf-8")
+    ui("open_part", path=str(rig))
+    ui("edit_in_context", component="Block-1")
+    _deeper(30)
+    ui("activate_document", name="Rig")
+    ui("save_part")
+    assert _stored(rig)[0]["file"] == "Block (3).oswprt" and not block.exists()
+    assert (tmp_path / "Block (2).oswprt").read_text(encoding="utf-8") == "somebody's"
+
+
+def test_changes_undone_in_the_copy_are_no_changes(rig):
+    _missing(rig)
+    ui("open_part", path=str(rig))
+    before, there = _stored(rig), _files(rig.parent)
+    ui("edit_in_context", component="Block-1")
+    _deeper(30)
+    ui("undo")
+    ui("activate_document", name="Rig")
+    assert "warning" not in ui("save_part")
+    assert [c["file"] for c in _stored(rig)] == [c["file"] for c in before] and _files(rig.parent) == there
+
+
+def test_a_copy_closed_without_saving_leaves_the_part_as_it_was(rig):
+    _missing(rig)
+    ui("open_part", path=str(rig))
+    before = _stored(rig)
+    tab = ui("edit_in_context", component="Block-1")["editing"]
+    _deeper(30)
+    ui("close_document", name=tab)
+    ui("activate_document", name="Rig")
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 ** 3 + 5 ** 3)
+    ui("save_part")
+    assert [(c["file"], c["part"]) for c in _stored(rig)] == [(c["file"], c["part"]) for c in before]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_an_undo_in_the_assembly_keeps_following_the_part(rig, missing):
+    if missing:
+        _missing(rig)
+    ui("open_part", path=str(rig))
+    ui("move_component", name="Peg-1", position=[300, 0, 0])
+    ui("edit_in_context", component="Block-1")
+    _deeper(30)
+    ui("activate_document", name="Rig")
+    ui("undo")
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 * 10 * 30 + 5 ** 3)
+
+
+def test_a_part_open_in_its_own_tab_is_the_one_edited(rig):
+    ui("open_part", path=str(rig.parent / "parts" / "Block.oswprt"))
+    _deeper(30)
+    tab = S.APP.active_doc
+    ui("open_part", path=str(rig))
+    ui("edit_in_context", component="Block-2")
+    assert S.APP.active_doc is tab and len(_open_docs()) == 2
+
+
+def test_another_part_of_the_same_name_is_never_taken_for_the_components(rig, tmp_path):
+    other = _file(tmp_path / "elsewhere" / "Block.oswprt", 20)
+    ui("open_part", path=str(other))
+    ui("open_part", path=str(rig))
+    before = _stored(rig)
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 ** 3 + 5 ** 3)
+    ui("edit_in_context", component="Block-1")
+    assert S.APP.doc.path == str(rig.parent / "parts" / "Block.oswprt") and S.APP.active != "Block"
+    ui("activate_document", name="Rig")
+    ui("save_part")
+    assert [c["file"] for c in _stored(rig)] == [c["file"] for c in before]
+
+
+def test_a_new_part_of_the_same_name_is_not_taken_for_it_either(rig):
+    ui("open_part", path=str(rig))
+    before = _stored(rig)
+    _cube("Block", 20)
+    ui("activate_document", name="Rig")
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 ** 3 + 5 ** 3)
+    assert "parts" not in ui("save_part") and [c["file"] for c in _stored(rig)] == [c["file"] for c in before]
+
+
+def test_a_cloud_part_of_the_same_name_is_not_taken_for_it(rig):
+    from types import SimpleNamespace
+    ui("open_part", path=str(rig))
+    before = _stored(rig)
+    _cube("Block", 20)._collab = SimpleNamespace(closed=False)  # (as a part that is live in the Cloud: it has no file)
+    asm = S.APP.documents["Rig"]
+    asm.live_docs = S.APP.documents
+    asm.save()
+    assert asm.body.volume == pytest.approx(2 * 10 ** 3 + 5 ** 3)
+    assert [c["file"] for c in _stored(rig)] == [c["file"] for c in before] and asm.saved_parts["files"] == []
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_a_part_of_an_open_subassembly(rig, missing):
+    """The subassembly is what holds the part: it is saved with the assembly, and what it wrote is said there."""
+    top = rig.parent / "Top.oswasm"
+    ui("new_assembly", name="Top")
+    ui("insert_component", source=str(rig))
+    ui("save_part", path=str(top))
+    if missing:
+        _missing(rig)
+    ui("open_part", path=str(rig))
+    ui("activate_document", name="Top")
+    S.APP.asm.follow_file(rig, "Rig")
+    before = _stored(rig)
+    ui("activate_document", name="Rig")
+    ui("edit_in_context", component="Block-1")
+    ui("activate_document", name="Top")
+    r = ui("save_part")
+    assert "warning" not in r and [c["file"] for c in _stored(rig)] == [c["file"] for c in before]
+    ui("activate_document", name="Rig")
+    ui("edit_in_context", component="Block-1")
+    _deeper(30)
+    ui("return_to_assembly")
+    ui("activate_document", name="Top")
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 * 10 * 30 + 5 ** 3)
+    r = ui("save_part")
+    assert ("warning" in r) == missing and len(r["parts"]) == 2
+    assert _stored(top)[0]["file"] == "Rig.oswasm"
+
+
+def test_a_part_that_only_the_assembly_has(tmp_path):
+    """One that came from another format has no file: looked at it stays so; changed it gets one, and that is said."""
+    _cube("Bolt", 10)
+    ui("export_file", path=str(tmp_path / "Bolt.step"))
+    ui("close_document")
+    rig = _rig(tmp_path, tmp_path / "Bolt.step")
+    ui("open_part", path=str(rig))
+    tab = ui("edit_in_context", component="Bolt-1")["editing"]
+    ui("activate_document", name="Rig")
+    assert "warning" not in ui("save_part") and "file" not in _stored(rig)[0] and _files(tmp_path) == ["Bolt.step", "Rig.oswasm"]
+    ui("activate_document", name=tab)
+    ui("set_custom_property", name="Note", value="mine")
+    ui("activate_document", name="Rig")
+    assert "Bolt.oswprt" in ui("save_part")["warning"] and _stored(rig)[0]["file"] == "Bolt.oswprt"
+
+
+def test_save_as_of_a_part_leaves_the_assembly_with_the_file_it_has(rig):
+    ui("open_part", path=str(rig))
+    before = _stored(rig)
+    ui("edit_in_context", component="Block-1")
+    _deeper(30)
+    (rig.parent / "elsewhere").mkdir()
+    ui("save_part", path=str(rig.parent / "elsewhere" / "Block.oswprt"))
+    ui("activate_document", name="Rig")
+    assert S.APP.asm.body.volume == pytest.approx(2 * 10 ** 3 + 5 ** 3)
+    ui("save_part")
+    assert [c["file"] for c in _stored(rig)] == [c["file"] for c in before]
+
+
+def test_the_first_save_of_a_part_keeps_the_assembly_following_it(tmp_path):
+    _cube("Part-x", 10)
+    ui("new_assembly", name="Rig")
+    ui("insert_component", source="Part-x")
+    ui("activate_document", name="Part-x")
+    ui("save_part", path=str(tmp_path / "Bracket.oswprt"))
+    _deeper(30)
+    ui("activate_document", name="Rig")
+    assert S.APP.asm.body.volume == pytest.approx(10 * 10 * 30)
+    ui("save_part", path=str(tmp_path / "Rig.oswasm"))
+    assert _stored(tmp_path / "Rig.oswasm")[0]["file"] == "Bracket.oswprt"
+
+
+def test_a_part_file_renamed_in_files_stays_linked(rig, monkeypatch):
+    monkeypatch.setenv("OPENSWX_HOME", str(rig.parent / "home"))
+    monkeypatch.setenv("OPENSWX_DOCUMENTS", str(rig.parent))
+    ui("files_roots")
+    ui("open_part", path=str(rig))
+    ui("edit_in_context", component="Block-1")
+    ui("files_rename", root="local", key="parts/Block.oswprt", name="Brick.oswprt")
+    ui("activate_document", name="Rig")
+    ui("save_part")
+    assert [c["file"] for c in _stored(rig)] == ["parts/Brick.oswprt"] * 2 + ["parts/Peg.oswprt"]
+
+
+def test_recovered_changes_to_a_part_are_not_dropped_for_its_file(rig, monkeypatch):
+    from openswx.system import recovery
+    data = json.loads(rig.read_text(encoding="utf-8"))
+    for c in data["components"][:2]:
+        c["file"] = str(rig.parent / "parts" / "Block.oswprt")
+        c["part"]["features"][1]["params"]["depth"] = 30.0
+    copy = rig.parent / "copy.oswasm"
+    copy.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(recovery, "recovered", lambda: [{"id": "x", "name": "Rig", "kind": "assembly", "path": str(rig), "file": str(copy), "saved": 0}])
+    monkeypatch.setattr(recovery, "discard", lambda i: None)
+    for command in ("open_component", "edit_in_context"):
+        ui("recover_document", id="x")
+        assert "recovered" in ui(command, component="Block-1")["warning"]
+        assert S.APP.doc.body.volume == pytest.approx(10 * 10 * 30) and S.APP.doc.path is None
+        S.APP.documents.clear()
+
+
+def test_an_agent_in_a_workspace_edits_a_copy_of_a_part_outside_it(rig, monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    data = json.loads(rig.read_text(encoding="utf-8"))
+    for c in data["components"]:
+        c["file"] = str(rig.parent / c["file"])
+    (ws / "Rig.oswasm").write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
+    ui("open_part", path=str(ws / "Rig.oswasm"))
+    r = S.call("edit_in_context", {"component": "Block-1"}, "agent")
+    assert "outside the agent workspace" in r["warning"] and S.APP.doc.path is None

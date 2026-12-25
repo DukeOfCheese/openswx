@@ -535,7 +535,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 APP.running[threading.get_ident()] = (fn.__name__, time.time())
             watch = None  # a document without unsaved changes: did this command change it? (see _mark_dirty)
             if mutates and outer is None and not getattr(_TL, "preview", False) and \
-                    fn.__name__ not in ("recover_document", "discard_recovered", "activate_document", "open_component") and \
+                    fn.__name__ not in ("recover_document", "discard_recovered", "activate_document", "open_component", "edit_in_context") and \
                     not fn.__name__.startswith("files_"):  # recovery, tab switches and file browsing never edit the current doc
                 watch = APP.documents.get(APP.active)
                 if watch is not None and getattr(getattr(watch, "_collab", None), "closed", True) is False:
@@ -719,7 +719,7 @@ def confine(name: str, path, what: str = "file") -> None:
 
 
 # Commands that are about files and the session, not about what the document is: never part of its script.
-NO_JOURNAL = {"new_part", "new_assembly", "open_part", "open_component", "save_part", "save_drawing_document", "activate_document",
+NO_JOURNAL = {"new_part", "new_assembly", "open_part", "open_component", "edit_in_context", "return_to_assembly", "save_part", "save_drawing_document", "activate_document",
               "close_document", "export_file", "export_bom", "export_drawing", "export_sketch_dxf",
               "export_flat_pattern_dxf", "export_edrawing", "pack_and_go", "motion_export", "undo", "redo",
               "recover_document", "discard_recovered", "save_custom_material", "delete_custom_material",
