@@ -2,6 +2,7 @@
 user's answer. No test reaches a network: the `share` fixture stands in for two shares."""
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -969,6 +970,15 @@ def test_the_file_tree_and_check_out_ask_too(kit, tmp_path, share, monkeypatch):
 # ------------------------------------------------------------------------------- the link to a part that was left out
 
 
+def is_the_part_on_the_share(assembly, file: str) -> bool:
+    """Whether `file`, as the assembly file `assembly` stores it, is HOST/Block.oswprt. Only Windows has paths on a share:
+    elsewhere that is the ordinary path /nowhere.invalid/parts/Block.oswprt, which an assembly stores relative to its folder."""
+    if os.name == "nt":
+        return Path(file) == Path(HOST + "/Block.oswprt")
+    whole = os.path.normpath(os.path.join(os.path.realpath(Path(assembly).parent), file))
+    return "/" + whole.lstrip("/") == "/" + HOST.strip("/") + "/Block.oswprt"
+
+
 @pytest.mark.parametrize("answer,side,edit", [("once", 20, False), ("skip", 10, False), ("skip", 10, True)])
 def test_a_part_on_a_share_keeps_its_link(kit, tmp_path, share, answer, side, edit):  # noqa: F811
     """Edit Part and Save: an unchanged part stays the one on the share; one that was left out and is changed goes into a
@@ -985,7 +995,7 @@ def test_a_part_on_a_share_keeps_its_link(kit, tmp_path, share, answer, side, ed
     if edit:
         assert "Block-1" in saved["warning"] and Path(tmp_path / file).is_file() and "Block (2)" in file
     else:
-        assert Path(file) == Path(HOST + "/Block.oswprt") and "warning" not in saved
+        assert is_the_part_on_the_share(kit, file) and "warning" not in saved
         assert sorted(p.name for p in tmp_path.glob("Block*")) == ["Block.oswprt"]
     assert bool(share.touched) == (answer == "once")
 

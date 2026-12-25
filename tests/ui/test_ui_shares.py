@@ -16,7 +16,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 uvicorn = pytest.importorskip("uvicorn", reason="needs uvicorn")
 
 from core_helpers import S  # noqa: E402
-from test_network_shares import LIB, PARTS, _native_part, kit  # noqa: E402,F401
+from test_network_shares import LIB, PARTS, _native_part, is_the_part_on_the_share, kit  # noqa: E402,F401
 from test_stored_paths import HOST, OTHER, _saved_block, share  # noqa: E402,F401
 
 from openswx.system import shareask, shares  # noqa: E402
@@ -636,13 +636,12 @@ def test_a_left_out_part_keeps_its_link_and_a_changed_one_says_where_it_went(pag
     ask(page)
     press(page, "Open without them")
     assert outcome(page)
-    was = _component(kit)
     _edit_part(page, "Block-1")
     page.locator("#toasts .toast.warn", has_text="copy of the part stored in the assembly").wait_for()
     _tab(page, "kit")
     page.evaluate("app.save()")
     page.locator("#toasts .toast", has_text="Saved").first.wait_for()
-    assert _component(kit)["file"] == was["file"] and not (tmp_path / "Block (2).oswprt").exists()
+    assert is_the_part_on_the_share(kit, _component(kit)["file"]) and not (tmp_path / "Block (2).oswprt").exists()
     page.evaluate("document.querySelectorAll('#toasts .toast').forEach(t => t.remove())")
     _edit_part(page, "Block-1")
     page.evaluate("app.run('edit_feature', { name: 'Boss-Extrude1', params: { depth: 7 } })")
