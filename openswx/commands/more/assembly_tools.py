@@ -10,7 +10,7 @@ from openswx.core import sources
 from openswx.core.document import DocumentError
 from openswx.commands.assembly import UNCHANGED, changing_parts
 from openswx.commands.support import _ext_params, _face
-from openswx.session import APP, Vec3, agent_workspace, by_agent, command
+from openswx.session import APP, Vec3, agent_workspace, command
 from openswx.system import safefile, shares
 
 
@@ -267,29 +267,29 @@ def large_assembly_mode(on: bool = True) -> dict:
     return asm.summary()
 
 
-def _holds(file: Path, source) -> bool:
-    """Whether `file`, which may be read, holds what the assembly shows of it: it may have changed since it was read. One
-    that is of another program is taken as it is."""
-    from openswx.core.assembly import read_json
-    if file.suffix.lower() != ".oswprt":
-        return True
-    try:
-        held = read_json(file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def _holds(file: Path, c) -> bool:
+    """Whether `file`, which may be read, is an openswx file with what the assembly shows of the component `c`: it may have
+    changed since it was read. (The parts in a subassembly's file are as that file has them.)"""
+    from openswx.core.assembly import FORMAT, read_own
+    held = read_own(file)
+    if held is None or (held.get("format") == FORMAT) != c.is_subassembly:
         return False
-    return isinstance(held, dict) and sources.same_part(held, source.part)
+    return c.is_subassembly or sources.same_part(held, c.source.part)
 
 
 @command(mutates=False, category="document")
 def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str | None = None) -> dict:
     """Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they
     are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also
-    packs the folder into a .zip. Refused when a file it would write is open as a document. Returns {files, zip}."""
+    packs the folder into a .zip. Refused, with nothing written, when a file it would write is open as a document, is the
+    file of a component, or is there already with other content. Returns {files, zip}."""
+    import filecmp
+    import os
     import shutil
+    from openswx.core.assembly import component_file
     out = Path(folder)
-    out.mkdir(parents=True, exist_ok=True)
     doc = APP.active_doc
-    written, names = [], {}  # what goes in -> the name of its copy
+    names = {}  # what goes in -> the name of its copy
 
     def packed(what, name, ext):
         if what not in names:
@@ -304,41 +304,60 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
                                     f"into another folder, or give a prefix or suffix")
         return names[what]
 
-    def save(name, data):
-        p = out / name
-        safefile.write_text(p, json.dumps({**data, "name": p.stem}, indent=1))
-        written.append(str(p))
+    def text(name, data):
+        return json.dumps({**data, "name": Path(name).stem}, indent=1)
+
+    def there(p, what):  # whether that very content is in the folder already
+        if isinstance(what, Path):
+            return filecmp.cmp(what, p, shallow=False)
+        held = what.replace("\n", os.linesep).encode("utf-8")
+        return p.stat().st_size == len(held) and p.read_bytes() == held
 
     def ext_of(d):
         return ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
     own, data, files = packed(id(doc), doc.name, ext_of(doc)), doc.to_dict(), []
+    its_own = set()  # the files of the components: a packed copy never takes the place of one
     if getattr(doc, "kind", "part") == "assembly":
+        base = Path(doc.path).parent if doc.path else Path.cwd()
         data = doc.current_dict()
         for cd, c in zip(data["components"], doc._all_components()):  # (it refers to the packed copies, not the originals)
-            d, f = c.linked(APP.documents), cd.get("file")
+            d, f = c.linked(APP.documents), component_file(cd, base)
+            if f is not None:
+                its_own |= {sources.path_key(f), sources.path_key(shares.real(f, doc))}
             if d is not None or c.source.unsaved and not c.is_subassembly:  # (what is shown, saved or not)
                 what = id(d) if d is not None else id(c.source)
                 new = what not in names
-                cd["file"] = packed(what, d.name if d is not None else c.link or Path(f).stem, ext_of(d))
+                cd["file"] = packed(what, d.name if d is not None else c.link or f.stem, ext_of(d))
                 if new:
                     files.append((cd["file"], cd["part"]))
-            elif f and (not by_agent() or Path(f).suffix.lower() in (".oswprt", ".oswasm")) and (shares.may_read(f, doc.own_folder(doc.path)) or shares.share_of(f) in doc.shares_once) \
-                    and shares.inside(f, agent_workspace()) and Path(f).exists():  # a part known only by its file: copied in
-                src = Path(f)
-                new = sources.path_key(src) not in names
-                same = c.is_subassembly or _holds(src, c.source)
-                cd["file"] = packed(sources.path_key(src), src.stem, src.suffix)
+            elif f is not None and f.suffix.lower() in (".oswprt", ".oswasm") \
+                    and (shares.may_read(f, doc.own_folder(doc.path)) or shares.share_of(f) in doc.shares_once) \
+                    and shares.inside(f, agent_workspace()) and doc.may_open(c.source, f) and f.exists():  # known only by its file: copied in
+                key = sources.path_key(f)
+                new = key not in names
+                same = new and _holds(f, c)
+                cd["file"] = packed(key, f.stem, ".oswasm" if c.is_subassembly else ".oswprt")
                 if new:
-                    files.append((cd["file"], src if same else cd["part"]))
+                    files.append((cd["file"], f if same else cd["part"]))
             else:
                 cd.pop("file", None)
-    save(own, data)
+    files = [(name, what if isinstance(what, Path) else text(name, what)) for name, what in [(own, data), *files]]
+    ready = {name for name, what in files if (out / name).is_file() and there(out / name, what)}
+    taken = [name for name, _ in files if {sources.path_key(out / name), sources.path_key(shares.real(out / name, doc))} & its_own
+             or name not in ready and os.path.lexists(out / name)]
+    if taken:
+        more = f" and {len(taken) - 5} more" if len(taken) > 5 else ""
+        raise DocumentError(f"nothing was packed: {', '.join(taken[:5])}{more} in {out} would be replaced, and may be a part's own file "
+                            f"or hold something else. Choose another folder, or give a prefix or suffix")
+    out.mkdir(parents=True, exist_ok=True)
     for name, what in files:
+        if name in ready:
+            continue
         if isinstance(what, Path):
             shutil.copyfile(what, out / name)
-            written.append(str(out / name))
         else:
-            save(name, what)
+            safefile.write_text(out / name, what)
+    written = [str(out / name) for name, _ in files]
     if zip_file:
         base = str(safefile.with_ext(zip_file, ".zip"))[:-4]
         shutil.make_archive(base, "zip", out)

@@ -55,12 +55,17 @@ class World:
             self.rig.write_text(json.dumps(data), encoding="utf-8")
             os.environ["OPENSWX_WORKSPACE" if touched is None else "OPENSWX_DOCUMENTS"] = str(folder.parent if touched is None else folder)
             who[0] = "agent" if touched is None else "ui"
+        self.opener = who[0]  # (then the user and the agent take turns, but only the agent opens the assembly)
         self.gone = folder.parent / f"{folder.name}-gone"
-        ui("open_part", path=str(self.rig), **self.asks)
+        self.open(self.rig)
         self.named: set[str] = set()
-        self.returned = None  # a file that was put back from outside: only opening the assembly again reads it
+        self.returned: set[str] = set()  # files that only opening the assembly again reads: put back from outside, or come to where a
+        # recovered part had none
 
     # ------------------------------------------------------------------------------------------ what is looked at
+
+    def open(self, path) -> None:
+        S.call("open_part", {"path": str(path), **self.asks}, self.opener)
 
     def asm(self):
         return next(d for d in S.APP.documents.values() if getattr(d, "kind", "part") == "assembly")
@@ -80,11 +85,11 @@ class World:
         asm = AssemblyDocument("fresh")
         asm.path = str(path)
         asm.load_dict(json.loads(Path(path).read_text(encoding="utf-8")))
-        asm.refresh_from_files(self.dir.parent if who[0] == "agent" else None)
+        asm.refresh_from_files(self.dir.parent if self.opener == "agent" else None)
         return asm
 
     def same(self, got: dict, want: dict) -> bool:
-        waits = {c.name for c in self.asm().components if c.file and str(Path(c.file)).lower() == self.returned
+        waits = {c.name for c in self.asm().components if c.file and str(Path(c.file)).lower() in self.returned
                  and c.linked(S.APP.documents) is None}
         return {k: v for k, v in got.items() if k not in waits} == {k: v for k, v in want.items() if k not in waits}
 
@@ -165,9 +170,12 @@ class World:
 
     def relocate(self):
         f = self.rnd.choice(sorted(p for p in self.dir.rglob("*.oswprt")))
+        waiting = {c.file for c in self.asm().components if c.file and not c.source.may_be_read()}
         to = "else" if f.parent.name != "else" else "parts"
         e = ui("files_move", root="local", key=f.relative_to(self.dir).as_posix(), to_root="local", to_key=to)
-        self.named |= {str(f.resolve()).lower(), str((self.dir / to / e["name"]).resolve()).lower()}
+        new = str((self.dir / to / e["name"]).resolve()).lower()
+        self.named |= {str(f.resolve()).lower(), new}
+        self.returned |= {new for c in self.asm().components if c.file in waiting and str(Path(c.file)).lower() == new}
 
     def close_tab(self):
         names = self.parts()
@@ -186,9 +194,9 @@ class World:
         self.save()
         shown, path = self.shown(self.asm(), S.APP.documents), self.asm().path
         S.APP.documents.clear()
-        ui("open_part", path=path, **self.asks)
+        self.open(path)
         assert self.same(self.shown(self.asm(), S.APP.documents), shown), "reopened is not what was shown"
-        self.returned = None
+        self.returned.clear()
 
     def crash(self, only_assembly=False):
         """Everything is recovered, in any order, or the assembly alone; then saved and opened again."""
@@ -227,14 +235,14 @@ class World:
                 self.say(ui("save_part")) if S.APP.active_doc.path else None
                 ui("close_document", name=S.APP.name_of(self.asm())) if not self.asm().dirty else None
                 if not any(getattr(d, "kind", "part") == "assembly" for d in S.APP.documents.values()):
-                    ui("open_part", path=str(self.rig), **self.asks)
+                    self.open(self.rig)
 
     def back_file(self):
         f = self.dir / "parts" / "Block.oswprt"
         if self.gone.exists() and not f.exists():
             self.named.add(str(f.resolve()).lower())
             self.gone.rename(f)
-            self.returned = str(f.resolve()).lower()
+            self.returned.add(str(f.resolve()).lower())
 
     def drill(self):
         self.go()
@@ -290,6 +298,8 @@ class World:
 
     def step(self) -> None:
         act = self.rnd.choice(ACTS)
+        if self.opener == "agent":
+            who[0] = self.rnd.choice(["agent", "ui"])
         if act.startswith("crash") and who[0] == "agent":
             return
         self.log.append(act)
@@ -310,8 +320,8 @@ class World:
         docs = [d for d in S.APP.documents.values() if d.path]
         assert not [d.path for i, d in enumerate(docs) for e in docs[:i] if sources.same_place(d.path, e.path)], "two documents have one file"
         for c in self.asm().components:
-            if c.linked(S.APP.documents) is None and c.file and not c.source.refused and Path(c.file).exists() and not c.source.unsaved and not c.missing \
-                    and str(Path(c.file)).lower() != self.returned:
+            if c.linked(S.APP.documents) is None and c.file and not sources.same_place(c.file, self.far) and Path(c.file).exists() and not c.source.unsaved and not c.missing \
+                    and str(Path(c.file)).lower() not in self.returned:
                 held = PartDocument.open(c.file).body.volume
                 assert c.doc(S.APP.documents).body.volume == pytest.approx(held, abs=1e-3), f"{c.name} shows something else than its file"
 
@@ -343,7 +353,7 @@ def test_random_work_loses_nothing(tmp_path, monkeypatch, seed):
 @pytest.mark.parametrize("seed", range(int(os.environ.get("RANDOM_FIRST", 0)), int(os.environ.get("RANDOM_FIRST", 0)) + int(os.environ.get("RANDOM_SEEDS", 3))))
 @pytest.mark.parametrize("where", ["share", "workspace"])
 def test_random_work_with_a_part_that_is_left_out(tmp_path, monkeypatch, share, seed, where):  # noqa: F811
-    """The same with a part on a share the user left out, and, by an agent, with one outside its workspace."""
+    """The same with a part on a share the user left out, and by an agent and the user in turn, with one outside the workspace."""
     monkeypatch.setenv("OPENSWX_DOCUMENTS", str(tmp_path))
     monkeypatch.setenv("OPENSWX_WORKSPACE", "")
     file = (share.folder if where == "share" else tmp_path / "far") / "Far.oswprt"

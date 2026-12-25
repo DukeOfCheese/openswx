@@ -31,7 +31,6 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
     entry = next((e for e in recovery.recovered() if e["id"] == id), None)
     if entry is None:
         raise DocumentError(f"no recovered document {id!r}; see list_recovered")
-    from openswx import session as _S
     from openswx.commands.document import _not_inserted, _shown_again
     data = json.loads(Path(entry["file"]).read_text(encoding="utf-8"))
     file = Path(entry["file"])
@@ -57,7 +56,7 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
         doc.dirty = True
         doc._undo.clear()
         if entry["kind"] == "assembly":
-            doc.note_unsaved(entry.get("unsaved", ()), _S.agent_workspace())
+            doc.note_unsaved(entry.get("unsaved", ()))
         model = doc.summary()
         APP.documents[name] = doc
         APP.active = name

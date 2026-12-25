@@ -447,7 +447,7 @@ def component_file(c, folder: Path) -> Path | None:
     return q if q.is_absolute() else folder / q
 
 
-NOT_OURS = "it is damaged, or no openswx part or assembly"
+NOT_OURS = "it is damaged, too large, or no openswx part or assembly"
 
 
 def _usable(d) -> bool:
@@ -461,6 +461,17 @@ def _usable(d) -> bool:
     except DocumentError:
         return False
     return d.get("format") == PART_FORMAT
+
+
+def read_own(f: Path) -> dict | None:
+    """What the file `f` of a component, which may be read, holds; None when it is no openswx file that can be shown."""
+    if not shares.readable(f):
+        return None
+    try:
+        d = read_json(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return d if _usable(d) else None
 
 
 def plane_ref(name: str) -> dict | None:
@@ -866,6 +877,12 @@ class AssemblyDocument(sources.HasPath):
         self.name = d.get("name", self.name)
         self.mate_counter = d.get("mate_counter", len(d.get("mates", [])))
         self.components = [self._component_from(cd, cloud) for cd in d.get("components", [])]
+        if from_ is None and not cloud:  # (a file that repeats an id: the undo steps tell the components apart by it)
+            met: set[str] = set()
+            for c in self.components:
+                if c.id in met:
+                    c.id = new_id()
+                met.add(c.id)
         self._take_sources(from_ or {})
         self.alternate_positions = d.get("alternate_positions", {})
         aap = d.get("active_alternate_position")
@@ -943,6 +960,10 @@ class AssemblyDocument(sources.HasPath):
         s.holder = weakref.ref(self)
         if file is None and link is not None:
             s.doc = part
+        if file is not None:
+            from openswx.session import agent_workspace
+            with shares.allowing(self.shares_once):
+                self._permit(s, agent_workspace())
         keys = set(s.keys())
         for o in self._all_components():
             x = o.source
@@ -951,6 +972,8 @@ class AssemblyDocument(sources.HasPath):
                     x.part, x.loaded, x.missing = data, None, False
                     self.__dict__.pop("_ent_cache", None)
                     self.__dict__.pop("_cut_cache", None)
+                if s.may_be_read():
+                    x.grant()
                 return x
         return s
 
@@ -1070,22 +1093,24 @@ class AssemblyDocument(sources.HasPath):
         return list({id(c.source): c.source for c in self._all_components() if c.ref is None}.values())
 
     @shares.of_document
-    def note_unsaved(self, names, within: Path | None = None) -> None:
+    def note_unsaved(self, names) -> None:
         """After a recovery: mark the parts whose recovered copy has changes that their file does not have (`names`: the
-        components that were known to be so when the copy was written), so saving keeps them. No file on a share, or outside
-        `within`, is looked at."""
+        components that were known to be so when the copy was written), so saving keeps them. A file is only compared, and none
+        on a share or outside the agent workspace, whoever recovers: no source gets a grant (see sources.Source.grant)."""
+        from openswx.session import workspace
         cache, met = {}, {}
         for c in self._all_components():
             s = c.source
             if c.ref is not None or c.is_subassembly or not s.file:
                 continue
             d = s.open_in(self.live_docs)
-            s.unsaved, s.refused = c.name in names, any(shares.share_of(k) for k in s.keys())
+            s.unsaved = c.name in names
             if d is not None:
                 s.unsaved = not sources.same_part(s.part, d.to_dict())
-            elif not s.unsaved and not s.refused:
+            elif not s.unsaved and s.keys() and not any(shares.share_of(k) for k in s.keys()) \
+                    and shares.inside(sources.whole(s.file, s.base), workspace()):
                 held = sources.copied(s)
-                s.unsaved = self._read_own_file(held, within, cache)[0] and not sources.same_part(s.part, held.part)
+                s.unsaved = self._read_own_file(held, workspace(), cache)[0] and not sources.same_part(s.part, held.part)
             self._share_source(c, met)
 
     def current_dict(self) -> dict:
@@ -1125,7 +1150,9 @@ class AssemblyDocument(sources.HasPath):
                 name = stands["name"] if stands else doc.name
                 ext, stem = ".oswasm" if kind == "assembly" else ".oswprt", _file_name(name)
                 target, n, new = folder / f"{stem}{ext}", 1, stands is not None or recovered
-                while new and (target.exists() or sources.owner(self.live_docs, target) or file and sources.same_place(target, file, self)):
+                old = set(s.keys())  # (where its file was, also when that is gone: compared by the path, not looked at)
+                while new and (target.exists() or sources.owner(self.live_docs, target)
+                               or old & {sources.path_key(target), sources.path_key(shares.real(target, self))}):
                     n += 1
                     target = folder / f"{stem} ({n}){ext}"
                 if target.exists() or sources.owner(self.live_docs, target) is not None:
@@ -1170,7 +1197,7 @@ class AssemblyDocument(sources.HasPath):
                 continue
             s.loaded, s.base = None, base
             read, why = self._read_own_file(s, within, cache)
-            s.missing, s.refused = not read, why is not None and why != NOT_OURS
+            s.missing = not read
             if why is not None:
                 self.not_loaded[c.name] = why
             if s.missing:
@@ -1186,36 +1213,51 @@ class AssemblyDocument(sources.HasPath):
         """The one way the file of a part is read for this assembly: gives `s` what it holds now, or leaves it to the
         document open from it. Returns (whether it did, why the file was not looked for or used). `within`: the agent
         workspace, when an agent asks. newer=False: a file of a newer openswx is not taken."""
-        base = Path(s.base) if s.base else self.folder or (Path(self.path).parent if self.path else Path.cwd())
-        f = component_file({"file": s.file}, base)
+        f, why = self._permit(s, within)
         if f is None:
-            return False, None
-        if not shares.may_read(f, self.own_folder(base)):  # (its `file` is not looked at, not even to find links)
-            s.file = os.path.abspath(f)
-            return False, shares.why_not(f)
-        f = f.resolve()
-        s.file = str(f)
+            return False, why
         if s.open_in(self.live_docs) is not None:
             return True, None
-        if not shares.inside(f, within) and not shares.may_insert(str(f)):  # (or one the user loaded)
-            return False, shares.OUTSIDE
+        if why is not None:
+            return False, why
         if not f.exists():
             return False, None
         from openswx.exchange import migrate
         cache = {} if cache is None else cache
         if f not in cache:
-            try:
-                d = read_json(f.read_text(encoding="utf-8"))
-                cache[f] = d if _usable(d) else None
-                if cache[f] is not None:
-                    shares.note_file(f)
-            except (OSError, ValueError):
-                cache[f] = None
+            cache[f] = read_own(f)
+            if cache[f] is not None:
+                shares.note_file(f)
         d = cache[f]
         if d is None or not newer and (migrate.newer(d, PART_FORMAT) or migrate.newer(d, FORMAT)):
             return False, NOT_OURS
         s.part = d
         return True, None
+
+    def _permit(self, s: Source, within: Path | None) -> tuple[Path | None, str | None]:
+        """The one place that says whether the file of `s` may be read for whoever acts (`within`: see _read_own_file); if
+        so, `s` gets the grant that later reading asks for, also while there is no such file. Returns (the file, links
+        followed, or None when it may not be looked at, why it may not be read)."""
+        base = Path(s.base) if s.base else self.folder or (Path(self.path).parent if self.path else Path.cwd())
+        f = component_file({"file": s.file}, base)
+        if f is None:
+            return None, None
+        if not shares.may_read(f, self.own_folder(base)):  # (its `file` is not looked at, not even to find links)
+            s.file = os.path.abspath(f)
+            return None, shares.why_not(f)
+        f = f.resolve()
+        s.file = str(f)
+        if not shares.inside(f, within) and not shares.may_insert(str(f)):  # (or one the user loaded)
+            return f, shares.OUTSIDE
+        s.grant()
+        return f, None
+
+    @staticmethod
+    def may_open(s: Source, file: Path) -> bool:
+        """Whether a step on a component (Edit Part, Pack and Go) may take its `file`, which may be looked at: one that was
+        granted, else one that is in the agent workspace, whoever asks: the assembly can be one an agent opened."""
+        from openswx.session import workspace
+        return s.may_be_read() or shares.inside(file, workspace())
 
     def own_folder(self, base: Path) -> Path | None:
         """`base`, the folder of this assembly, as the one whose share its parts may be read from; None when the assembly
@@ -1224,7 +1266,8 @@ class AssemblyDocument(sources.HasPath):
 
     @shares.of_document
     def read_again(self, s: Source) -> None:
-        """Read the file of `s` again, as `refresh_from_files` does; the copy stays when that may or can not be done."""
+        """Read the file of `s`, which has a grant, again as `refresh_from_files` does; the copy stays when that may or can
+        not be done."""
         from openswx.session import agent_workspace
         read, _ = self._read_own_file(s, agent_workspace(), newer=False)
         s.missing = s.missing and not read

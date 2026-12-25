@@ -284,6 +284,15 @@ def inside(p, folder: Path | None) -> bool:
         return False
 
 
+def readable(p) -> bool:
+    """Whether `p`, which may be looked at, is a file that can be read whole: no device, pipe or folder, and not huge."""
+    from openswx.files import transfer
+    try:
+        return Path(p).is_file() and Path(p).stat().st_size <= transfer.MAX_ASSEMBLY_BYTES
+    except (OSError, ValueError):
+        return False
+
+
 OUTSIDE = "it is outside the agent workspace"
 
 _parts: set[str] = set()  # the files that the documents the user opened or put together are made of, links followed
@@ -320,7 +329,7 @@ def note_parts(content, *files) -> None:
             return
         seen.add(key)
         _parts.add(key)
-        if key.lower().endswith((".oswprt", ".oswasm")):
+        if key.lower().endswith((".oswprt", ".oswasm")) and readable(key):
             try:
                 todo.append(json.loads(Path(key).read_text(encoding="utf-8")))
             except (OSError, ValueError, RecursionError):  # (missing or damaged: said when it is built)

@@ -165,7 +165,7 @@ Remove a material from the Custom Materials library.
 pack_and_go(folder: str, prefix: str = '', suffix: str = '', zip_file: str | None = None)
 ```
 
-Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also packs the folder into a .zip. Refused when a file it would write is open as a document. Returns {files, zip}.
+Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also packs the folder into a .zip. Refused, with nothing written, when a file it would write is open as a document, is the file of a component, or is there already with other content. Returns {files, zip}.
 
 ### `list_recovered` *(read-only)*
 

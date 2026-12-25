@@ -381,17 +381,25 @@ def _open_component(component: str, include_volume: bool, ask) -> dict:
         return result
     folder = Path(asm.path).parent if asm.path else Path.cwd()
     file = component_file({"file": c.file}, folder)
-    if file is not None and asm.path:  # (the assembly names it: the question is about the assembly)
+    may = file is None or shares.may_read(file, asm.own_folder(folder))
+    left = False
+    if file is not None and may:  # (before anything tells whether there is such a file)
+        _S.confine("open_component", file)  # (no argument names it: the assembly does)
+        left = not asm.may_open(c.source, file)
+    if file is not None and asm.path and not left:  # (the assembly names it: the question is about the assembly)
         waiting = ask.about(asm.path, look=lambda scan: scan.met(file, folder) and scan.file(file))
         if waiting is not None:
             return waiting
         asm.shares_once |= shares.allowed_now()
-    may = file is None or shares.may_read(file, asm.own_folder(folder))
-    there = file is not None and may and file.is_file()
+        may = shares.may_read(file, asm.own_folder(folder))
+        if may:
+            _S.confine("open_component", file)
+    there = file is not None and may and not left and file.is_file()
     if there and not c.source.unsaved:
         return _open_component_file(asm, file.resolve(), include_volume)
     missing = {"warning": f"{file.name} was not opened: {RECOVERED}. This is a copy of the part as recovered with the "
-                          f"assembly"} if there else {} if file is None else {"warning": f"{file.name} was not found{'' if may else f' ({shares.why_not(file)})'}: "
+                          f"assembly"} if there else {"warning": f"{file.name} was not opened: {LEFT_OUT}. This is a copy of the part as stored in "
+                                                 f"the assembly"} if left else {} if file is None else {"warning": f"{file.name} was not found{'' if may else f' ({shares.why_not(file)})'}: "
                                                   f"this is a copy of the part as stored in the assembly"}
     if source.body is None:
         raise DocumentError("the component has no stored body")
@@ -432,7 +440,6 @@ def _open_component_file(asm, file: Path, include_volume: bool) -> dict:
     name = next((n for n, d in APP.documents.items() if getattr(d, "kind", "part") == "part"
                  and getattr(d, "path", None) and _same_file(file, d.path)), None)
     if name is None:
-        _S.confine("open_component", file)  # (no argument names it: the assembly does)
         if file.stem in APP.documents:  # (tabs are named after their files: it would take the other one's place)
             raise DocumentError(f"another document named {file.stem!r} is open: close it, or save it under another "
                                 f"name, to open {file}")
@@ -498,7 +505,7 @@ def _part_tab(asm, c) -> str:
 
 def _own_file(asm, c) -> tuple[Path | None, str | None]:
     """(the file of the component's part, None) when it is there and may be read for this request, else (None, why)."""
-    from openswx.core.assembly import component_file
+    from openswx.core.assembly import NOT_OURS, component_file
     folder = Path(asm.path).parent if asm.path else Path.cwd()
     file = component_file({"file": c.file}, folder)
     if file is None:
@@ -508,6 +515,10 @@ def _own_file(asm, c) -> tuple[Path | None, str | None]:
             return None, shares.why_not(file)
         if not shares.inside(file, _S.agent_workspace()):
             return None, shares.OUTSIDE
+        if not asm.may_open(c.source, file):
+            return None, LEFT_OUT
+        if file.suffix.lower() != ".oswprt":
+            return None, NOT_OURS
         if not file.is_file():
             return None, "it was not found"
         if c.source.unsaved:
@@ -516,6 +527,8 @@ def _own_file(asm, c) -> tuple[Path | None, str | None]:
 
 
 RECOVERED = "the recovered assembly has changes to the part that the file does not have"
+LEFT_OUT = ("it was not read when the assembly was opened or recovered. To load it, open that file itself, or close the assembly and "
+            "open it again")
 
 
 def _file_tab(asm, file: Path) -> str:

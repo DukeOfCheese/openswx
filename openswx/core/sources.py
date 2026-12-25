@@ -112,26 +112,47 @@ def owner(docs, file, but=None):
 
 def open_from(docs, file, base) -> object | None:
     """The document of `docs` that is open from `file` (a relative one is taken from the folder `base`), or None."""
-    keys = _keys(file, base)
-    files = _index(docs)[1] if keys and docs else {}
-    return next((files[k] for k in keys if k in files), None)
+    p = whole(file, base)
+    files = _index(docs)[1] if p is not None and docs else {}
+    if not files:
+        return None
+    return files.get(path_key(p)) or next((files[k] for k in _keys(file, base) if k in files), None)
+
+
+def whole(file, base) -> Path | None:
+    """The path `file` names, as written (a relative one is taken from the folder `base`); None when it names none."""
+    if not isinstance(file, str) or not file or "\0" in file:
+        return None
+    p = Path(shares.ordinary(file))
+    if p.is_absolute() or str(p).startswith(("\\\\", "//")):
+        return p
+    return None if base is None else Path(os.path.abspath(base)) / p  # (None: relative to a folder not known here)
+
+
+_real: tuple[int, dict] = (0, {})  # (HasPath.paths_changed when it was begun, {path: its key with links followed})
 
 
 def _keys(file, base) -> tuple:
-    if not isinstance(file, str) or not file or "\0" in file:
+    p = whole(file, base)
+    if p is None:
         return ()
-    p = Path(shares.ordinary(file))
-    if not p.is_absolute() and not str(p).startswith(("\\\\", "//")):
-        if base is None:
-            return ()  # (relative to a folder not known here)
-        p = Path(os.path.abspath(base)) / p
-    keys = [path_key(p)]
-    if shares.share_of(p) is None:  # (a share is not looked at only to compare)
+    key = path_key(p)
+    return (key,) if shares.share_of(p) is not None else tuple(dict.fromkeys((key, _real_key(p))))  # (a share is not looked at only to compare)
+
+
+def _real_key(p: Path) -> str:
+    """The key of an ordinary path with links followed. Asked again only once a document got another file: this runs whenever an
+    assembly is shown, and a drive that is not connected takes seconds to answer."""
+    global _real
+    if _real[0] != HasPath.paths_changed:
+        _real = (HasPath.paths_changed, {})
+    known = _real[1]
+    if str(p) not in known:
         try:
-            keys.append(path_key(p.resolve()))
+            known[str(p)] = path_key(p.resolve())
         except (OSError, RuntimeError, ValueError):
-            pass
-    return tuple(dict.fromkeys(keys))
+            known[str(p)] = path_key(p)
+    return known[str(p)]
 
 
 def content_of(doc) -> str:
@@ -151,11 +172,22 @@ class Source:
         self.loaded = None  # the document made from `part`, to show it while none is open
         self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self.unsaved = False  # `part` has changes that `file` does not have (a recovered assembly)
-        self.refused = False  # its file was left out when the assembly was opened: not looked at until the user loads it
+        self.granted = None  # the one file that may be read again for it (see `grant`); None: no file may
         self.holder = None  # (a weak reference to the assembly: it never follows itself)
         self._found: tuple = (None, None, ())
         with _MU:
             _ALL.add(self)
+
+    def grant(self) -> None:
+        """Its file, as it is now, may be read again later: only for who may read it as the assembly is opened or the part is put
+        in it (AssemblyDocument._permit), or once that very file has been open in a tab. With another `file` or `base` the
+        grant is gone, and a source has none to begin with, wherever it comes from."""
+        p = whole(self.file, self.base)
+        self.granted = path_key(p) if p is not None else None
+
+    def may_be_read(self) -> bool:
+        p = whole(self.file, self.base) if self.granted is not None else None
+        return p is not None and self.granted == path_key(p)
 
     def keys(self) -> tuple:
         if self._found[:2] != (self.file, self.base):
@@ -217,10 +249,10 @@ def every() -> list[Source]:
 
 
 def _reread(s: Source) -> None:
-    """The part as it is in its file, when its assembly may read that now; else the copy stays."""
+    """The part as it is in its file, when that was granted and its assembly may read it now; else the copy stays."""
     asm = s.holder() if s.holder is not None else None
     s.loaded = None
-    if asm is not None and not s.refused:
+    if asm is not None and s.may_be_read():
         asm.read_again(s)
 
 
@@ -233,14 +265,15 @@ def saved(doc, was: str | None) -> None:
         if s.doc is doc:
             s.doc = None
             if s.file is None:
-                s.file, s.base, s.loaded, s.missing, s.refused = str(Path(doc.path).resolve()), None, None, False, False
+                s.file, s.base, s.loaded, s.missing = str(Path(doc.path).resolve()), None, None, False
+                s.grant()
                 s._changed()
     doc.__dict__.pop("stands_for", None)
     if was:
         old = set(_keys(str(was), None)) - keys
         for s in every() if old else ():
             if not s.unsaved and old & set(s.keys()):
-                s.refused = False  # (it was open here)
+                s.grant()  # (it was open here)
                 _reread(s)
 
 
@@ -265,7 +298,7 @@ def closed(doc) -> None:
             elif not s.unsaved:  # (the file can be there again)
                 _reread(s)
         elif keys and not s.unsaved and keys & set(s.keys()):
-            s.refused = False
+            s.grant()
             _reread(s)
 
 
@@ -305,9 +338,10 @@ def same_part(a: dict, b: dict) -> bool:
 def moved(old: Path, new: Path) -> None:
     """The file or folder `old` was renamed or moved to `new`: the parts in it keep their files. A part whose own file
     was missing at `new` has one again, and shows it."""
-    was, now = path_key(old), path_key(new)
+    global _real
+    was, now, _real = path_key(old), path_key(new), (0, {})
     for s in every():
-        if not s.unsaved and (s.doc is None or s.copy_in_place(s.doc)) and any(k == now or k.startswith(now + "/") for k in s.keys()):
+        if s.may_be_read() and not s.unsaved and (s.doc is None or s.copy_in_place(s.doc)) and any(k == now or k.startswith(now + "/") for k in s.keys()):
             s.doc = None  # (a tab with an unchanged copy stands for nothing now; a changed one is saved to a new file)
             _reread(s)
             s.missing = False
