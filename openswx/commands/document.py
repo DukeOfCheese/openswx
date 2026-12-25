@@ -903,13 +903,21 @@ def _note_links(d, before: dict) -> None:
             d.__dict__.setdefault("_saved_links", {})[i, was] = (link, file)
 
 
-def _step(d, which: Literal["undo", "redo"]) -> None:
+def _step(d, which: Literal["undo", "redo"]) -> str | None:
     """Undo or redo in document `d`. The states it goes through hold the name the document had then, and an
     assembly's components the names and files of their parts: naming and saving are not undone, so those stay. The
-    drawing of another file comes back with that file."""
-    name = d.name
+    drawing of another file comes back with that file. A step that changed the parts of an assembly is taken in them
+    too; returns a warning when it was not."""
+    name, local = d.name, getattr(d, "kind", "part") == "assembly" and not d.cloud
     coming = (d._undo if which == "undo" else d._redo)[-1:]
+    parts, warning, shown = [], None, {}
+    if local and coming:
+        from openswx.commands.assembly import step_parts
+        parts, warning = step_parts(coming[0], which)
+        shown = {c.id: (c.file, c.part) for c in d._all_components() if c.file and c.ref is None}
     getattr(d, which)()
+    if parts:
+        (d._redo if which == "undo" else d._undo)[-1].parts = parts
     d.name = name
     if coming and hasattr(coming[0], "drawing_path"):
         _drawing_file(d, coming[0].drawing_path)
@@ -922,23 +930,32 @@ def _step(d, which: Literal["undo", "redo"]) -> None:
     for file, link in follow.items():
         if link in APP.documents:
             d.follow_file(file, link)
-    if getattr(d, "kind", "part") == "assembly" and not d.cloud:
+    if local:
         from openswx.commands.assembly import follow_again
         d.live_docs = APP.documents
         follow_again(d)
+        # (a part with a file is not the assembly's to undo: one that is not open stays as it was shown)
+        stale = [c for c in d._all_components() if c.id in shown and c.file == shown[c.id][0]
+                 and c.linked(APP.documents) is None and c.part != shown[c.id][1]]
+        for c in stale:
+            c.part = shown[c.id][1]
+        if stale:
+            d._parts_changed(stale)
+    return warning
 
 
 @command(category="edit")
 def undo() -> dict:
     """Undo the last change to the active document. In a cloud document (live collaboration) this takes back
     your own last change only, and is refused when someone has changed the same thing since. Saving and the name it
-    gave the document are not undone."""
+    gave the document are not undone. A Hole Series is taken out of all its parts; when one of them was changed or
+    closed since, the parts are left as they are and a `warning` says so."""
     alt = _S.redirected("undo", APP.active_doc) if _S.COMMAND_HOOKS else None
     if alt is not None:
         return alt
     d = APP.active_doc
-    _step(d, "undo")
-    return d.summary()
+    warning = _step(d, "undo")
+    return {**d.summary(), **({"warning": warning} if warning else {})}
 
 
 @command(category="edit")
@@ -948,8 +965,8 @@ def redo() -> dict:
     if alt is not None:
         return alt
     d = APP.active_doc
-    _step(d, "redo")
-    return d.summary()
+    warning = _step(d, "redo")
+    return {**d.summary(), **({"warning": warning} if warning else {})}
 
 
 @command(category="edit")

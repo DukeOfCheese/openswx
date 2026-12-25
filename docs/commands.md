@@ -427,7 +427,7 @@ The photos the user (or you) put on the part's planes to model from: for each it
 undo()
 ```
 
-Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone.
+Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone. A Hole Series is taken out of all its parts; when one of them was changed or closed since, the parts are left as they are and a `warning` says so.
 
 ### `redo`
 
@@ -2287,7 +2287,7 @@ Interference Detection: volumes (mm3) where components overlap. Envelopes are le
 hole_series(position: Vec3, direction: Vec3, diameters: list[float], components: list[str] | None = None)
 ```
 
-Hole Series: one hole through several components of the assembly, made as a feature in each part (so it is in the part files too). position / direction in assembly coordinates; diameters per component in order along the direction (first = start hole, last = end hole; one value for all); components: those to drill (default: every component the line passes through).
+Hole Series: one hole through several components of the assembly, made as a feature in each part, for a hole that goes through the assembled parts in one line. position (mm) / direction in assembly coordinates; diameters (mm) per component in order along the direction (first = start hole, last = end hole; one value for all); components: those to drill (default: every component the line passes through). Each part opens in its own tab (the assembly stays active) and shows the hole in every component that uses it; saving the assembly saves the parts to their files. A part whose file is missing is drilled as a copy, see edit_in_context, and `warning` says so. If one part cannot be changed (a read-only file, a newer format, outside the agent workspace) or is a subassembly or a mirrored component, nothing is drilled and the error names it; in a cloud assembly, drill each part with edit_in_context. One undo in the assembly takes out all the holes. Returns {holes: [{component, part, diameter, feature}], parts: the documents changed, assembly, warning}. assembly_hole cuts in the assembly only.
 
 ### `smart_mate`
 

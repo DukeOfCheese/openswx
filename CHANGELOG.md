@@ -41,6 +41,9 @@ formats or commands; files are migrated automatically and the change is listed h
 - Edit Part (in context) keeps the link to the part's file. Your changes are saved to that file. When it is missing or
   was left out, you edit the copy stored in the assembly, and a message says so: unchanged, the part keeps its file;
   changed, it is saved as a new file beside the assembly, and the message names it. The old file is never written over.
+- Hole Series puts its holes in the parts' files. They were lost when the assembly was opened again. The parts it drills
+  open in tabs and are saved with the assembly. When one part cannot be changed, such as a read-only file, nothing is
+  drilled and the message names it. One Undo in the assembly takes the holes out of all the parts, or says why not.
 - An assembly no longer takes another part of the same name for its own, keeps following a part through its first save, a
   rename in Files and an undo, and keeps the file it has when a part is saved under another name. Saving an assembly
   lists the part files it wrote.

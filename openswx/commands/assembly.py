@@ -4,6 +4,8 @@ Moved out of session.py; helpers come from it by name, and other commands throug
 
 from __future__ import annotations
 
+import contextlib
+import weakref
 from typing import Literal
 
 from openswx import session as _S
@@ -574,6 +576,122 @@ def _copy_tab(asm, c, why: str | None) -> str:
         if not c.file:
             o._doc = doc
     return doc.name
+
+
+@contextlib.contextmanager
+def changing_parts(asm, components: list):
+    """For a command of a local assembly that changes the parts of `components`: gives (the document of each one's
+    part, in order, and warnings), each part open in its own tab as for Edit Part, while the assembly stays the active document.
+    Refused, naming the part, when one of them cannot be changed. All or nothing: when the block raises, every document
+    is as it was. Afterwards the change is one Undo step in each part, and one in the assembly that takes back all of
+    them (step_parts)."""
+    from openswx.commands.document import _local_view_only
+    if asm.cloud:
+        raise DocumentError("the parts of a cloud assembly are not changed from it: change each one with edit_in_context")
+    for c in components:
+        if c.derived and c.derived.get("mirror"):
+            raise DocumentError(f"{c.name} is a mirror image of {c.derived.get('seed')}: change that one's part, and "
+                                f"leave {c.name} out. {UNCHANGED}")
+        if c.is_subassembly:
+            raise DocumentError(f"{c.name} is a subassembly: open it and change its parts there. {UNCHANGED}")
+    here, tabs = APP.active, dict(APP.documents)
+    kept = [(d, d.name, d.__dict__.get("stands_for"), list(d._undo), list(d._redo), d.dirty)
+            for d in {id(d): d for d in (*tabs.values(), *(c._doc for c in components)) if d is not None}.values() if d is not asm]
+    try:
+        with asm.all_or_nothing():
+            docs, said, steps = [], [], {}
+            for c in components:
+                file, why = _own_file(asm, c) if c.linked(APP.documents) is None else (None, None)
+                if why == shares.OUTSIDE:
+                    raise DocumentError(f"{c.name} cannot be changed: its file {why.removeprefix('it ')}. {UNCHANGED}")
+                doc = APP.documents[_part_tab(asm, c)]
+                docs.append(doc)
+                if getattr(getattr(doc, "_collab", None), "closed", True) is False:  # (its changes go through its own tab)
+                    raise DocumentError(f"{c.name} shows the cloud part {doc.name}: change it in its own tab. {UNCHANGED}")
+                path = Path(doc.path) if doc.path else None
+                vo = _S.view_only(doc) or (_local_view_only(path, doc) if path is not None and path.is_file() else None)
+                if vo is not None:
+                    raise DocumentError(f"{c.name} cannot be changed, its part {doc.name} is view only: {vo['message']} {UNCHANGED}")
+                why = None if doc.path else (getattr(doc, "stands_for", None) or {}).get("why")
+                if why and why not in said:
+                    said.append(why)
+                steps.setdefault(id(doc), (doc, list(doc._undo)))
+            APP.active = here
+            asm._checkpoint()
+            yield docs, said
+            changed = []
+            for doc, before in steps.values():
+                known = {id(s) for s in before}
+                first = next((s for s in doc._undo if id(s) not in known), None)
+                if first is not None:
+                    doc._undo[:] = [*before, first][-len(doc._undo):]
+                    doc.dirty = True
+                    changed.append((weakref.ref(doc), doc.name, first))
+            asm._undo[-1].parts = changed
+            asm._parts_changed([])
+            asm.dirty = True
+    except BaseException:
+        from openswx.system import snapshots
+        for d, name, stands, undo, redo, dirty in kept:
+            known = {id(s) for s in undo}
+            first = next((s for s in d._undo if id(s) not in known), None)
+            if first is not None:
+                d.load_dict(snapshots.unpack(first))
+            d.name, d._undo[:], d._redo[:], d.dirty = name, undo, redo, dirty
+            if stands is None:
+                d.__dict__.pop("stands_for", None)
+            else:
+                d.stands_for = stands
+        APP.documents.clear()
+        APP.documents.update(tabs)
+        APP.active = here
+        for k in ("_ent_cache", "_cut_cache"):
+            asm.__dict__.pop(k, None)
+        raise
+
+
+UNCHANGED = "Nothing was changed"
+
+
+def step_parts(step, which: str) -> tuple[list, str | None]:
+    """Before undoing or redoing `step` of an assembly: takes the same step in the parts it changed. Returns (what to
+    note as `parts` on the step that takes it back, a warning or None). When one of the parts was changed or closed
+    since, none is touched, so they never differ, and the warning says so."""
+    from openswx.commands.document import _step
+    parts = [(ref(), name, s) for ref, name, s in getattr(step, "parts", ())]
+    stack = f"_{which}"
+    moved = [name for d, name, s in parts if d is None or APP.name_of(d) is None or not getattr(d, stack) or getattr(d, stack)[-1] is not s]
+    if moved:
+        every = ", ".join(name for _, name, _ in parts)
+        return [], (f"This {which} did not change the parts {every}, for these were changed or closed since: "
+                    f"{', '.join(moved)}. Use Undo or Redo in each part's own tab.")
+    done = []
+    try:
+        for d, name, _ in parts:
+            _step(d, which)
+            done.append((weakref.ref(d), name, (d._redo if which == "undo" else d._undo)[-1]))
+    except BaseException:
+        for ref, _, _ in done:
+            _step(ref(), "redo" if which == "undo" else "undo")
+        raise
+    return done, None
+
+
+def one_step(d, first, dropped: list, firsts: dict) -> None:
+    """A batch became the one Undo step `first` of assembly `d`, in place of `dropped`: it takes back what they did to
+    the parts. `firsts`: {id of a document open before the batch: the one step it got}."""
+    parts = {}
+    for ref, name, s in (p for x in dropped for p in getattr(x, "parts", ())):
+        doc = ref()
+        if doc is None or id(doc) in parts:
+            continue
+        s = firsts.get(id(doc), s)
+        at = next((i for i, x in enumerate(doc._undo) if x is s), None)
+        if at is not None:
+            del doc._undo[at + 1:]
+        parts[id(doc)] = (ref, name, s)
+    if parts:
+        first.parts = list(parts.values())
 
 
 def follow_again(asm) -> None:

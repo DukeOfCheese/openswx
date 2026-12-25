@@ -145,11 +145,17 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
                 APP.documents[n] = d
             APP.active = active
         raise
+    firsts, dropped = {}, []
     for d, _text, undo, *_ in before.values():  # one Undo step: back to before the batch
         known = {id(s) for s in undo}
-        first = next((s for s in d._undo if id(s) not in known), None)
-        if first is not None and APP.name_of(d) is not None:
-            d._undo[:] = [*undo, first][-len(d._undo):]  # (no more steps than the document keeps)
+        new = [s for s in d._undo if id(s) not in known]
+        if new and APP.name_of(d) is not None:
+            firsts[id(d)] = new[0]
+            dropped.append((d, new))
+            d._undo[:] = [*undo, new[0]][-len(d._undo):]  # (no more steps than the document keeps)
+    from openswx.commands.assembly import one_step
+    for d, new in dropped:
+        one_step(d, new[0], new, firsts)
     return {"results": results, "count": len(results)}
 
 

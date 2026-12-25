@@ -7,6 +7,7 @@ from typing import Literal
 
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
+from openswx.commands.assembly import UNCHANGED, changing_parts
 from openswx.commands.support import _ext_params, _face
 from openswx.session import APP, Vec3, agent_workspace, by_agent, command
 from openswx.system import safefile, shares
@@ -15,10 +16,16 @@ from openswx.system import safefile, shares
 @command(category="assembly")
 def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
                 components: list[str] | None = None) -> dict:
-    """Hole Series: one hole through several components of the assembly, made as a feature in each part (so
-    it is in the part files too). position / direction in assembly coordinates; diameters per component in
-    order along the direction (first = start hole, last = end hole; one value for all); components: those to
-    drill (default: every component the line passes through)."""
+    """Hole Series: one hole through several components of the assembly, made as a feature in each part, for a hole
+    that goes through the assembled parts in one line. position (mm) / direction in assembly coordinates; diameters
+    (mm) per component in order along the direction (first = start hole, last = end hole; one value for all);
+    components: those to drill (default: every component the line passes through). Each part opens in its own tab (the
+    assembly stays active) and shows the hole in every component that uses it; saving the assembly saves the parts to
+    their files. A part whose file is missing is drilled as a copy, see edit_in_context, and `warning` says so. If one
+    part cannot be changed (a read-only file, a newer format, outside the agent workspace) or is a subassembly or
+    a mirrored component, nothing is drilled and the error names it; in a cloud assembly, drill each part with
+    edit_in_context. One undo in the assembly takes out all the holes. Returns {holes: [{component, part, diameter,
+    feature}], parts: the documents changed, assembly, warning}. assembly_hole cuts in the assembly only."""
     import numpy as np
     from build123d import Edge as _E, Vector as _V
     from openswx.core.sketch import Sketch
@@ -29,6 +36,8 @@ def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
     if not diameters:
         raise DocumentError("give at least one diameter")
     d = d / np.linalg.norm(d)
+    for n in components or ():
+        asm.component(n)  # (a name that is not there is refused)
     hits = []
     for c, shape in asm.world_shapes():
         if components and c.name not in components:
@@ -43,24 +52,25 @@ def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
         raise DocumentError("the hole line passes through no component")
     hits.sort(key=lambda h: h[0])
     made = []
-    for k, (_, c) in enumerate(hits):
-        dia = diameters[-1] if k == len(hits) - 1 else diameters[min(k, len(diameters) - 1)]
-        R, t = c.matrix()
-        lp, ld = R.T @ (p0 - t), R.T @ d  # the line in the part's own coordinates
-        doc = c.doc(APP.documents)
-        sk = Sketch()
-        sk.add_circle([0.0, 0.0], dia / 2)
-        sk.solve()
-        sk_feat = doc.add_feature("sketch", {"plane": {"origin": list(map(float, lp)), "normal": list(map(float, ld))},
-                                             "sketch": sk.to_dict()})
-        p = _ext_params(sk_feat["name"], 10.0, "ThroughAllBoth", False, 0.0, False, None, None, True, 0.0, None, 0.0, False)
-        cut = doc.add_feature("cut_extrude", p)
-        if c.link not in APP.documents:  # an embedded part: keep the change in the assembly
-            c.part = doc.to_dict()
-        made.append({"component": c.name, "diameter": dia, "feature": cut["name"]})
-    asm.revision += 1
-    asm.dirty = True
-    return {"holes": made, "assembly": asm.summary()}
+    with changing_parts(asm, [c for _, c in hits]) as (docs, said):
+        for k, ((_, c), doc) in enumerate(zip(hits, docs)):
+            dia = diameters[-1] if k == len(hits) - 1 else diameters[min(k, len(diameters) - 1)]
+            R, t = c.matrix()
+            lp, ld = R.T @ (p0 - t), R.T @ d  # the line in the part's own coordinates
+            sk = Sketch()
+            sk.add_circle([0.0, 0.0], dia / 2)
+            sk.solve()
+            try:
+                sk_feat = doc.add_feature("sketch", {"plane": {"origin": list(map(float, lp)), "normal": list(map(float, ld))},
+                                                     "sketch": sk.to_dict()})
+                p = _ext_params(sk_feat["name"], 10.0, "ThroughAllBoth", False, 0.0, False, None, None, True, 0.0, None, 0.0, False)
+                cut = doc.add_feature("cut_extrude", p)
+            except DocumentError as exc:
+                raise DocumentError(f"{c.name} could not be drilled: {exc}. {UNCHANGED}") from exc
+            doc.journal = None  # (made from the assembly: a script of the part's own commands would leave it out)
+            made.append({"component": c.name, "part": doc.name, "diameter": dia, "feature": cut["name"]})
+    return {"holes": made, "parts": list(dict.fromkeys(h["part"] for h in made)), "assembly": asm.summary(),
+            **({"warning": " ".join(said)} if said else {})}
 
 
 @command(category="assembly")
