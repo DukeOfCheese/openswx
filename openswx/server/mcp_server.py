@@ -28,7 +28,8 @@ def _agent_errors(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try:
-            return fn(*args, **kwargs)
+            with S.serving():
+                return fn(*args, **kwargs)
         except S.CommandError as exc:
             raise ToolError(str(exc)) from exc
     return wrapper

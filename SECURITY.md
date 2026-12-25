@@ -22,6 +22,8 @@ are the areas we care most about:
 - **The local server** (`openswx/server/security.py`): reaching the REST or MCP endpoints without the token, from
   another computer without `--allow-remote`, or from a web page in the browser (DNS rebinding, cross-site
   requests); a view-only `--share` link that can change anything.
+  Browsers send the page's cookies to every port of 127.0.0.1, so use the page only on a computer whose other local
+  servers you trust. To renew the page key, delete `page_key` in the openswx home folder and restart openswx.
 - **Agent confinement**: an agent reading or writing files outside `--workspace` / `OPENSWX_WORKSPACE`.
 - **File readers**: a crafted `.sldprt`, Parasolid, STEP, IGES, STL, 3MF, DXF or `.oswprt` file that runs code,
   writes files, or takes down the application (these readers run in a separate, time-limited process where

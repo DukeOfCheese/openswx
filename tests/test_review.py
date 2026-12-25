@@ -208,3 +208,95 @@ def test_design_study_sweeps_and_restores():
         S.design_study({"nope": [1]})
     with pytest.raises(S.CommandError, match="max_runs"):
         S.design_study({"w": list(range(20, 60))}, max_runs=10)
+
+
+# ------------------------------------------------------------- a script made from a file that someone else saved
+
+
+def _calls(source):
+    """What a script does: the names of the calls it makes; anything but an import, a text and calls of S fails."""
+    import ast
+    names = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ImportFrom):
+            assert (node.module, [a.name for a in node.names]) == ("openswx", ["session"])
+            continue
+        assert isinstance(node, ast.Expr)
+        if isinstance(node.value, ast.Constant):
+            continue
+        call = node.value
+        assert isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.value.id == "S"
+        for value in [*call.args, *(k.value for k in call.keywords)]:
+            ast.literal_eval(value)  # (a plain value: raises for anything that would run)
+        names.append(call.func.attr)
+    return names
+
+
+def _opened_with(tmp_path, change):
+    """A saved bracket whose file was changed by `change`, open."""
+    bracket()
+    f = tmp_path / "b.oswprt"
+    S.save_part(str(f))
+    S.close_document(S.APP.active)
+    d = json.loads(f.read_text(encoding="utf-8"))
+    change(d)
+    f.write_text(json.dumps(d), encoding="utf-8")
+    S.open_part(str(f))
+
+
+@pytest.mark.parametrize("name", ['x"""\nMARK = 1\n"""', "x\nMARK = 1", "x\r\x0c\u2028MARK = 1", "-*- coding: utf-7 -*-", "x'); MARK('"])
+def test_a_document_s_name_is_only_text_in_its_script(tmp_path, name):
+    _opened_with(tmp_path, lambda d: d.update(name=name))
+    r = S.export_script(str(tmp_path / "s.py"))
+    assert _calls((tmp_path / "s.py").read_bytes()) == _calls(r["script"])  # (as Python reads the file: its encoding too)
+    assert _calls(r["script"])[:2] == ["new_part", "create_sketch"]
+    assert not any("coding" in line for line in r["script"].splitlines()[:2])
+
+
+@pytest.mark.parametrize("entry", [
+    "x", None, {"args": {}}, {"command": 5, "args": {}}, {"command": ["extrude"], "args": {}},
+    {"command": "extrude"}, {"command": "extrude", "args": []},
+    {"command": "x; MARK()", "args": {}}, {"command": "no_such_command", "args": {}}, {"command": "json", "args": {}},
+    {"command": "run_macro", "args": {"path": "m.py"}}, {"command": "start_job", "args": {"name": "run_macro"}},
+    {"command": "save_part", "args": {"path": "x"}}, {"command": "pdm_check_in", "args": {"path": "x"}},
+    {"command": "extrude", "args": {"sketch=MARK() or 1, x": 1}}, {"command": "extrude", "args": {"class": 1}},
+    {"command": "batch", "args": {"commands": "x"}}, {"command": "batch", "args": {}},
+    {"command": "batch", "args": {"commands": ["x"]}},
+    {"command": "batch", "args": {"commands": [{"name": "run_macro", "args": {"path": "m.py"}}]}},
+    {"command": "batch", "args": {"commands": [{"name": "start_job", "args": {"name": "run_macro"}}]}},
+    {"command": "batch", "args": {"commands": [{"name": "batch", "args": {"commands": []}}]}},
+    {"command": "batch", "args": {"commands": [{"name": "extrude", "args": {"a b": 1}}]}},
+    {"command": "batch", "args": {"commands": [{"name": "activate_document", "args": {"name": "x"}}]}},
+])
+def test_a_history_with_a_step_that_is_not_one_is_not_exported(tmp_path, entry):
+    _opened_with(tmp_path, lambda d: d["journal"].append(entry))
+    with pytest.raises(S.CommandError, match="step 7 of .*recorded history"):
+        S.export_script(str(tmp_path / "s.py"))
+    assert not (tmp_path / "s.py").exists()
+
+
+def test_a_batch_that_also_looked_and_saved_is_exported(tmp_path):
+    """The part a batch made, looked at and saved is made again by its script, which does not save anything."""
+    out = str(tmp_path / "made.oswprt")
+    S.call("batch", {"commands": [
+        {"name": "new_part", "args": {"name": "Made"}}, {"name": "create_sketch", "args": {"plane": "Top"}},
+        {"name": "sketch_rectangle", "args": {"sketch": "Sketch1", "corner1": [0, 0], "corner2": [4, 5]}},
+        {"name": "extrude", "args": {"sketch": "Sketch1", "depth": 6}}, {"name": "get_model"},
+        {"name": "save_part", "args": {"path": out}}]})
+    r = S.export_script(str(tmp_path / "s.py"))
+    assert _calls(r["script"]) == ["new_part", "batch"]
+    assert "save_part" not in r["script"] and "get_model" not in r["script"]
+    S.APP.documents.clear()
+    runpy.run_path(r["path"])
+    assert S.get_mass_properties()["volume"] == pytest.approx(4 * 5 * 6)
+    assert len(S.APP.documents) == 1
+
+
+def test_a_recorded_macro_holds_only_the_commands_and_their_values(tmp_path):
+    S.macro_start()
+    S.new_part('x"""\nMARK = 1\n"""')
+    S.create_sketch("Top")
+    S.call("batch", {"commands": [{"name": "create_sketch", "args": {"plane": "Front"}}]})
+    path = S.macro_stop(str(tmp_path / "m.py"))["path"]
+    with open(path, "rb") as fh:
+        assert _calls(fh.read()) == ["new_part", "create_sketch", "batch"]

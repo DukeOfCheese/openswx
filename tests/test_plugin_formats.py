@@ -86,7 +86,7 @@ def test_export_file_by_extension_and_by_format_id(toy, tmp_path):
     assert S.call("export_file", {"path": str(out)})["format"] == "toyx"
     assert [float(x) for x in out.read_text().split()[1:]] == pytest.approx([L, W, H], rel=1e-6)
     other = tmp_path / "named.txt"
-    assert S.call("export_file", {"path": str(other), "format": "toyx"})["format"] == "toyx"
+    assert S.call("export_file", {"path": str(other), "format": "toyx"}, "ui")["format"] == "toyx"
     assert other.read_text().startswith("box ")
     S.call("open_part", {"path": str(out)})  # (round trip)
     assert _volume() == pytest.approx(L * W * H, rel=1e-6)

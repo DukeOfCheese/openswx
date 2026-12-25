@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import math
 import re
+import tempfile
 import weakref
+import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import encode_shape
 from openswx.core.geom import edge_ref, face_ref
+from openswx.system import shareask, shares
 
 
 def _face(doc: PartDocument, sel) -> dict:
@@ -100,8 +104,9 @@ def _open_sldasm_native(p: Path):
     from scipy.spatial.transform import Rotation
     from openswx.core.assembly import AssemblyDocument
     from openswx.exchange.sldprt import assembly_tree
+    from openswx.session import agent_workspace
     from openswx.system import jobs
-    tree = assembly_tree(str(p))
+    tree = shareask.tree_of(p) or assembly_tree(str(p), within=agent_workspace())
     asm = AssemblyDocument(p.stem)
     asm.live_docs = APP.documents
     parts, notes, placed, failed = {}, [], {}, []
@@ -109,7 +114,8 @@ def _open_sldasm_native(p: Path):
     for i, c in enumerate(comps):
         jobs.progress(i / len(comps), f"reading component {c['name']} ({i + 1} of {len(comps)})")
         if c["type"] != "PART" or not c["path"]:
-            failed.append(f"{c['name']}: {'file not found: ' + str(c['stored_path']) if not c['path'] else 'not a part'}")
+            why = f" ({c['not_looked_at']})" if c["not_looked_at"] else ""
+            failed.append(f"{c['name']}: {'file not found: ' + str(c['stored_path']) + why if not c['path'] else 'not a part'}")
             continue
         key = (c["path"], c["configuration_id"])
         if key not in parts:
@@ -507,10 +513,18 @@ def _read_mesh(path: str):
     """A triangle mesh (.stl, .3mf) as solid bodies: every closed, consistently oriented mesh becomes a solid
     whose faces are its triangles, with coplanar neighbours merged into one planar face where that works."""
     from build123d import Compound, Mesher
-    try:
-        shapes = Mesher().read(path)
-    except Exception as exc:  # noqa: BLE001 - lib3mf reports unreadable files in its own ways
-        raise DocumentError(f"cannot read the mesh: {exc}") from exc
+    from openswx.exchange import limits
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        if path.lower().endswith(".3mf"):  # (a zip archive: the mesh library reads a copy of what was checked in it)
+            path, whole = str(Path(tmp) / "mesh.3mf"), path
+            try:
+                limits.checked_zip(whole, path)
+            except (zipfile.BadZipFile, ValueError) as exc:
+                raise DocumentError(f"cannot read the mesh: {exc}") from exc
+        try:
+            shapes = Mesher().read(path)
+        except Exception as exc:  # noqa: BLE001 - lib3mf reports unreadable files in its own ways
+            raise DocumentError(f"cannot read the mesh: {exc}") from exc
     solids = [s for s in shapes if s.solids()]
     if not solids:
         raise DocumentError("the mesh is not a closed volume (open edges or inconsistent facets): no solid to import")
@@ -554,9 +568,9 @@ def _read_foreign(path: str, config: int | None = None):
 
 
 def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dict:
-    from build123d import import_brep, import_step
+    from build123d import import_brep
     p = Path(path)
-    ext, notes = p.suffix.lower(), []
+    ext, notes, warning = p.suffix.lower(), [], None
     from openswx.exchange import formats
     plugin = formats.plugin_format(ext)
     if plugin is not None and plugin.reader is None:
@@ -573,14 +587,32 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dic
             shape, notes = read_fcstd(str(p))
         except FcstdError as exc:
             raise DocumentError(str(exc)) from exc
+    elif ext in (".step", ".stp"):
+        from openswx.exchange.step import StepFilesError, read_step
+        try:
+            got = read_step(p)
+        except StepFilesError as exc:
+            raise DocumentError(str(exc)) from exc
+        shape, warning = got.shape, got.warning
     else:
-        shape = import_step(str(p)) if ext in (".step", ".stp") else import_brep(str(p))
+        shape = import_brep(str(p))
     if not shape.solids():
         raise DocumentError("file contains no solid bodies")
     params = {"brep": encode_shape(shape), "source": p.name}
     if notes:
         params["notes"] = notes
+    if warning:
+        params["missing_files"] = warning
     return doc.add_feature("import", params)
+
+
+def _warned(feat: dict | None) -> dict:
+    """{"warning": ...} for a command's result when the file of the Imported or Insert Part feature `feat` was read
+    without files it uses, else {}."""
+    if feat is None:
+        return {}
+    text = APP.doc.state.get(feat["name"], {}).get("warning") if feat["type"] == "insert_part" else feat["params"].get("missing_files")
+    return {"warning": text} if text else {}
 
 
 def _read_plugin(fmt, path: str):
@@ -1049,7 +1081,15 @@ def _ext_params(sketch, depth, end_condition, reverse, draft, draft_outward, dir
 
 def _feat(ftype: str, params: dict) -> dict:
     feat = APP.doc.add_feature(ftype, params)
-    return {"feature": feat["name"], "info": APP.doc.ctx.info.get(feat["name"]), "model": APP.doc.summary()}
+    return {"feature": feat["name"], "info": APP.doc.ctx.info.get(feat["name"]), "model": APP.doc.summary(), **_warned(feat)}
+
+
+def _given_file(path, stored=None):
+    """`shares.given(path)` for a feature that names a file. A path that is already in the document (`stored`) is not
+    one the user gave now, and neither is a preview's, whose arguments can be someone else's draft."""
+    if path == stored or getattr(_TL, "preview", False):
+        return nullcontext(path)
+    return shares.given(path)
 
 
 def _point_spec(doc: PartDocument, pt):
@@ -1061,7 +1101,7 @@ def _point_spec(doc: PartDocument, pt):
 
 
 # Imported after the definitions above so either module can be imported first (session imports this one).
-from openswx.session import APP, CommandError  # noqa: E402
+from openswx.session import APP, CommandError, _TL  # noqa: E402
 
 
 def _context_now() -> dict | None:

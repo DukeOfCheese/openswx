@@ -601,8 +601,10 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
     assembly is skipped (it is not one openswx can open either). A Scan: its `cut` and `unsure` say why it is
     incomplete (incomplete_message)."""
     from openswx.core.assembly import referenced_files
+    from openswx.system import shares
     wanted, keys = set(), set()
     for p in paths:
+        shares.remember(p)  # (the user's own file: assemblies that refer to its share are looked at)
         try:
             wanted.add(os.path.normcase(str(Path(p).resolve())))
         except OSError:
@@ -836,6 +838,7 @@ def used_since(part: Path, since: float, accepted=(), written=(), unknown: list 
     is added to `unknown`, when that list is given."""
     from openswx.core import assembly as asm
     from openswx.session import APP
+    from openswx.system import shares
     skip = {os.path.normcase(str(Path(a))) for a in accepted}
 
     def counted(p) -> bool:
@@ -852,11 +855,13 @@ def used_since(part: Path, since: float, accepted=(), written=(), unknown: list 
             f = getattr(c, "file", None)
             if not isinstance(f, str) or not f:
                 continue
-            q = Path(f)
+            q = Path(shares.ordinary(f))
             if not q.is_absolute():
                 if base is None:
                     continue
                 q = base / q
+            if not shares.may_read(q, base):
+                continue
             try:
                 q = q.resolve()
             except OSError:
@@ -915,9 +920,11 @@ def _norm(p) -> str:
 
 def _refs(asm: Path, within: Path | None) -> list[Path]:
     """The files the assembly `asm` names (each component's `file`), read without loading it; one outside `within`
-    (an agent's move) is taken as written and never resolved. None read from a file that cannot be read as an
-    assembly, or larger than MAX_ASSEMBLY_BYTES."""
+    (an agent's move) is taken as written and never resolved, and one on a network share openswx may not look at
+    (`shares.may_read`) is left out. None read from a file that cannot be read as an assembly, or larger than
+    MAX_ASSEMBLY_BYTES."""
     from openswx.core.assembly import component_file
+    from openswx.system import shares
     try:
         if asm.stat().st_size > MAX_ASSEMBLY_BYTES:
             return []
@@ -928,7 +935,7 @@ def _refs(asm: Path, within: Path | None) -> list[Path]:
     out = []
     for c in comps if isinstance(comps, list) else ():
         q = component_file(c, asm.parent)
-        if q is None:
+        if q is None or not shares.may_read(q, asm.parent):
             continue
         q = Path(os.path.abspath(q))
         if within is None or q.is_relative_to(within):

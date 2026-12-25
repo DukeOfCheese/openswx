@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from openswx.system import recovery
+from openswx.system import recovery, shareask, shares
 from openswx.core.document import DocumentError, PartDocument
 from openswx.session import APP, command
 
@@ -19,32 +19,47 @@ def list_recovered() -> dict:
 
 
 @command(category="document")
-def recover_document(id: str) -> dict:
+def recover_document(id: str, network_shares: dict | None = None) -> dict:
     """Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and
-    file path, so Save writes it back to where it belongs; the autosaved copy is then removed."""
+    file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its
+    parts as they were autosaved, with changes their files may not have; `warning` names those whose file is on a
+    network share, which is not looked at. A part with an Insert Part feature whose file is on a share the user has
+    not allowed is not opened: see open_part, also for network_shares."""
     entry = next((e for e in recovery.recovered() if e["id"] == id), None)
     if entry is None:
         raise DocumentError(f"no recovered document {id!r}; see list_recovered")
     data = json.loads(Path(entry["file"]).read_text(encoding="utf-8"))
-    name, n = entry["name"], 1
-    while name in APP.documents:
-        n += 1
-        name = f"{entry['name']} (recovered {n})" if n > 2 else f"{entry['name']} (recovered)"
-    if entry["kind"] == "assembly":
-        from openswx.core.assembly import AssemblyDocument
-        doc = AssemblyDocument(name)
-        doc.live_docs = APP.documents
-    else:
-        doc = PartDocument(name)
-    data["name"] = name
-    doc.load_dict(data)
-    doc.path, doc.dirty = entry["path"], True
-    doc._undo.clear()
-    model = doc.summary()
-    APP.documents[name] = doc
-    APP.active = name
-    recovery.discard(id)
-    return {"recovered": name, "path": entry["path"], "model": model}
+    file = Path(entry["file"])
+    with shareask.opening(network_shares) as ask:
+        waiting = ask.about(file, look=lambda scan: scan.document(data, file.parent, components=False), title=entry["name"])
+        if waiting is not None:
+            return waiting
+        name, n = entry["name"], 1
+        while name in APP.documents:
+            n += 1
+            name = f"{entry['name']} (recovered {n})" if n > 2 else f"{entry['name']} (recovered)"
+        if entry["kind"] == "assembly":
+            from openswx.core.assembly import AssemblyDocument
+            doc = AssemblyDocument(name)
+            doc.live_docs = APP.documents
+        else:
+            doc = PartDocument(name)
+        data["name"] = name
+        shares.note_parts(data)
+        doc.load_dict(data)
+        doc.path, doc.dirty = entry["path"], True
+        doc._undo.clear()
+        model = doc.summary()
+        APP.documents[name] = doc
+        APP.active = name
+        recovery.discard(id)
+        out = {"recovered": name, "path": entry["path"], "model": model}
+        away = [c.name for c in getattr(doc, "components", ()) if isinstance(c.file, str) and shares.share_of(c.file)]
+        if away:
+            more = f" and {len(away) - 5} more" if len(away) > 5 else ""
+            out["warning"] = (f"{', '.join(away[:5])}{more}: shown as autosaved, not read from the network share. To see "
+                              f"the files as they are there, open the assembly's own file")
+        return out
 
 
 @command(category="document")
@@ -84,6 +99,9 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
             raise DocumentError(f"command {i + 1}: unknown command {c.get('name') if isinstance(c, dict) else c!r}")
         if c["name"] in ("batch", "undo", "redo"):
             raise DocumentError(f"command {i + 1}: {c['name']} cannot be used inside a batch")
+        why = S.not_for_agents(c["name"], c.get("args"))
+        if why is not None:
+            raise DocumentError(f"command {i + 1}: {why}")
     before = {n: (d, json.dumps(d.to_dict()), len(d._undo), list(d._redo), d.dirty, getattr(d, "path", None),
                   getattr(d, "drawing_path", None)) for n, d in APP.documents.items()}
     active = APP.active
@@ -97,9 +115,15 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
             try:
                 args = c.get("args") or {}
                 args = dict(args) if isinstance(args, dict) else args  # (not a dict: the call says so, below)
-                if isinstance(args, dict) and getattr(S._TL, "origin", "agent") == "agent":  # (an agent's workspace)
-                    S._check_workspace(c["name"], args)
-                results.append(S.COMMANDS[c["name"]]["fn"](**args))
+                if isinstance(args, dict) and S.by_agent():  # (an agent's workspace and file names)
+                    waiting = S.check_agent_files(c["name"], args)
+                    if waiting is not None:  # (asked about before the batch began, unless something changed since)
+                        raise S.CommandError(waiting["message"])
+                S._TL.in_batch = True
+                try:
+                    results.append(S.COMMANDS[c["name"]]["fn"](**args))
+                finally:
+                    S._TL.in_batch = False
             except (S.CommandError, TypeError) as exc:
                 raise DocumentError(f"command {i + 1} ({c['name']}) failed: {exc}"
                                     + ("; nothing was changed" if atomic else f"; the {i} before it were kept")) from exc
@@ -136,8 +160,16 @@ def start_job(name: str, args: dict | None = None) -> dict:
         raise DocumentError(f"unknown command {name!r}")
     if name in ("start_job", "batch"):
         raise DocumentError(f"{name} cannot run as a job")
+    why = S.not_for_agents(name, args)
+    if why is not None:
+        raise DocumentError(why)
     origin, document = getattr(S._TL, "origin", "agent"), S.for_document()
-    jid = jobs.start(name, lambda: S.call(name, args or {}, origin, document))
+    gets_it, answers = S.served(), getattr(S._TL, "answers", {})  # (a script's job goes by what the script said)
+
+    def run():
+        S._TL.answers = answers
+        return S.call(name, args or {}, origin, document, served=gets_it)
+    jid = jobs.start(name, run)
     return jobs.public(jobs.get(jid))
 
 

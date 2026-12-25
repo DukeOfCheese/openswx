@@ -7,6 +7,7 @@ import csv
 import re
 from pathlib import Path
 
+from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
 
@@ -173,7 +174,7 @@ def build_guide(bed: list[float] | None = None) -> dict:
 
 
 def _safe(name: str, used: set) -> str:
-    base = re.sub(r'[^\w .()+-]', "_", name).strip(" .") or "part"
+    base = _file_name(re.sub(r'[^\w .()+-]', "_", name).strip(" .") or "part")
     out, n = base, 2
     while out.lower() in used:
         out, n = f"{base} ({n})", n + 1

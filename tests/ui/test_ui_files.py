@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from collab_server import SERVER_BIN, SKIP_REASON, Server, free_port, remove_tree, wait_http  # noqa: E402
 
 TOKEN = "ui-files-token-0123456789abcdefghijklmnopqrstuvw"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 PASSWORD = "correct horse"
 
 HELPERS = """
@@ -136,7 +137,7 @@ def local(tmp_path_factory, browser):
     try:
         wait_http(base + "/api/health", proc, "openswx", tries=480)
         page = new_page(browser)
-        load(page, f"{base}/?token={TOKEN}")
+        load(page, f"{base}/?token={TOKEN}&page={PAGE_KEY}")
         yield {"page": page, "docs": docs, "extra": extra, "base": base, "trash": trash}
         page.context.close()
     finally:
@@ -694,7 +695,7 @@ def cloud(tmp_path_factory, browser):
         tok = http.post("/api/auth/register", json={"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}).json()["token"]
         http.post("/api/orgs", json={"name": "Robotics"}, headers={"Authorization": f"Bearer {tok}"}).raise_for_status()
         page = new_page(browser)
-        load(page, f"{base}/?token={TOKEN}")
+        load(page, f"{base}/?token={TOKEN}&page={PAGE_KEY}")
         r = page.evaluate("async ([u, p]) => T.run('collab_sign_in', {server: u, email: 'ada@example.com', password: p})",
                           [server.url, PASSWORD])
         assert r["ok"], r

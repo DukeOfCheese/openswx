@@ -191,9 +191,13 @@ def files_mkdir(root: str, name: str, parent: str | None = None) -> dict:
 @command(category="document")
 def files_rename(root: str, key: str, name: str) -> dict:
     """Rename a folder or file. A Cloud part keeps its open tab and Recent entry; a Local file that is open in
-    openswx stays open and is saved to its new name. Returns the entry."""
+    openswx stays open and is saved to its new name. An agent may not change the ending of a file. Returns the entry."""
+    from openswx.files.local import Local
+    from openswx.system import agentfiles
     prov = _root(root)
     old = _target(prov, key)
+    if _S.by_agent() and isinstance(prov, Local) and not prov._locate(key).is_dir():
+        agentfiles.renamed(prov._locate(key).name, name)
     found = _open_under(old)
     e = _run(prov.rename, key, name)
     if found:
@@ -432,10 +436,11 @@ def files_delete(root: str, key: str) -> dict:
 
 
 @command(category="document")
-def files_open(root: str, key: str, include_volume: bool = True) -> dict:
+def files_open(root: str, key: str, include_volume: bool = True, network_shares: dict | None = None) -> dict:
     """Open a document of the file tree: a Local file as open_part does, a Cloud part as collab_open does (live
     collaboration). Returns {opened: path or document id, ...} with what that command returns.
-    For local parts set include_volume to false to omit an uncached volume_mm3 for display."""
+    For local parts set include_volume to false to omit an uncached volume_mm3 for display. A file that uses others on
+    a network share the user has not allowed is not opened: see open_part, also for network_shares."""
     prov = _root(root)
     e = _run(prov.stat, key)
     if e.kind == "folder":
@@ -445,10 +450,10 @@ def files_open(root: str, key: str, include_volume: bool = True) -> dict:
     if e.doc_id:  # (not collab_open itself: a command inside a command keeps the lock while it waits for the server)
         from openswx.collab.commands_collab import open_cloud_document
         return {"opened": e.doc_id, **open_cloud_document(e.doc_id)}
-    from openswx.commands.document import _open
+    from openswx.commands.document import _ask_about, _open, _recent
     from openswx.files.local import Local
     from openswx.session import confine
-    from openswx.system import recent
+    from openswx.system import shareask
     if not isinstance(prov, Local):
         raise DocumentError(f"{e.name} cannot be opened: it is not a document")
     path = prov.root.joinpath(*e.path)
@@ -459,10 +464,14 @@ def files_open(root: str, key: str, include_volume: bool = True) -> dict:
     if not real.is_file():
         raise FileNotFoundError(str(path))
     confine("files_open", real)
-    APP.drop_throwaway()
-    got = _open(path, True, include_volume)
-    recent.add(path)
-    return {"opened": e.key, "path": str(path), **got}
+    with shareask.opening(network_shares) as ask:
+        waiting = _ask_about(ask, path)
+        if waiting is not None:
+            return waiting
+        APP.drop_throwaway()
+        got = _open(path, True, include_volume)
+        _recent(path)
+        return {"opened": e.key, "path": str(path), **got}
 
 
 def _reveal_command(path: Path) -> str | list[str]:

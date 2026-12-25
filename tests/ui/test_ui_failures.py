@@ -3,12 +3,12 @@ thing once, and a value that is not a number is not silently replaced. Needs Pla
 
 import pytest
 
-from test_ui_smoke import HELPERS, TOKEN, page, server  # noqa: F401
+from test_ui_smoke import HELPERS, PAGE_KEY, TOKEN, page, server  # noqa: F401
 
 
 @pytest.fixture
 def app(page, server):  # noqa: F811
-    page.goto(f"{server}/?token={TOKEN}")
+    page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function("window.app && app.version >= 0")
     page.evaluate(HELPERS)
     page.evaluate("""async () => { await app.run('batch', {commands: [

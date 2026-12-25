@@ -19,6 +19,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOKEN = "ui-smoke-token-0123456789abcdefghijklmnopqrstuv"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 
 
 @pytest.fixture(scope="module")
@@ -75,7 +76,7 @@ window.T = {
 
 def test_page_needs_the_token_link(server, page):
     assert page.goto(server + "/").status == 401
-    page.goto(f"{server}/?token={TOKEN}")
+    page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function("window.app && window.app.version >= 0")
     assert page.url.rstrip("/") == server  # the token left the address bar
     assert page.evaluate("[...document.querySelectorAll('#menubar .menu-root')].map(e => e.firstChild.textContent)") == \
@@ -164,7 +165,7 @@ def test_a_study_runs_as_a_job_with_a_progress_toast(page):
 def test_assembly_dialogs(server, page):
     # (alone, nothing earlier has loaded the page or made a part: it does both itself)
     if not page.evaluate("!!(window.app && window.T)"):
-        page.goto(f"{server}/?token={TOKEN}")
+        page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
         page.wait_for_function("window.app && window.app.version >= 0")
         page.evaluate(HELPERS)
     page.evaluate("""async () => {

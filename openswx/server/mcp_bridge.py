@@ -329,9 +329,11 @@ class LocalServer:
             if self.base is None:
                 import uvicorn
 
+                from openswx.server import security
                 from openswx.server.web_server import create_app
                 p = self._free()
-                server = uvicorn.Server(uvicorn.Config(create_app(True, token=self.token, host=self.host),
+                key = security.page_key()
+                server = uvicorn.Server(uvicorn.Config(create_app(True, token=self.token, host=self.host, page_key=key),
                                                        host=self.host, port=p, log_level="error"))
                 threading.Thread(target=server.run, name="openswx-local", daemon=True).start()
                 for _ in range(600):
@@ -342,7 +344,7 @@ class LocalServer:
                     raise RuntimeError("openswx's own server did not start")
                 self.base = f"http://{self.host}:{p}"
                 if not self.quiet:
-                    print(f"openswx: live UI at {self.base}/?token={self.token}", file=sys.stderr)
+                    print(f"openswx: live UI at {self.base}/  ({security.how_to_open(p)})", file=sys.stderr)
             return self.base + "/mcp"
 
 
@@ -365,7 +367,7 @@ def main(host: str = "127.0.0.1", port: int = 8765, quiet: bool = False) -> None
             f"several openswx windows are open ({_describe(ws)}). Ask the user which one to work in, then call "
             "connect_window with its port. Until then you are working without a window, which the user does not see."]
         url = local()
-        tray.start("openswx MCP server running", url=None if quiet else f"{local.base}/?token={token}")
+        tray.start("openswx MCP server running", url=None if quiet else f"{local.base}/?token={token}&page={security.page_key()}")
         bridge = Bridge(url, token, kind="headless", local=local, notes=notes, seen={w["pid"] for w in ws})
     bridge.run()
 

@@ -32,6 +32,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from collab_server import SERVER_BIN, SKIP_REASON, Server, free_port, remove_tree, wait_http  # noqa: E402
 
 TOKEN = "ui-collab-token-0123456789abcdefghijklmnopqrstuv"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 PASSWORD = "correct horse"
 SHOTS = os.environ.get("OPENSWX_COLLAB_SHOTS")
 
@@ -83,7 +84,7 @@ def world(tmp_path_factory):
                 page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
                 page.errors = []
                 page.on("pageerror", lambda e, errs=page.errors: errs.append(str(e)))
-                page.goto(f"{base}/?token={TOKEN}")
+                page.goto(f"{base}/?token={TOKEN}&page={PAGE_KEY}")
                 page.wait_for_function("window.app && window.app.version >= 0 && window.app.cl")
                 page.evaluate(HELPERS)
                 pages[who] = page

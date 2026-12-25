@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 from typing import Literal
 
+from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
 from openswx.commands.support import _ext_params, _face
-from openswx.session import APP, Vec3, command
-from openswx.system import safefile
+from openswx.session import APP, Vec3, agent_workspace, by_agent, command
+from openswx.system import safefile, shares
 
 
 @command(category="assembly")
@@ -266,7 +267,7 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
     written = []
 
     def packed(name, ext):
-        return f"{prefix}{name}{suffix}{ext}"
+        return f"{_file_name(f'{prefix}{name}{suffix}')}{ext}"
 
     def save(d, data=None):
         ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
@@ -282,7 +283,8 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
             if cd.get("link") in linked:
                 d = APP.documents[cd["link"]]
                 cd["file"] = packed(d.name, ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt")
-            elif cd.get("file") and Path(cd["file"]).exists():  # a part known only by its file: copied in
+            elif cd.get("file") and (not by_agent() or Path(cd["file"]).suffix.lower() in (".oswprt", ".oswasm")) and (shares.may_read(cd["file"], doc.path) or shares.share_of(cd["file"]) in doc.shares_once) \
+                    and shares.inside(cd["file"], agent_workspace()) and Path(cd["file"]).exists():  # a part known only by its file: copied in
                 src = Path(cd["file"])
                 cd["file"] = packed(src.stem, src.suffix)
                 if not (out / cd["file"]).exists():

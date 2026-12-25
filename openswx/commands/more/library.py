@@ -5,10 +5,11 @@ import copy
 import json
 from pathlib import Path
 
+from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
-from openswx.session import APP, Vec2, command
+from openswx.session import APP, Vec2, command, confine
 
-from .common import openswx_home
+from .common import openswx_home, plain_name
 
 
 def _library_dir() -> Path:
@@ -47,7 +48,7 @@ def save_library_feature(name: str, features: list[str], description: str = "") 
         p = {k: v for k, v in f["params"].items() if k != "plane"}
         if _has_model_refs(p):
             raise DocumentError(f"{f['name']} uses faces or edges of this part; library features take sketch-based features")
-    path = _library_dir() / f"{name}.oswlib"
+    path = _library_dir() / f"{plain_name(name)}.oswlib"
     path.write_text(json.dumps({"format": "openswx-library-feature", "name": name, "description": description,
                                 "units": doc.units, "features": feats}, indent=1), encoding="utf-8")
     return {"saved": str(path), "features": [f["name"] for f in feats]}
@@ -80,7 +81,7 @@ def add_part_to_design_library(path: str | None = None) -> dict:
         shutil.copyfile(path, dst)
     else:
         doc = APP.doc
-        dst = d / f"{doc.name}.oswprt"
+        dst = d / f"{_file_name(doc.name)}.oswprt"
         dst.write_text(json.dumps(doc.to_dict(), indent=1), encoding="utf-8")
     return {"added": str(dst)}
 
@@ -100,7 +101,9 @@ def insert_library_feature(name: str, plane: str | dict = "Top", offset: Vec2 | 
     """Insert a library feature into the active part: its sketches go on `plane` (a plane name or 'FaceN'),
     moved by offset [x, y] in sketch coordinates; features are renamed to fit this part."""
     from openswx.commands.support import _plane_spec
-    path = Path(name) if name.endswith(".oswlib") else _library_dir() / f"{name}.oswlib"
+    path = Path(name) if name.endswith(".oswlib") else _library_dir() / f"{plain_name(name)}.oswlib"
+    if _library_dir() not in path.parents or ".." in path.parts:  # (list_design_library gives the paths in the library)
+        confine("insert_library_feature", path, "library feature")
     if not path.exists():
         raise DocumentError(f"no library feature {name!r}")
     data = json.loads(path.read_text(encoding="utf-8"))

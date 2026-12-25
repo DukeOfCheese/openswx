@@ -38,3 +38,7 @@ export const JOB_TOAST_DELAY = new Map([["open_part", 1000], ["files_open", 1000
 Object.assign(SPECS, MORE_SPECS);
 Object.assign(TYPE_ICON, MORE_TYPE_ICON);
 Object.assign(FEATURE_TO_SPEC, MORE_FEATURE_TO_SPEC);
+
+// commands that read a part's file, and say so when it was read without some of the files it uses
+export const NAMES_A_FILE = new Set(["import_file", "insert_part", "mirror_part", "insert_component", "replace_component",
+  "edit_feature", "redefine_feature"]);

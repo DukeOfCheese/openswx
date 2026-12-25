@@ -23,7 +23,8 @@ import { installPanels } from "./mixins/panels.js";
 import { installFiles } from "./mixins/files.js";
 import { installSettings } from "./mixins/settings.js";
 import { installDocTabs } from "./mixins/doctabs.js";
-import { JOB_CANCEL_NOTE, JOB_TOAST_DELAY, LONG_JOBS } from "./lib/constants.js";
+import { installShares } from "./mixins/shares.js";
+import { JOB_CANCEL_NOTE, JOB_TOAST_DELAY, LONG_JOBS, NAMES_A_FILE } from "./lib/constants.js";
 import { $ } from "./lib/dom.js";
 
 class App {
@@ -90,8 +91,9 @@ class App {
         const recover = choices.get(d.id);
         progress.textContent = recover ? `Recovering ${d.name}…` : `Discarding autosave for ${d.name}…`;
         const name = recover ? "recover_document" : "discard_recovered";
-        const res = await this.api("/api/command", { name, args: { id: d.id } });
-        if (!res.ok) throw new Error(res.error);
+        const res = await this.askingShares(name, { id: d.id }, (n, args) => this.api("/api/command", { name: n, args }), d.name);
+        if (!res.ok && !res.cancelled) throw new Error(res.error);
+        if (recover && res.result?.warning) this.toast(res.result.warning, "warn");
       }
     } catch (err) {
       this.toast(`${progress.textContent} ${err.message}`, "err");
@@ -177,10 +179,10 @@ class App {
     if (["open_part", "files_open", "open_component", "activate_document"].includes(name)) {
       args = { include_volume: false, ...args };
     }
-    if (!["open_part", "files_open", "collab_open"].includes(name)) return this.runCommandOrJob(name, args, doc);
+    if (!["open_part", "files_open", "collab_open"].includes(name)) return this.askingShares(name, args, (n, a) => this.runCommandOrJob(n, a, n === name ? doc : undefined));
     // (a double-click on a file, or Enter twice: it is opened once, and both get that answer)
     const key = JSON.stringify([name, args]), opening = (this.opening ||= new Map());
-    if (!opening.has(key)) opening.set(key, this.runCommandOrJob(name, args).finally(() => opening.delete(key)));
+    if (!opening.has(key)) opening.set(key, this.askingShares(name, args, (n, a) => this.runCommandOrJob(n, a)).finally(() => opening.delete(key)));
     return opening.get(key);
   }
 
@@ -233,6 +235,7 @@ class App {
     const dialog = this.dialogOpen() ? this.dialog : null;
     const res = await this.commandOrJob(name, args, { document: doc });
     if (!res.ok) { if (!quiet) this.toast(res.error, "err"); throw new Error(res.error); }
+    if (NAMES_A_FILE.has(name) && res.result?.warning) this.toast(res.result.warning, "warn");
     await this.refresh();
     // (a button in a dialog, and the page has gone to another document meanwhile: the dialog lists what the one
     // before has. Its OK closes it itself, once every step is done.)
@@ -243,6 +246,7 @@ class App {
   connect() {
     $("#sb-agent").textContent = `MCP: ${location.origin}/mcp`;
     const es = new EventSource(`/api/events?page=${encodeURIComponent(this.cl.page)}`); // (the page: its collaboration locks)
+    let fresh = true;
     es.onmessage = (m) => {
       const d = JSON.parse(m.data);
       if (d.version !== this.version) {
@@ -253,9 +257,12 @@ class App {
       }
       if (d.collab_status) this.collabMerge(d.collab, d.collab_status); // (peers, locks: only what changed)
       else if (d.collab !== undefined && d.collab !== this.cl.rev) this.refreshCollab();
+      // (the first message of a connection leaves the list out when it is empty)
+      if (d.network_requests || fresh) this.networkRequests(d.network_requests || []);
+      fresh = false;
     };
     es.onerror = () => { $("#sb-agent").textContent = "Disconnected - retrying..."; };
-    es.onopen = () => { $("#sb-agent").textContent = `MCP: ${location.origin}/mcp`; };
+    es.onopen = () => { fresh = true; $("#sb-agent").textContent = `MCP: ${location.origin}/mcp`; };
   }
 
   // One refresh at a time: a command's own refresh and the event stream's for the same change used to fetch and
@@ -352,6 +359,7 @@ installPanels(App);
 installFiles(App);
 installSettings(App);
 installDocTabs(App);
+installShares(App);
 App.prototype.newPartChoosers = [];
 installMore(App);
 installMfg(App);

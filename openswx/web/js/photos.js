@@ -49,13 +49,13 @@ const MIXIN = {
     const p = this.photos.find((q) => q.id === id); if (!p) return;
     const pts = [], doc = this.photosOf;
     this.modal(p.name || "Reference Photo", `<p>To set the size, click two points on the picture and type how far apart they really are. A third click starts again.</p>
-      <div class="ph-pick"><img src="${escapeHtml(this.photoData.get(id))}" alt="${escapeHtml(p.name)}" draggable="false"><svg viewBox="0 0 ${p.pixels[0]} ${p.pixels[1]}"></svg></div>
+      <div class="ph-pick"><img src="${escapeHtml(this.photoData.get(id))}" alt="${escapeHtml(p.name)}" draggable="false"><svg viewBox="0 0 ${+p.pixels[0]} ${+p.pixels[1]}"></svg></div>
       <div class="field"><label for="ph-len">Distance between the points (mm)</label><input id="ph-len" type="number" min="0" step="any" disabled></div>
       <div class="field"><label for="ph-w">Width of the whole picture (mm)</label><input id="ph-w" type="number" min="0" step="any" value="${+p.size[0].toFixed(4)}"></div>
-      <div class="field"><label for="ph-x">Middle, across (mm)</label><input id="ph-x" type="number" step="any" value="${p.center[0]}"></div>
-      <div class="field"><label for="ph-y">Middle, up (mm)</label><input id="ph-y" type="number" step="any" value="${p.center[1]}"></div>
-      <div class="field"><label for="ph-r">Turned (degrees)</label><input id="ph-r" type="number" step="any" value="${p.rotation}"></div>
-      <div class="field"><label for="ph-o">How solid</label><input id="ph-o" type="range" min="0.1" max="1" step="0.05" value="${p.opacity}"></div>`,
+      <div class="field"><label for="ph-x">Middle, across (mm)</label><input id="ph-x" type="number" step="any" value="${escapeHtml(p.center[0])}"></div>
+      <div class="field"><label for="ph-y">Middle, up (mm)</label><input id="ph-y" type="number" step="any" value="${escapeHtml(p.center[1])}"></div>
+      <div class="field"><label for="ph-r">Turned (degrees)</label><input id="ph-r" type="number" step="any" value="${escapeHtml(p.rotation)}"></div>
+      <div class="field"><label for="ph-o">How solid</label><input id="ph-o" type="range" min="0.1" max="1" step="0.05" value="${escapeHtml(p.opacity)}"></div>`,
     async () => {
       const num = (s) => Number($(s).value), args = { id, center: [num("#ph-x"), num("#ph-y")], rotation: num("#ph-r"), opacity: num("#ph-o") };
       if (pts.length === 2) {

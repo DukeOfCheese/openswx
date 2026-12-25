@@ -16,6 +16,7 @@ from openswx.commands.support import (
     _context_now,
     _edge,
     _face,
+    _given_file,
     _import_file,
     _is_edge_sel,
     _is_face_sel,
@@ -23,6 +24,7 @@ from openswx.commands.support import (
     _open_sldasm_native,
     _recreate_drawing,
     _sw_properties,
+    _warned,
 )
 from openswx.session import (
     APP,
@@ -34,6 +36,7 @@ from openswx.session import (
     _TL,
     command,
 )  # noqa: F401
+from openswx.system import shareask, shares
 
 __all__ = ["new_part", "open_part", "save_part", "recent_files", "clear_recent_files", "save_drawing_document", "list_documents", "activate_document",
            "close_document", "import_file", "export_file", "list_file_formats", "get_model", "get_feature", "get_topology",
@@ -59,7 +62,7 @@ def new_part(name: str | None = None) -> dict:
 
 
 @command(category="document")
-def open_part(path: str, history: bool = True, include_volume: bool = True) -> dict:
+def open_part(path: str, history: bool = True, include_volume: bool = True, network_shares: dict | None = None) -> dict:
     """Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes
     (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base
     feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features, checked
@@ -80,15 +83,35 @@ def open_part(path: str, history: bool = True, include_volume: bool = True) -> d
     already and has unsaved changes is not read again: its document is made active as it is, and the result has
     `already_open` (true) and a `note` that says so. To go back to the saved file, close_document (which gives the
     changes up, unless local parts are saved automatically) and open it again. For display, set include_volume
-    to false to omit an uncached volume_mm3 from a part summary."""
+    to false to omit an uncached volume_mm3 from a part summary. A file that uses others on a network share the user
+    has not allowed is not opened: the result has `needs` ("network_shares"), the shares, and for an agent a message;
+    the user is asked in the openswx window, and once they have answered the same call opens the file. network_shares
+    is the user's answer ({share: "once", "always" or "skip"}): refused from an agent."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(path)
-    APP.drop_throwaway()  # (an untouched Part1 made on demand gives way to the opened document)
-    res = _open(p, history, include_volume)  # (a file from which nothing opens raises: an open that succeeds made a document)
+    with shareask.opening(network_shares) as ask:
+        waiting = _ask_about(ask, p)
+        if waiting is not None:
+            return waiting
+        APP.drop_throwaway()  # (an untouched Part1 made on demand gives way to the opened document)
+        res = _open(p, history, include_volume)  # (a file from which nothing opens raises: an open that succeeds made a document)
+        _recent(p)
+        return res
+
+
+def _ask_about(ask, p: Path) -> dict | None:
+    """The question about network shares to return instead of opening the file `p` (see shareask), or None."""
+    was = _open_from(p) if p.suffix.lower() in (".oswprt", ".oswasm") else None
+    return None if was is not None and was.dirty else ask.about(p, was)  # (with changes: its tab is shown, nothing is read)
+
+
+def _recent(p: Path) -> None:
+    """Put the file `p`, just opened, in Recent. Not for an agent, or for a share allowed for one document, when that
+    would make the share known: files in Recent count as the user's own (see shares)."""
     from openswx.system import recent
-    recent.add(p)
-    return res
+    if shares.share_of(p) is None or not (_S.by_agent() or shares.shares_of(p) & shares.allowed_now()):
+        recent.add(p)
 
 
 def _open_from(p: Path):
@@ -132,12 +155,15 @@ def _put(doc, was) -> None:
 
 
 def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
+    if not _S.by_agent():
+        shares.remember(p)  # (the user's own file: before it loads parts from beside it)
     ext = p.suffix.lower()
     was = _open_from(p) if ext in (".oswprt", ".oswasm") else None
     if was is not None and was.dirty:
         return _already_open(was, include_volume)
     if ext == ".oswprt":
         doc = PartDocument.open(str(p), newer_ok=True)
+        shares.note_parts({"features": doc.features})
         doc.view_only = _local_view_only(p, doc)
         _put(doc, was)
         return doc.summary(include_volume=include_volume)
@@ -149,11 +175,11 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
     if fmt.import_ and fmt.id != "sldprt":  # neutral formats and plugin formats: a new part with an Imported feature
         doc = APP.new_document(p.stem)
         try:
-            _import_file(doc, str(p))
+            read = _import_file(doc, str(p))
         except Exception:
             APP.discard(APP.name_of(doc))  # (no empty part left behind by a file that would not read)
             raise
-        return doc.summary(include_volume=include_volume)
+        return {**doc.summary(include_volume=include_volume), **_warned(read)}
     if ext == ".oswdrw":  # a drawing document: open (or reuse) its model, then show the drawing
         data = json.loads(p.read_text(encoding="utf-8"))
         from openswx.exchange import migrate
@@ -161,10 +187,13 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             data = migrate.migrate(data, "openswx-drawing")
         except migrate.FormatError as exc:
             raise DocumentError(f"{p.name}: {exc}") from exc
-        ref = Path(data["model"])
+        ref = Path(shares.ordinary(data["model"]))
+        if not shares.may_read(ref, p.parent):
+            raise DocumentError(f"the drawing's model {ref} was not opened: {shares.why_not(ref)}")
         model = (ref if ref.is_absolute() else p.parent / ref).resolve()
         doc = next((d for d in APP.documents.values() if getattr(d, "path", None) and Path(d.path).resolve() == model), None)
         if doc is None:
+            _S.confine("open_part", model, "drawing's model")  # (no argument names it: the drawing does)
             if not model.exists():
                 raise DocumentError(f"the drawing's model {model} is missing")
             _S.open_part(str(model))
@@ -179,32 +208,33 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         _drawing_file(doc, str(p.resolve()))
         return {**doc.summary(), "open_drawing": True}
     if ext == ".oswasm":
-        import json as _json
-        from openswx.core.assembly import AssemblyDocument
+        from openswx.core.assembly import AssemblyDocument, read_json
         from openswx.exchange import migrate
         asm = AssemblyDocument(p.stem)
         asm.live_docs = APP.documents
         raw = p.read_bytes()
-        data = _json.loads(raw.decode("utf-8"))
+        data = read_json(raw.decode("utf-8"))
         asm.newer_format = migrate.newer(data, "openswx-assembly")
         if asm.newer_format:
             asm.newer_source = raw  # (Save a copy writes the file as it was opened: see _save_original)
+        shares.note_parts(data)
         asm.load_dict(data)
         asm.path = str(p)
-        missing = asm.refresh_from_files()  # (each part from its own file, as saved since)
+        missing = asm.refresh_from_files(_S.agent_workspace())  # (each part from its own file, as saved since)
         asm.dirty = False
         asm.view_only = _local_view_only(p, asm)
         if asm.view_only is None and asm.has_newer_parts():  # (its parts as they are: editing could rewrite them)
             asm.view_only = {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
         _put(asm, was)
         if missing:
+            why = "".join(f"; {n}: {w}" for n, w in list(asm.not_loaded.items())[:5])
             return {**asm.summary(), "missing_files": missing,
-                    "warning": "these components' part files were not found; the copies stored in the assembly are used"}
+                    "warning": "these components' part files were not found; the copies stored in the assembly are used" + why}
         return asm.summary()
     if ext == ".slddrw":  # a SOLIDWORKS drawing: open its model natively and recreate the sheets and views
         from openswx.exchange.sw_drawing import find_model, read_drawing
         drw = read_drawing(str(p))
-        model = find_model(str(p), drw["models"])
+        model = find_model(str(p), drw["models"], _S.agent_workspace())
         if model is None:
             raise DocumentError(f"{p.name}: its model ({', '.join(Path(m.replace(chr(92), '/')).name for m in drw['models']) or 'none named'}) "
                                 "is not beside the drawing; put the part / assembly file next to it")
@@ -423,8 +453,8 @@ def save_part(path: str | None = None) -> dict:
             saved = _save_original(d, target, _newer_source(d))
         else:
             saved = d.save_copy(str(target))
-        from openswx.system import recent
-        recent.add(saved)
+        _recent(Path(saved))
+        shares.remember(saved)
         return {"saved": saved, "copy": True}
     if c is not None and not getattr(c, "closed", True):
         if not path:
@@ -434,21 +464,26 @@ def save_part(path: str | None = None) -> dict:
             saved = _save_original(d, Path(path), c.original_content())
         else:
             saved = d.save_copy(path)
-        from openswx.system import recent
-        recent.add(saved)
+        _recent(Path(saved))
+        shares.remember(saved)
         return {"saved": saved, "copy": True}
     if not path and not getattr(d, "path", None):
         kind = getattr(d, "kind", "part")
         raise DocumentError(f"{d.name} has never been saved to a file, so there is nowhere to save it: give the "
                             f"path argument (the file to write, e.g. {d.name}{'.oswasm' if kind == 'assembly' else '.oswprt'})")
+    if path and getattr(d, "_auto", False) and getattr(d, "kind", "part") == "part" and not d.features and not d.path:
+        from openswx.system import safefile
+        if safefile.with_ext(path, ".oswprt").exists():  # (the part made on demand when nothing is open)
+            raise DocumentError(f"no document is open, so {Path(path).name} was not replaced with an empty part: open or "
+                                f"make a document first (new_part makes an empty one)")
     links = _links(d)
     saved = d.save(path)
     _note_links(d, links)
     if APP.active != d.name:
         APP.documents[d.name] = APP.documents.pop(APP.active)
         APP.active = d.name
-    from openswx.system import recent
-    recent.add(saved)
+    _recent(Path(saved))
+    shares.remember(saved)
     return {"saved": saved}
 
 
@@ -555,9 +590,10 @@ def close_document(name: str | None = None) -> dict:
 def import_file(path: str) -> dict:
     """Import a STEP (.step/.stp), IGES, BREP, Parasolid (.x_t/.x_b), SOLIDWORKS part (.sldprt, read natively),
     a closed triangle mesh (.stl, .3mf: becomes a faceted solid) or a file of a format a plugin added
-    (list_file_formats shows them all) into the active part as an Imported feature."""
+    (list_file_formats shows them all) into the active part as an Imported feature. A STEP file that leaves parts to
+    other STEP files is read with those in its folder or below; a "warning" lists the ones that are not there."""
     feat = _import_file(APP.doc, path)
-    return {"feature": feat["name"], "model": APP.doc.summary()}
+    return {"feature": feat["name"], "model": APP.doc.summary(), **_warned(feat)}
 
 
 @command(mutates=False, category="document")
@@ -878,8 +914,18 @@ def rebuild() -> dict:
 def edit_feature(name: str, params: dict) -> dict:
     """Change parameters of an existing feature (merged into its current parameters), e.g.
     edit_feature('Boss-Extrude1', {'depth': 25}). The model rebuilds; invalid edits are rejected."""
-    APP.doc.edit_feature(name, params)
-    return APP.doc.summary()
+    feat = APP.doc.find(name)
+    stored = feat["params"].get("path")
+    if feat["type"] != "insert_part" or params.get("path", stored) == stored:
+        APP.doc.edit_feature(name, params)
+        return APP.doc.summary()
+    if getattr(_TL, "preview", False):
+        raise DocumentError("a preview never reads files: it cannot change the file of an inserted part")
+    if _S.by_agent():
+        _S._check_workspace("insert_part", params)  # (as if inserted: an agent stays in its workspace)
+    with _given_file(params["path"]) as file:
+        APP.doc.edit_feature(name, {**params, "path": file})
+    return {**APP.doc.summary(), **_warned(APP.doc.find(name))}
 
 
 @command(category="edit", mcp=False)
@@ -892,11 +938,19 @@ def redefine_feature(name: str, command_name: str, args: dict) -> dict:
     if not (_S.feature_command(command_name) or (linked and not getattr(_TL, "preview", False))):
         raise DocumentError(f"{command_name!r} cannot redefine a feature (only commands that make one can"
                             f"{'; and a preview never reads files' if linked else ''})")
-    if linked and getattr(_TL, "origin", "agent") == "agent":
+    if linked and _S.by_agent():
         _S._check_workspace(command_name, args)  # (as if called itself: an agent stays in its workspace)
     doc = APP.doc
     target = doc.find(name)
+    if linked:
+        with _given_file(args.get("path"), target["params"].get("path")):
+            return _redefine(doc, target, name, command_name, args)
+    return _redefine(doc, target, name, command_name, args)
+
+
+def _redefine(doc, target: dict, name: str, command_name: str, args: dict) -> dict:
     scratch = PartDocument(doc.name)
+    scratch.shares_once = doc.shares_once
     scratch.load_dict(doc.to_dict())
     # selections resolve against the model as it was before this feature (e.g. Delete Face's faces are gone after it)
     idx = scratch.index(name)
@@ -916,7 +970,7 @@ def redefine_feature(name: str, command_name: str, args: dict) -> dict:
     if target["type"] == "sketch":
         raise DocumentError("use the sketch tools to edit a sketch")
     doc.edit_feature(name, new_params, replace=True)
-    return doc.summary()
+    return {**doc.summary(), **_warned(doc.find(name))}
 
 
 @command(category="edit")
