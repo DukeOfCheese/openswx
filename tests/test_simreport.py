@@ -53,6 +53,63 @@ def test_report(tmp_path):
         S.simulation_report(str(tmp_path / "none"))
 
 
+def block_on_base(connector, gap=0.0, held="under", **values):
+    """A 20 mm square block over a 40 mm one, with 5 MPa on its top: 5 x 20 x 20 = 2000 N down. The base is held
+    under it, or by the face the connector is on."""
+    for name, side in (("Base", 40), ("Block", 20)):
+        S.new_part(name)
+        sk = S.create_sketch("Front")["sketch"]
+        S.sketch_rectangle(sk, [0, 0], [side, side])
+        S.extrude(sk, 10)
+        S.set_material("AISI 1020")
+    S.new_assembly("Stack")
+    S.insert_component("Base")
+    S.insert_component("Block", position=[10, 10, 10 + gap])
+    face = {(f["id"].split("-")[0], round(f["normal"][2])): f["id"] for f in S.get_topology()["faces"] if abs(f["normal"][2]) > 0.99}
+    S.simulation_add_fixture(face["Base", -1 if held == "under" else 1])
+    S.simulation_add_pressure(face["Block", 1], 5)
+    connector(face["Base", 1], face["Block", -1], **values)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("connector, case", [
+    (S.simulation_add_contact, {}), (S.simulation_add_contact, {"gap": 0.05}),
+    (S.simulation_add_contact, {"gap": 0.05, "held": "contact"}),  # (closing the gap pushes on nodes that are held)
+    (S.simulation_add_spring, {"normal_stiffness": 1e5, "shear_stiffness": 1e5}),
+], ids=["contact", "gap", "gap on the held face", "spring"])
+def test_the_report_gives_the_loads_the_user_applied(tmp_path, mesh, connector, case):
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    block_on_base(connector, **case)
+    r = S.simulation_run(element_size=5, mesh=mesh)
+    assert r["applied"] == pytest.approx([0, 0, -2000], abs=1e-6)
+    assert r["reaction"] == pytest.approx([0, 0, 2000], abs=0.01)
+    assert S.simulation_report(str(tmp_path / "r"))["force_balance_pct"] < 0.001
+    assert "[0.0, 0.0, -2000.0] N" in (tmp_path / "r.html").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("contact", [False, True])
+def test_a_preload_is_not_a_load_on_the_study(mesh, contact):
+    """A bolt pulls its two ends together with equal and opposite forces: they add nothing to what the fixture holds."""
+    from build123d import Align, Box, Compound, Pos
+
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    low = (Align.CENTER, Align.CENTER, Align.MIN)
+    base, block = Box(20, 20, 20, align=low), Pos(0, 0, 20) * Box(10, 10, 20, align=low)
+    top, bottom = (lambda s: s.faces().sort_by().last), (lambda s: s.faces().sort_by().first)
+    joint = {"a": top(base), "b": bottom(block), "axis": [0, 0, 1]}
+    connectors = [{**joint, "kn": 10.0, "kt": 1e4, "preload": 300.0}, *([{**joint, "contact": True}] if contact else [])]
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    r = solve(Compound([base, block]), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0},
+              [bottom(base)], [(top(block), (0, 0, -1000))], 5.0, connectors=connectors)
+    assert r["applied"] == pytest.approx([0, 0, -1000], abs=1e-6)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=0.01)
+
+
 def test_convergence_study():
     cantilever()
     E, inertia = S.APP.doc.material["elastic_modulus"], 10 ** 4 / 12
