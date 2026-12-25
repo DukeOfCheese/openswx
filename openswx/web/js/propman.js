@@ -945,7 +945,8 @@ export class PropertyManager {
       row.append(el("label", "", L ? `${f.label} (${UNITS.name})` : f.label));
       const inp = el("input"); inp.type = "number"; inp.dataset.number = f.key; inp.dataset.label = f.label; inp.step = L ? (f.step ?? 1) / UNITS.f : f.step ?? 1; if (f.min !== undefined) inp.min = f.min;
       inp.value = L ? +UNITS.len(+v[f.key]).toFixed(6) : v[f.key];
-      inp.onchange = () => { let x = parseFloat(inp.value); if (!isNaN(x)) { if (L) x = UNITS.toMM(x); v[f.key] = f.min === 1 ? Math.max(1, Math.round(x)) : x; if (v[f.key] !== x) inp.value = v[f.key]; this.changed(); } };
+      const shown = inp.value, exact = v[f.key]; // (rounded for the box: left as it is, the value stays the exact one)
+      inp.onchange = () => { if (inp.value === shown) { if (v[f.key] !== exact) { v[f.key] = exact; this.changed(); } return; } let x = parseFloat(inp.value); if (!isNaN(x)) { if (L) x = UNITS.toMM(x); v[f.key] = f.min === 1 ? Math.max(1, Math.round(x)) : x; if (v[f.key] !== x) inp.value = v[f.key]; this.changed(); } };
       inp.onkeydown = (e) => { if (e.key === "Enter") { inp.onchange(); this.opts.onOK?.(this.args()); } };
       row.append(inp);
     } else if (f.type === "select") {

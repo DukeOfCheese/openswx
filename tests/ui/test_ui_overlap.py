@@ -53,7 +53,7 @@ def server(tmp_path_factory):
         port = s.getsockname()[1]
     env = dict(os.environ, OPENSWX_HOME=str(tmp_path_factory.mktemp("home")), OPENSWX_TOKEN=TOKEN, OPENSWX_AUTOSAVE="off",
                OPENSWX_TEST_TRASH=str(tmp_path_factory.mktemp("trash")), OPENSWX_LOG="off", OPENSWX_PLUGINS="off",
-               OPENSWX_SHOW_HOME="0", OPENSWX_UI_EVAL="1")
+               OPENSWX_SHOW_HOME="0")
     proc = subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(port)], cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     base = f"http://127.0.0.1:{port}"

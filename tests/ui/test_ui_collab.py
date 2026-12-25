@@ -62,7 +62,7 @@ def world(tmp_path_factory):
             p = free_port()
             homes.append(tempfile.mkdtemp(prefix=f"openswx-ui-{who}-"))
             env = dict(os.environ, OPENSWX_HOME=homes[-1], OPENSWX_TEST_TRASH=str(Path(homes[-1]) / "trash"), OPENSWX_TOKEN=TOKEN,
-                       OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_UI_EVAL="1",
+                       OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off",
                        OPENSWX_COLLAB_PAGE_GRACE="1",
                        PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]))
             procs.append(subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(p)], cwd=ROOT, env=env,
