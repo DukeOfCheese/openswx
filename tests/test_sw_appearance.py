@@ -168,6 +168,21 @@ def test_a_damaged_display_list_is_read_once():
         list(sw_appearance._face_styles(whole[:cut]))
 
 
+def test_many_records_of_one_face_colour_it_once(tmp_path, monkeypatch):
+    """A face that has its colour is not compared again; and all comparisons together have a limit."""
+    looks = []
+    real = sw_appearance._is_on
+    monkeypatch.setattr(sw_appearance, "_is_on", lambda *a: looks.append(1) or real(*a))
+    _open(tmp_path, monkeypatch, Box(10, 10, 10), {"Contents/DisplayLists": _display(*[_square(10, 5, _new(RED))] * 5000)})
+    assert _coloured() == [("#ff0000", (0, 0, 5))] and len(looks) == 1
+    looks.clear()
+    off = _tessellated([(-5, -5, 5), (5, -5, 5), (-5, 5, 5), (5, 5, 5), (0, 0, 4.9)], _new(RED))  # (one point is not on the face)
+    _open(tmp_path, monkeypatch, Box(10, 10, 10), {"Contents/DisplayLists": _display(*[off] * 5000)})
+    assert _coloured() == [] and len(looks) == 4 * 6 + 1000
+    monkeypatch.setattr(sw_appearance, "MAX_SAVED", 3)
+    assert len(list(sw_appearance._face_styles(_display(*[_square(10, 5, _new(RED))] * 5)))) == 3
+
+
 def test_an_edit_keeps_the_colour_on_its_face(tmp_path, monkeypatch):
     """The place in the list of faces is only a hint: when another face is there, the face itself is looked for."""
     _open(tmp_path, monkeypatch, Box(10, 10, 10), {"Contents/DisplayLists": _display(_square(10, 5, _new(RED)))})

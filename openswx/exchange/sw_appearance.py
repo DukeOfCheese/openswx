@@ -1,6 +1,7 @@
 """The physical material and the display colours saved in a SOLIDWORKS part (docs/re §3.2)."""
 from __future__ import annotations
 
+import itertools
 import math
 import re
 import struct
@@ -11,6 +12,7 @@ import numpy as np
 from openswx.core.materials import lookup
 from openswx.exchange import limits
 from openswx.exchange.sldprt import _active_config
+from openswx.system import jobs
 
 _FIELDS = {"EX": "elastic_modulus", "NUXY": "poisson", "DENS": "density", "KX": "thermal_conductivity",
            "C": "specific_heat", "SIGXT": "tensile_strength", "SIGYLD": "yield_strength"}
@@ -24,6 +26,7 @@ _STRIPS = struct.pack("<III", 4, 8, 2)
 _VERTICES = struct.pack("<III", 12, 100, 2)
 ON_FACE = 0.01  # mm: how far a saved vertex may be from the flat face it is of
 ON_CURVED = 0.005  # and from a curved one, as a part of the face's size (0.0027 in the samples: they are display points)
+MAX_SAVED = 100_000  # faces read from the saved display (the first ones)
 
 
 def _materials(raw: bytes) -> dict[str, dict]:
@@ -122,7 +125,7 @@ def _tessellations(data: bytes):
 def _face_styles(data: bytes):
     """(vertices in mm, colour) of each face that has a colour of its own. A face links to its display properties by
     their number in the file's list of objects, in which every class name and every object counts for one."""
-    faces = list(_tessellations(data))
+    faces = list(itertools.islice(_tessellations(data), MAX_SAVED))
     if not faces:
         return
     declared = data.endswith(b"uoTempFaceTessData_c", 0, faces[0][0])
@@ -176,8 +179,9 @@ def _apply_faces(doc, data: bytes, base: str | None) -> None:
     it away) or two equally well is left out."""
     from scipy.spatial import cKDTree
     from openswx.core.geom import face_ref
-    styles = [(points, color) for points, color in _face_styles(data) if color != base]
-    faces = doc.body.faces() if styles and doc.body is not None else []
+    styles = (style for style in _face_styles(data) if style[1] != base)
+    first = next(styles, None) if doc.body is not None else None
+    faces = doc.body.faces() if first is not None else []
     if not faces:
         return
     try:
@@ -187,12 +191,18 @@ def _apply_faces(doc, data: bytes, base: str | None) -> None:
     if not np.isfinite(bounds).all():
         return
     tree, used, near = cKDTree(bounds), set(), min(4, len(faces))
-    for points, color in styles:
+    looks = 4 * len(faces) + 1000  # (how often a face is compared with saved vertices: about once for each in the samples)
+    for points, color in itertools.chain([first], styles):
+        jobs.progress(None)
         low, high = points.min(axis=0), points.max(axis=0)
         off, at = tree.query(np.r_[low, high], k=near, p=np.inf)
         limit = max(0.01, float(np.linalg.norm(high - low)) * 0.02)
-        fits = [(d, int(i)) for d, i in zip(np.atleast_1d(off), np.atleast_1d(at)) if d <= limit and _is_on(faces[int(i)], points)]
-        if not fits or fits[0][1] in used or len(fits) > 1 and fits[1][0] <= fits[0][0] + 1e-5:
+        close = [(d, int(i)) for d, i in zip(np.atleast_1d(off), np.atleast_1d(at)) if d <= limit and int(i) not in used]
+        looks -= len(close)
+        if looks < 0:
+            break
+        fits = [(d, i) for d, i in close if _is_on(faces[i], points)]
+        if not fits or len(fits) > 1 and fits[1][0] <= fits[0][0] + 1e-5:
             continue
         index = fits[0][1]
         try:
