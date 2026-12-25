@@ -36,6 +36,36 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A document no longer takes the place of another open one of the same name. Defeature used twice, New Assembly, opening
+  a file named like an open document and Save As under such a name now give the document a name with a number.
+- Edit Part (in context) keeps the link to the part's file. Your changes are saved to that file. When it is missing or
+  was left out, you edit the copy stored in the assembly, and a message says so: unchanged, the part keeps its file;
+  changed, it is saved as a new file beside the assembly, and the message names it. The old file is never written over.
+- Hole Series puts its holes in the parts' files. They were lost when the assembly was opened again. The parts it drills
+  open in tabs and are saved with the assembly. When one part cannot be changed, such as a read-only file, nothing is
+  drilled and the message names it. One Undo in the assembly takes the holes out of all the parts, or says why not.
+- Save As no longer replaces a file that is open in another tab, for parts and assemblies: it says which document has it.
+- Undo and Redo in an assembly no longer bring back the old file of a part that was renamed, moved or saved to a new file
+  since. They take back the assembly's own steps only.
+- A recovered assembly keeps the changes its parts' files do not have: saving puts them in a new file beside the assembly
+  and names it.
+- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. It replaces no file that is a
+  part's own, is open or holds something else: it names those files and writes nothing. It packs openswx files only.
+- Closing the tab of a part that has no file of its own yet leaves the open assembly that uses it as it is, and the
+  question on closing says so. A damaged part file no longer takes the place of the copy an assembly has. When an assembly
+  cannot be saved after some of its parts were, the message names those files.
+- A part whose file was not read when the assembly was opened, or that was recovered, stays as the assembly has it until
+  you open that file or open the assembly again. Edit Part and Open Part say so.
+- Undo works in an assembly file whose components share an id. Part files over 256 MB are not read for an assembly.
+- Autosaving no longer puts changes you undid later into the assembly.
+- An assembly no longer takes another part of the same name for its own, keeps following a part through its first save, a
+  rename in Files and an undo, and keeps the file it has when a part is saved under another name. Saving an assembly
+  lists the part files it wrote.
+- A batch that fails no longer drops the oldest undo steps of a document with a long history, and one that goes through
+  is one Undo step there too.
+- The messages about files on a network share that you left out say so, and how to load them now. A part opened without
+  the file of an Insert Part feature says it in a message too, not only with a red mark in the tree.
+- openswx started from Python without pywebview says what is missing and opens in the browser.
 - A script hears when a file was not opened, and saving with no document open no longer replaces a file with an empty part.
 - A recovered document says what could not be loaded with it.
 - A view-only link opens in a browser that has used openswx before.

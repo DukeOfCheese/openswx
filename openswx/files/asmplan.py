@@ -136,31 +136,34 @@ class Plan:
 
 def followed(asm):
     """The open documents the components of the open local assembly `asm` follow, as `Component.doc` follows them
-    (by the name in a component's `link`, a document of the component's kind with a body, not a cloud component):
-    (link name, document) pairs, each link once. Command lock held."""
+    (see core/sources.py; a document of the component's kind with a body, not a cloud component): ((the component's link
+    name, its file), document) pairs, each once. Command lock held."""
     live = getattr(asm, "live_docs", None) or {}
-    met: set[str] = set()
+    met: set[tuple] = set()
     for c in asm._all_components():
-        link = c.link
-        if not isinstance(link, str) or link in met or c.ref is not None or c.follows is not None:
+        link = (c.link, c.file)
+        if link in met or c.ref is not None or c.follows is not None:
             continue
-        d = live.get(link)
+        d = c.linked(live)
         if d is None or d is asm or not c._shows(d):
             continue
         met.add(link)
         yield link, d
 
 
-def shown(doc) -> dict[str, dict]:
-    """What the open local assembly `doc` shows of each open document a component follows (by the name in the
-    component's `link`, as `Component.doc` follows it), read with the command lock held so it can be used without:
+def shown(doc) -> dict[tuple, dict]:
+    """What the open local assembly `doc` shows of each open document a component follows (by the component's link name
+    and file), read with the command lock held so it can be used without:
     {"kind", "path"} for a document saved and unchanged (its file is what is shown), else {"kind", "data": its
     content as on screen, "folder": its file's folder, or None}. Open subassemblies it follows are looked into
-    too. For `Top.live`."""
-    out: dict[str, dict] = {}
+    too. A part with changes from a recovery that its file does not have is given like an open changed one. For `Top.live`."""
+    out: dict[tuple, dict] = {}
     todo, seen = [doc], {id(doc)}
     while todo:
         a = todo.pop()
+        for c in a._all_components():
+            if c.source.unsaved and c.ref is None:
+                out.setdefault((c.link, c.file), {"kind": "part", "data": c.source.current(None), "folder": None})
         for link, d in followed(a):
             if link in out or d is doc:
                 continue
@@ -296,7 +299,7 @@ class _Gather:
         self.sources: dict[str, Source] = {}
         self.busy: list[Source] = []  # the assemblies being read, from the top down
         self.label = ""  # the top being read, for refusals
-        self.live: dict[str, dict] = {}  # what is on screen of the open documents components follow (`shown`)
+        self.live: dict[tuple, dict] = {}  # what is on screen of the open documents components follow (`shown`)
         self.screen = False  # (the assembly being read is one `shown` looked at: `live` applies to its components)
 
     def inside(self, p: Path) -> bool:
@@ -417,7 +420,8 @@ class _Gather:
         """The source of component `c` of the assembly `holder` (named `label`), found at `level`. A component that
         follows an open document (`self.live`) is that document as it is shown: its file when saved and unchanged,
         else its content on screen (a copy, WHY_UNSAVED)."""
-        seen = self.live.get(c.get("link")) if self.screen and isinstance(c.get("link"), str) else None
+        named = c.get("link"), c.get("file")
+        seen = self.live.get(named) if self.screen and all(x is None or isinstance(x, str) for x in named) else None
         if seen is not None and "path" in seen:
             c = {**c, "file": seen["path"]}
         elif seen is not None:

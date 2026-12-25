@@ -339,8 +339,11 @@ def test_opening_builds_each_part_once(tmp_path, monkeypatch):
     S.get_mesh()
     assert len(model["components"]) == 12 and len(built) == 3  # (three parts, twelve components)
     asm = S.APP.asm
+    assert len({id(c.doc(asm.live_docs)) for c in asm.components}) == 3  # (the components of a part show one document)
+    asm.components[3].part = dict(asm.components[3].part)  # (a part of its own: editing the other leaves it)
+    asm.components[3]._doc = None
     docs = [c.doc(asm.live_docs) for c in asm.components]
-    assert len({id(d) for d in docs}) == 12  # (a document each: editing one leaves the others)
+    assert len({id(d) for d in docs}) == 4 and len(built) == 3
     docs[0].edit_feature("Boss-Extrude1", {"depth": 60.0})
     assert docs[0].body.volume == pytest.approx(10 * volume("Plate"), rel=1e-6)
     assert docs[3].body.volume == pytest.approx(volume("Plate"), rel=1e-6)

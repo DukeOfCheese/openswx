@@ -118,15 +118,12 @@ def save_now(app, stop: threading.Event | None = None) -> list[str]:
         snaps = []
         for name, doc in docs:
             kind = getattr(doc, "kind", "part")
-            if kind == "assembly":  # as save does: carry the linked parts' current state
+            data, unsaved = doc.to_dict(), []
+            if kind == "assembly":  # with what the open parts hold now, changing nothing in the assembly itself
                 doc.live_docs = app.documents
-                for c in doc.components:
-                    if not (c.derived and "mirror" in c.derived):
-                        try:
-                            c.part = c.doc(doc.live_docs).to_dict()
-                        except Exception:  # noqa: BLE001 - a component that cannot be read keeps its last state
-                            pass
-            snaps.append((open_id(doc), name, kind, getattr(doc, "path", None), json.dumps(doc.to_dict())))
+                data = doc.current_dict()
+                unsaved = [c.name for c in doc.components if c.ref is None and c.file and c.source.not_in_file(app.documents)]
+            snaps.append((open_id(doc), name, kind, getattr(doc, "path", None), json.dumps(data), unsaved))
     written, live = [], {s[0] for s in snaps}
     with _MU:
         if (stop is not None and stop.is_set()) or taken < _state["kept"]:
@@ -142,14 +139,15 @@ def save_now(app, stop: threading.Event | None = None) -> list[str]:
             except OSError:  # (held open by another program, on Windows: tried again with the next copies)
                 continue
             del copies[i]
-        for i, name, kind, path, text in snaps:
-            digest = hashlib.sha256(json.dumps([name, path, text]).encode("utf-8")).hexdigest()
+        for i, name, kind, path, text, unsaved in snaps:
+            digest = hashlib.sha256(json.dumps([name, path, text, unsaved]).encode("utf-8")).hexdigest()
             stem, was = copies.get(i) or (_stem(name, [s for s, _ in copies.values()]), None)
             if was == digest:
                 continue
             copies[i] = (stem, was)  # (its files are its own from now on, also when writing them fails half way)
             _write(d / f"{stem}.{'oswasm' if kind == 'assembly' else 'oswprt'}", text)
-            _write(d / f"{stem}.json", json.dumps({"name": name, "kind": kind, "path": path, "saved": time.time()}))
+            _write(d / f"{stem}.json", json.dumps({"name": name, "kind": kind, "path": path, "saved": time.time(),
+                                                        **({"unsaved": unsaved} if unsaved else {})}))
             copies[i] = (stem, digest)
             written.append(name)
     return written
@@ -219,7 +217,8 @@ def recovered() -> list[dict]:
                 f = m.with_suffix(".oswasm" if meta.get("kind") == "assembly" else ".oswprt")
                 if f.is_file():
                     out.append({"id": f"{d.name}/{m.stem}", "name": meta["name"], "kind": meta.get("kind", "part"),
-                                "path": meta.get("path"), "saved": meta.get("saved", 0.0), "file": str(f)})
+                                "path": meta.get("path"), "saved": meta.get("saved", 0.0), "file": str(f),
+                                "unsaved": [n for n in un if isinstance(n, str)] if isinstance(un := meta.get("unsaved"), list) else []})
             except (OSError, ValueError, KeyError):
                 continue
     return sorted(out, key=lambda e: -e["saved"])

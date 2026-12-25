@@ -158,7 +158,7 @@ const MIXIN = {
         if (s?.ok) this.userSettings = { ...(this.userSettings || {}), ...s.result.settings };
         autosaved = s?.ok || this.userSettings ? !!this.userSettings.autosave_local : null;
       }
-      const answer = await this.askSaveChanges(name, autosaved);
+      const answer = await this.askSaveChanges(name, autosaved, doc.kept_by);
       if (answer === "cancel") return;
       if (answer === "save") return this.saveThenClose(doc.open_id);
     }
@@ -174,10 +174,12 @@ const MIXIN = {
     }
   },
 
-  // autosaved: whether "Save local parts automatically" is on (null: not known)
-  askSaveChanges(name, autosaved = false) {
+  // autosaved: whether "Save local parts automatically" is on (null: not known); keptBy: the open assemblies that keep
+  // the part, which has no file of its own, as it is now
+  askSaveChanges(name, autosaved = false, keptBy = null) {
     return new Promise((resolve) => {
-      const after = autosaved ? "Save local parts automatically is on: closing it writes the changes to its file even if you don't save."
+      const after = keptBy?.length ? `This part has no file of its own yet. If you don't save it, ${keptBy.map((n) => `<b>${escapeHtml(n)}</b>`).join(", ")} `
+        + `${keptBy.length > 1 ? "keep" : "keeps"} it as it is now, and saving the assembly stores it there.` : autosaved ? "Save local parts automatically is on: closing it writes the changes to its file even if you don't save."
         : autosaved === null ? "If you don't save, your changes are lost, unless Save local parts automatically is on: then closing it writes them to its file."
         : "If you don't save, your changes are lost.";
       this.modal("Unsaved changes", `<p>Save the changes to <b>${escapeHtml(name.replace(/ > /g, " › "))}</b> before closing it?</p>

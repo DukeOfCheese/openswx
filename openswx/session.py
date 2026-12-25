@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from openswx.system import applog, jobs, shares
+from openswx.core import sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import FeatureError
 from openswx.core.sketch import SketchError
@@ -68,7 +69,7 @@ class _Target:
 class Application:
     def __init__(self):
         self.lock = threading.RLock()
-        self.documents: dict[str, PartDocument] = {}
+        self.documents: dict[str, PartDocument] = sources.OpenDocs()
         self._active: str | None = None
         self._used: list[str] = []  # (open_id of the documents that were active, the last one last: see next_active)
         self.version = 0
@@ -166,13 +167,27 @@ class Application:
         if d is not None and self.is_throwaway(d):
             self.discard(self.active)
 
-    def new_document(self, name: str | None = None) -> PartDocument:
-        self.drop_throwaway()
+    def free_name(self, name: str, doc=None, taken=()) -> str:
+        """`name`, or `name (2)`, `name (3)`, ... while another open document than `doc` has it, or it is in `taken`."""
+        free, n = name, 1
+        while free in taken or self.documents.get(free, doc) is not doc:
+            n += 1
+            free = f"{name} ({n})"
+        return free
+
+    def new_name(self, name: str | None, kind: str) -> str:
+        """The name of a new document: the one asked for, or `kind` with the next number when there is none or an open
+        document has it."""
         self._doc_counter += 1
-        name = name or f"Part{self._doc_counter}"
+        name = name or f"{kind}{self._doc_counter}"
         while name in self.documents:
             self._doc_counter += 1
-            name = f"Part{self._doc_counter}"
+            name = f"{kind}{self._doc_counter}"
+        return name
+
+    def new_document(self, name: str | None = None) -> PartDocument:
+        self.drop_throwaway()
+        name = self.new_name(name, "Part")
         doc = PartDocument(name)
         doc.dirty = False
         self.documents[name] = doc
@@ -463,9 +478,8 @@ class _Before:
         known = {id(s) for s in self.undo}
         taken = next((s for s in doc._undo if id(s) not in known), None)  # (the document just before the command)
         if taken is not None:
-            was = snapshots.unpack(taken)
-            if json.dumps(doc.to_dict(), default=str) != json.dumps(was, default=str):
-                doc.load_dict(was)
+            if json.dumps(doc.to_dict(), default=str) != json.dumps(snapshots.unpack(taken), default=str):
+                doc.restore(taken)
         if self.counters is not None:
             doc.counters = self.counters
         doc._undo[:], doc._redo[:] = self.undo, self.redo
@@ -521,7 +535,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 APP.running[threading.get_ident()] = (fn.__name__, time.time())
             watch = None  # a document without unsaved changes: did this command change it? (see _mark_dirty)
             if mutates and outer is None and not getattr(_TL, "preview", False) and \
-                    fn.__name__ not in ("recover_document", "discard_recovered", "activate_document", "open_component") and \
+                    fn.__name__ not in ("recover_document", "discard_recovered", "activate_document", "open_component", "edit_in_context") and \
                     not fn.__name__.startswith("files_"):  # recovery, tab switches and file browsing never edit the current doc
                 watch = APP.documents.get(APP.active)
                 if watch is not None and getattr(getattr(watch, "_collab", None), "closed", True) is False:
@@ -705,7 +719,7 @@ def confine(name: str, path, what: str = "file") -> None:
 
 
 # Commands that are about files and the session, not about what the document is: never part of its script.
-NO_JOURNAL = {"new_part", "new_assembly", "open_part", "open_component", "save_part", "save_drawing_document", "activate_document",
+NO_JOURNAL = {"new_part", "new_assembly", "open_part", "open_component", "edit_in_context", "return_to_assembly", "save_part", "save_drawing_document", "activate_document",
               "close_document", "export_file", "export_bom", "export_drawing", "export_sketch_dxf",
               "export_flat_pattern_dxf", "export_edrawing", "pack_and_go", "motion_export", "undo", "redo",
               "recover_document", "discard_recovered", "save_custom_material", "delete_custom_material",
@@ -994,7 +1008,10 @@ def _preview_locked(name: str, args: dict) -> dict:
                         if c.state_key is not None and not c.placeholder and c._doc is not None}
         if "_rb_cache" in real.__dict__:  # (the rebuild picks up at the feature being previewed, not from scratch;
             clone.__dict__["_rb_cache"] = real.__dict__["_rb_cache"]  # entries are keyed by content, copied on read)
-        clone.load_dict(real.to_dict(), **({"docs": docs} if docs is not None else {}))
+        if getattr(real, "kind", "part") == "assembly":
+            clone.load_dict(real.to_dict(), docs=docs, from_=real.snapshot().sources)
+        else:
+            clone.load_dict(real.to_dict())
         APP.documents[key] = clone
         _TL.preview = True
         try:

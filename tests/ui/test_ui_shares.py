@@ -16,7 +16,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 uvicorn = pytest.importorskip("uvicorn", reason="needs uvicorn")
 
 from core_helpers import S  # noqa: E402
-from test_network_shares import LIB, PARTS, _native_part, kit  # noqa: E402,F401
+from test_network_shares import LIB, PARTS, _native_part, is_the_part_on_the_share, kit  # noqa: E402,F401
 from test_stored_paths import HOST, OTHER, _saved_block, share  # noqa: E402,F401
 
 from openswx.system import shareask, shares  # noqa: E402
@@ -612,3 +612,54 @@ def test_user_settings_lists_and_removes_a_share(page, kit):  # noqa: F811
     page.locator("#modal-box .mb-foot .primary").click()
     page.locator("#modal").wait_for(state="hidden")
     assert [s["share"] for s in S.call("allowed_network_shares", {}, "ui")["shares"]] == [LIB]
+
+
+def _edit_part(page, component):
+    """A right click on the component in the tree, and Edit Part."""
+    page.locator("#tree .t-row", has_text=component).first.click(button="right")
+    page.get_by_text("Edit Part (in context)", exact=True).click()
+    page.wait_for_function("app.model?.in_context")
+
+
+def _tab(page, name):
+    page.locator("#doctabs").get_by_text(name, exact=True).click()
+    page.wait_for_function("n => app.model?.name === n && !app.model.in_context", arg=name)
+
+
+def _component(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)["components"][0]
+
+
+def test_a_left_out_part_keeps_its_link_and_a_changed_one_says_where_it_went(page, kit, tmp_path):  # noqa: F811
+    start_open(page, kit)
+    ask(page)
+    press(page, "Open without them")
+    assert outcome(page)
+    _edit_part(page, "Block-1")
+    page.locator("#toasts .toast.warn", has_text="copy of the part stored in the assembly").wait_for()
+    _tab(page, "kit")
+    page.evaluate("app.save()")
+    page.locator("#toasts .toast", has_text="Saved").first.wait_for()
+    assert is_the_part_on_the_share(kit, _component(kit)["file"]) and not (tmp_path / "Block (2).oswprt").exists()
+    page.evaluate("document.querySelectorAll('#toasts .toast').forEach(t => t.remove())")
+    _edit_part(page, "Block-1")
+    page.evaluate("app.run('edit_feature', { name: 'Boss-Extrude1', params: { depth: 7 } })")
+    page.wait_for_function("app.model?.dirty")
+    _tab(page, "kit")
+    page.evaluate("app.save()")
+    page.locator("#toasts .toast.warn", has_text="saved as a new part").wait_for()
+    assert any("with Block (2).oswprt" in t for t in toasts(page))
+    assert _component(kit)["file"] == "Block (2).oswprt"
+
+
+def test_what_was_left_out_is_said_to_the_reader(page, kit, tmp_path, share):  # noqa: F811
+    host = str(_native_part(tmp_path, "host", HOST + "/Block.oswprt"))
+    for path, what in ((kit, "The part file of Block-1 was not loaded"), (host, "is missing from this part")):
+        page.evaluate("document.querySelectorAll('#toasts .toast').forEach(t => t.remove())")
+        start_open(page, path)
+        ask(page)
+        press(page, "Open without them")
+        assert outcome(page)
+        said = page.locator("#toasts .toast.warn", has_text=what).inner_text()
+        assert "which you left out" in said and "choose Load once or Always allow" in said and "the user" not in said

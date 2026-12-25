@@ -202,6 +202,12 @@ def opening(network_shares=None):
             _now.ask = None
 
 
+def left_out(share: str) -> bool:
+    """Whether the user, asked by the command running on this thread, chose to open the file without those on `share`."""
+    ask = getattr(_now, "ask", None)
+    return ask is not None and ask.answers.get(share) == "skip"
+
+
 def tree_of(path) -> dict | None:
     """The component tree of the .sldasm `path`, when the command running on this thread has read it already."""
     ask = getattr(_now, "ask", None)

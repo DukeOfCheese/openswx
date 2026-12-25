@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, feature_param_path, get_path, is_expr, parse_target, set_path
-from openswx.core import naming
+from openswx.core import naming, sources
 from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, mass_properties
 from openswx.core.geom import edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
@@ -212,7 +212,7 @@ def _sketch_input(data):
         return data
 
 
-class PartDocument:
+class PartDocument(sources.HasPath):
     def __init__(self, name: str = "Part1"):
         self.name = name
         self.path: str | None = None
@@ -342,7 +342,9 @@ class PartDocument:
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswprt")
         safefile.write_text(p, json.dumps(self.to_dict(), indent=1))
-        self.path, self.name, self.dirty = str(p), p.stem, False
+        was, self.path = self.path, str(p)
+        self.name, self.dirty, self._clean = p.stem, False, None
+        sources.saved(self, was)
         return str(p)
 
     def save_copy(self, path: str) -> str:
@@ -370,8 +372,15 @@ class PartDocument:
         doc.dirty = False
         return doc
 
+    def snapshot(self):
+        """The part as it is now, for `restore`."""
+        return snapshots.pack(self.to_dict())
+
+    def restore(self, s) -> None:
+        self.load_dict(snapshots.unpack(s))
+
     def _checkpoint(self) -> None:
-        self._undo.append(snapshots.pack(self.to_dict()))
+        self._undo.append(self.snapshot())
         self._undo = self._undo[-100:]
         self._redo.clear()
 

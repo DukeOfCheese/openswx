@@ -76,8 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         from openswx.shell import desktop
         try:
             return desktop.run(a.port, a.file)
-        except desktop.NoWebView:  # (Linux without GTK or Qt for Python, as in the packed app: use the browser)
-            print("openswx: no web view (GTK or Qt) for a window of its own; opening in the browser instead. "
+        except desktop.NoWebView as exc:  # (no pywebview, or Linux without GTK or Qt for Python, as in the packed app)
+            print(f"openswx: {exc}; opening in the browser instead. "
                   "Quit from the tray icon, or with Ctrl+C here.", file=sys.stderr)
         port, file = desktop._free_port(a.port), a.file
         a = ap.parse_args(["serve", "--open", "--port", str(port)])
