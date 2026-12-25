@@ -165,8 +165,9 @@ def compare_documents(a: str, b: str | None = None) -> dict:
         if da.material.get("name") != db.material.get("name"):
             out["material"] = {"a": da.material.get("name"), "b": db.material.get("name")}
         if da.body is not None and db.body is not None:
+            from openswx.core.geom import own_copy
             try:
-                added, removed = db.body - da.body, da.body - db.body
+                added, removed = (own_copy(x) - own_copy(y) for x, y in ((db.body, da.body), (da.body, db.body)))
                 out["material_added_mm3"] = round(float(getattr(added, "volume", 0.0) or 0.0), 6)
                 out["material_removed_mm3"] = round(float(getattr(removed, "volume", 0.0) or 0.0), 6)
             except Exception:  # noqa: BLE001 - a boolean the kernel cannot do: the totals below still tell

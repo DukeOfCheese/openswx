@@ -360,6 +360,7 @@ def _section_sketches(oracle: "_Oracle", sk: dict) -> list[dict]:
         o = t + n * d
         try:
             op = BRepAlgoAPI_Section(oracle.shape.wrapped, gp_Pln(gp_Pnt(*map(float, o)), gp_Dir(*map(float, n))), False)
+            op.SetNonDestructive(True)  # (the stored body is used again: features/_lend.py)
             op.Approximation(True)  # (else freeform sections come as 1000-point polylines: slow, inexact booleans)
             op.Build()
             edges = Shape.cast(op.Shape()).edges() if op.IsDone() else []
@@ -391,6 +392,7 @@ def _half_sections(oracle: "_Oracle", R, t, axes: list) -> list[dict]:
         try:
             face = Face(Wire.make_polygon([tuple(map(float, c)) for c in corners], close=True))
             op = BRepAlgoAPI_Section(oracle.shape.wrapped, face.wrapped, False)
+            op.SetNonDestructive(True)
             op.Approximation(True)
             op.Build()
             edges = Shape.cast(op.Shape()).edges() if op.IsDone() else []

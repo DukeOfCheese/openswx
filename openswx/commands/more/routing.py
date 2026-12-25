@@ -182,7 +182,7 @@ def weld_bead(face1: str, face2: str, size: float) -> dict:
     from nanocct.BRepAlgoAPI import BRepAlgoAPI_Section
     from nanocct.BRepOffsetAPI import BRepOffsetAPI_MakePipe
     from build123d import Compound as _C, Face as _F, Shape as _S, Wire as _W
-    from openswx.core.geom import face_normal
+    from openswx.core.geom import face_normal, own_copy
     from openswx.commands.support import _measure_item
     f1, f2 = _measure_item(face1)[0], _measure_item(face2)[0]
     if f1.is_same(f2):
@@ -191,7 +191,7 @@ def weld_bead(face1: str, face2: str, size: float) -> dict:
         raise DocumentError("the weld size must be positive")
     edges = [e for e in f1.edges() if any(e.is_same(x) for x in f2.edges())]  # faces of one body: their shared edges
     if not edges:  # separate bodies: where the faces cross / touch
-        sec = BRepAlgoAPI_Section(f1.wrapped, f2.wrapped)
+        sec = BRepAlgoAPI_Section(*(f.wrapped for f in own_copy([f1, f2])))
         sec.Build()
         edges = _C(sec.Shape()).edges()
     if not edges:

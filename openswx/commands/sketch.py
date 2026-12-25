@@ -305,8 +305,9 @@ def sketch_intersection_curve(sketch: str) -> dict:
     from nanocct.BRepAlgoAPI import BRepAlgoAPI_Section
     from nanocct.gp import gp_Dir, gp_Pln, gp_Pnt
     from build123d import Compound as _C
+    from openswx.core.geom import own_copy
     o, n = plane.origin, plane.z_dir
-    sec = BRepAlgoAPI_Section(doc.body.wrapped, gp_Pln(gp_Pnt(o.X, o.Y, o.Z), gp_Dir(n.X, n.Y, n.Z)))
+    sec = BRepAlgoAPI_Section(own_copy(doc.body).wrapped, gp_Pln(gp_Pnt(o.X, o.Y, o.Z), gp_Dir(n.X, n.Y, n.Z)))
     sec.Build()
     edges = _C(sec.Shape()).edges()
     if not edges:

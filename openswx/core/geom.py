@@ -1,10 +1,11 @@
 """Geometry helpers: SOLIDWORKS-convention planes, persistent face/edge references, tessellation."""
 from __future__ import annotations
 
+import copy
 import math
 import threading
 
-from build123d import Axis, Edge, Face, Plane, Shape, Vector
+from build123d import Axis, Edge, Face, Plane, Shape, Vector, Vertex
 from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
 from nanocct.BRepExtrema import BRepExtrema_DistShapeShape
 from nanocct.gp import gp_Pnt
@@ -42,6 +43,88 @@ STD_PLANES = {
 }
 
 STD_AXES = {"X": Axis((0, 0, 0), (1, 0, 0)), "Y": Axis((0, 0, 0), (0, 1, 0)), "Z": Axis((0, 0, 0), (0, 0, 1))}
+
+
+def _shapes(value, out: list) -> list:
+    if isinstance(value, Shape):
+        out.append(value)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _shapes(v, out)
+    return out
+
+
+def own_copy(value):
+    """A copy of a shape, or of the shapes in nested lists and tuples (anything else in them as it is), for whatever hands
+    a shape that is kept to the kernel: booleans and sections widen the tolerances of the shapes they are given, by
+    hundreds of millimetres where two surfaces nearly coincide, and ShapeFix moves the curves of edges on their faces;
+    the next one then goes wrong. Faces, edges, vertices and the geometry under them are the copy's own (not the display
+    mesh); what the copied shapes share with each other stays shared. Place, orientation, tolerances, label, colour,
+    joints and children are as the original's."""
+    from nanocct.BRep import BRep_Builder
+    from nanocct.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from nanocct.TopLoc import TopLoc_Location
+    from nanocct.TopoDS import TopoDS_Compound
+    from build123d.topology.shape_core import downcast
+    leaves = [s for v in _shapes(value, []) for s in v.leaves if s.wrapped is not None]
+    if not leaves:
+        return value
+
+    def bare(s):  # (the kernel puts a vertex's place into its point: it is copied without, and then put there)
+        return s.wrapped.Located(TopLoc_Location()) if isinstance(s, Vertex) else s.wrapped
+    whole, b = TopoDS_Compound(), BRep_Builder()
+    b.MakeCompound(whole)
+    free = [s.wrapped.Free() for s in leaves]
+    for s in leaves:
+        b.Add(whole, bare(s))
+    copier = BRepBuilderAPI_Copy(whole, True, False)
+    for s, was in zip(leaves, free):  # (being put in a compound clears it, on the original)
+        s.wrapped.Free(was)
+
+    def fill(out, v) -> None:
+        if v.children:
+            for o, c in zip(out.children, v.children):
+                fill(o, c)
+            out.children = tuple(out.children)  # (makes its compound anew, of the copies)
+        elif v.wrapped is not None:
+            # (the kernel answers with the copy turned forward, whichever way round it was asked for)
+            made = copier.ModifiedShape(bare(v)).Oriented(v.wrapped.Orientation())
+            out.wrapped = downcast(made.Located(v.wrapped.Location()) if isinstance(v, Vertex) else made)
+        out._history = None  # (how the original was made, in terms of the original's faces)
+
+    def twin(v):
+        if isinstance(v, Shape):
+            out = copy.copy(v)
+            fill(out, v)
+            return out
+        if isinstance(v, (list, tuple)):
+            return type(v)(twin(x) for x in v)
+        return v
+    return twin(value)
+
+
+def shared_volume(a: Shape, b: Shape) -> float:
+    """The volume (mm3) the solids of two shapes have in common, solid by solid. Both shapes stay as they are, without a
+    copy of each (see own_copy): an assembly has hundreds of pairs, and in this mode the kernel copies what it changes."""
+    from nanocct.BRepAlgoAPI import BRepAlgoAPI_Common
+    from nanocct.NCollection import NCollection_List__TopoDS_Shape
+
+    def one(s):
+        out = NCollection_List__TopoDS_Shape()
+        out.Append(s.wrapped)
+        return out
+    total = 0.0
+    for x in a.solids():
+        for y in b.solids():
+            op = BRepAlgoAPI_Common()
+            op.SetArguments(one(x))
+            op.SetTools(one(y))
+            op.SetNonDestructive(True)
+            op.SetRunParallel(True)
+            op.Build()
+            if op.IsDone():
+                total += sum(s.volume for s in Shape.cast(op.Shape()).solids())
+    return total
 
 
 def closest_point(shape: Shape, point) -> tuple[Vector, float]:
@@ -388,8 +471,9 @@ def defeature_shape(body, max_hole: float | None = None, max_fillet: float | Non
     if not remove:
         return body
     df = BRepAlgoAPI_Defeaturing()
-    df.SetShape(body.wrapped)
-    for f in remove:
+    work, *gone = own_copy([body, *remove])
+    df.SetShape(work.wrapped)
+    for f in gone:
         df.AddFaceToRemove(f.wrapped)
     df.SetRunParallel(False)
     df.Build()

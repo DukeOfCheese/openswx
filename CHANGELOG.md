@@ -112,6 +112,10 @@ formats or commands; files are migrated automatically and the change is listed h
   use the right side. A damaged trim gives a warning and no longer stops the file from opening. (Thanks to @gsibley.)
 - Undoing, deleting, suppressing or editing a feature gives back the part as it was before it. When two surfaces nearly
   coincided, the next feature could lose most of the part, and the wrong volume was shown without a warning.
+- Interference checks, section views, drawings, comparing documents, assembly cuts and inserted parts no longer change the
+  parts they use. After an interference check of two nearly coinciding parts, the next feature could lose most of a part,
+  and a second check could give another answer.
+- Untrim Surface keeps the side the face had. It sometimes turned the surface over, so a Thicken went the other way.
 - More SOLIDWORKS parts keep their editable features when they open, and some open in seconds instead of minutes.
 - openswx sets much less memory aside when it starts, about 750 MB less on a computer with 16 processor threads.
   `OPENBLAS_NUM_THREADS` sets the number of maths threads yourself; the default is at most 4.
