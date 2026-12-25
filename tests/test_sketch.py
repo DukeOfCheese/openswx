@@ -709,9 +709,130 @@ def test_a_dimension_driven_by_an_equation_shows_the_value_it_has(tmp_path):
     assert shown() == pytest.approx((70, 70))
     assert S.APP.doc.find("Sketch1")["params"]["sketch"]["dimensions"][0]["value"] == 50
     S.clear_equation("D1@Sketch1")
-    assert shown()[0] == pytest.approx(shown()[1])
+    assert shown() == pytest.approx((70, 70))
     S.add_configuration("Long")
     S.set_dimension("D1@Sketch1", 90, configurations="this")
     assert shown() == pytest.approx((90, 90))
     S.activate_configuration("Default")
-    assert shown()[0] == pytest.approx(shown()[1]) and shown()[0] != 90
+    assert shown() == pytest.approx((70, 70))
+
+
+def driven_width():
+    """A 50 x 20 x 10 block whose width D1@Sketch1 is given by an equation (80); a function that measures the width."""
+    S.new_part()
+    S.create_sketch("Front")
+    S.sketch_rectangle("Sketch1", [0, 0], [50, 20])
+    S.sketch_dimension("Sketch1", "length", ["Line5"], 50)
+    S.sketch_dimension("Sketch1", "length", ["Line6"], 20)
+    S.extrude("Sketch1", 10)
+    S.set_global_variable("w", 40)
+    S.set_equation("D1@Sketch1", '="w"*2')
+    return lambda: S.get_mass_properties()["volume"] / 200
+
+
+def equations():
+    return {e["target"]: e["expression"] for e in S.get_equations()["equations"]}
+
+
+def test_a_number_typed_over_an_equation_replaces_it():
+    """The number was stored beside the equation, which went on winning, and nobody was told."""
+    width = driven_width()
+    assert width() == pytest.approx(80)
+    got = S.set_dimension("D1@Sketch1", 60)
+    assert width() == pytest.approx(60) and equations() == {}
+    assert len(got["notes"]) == 1 and '"w"*2' in got["notes"][0] and "removed" in got["notes"][0]
+    S.undo()  # one step: the equation and its size are back
+    assert width() == pytest.approx(80) and equations() == {"D1@Sketch1": '="w"*2'}
+    S.redo()
+    assert width() == pytest.approx(60) and equations() == {}
+    assert "notes" not in S.set_dimension("D1@Sketch1", 55)  # nothing else changed: nothing to say
+    with pytest.raises(S.CommandError):
+        S.set_dimension("D1@Sketch1", "60 mm wide")
+
+
+def test_a_dimension_can_be_given_a_formula():
+    width = driven_width()
+    S.set_dimension("D1@Sketch1", '="w"+5')
+    assert width() == pytest.approx(45) and equations() == {"D1@Sketch1": '="w"+5'}
+    with pytest.raises(S.CommandError):
+        S.set_dimension("D1@Sketch1", '="nothing"*2')
+    assert width() == pytest.approx(45) and equations() == {"D1@Sketch1": '="w"+5'}
+    S.add_configuration("Long")
+    S.set_dimension("D1@Sketch1", '="w"*3', configurations="this")
+    assert width() == pytest.approx(120)
+    assert S.get_feature("Sketch1")["sketch"]["dimensions"][0]["expr"] == '="w"*3'  # (the one in effect)
+    with pytest.raises(S.CommandError):
+        S.set_dimension("D1@Sketch1", '="nothing"', configurations="this")
+    assert width() == pytest.approx(120)
+    S.activate_configuration("Default")
+    assert width() == pytest.approx(45)
+
+
+def test_a_dimension_of_the_configurations_is_not_lost_without_a_word():
+    width = driven_width()
+    S.add_configuration("Long")
+    S.set_configuration_value("Long", "D1@Sketch1", 200)
+    # only in this configuration: the equation still drives the other
+    got = S.set_dimension("D1@Sketch1", 150, configurations="this")
+    assert "notes" not in got and width() == pytest.approx(150)
+    assert "expr" not in S.get_feature("Sketch1")["sketch"]["dimensions"][0]
+    S.activate_configuration("Default")
+    assert width() == pytest.approx(80)
+    got = S.set_dimension("D1@Sketch1", 90, configurations="this")
+    assert "Default" in got["notes"][0] and width() == pytest.approx(90)
+    assert equations() == {"D1@Sketch1": '="w"*2'}  # (Long would use it if it had no value of its own)
+    # in all of them: their own values go, and the reply says whose
+    S.set_configuration_value("Default", "D1@Sketch1", None)
+    got = " ".join(S.set_dimension("D1@Sketch1", 70)["notes"])
+    assert "equation" in got and "Long" in got and "Default" not in got
+    assert width() == pytest.approx(70)
+    S.activate_configuration("Long")
+    assert width() == pytest.approx(70)
+    S.undo()
+    assert S.APP.doc.configurations["Long"]["values"] == {"D1@Sketch1": 150} and "D1@Sketch1" in equations()
+    with pytest.raises(S.CommandError, match="configuration"):
+        S.set_dimension("D1@Sketch1", 60, configurations=[])
+    S.set_dimension("D1@Boss-Extrude1", 20, configurations="this")  # (a feature's size: in named configurations)
+    assert width() == pytest.approx(80 * 2)
+
+
+def test_a_dimension_of_the_design_table_is_not_lost_without_a_word():
+    width = driven_width()
+    S.apply_design_table(["D1@Sketch1"], [{"name": "Default", "values": [""]}, {"name": "Short", "values": [30]}])
+    S.activate_configuration("Default")
+    assert not any("design table" in n for n in S.set_dimension("D1@Sketch1", 65, configurations="this").get("notes", []))
+    got = " ".join(S.set_dimension("D1@Sketch1", 60)["notes"])
+    assert "Short" in got and "design table" in got
+    S.activate_configuration("Short")
+    assert width() == pytest.approx(60)
+    assert S.get_design_table()["rows"][1]["values"] == [30]
+    assert any("design table" in n for n in S.set_dimension("D1@Sketch1", 35, configurations="this")["notes"])
+
+
+def test_clearing_an_equation_keeps_the_value():
+    """It went back to the number typed before the equation."""
+    width = driven_width()
+    S.clear_equation("D1@Sketch1")
+    assert width() == pytest.approx(80) and equations() == {}
+    S.undo()
+    assert width() == pytest.approx(80) and equations() == {"D1@Sketch1": '="w"*2'}
+    # a configuration with a value of its own is active: the equation's value is kept for the others
+    S.add_configuration("Long")
+    S.set_configuration_value("Long", "D1@Sketch1", 200)
+    S.clear_equation("D1@Sketch1")
+    assert width() == pytest.approx(200)
+    S.activate_configuration("Default")
+    assert width() == pytest.approx(80)
+    # a formula only this configuration has
+    S.set_configuration_value("Default", "D1@Sketch1", '="w"+1')
+    S.clear_equation("D1@Sketch1")
+    S.set_global_variable("w", 10)
+    assert width() == pytest.approx(41)
+    # a feature's size, by either name
+    S.set_configuration_value("Default", "D1@Sketch1", None)
+    for name in ("D1@Boss-Extrude1", "Boss-Extrude1.depth"):
+        S.set_global_variable("w", 10)
+        S.set_equation(name, '="w"*3')
+        S.clear_equation(name)
+        S.set_global_variable("w", 5)
+        assert S.get_mass_properties()["volume"] == pytest.approx(80 * 20 * 30), name
