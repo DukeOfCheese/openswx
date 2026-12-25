@@ -90,7 +90,8 @@ formats or commands; files are migrated automatically and the change is listed h
   as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
   away is refused too. The order in which the faces are picked no longer changes the answer.
 - Two loose parts joined by a spring or bolt that would tip over together are refused. The joint held them up as if it
-  was tied to the ground.
+  was tied to the ground. When one does keep the other from tipping, how far they move no longer depends on the length of
+  the gap between them.
 - Studies with contact, springs or bolts first work out by statics whether the contacts, joints and fixtures can balance
   the loads on every part, and are refused, naming the part, when they cannot. A side load beside a spring or bolt that
   only holds along its axis disappeared before, and a large load on a neighbour, or squeezing a part, could excuse a

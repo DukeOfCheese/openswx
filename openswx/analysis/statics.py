@@ -23,6 +23,7 @@ from decimal import Decimal
 
 import numpy as np
 from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 
 SIDEWAYS = 1e-5  # how far the load on a body may be off, as a part of it: 0.005 N on each of the axes at 1000 N, typed with
 # two decimals, is within that
@@ -33,7 +34,7 @@ PLACE = 1e-9  # mm: how well the place where two parts touch is known
 BESIDE = 2e-5  # of the radius: how far beside it the solver may have the point on a curved face (only for adding up the result)
 FAINT = 1e-7  # a part of a unit force or moment that is round-off of the geometry
 MOST = 1e3  # times all loads: a force that has to be larger than that to balance them is not there
-BALANCED = 1e-8  # of the load on a body: what the statics may leave over, a thousandth of SIDEWAYS
+BALANCED = 1e-7  # of the load on a body: what the statics may leave over, as much as FAINT leaves out
 ROUND_OFF = 1e-6  # of the forces on a body: what the solution itself may leave over
 
 
@@ -69,11 +70,11 @@ class Study:
     """The bodies of a static study with what holds and loads them.
 
     body: the body of each node, numbered as names. fixed: the fixed nodes. springs: fea.connector_rows() of each
-    connector, the same rows that the solver's stiffness is made of. F: the nodal loads, preloads included. typed: the
-    loads as typed, [(body, point, force)]. contact: fea.contacts_of(), or None. h: the element size."""
+    connector; the solver's stiffness is made of the ones kept in self.springs, see midway(). F: the nodal loads, preloads
+    included. typed: the loads as typed, [(body, point, force)]. contact: fea.contacts_of(), or None. h: the element size."""
 
     def __init__(self, coords, body, names, fixed, springs, F, typed, h, contact=None):
-        self.coords, self.body, self.names, self.springs, self.F, self.h = coords, body, names, springs, F, h
+        self.coords, self.body, self.names, self.F, self.h = coords, body, names, F, h
         self.fixed, self.contact = np.asarray(sorted(fixed), int), contact
         self.n = n = len(names)
         lo, hi = np.full((n, 3), np.inf), np.full((n, 3), -np.inf)
@@ -94,7 +95,12 @@ class Study:
             ways = self.independent(mine)
             self.held[q] = len(ways) == 6
             self.support = np.vstack([self.support, ways])
+        self.springs = [self.midway(s) for s in springs]
         self.net = np.linalg.norm(self.load, axis=1)
+        joined = [c["bodies"] for c in contact["pairs"]] if contact else []
+        joined += [self.body[[s["a"][0], s["b"][0]]] for s in springs if len(s["at"])]
+        joined = np.array([p for p in joined if not self.held[p].any()], int).reshape(-1, 2)
+        self.group = connected_components(csr_matrix((np.ones(len(joined)), joined.T), shape=(n, n)), directed=False)[1]
         self.shift, self.beside = np.full(n, OFF_LINE * h + PLACE), np.zeros(n)
         for c in contact["pairs"] if contact else []:
             if c["round"]:
@@ -120,6 +126,24 @@ class Study:
             return rows
         _u, s, v = np.linalg.svd(rows / math.sqrt(len(rows)), full_matrices=False)
         return v[s > 10 * FAINT]
+
+    def midway(self, s: dict) -> dict:
+        """The springs of a connector, stretched by what the two bodies do at the point halfway instead of at their own nodes. A
+        spring that is pulled across by ends some way apart has a couple left over. On a body that is fixed the fixture takes
+        it, but between two loose ones the ground did, and held them up. How far each body turns there is the mean turn of the
+        nodes on its face (at most a hundred of them)."""
+        if not len(s["at"]) or self.held[self.body[[s["a"][0], s["b"][0]]]].any():
+            return s
+        arm, C = np.cross(0.5 * s["apart"], s["way"]), s["C"]
+        for end in "ab":
+            nodes = np.unique(s[end])
+            nodes = nodes[np.unique(np.linspace(0, len(nodes) - 1, 100).astype(int))]
+            r = self.coords[nodes] - self.coords[nodes].mean(axis=0)
+            each = np.cross(r[:, None, :], np.eye(3)[None])  # (what a node that moves along x, y, z does for the turn)
+            turn = np.linalg.pinv((r ** 2).sum() * np.eye(3) - r.T @ r, rcond=1e-6) @ each.reshape(-1, 3).T
+            cols = (3 * nodes[:, None] + np.arange(3)).ravel()
+            C = C - csr_matrix(arm @ turn) @ csr_matrix((np.ones(len(cols)), (np.arange(len(cols)), cols)), shape=(len(cols), C.shape[1]))
+        return {**s, "C": C.tocsr()}
 
     def joints(self) -> list:
         """What force and moment each connector can put on the bodies it joins, in rows (6 bodies). Its springs run between
@@ -217,12 +241,27 @@ class Study:
             at = sum(p * w for p, w in mine) / sum(w for _p, w in mine)
             for e in np.eye(3):
                 add(q, at, SIDEWAYS * self.net[q] * e)
+            e1 = np.cross(self.load[q], np.eye(3)[int(np.argmin(np.abs(self.load[q])))])
+            e1 /= np.linalg.norm(e1)
+            e2 = np.cross(self.load[q], e1) / self.net[q]
+            for turn in np.pi / 4 * np.arange(4):  # (together they reach as far to all sides, within 8%)
+                e = (math.cos(turn) * e1 + math.sin(turn) * e2) / (1 + math.sqrt(2))
                 add(q, at, np.zeros(3), np.cross(self.shift[q] * e, self.load[q]))
         return np.array(out).reshape(-1, 6 * self.n)
 
     def balance(self) -> np.ndarray:
         """The loads that balance and are nearest to the typed ones, as nodal loads. Raises ValueError, naming a part and what
         it does, when there are none within the limits.
+
+        It is asked twice when there are connectors: with forces that act along one line, as they do, and with those that the
+        solver has, see joints() and midway(). A part that stands by the first alone would lean on and on in the solution."""
+        F = self.nearest(self.joints())
+        if self.springs:  # (only whether: these can hold next to nothing some ways, and what they come to is less exact)
+            self.nearest([self.independent((s["C"] @ self.flat).toarray()) for s in self.springs])
+        return F
+
+    def nearest(self, joints: list) -> np.ndarray:
+        """balance() with these forces in the connectors, in rows (6 bodies).
 
         First the least that has to be left over is found, which always has an answer, and nothing may be. Then, with that,
         the loads nearest to the typed ones: the least sum of what each is off, as a part of its limit."""
@@ -231,10 +270,12 @@ class Study:
             return self.F
         wrench = self.flat.T @ self.F
         (exact, push, there), slack = self.pushes(), self.leeway()
-        free = np.vstack([self.support, *self.joints()])
-        some = self.net[self.net > 0]
+        free = np.vstack([self.support, *joints])
         unit = np.where(self.net > 1e-9 * self.gross, self.net, self.gross)
-        unit = np.repeat(np.where(unit > 0, unit, some.min() if len(some) else 1.0), 6)[rows]
+        for q in np.nonzero(unit == 0)[0]:  # (without a load of its own: the least on what it is joined to)
+            near = unit[(self.group == self.group[q]) & (unit > 0)]
+            unit[q] = -near.min() if len(near) else -1.0
+        unit = np.repeat(np.abs(unit), 6)[rows]
 
         def scaled(A, faint):
             """Each as large as the load on the body that feels it most, for the tolerances of the linear program."""

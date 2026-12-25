@@ -562,14 +562,14 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     for c in joints:
         if c.get("preload"):
             _preload(model, c, F)
-    if springs:
-        K = K + connector_stiffness(springs, model.nn)
     fdofs = model.fixed_dofs(fixtures)
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
     at = np.full(model.nn, -1)
     at[model.T] = model.region[:, None]
     contact = contacts_of(contacts, list(body.solids()), model.h, E, model.nn, lambda *a: _shapes(model, *a)) if contacts else None
     study = Study(model.P, of, body_names(of, at, yields), np.unique(fdofs // 3), springs, F, typed, model.h, contact)
+    if springs:
+        K = K + connector_stiffness(study.springs, model.nn)
     U, reaction, info = solve_loads(K, None, study, free, fdofs, E, _sym_lu)
     sig, vm = model.stresses(U, E, nu)
     own, parts = model.element_stress(U, E, nu, yields) if yields else (vm, [])

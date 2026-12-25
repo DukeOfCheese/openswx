@@ -1692,6 +1692,23 @@ def test_pressing_on_its_ends_does_not_hold_a_roller(mesh, h, off):
         assert solve_study(*study)["reaction"] == pytest.approx([0, 5000, 200], abs=1e-2)
 
 
+@pytest.mark.parametrize("part, stands", [(0.009, True), (0.0125, False)])
+@pytest.mark.parametrize("turn", [(0, 0, 0), (25, 35, -40), (45, 0, 45)])
+def test_the_hundredth_of_an_element_is_the_same_at_any_angle(turn, part, stands):
+    """A ball may be loaded that part of an element off its middle; set at an angle it was 1.4 times as much."""
+    from build123d import Location
+    place, h = Location((3, 4, 5), turn), 4.0
+    bed = Pos(0, 0, -8) * Box(40, 40, 8, align=LOW)
+    top, curve = loaded_roller(part * h, kind="ball")
+    down = tuple((place * Pos(0, 0, -100)).position - place.position)
+    study = ("voxel", (place * bed, place * top), [(place * side(bed, 1), place * curve)], [place * side(bed, -1)], [(place * side(top, 1), down)], h)
+    if stands:
+        assert solve_study(*study)["reaction"] == pytest.approx([-c for c in down], abs=5e-3)
+    else:
+        with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+            solve_study(*study)
+
+
 @pytest.mark.parametrize("off", [0, 2])
 def test_a_plate_on_a_round_post_stands_only_on_its_top(off):
     """A plate over a held bar of radius 20. Loaded 2 mm to the side it tilts, and slides off: contact has no friction."""
@@ -1763,6 +1780,41 @@ def test_a_joint_on_too_few_nodes_gives_an_error_and_not_a_wrong_reaction(preloa
     with pytest.raises(ValueError, match="do not balance in the solution|is not held"):
         study(8.0)
     assert study(3.0)["reaction"] == pytest.approx([-10, 0, 100], abs=1e-3)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 8.0), ("voxel", 5.0)])
+@pytest.mark.parametrize("safety", [0.97, 1.03, 3.0])
+def test_a_block_kept_from_tipping_by_its_neighbour_across_a_gap(mesh, h, safety):
+    """1000 N acts 5 mm past the edge of the bed, and a spring joins the block to one 30 mm on, whose load keeps it down with
+    5000 N mm over the 50 mm from the edge to its middle. A spring pulled across by ends that lie apart left a couple to the
+    ground: with 3% to spare the block was refused, or leaned over by 11 mm."""
+    bed, left = Pos(0, 0, 0) * Box(80, 40, 20, align=LOW), Pos(-45, 0, 20) * Box(30, 24, 15, align=LOW)
+    right, need = Pos(10, 0, 20) * Box(20, 20, 20, align=LOW), 5000 / 50 * safety
+    study = (mesh, (bed, left, right), [(side(bed, 1), side(left, -1)), (side(bed, 1), side(right, -1))], [side(bed, -1)],
+             [(side(left, 1), (0, 0, -1000)), (side(right, 1), (0, 0, -need))], h, [joint(side(left, 1, "X"), side(right, -1, "X"), (1, 0, 0), 1e5, 1e5)])
+    if safety < 1:
+        with pytest.raises(ValueError, match="is not held: the loads make it turn or tip over"):
+            solve_study(*study)
+    else:
+        r = solve_study(*study)
+        assert r["reaction"] == pytest.approx([0, 0, 1000 + need], abs=1e-2)
+        assert r["max_displacement"] < 0.05
+
+
+@pytest.mark.parametrize("past", [False, True])
+@pytest.mark.parametrize("large", [1e3, 1e7])
+def test_a_small_load_beside_a_very_large_one_is_judged_by_itself(large, past):
+    """A slab without a load of its own carries a block with the large load. A small block with 0.001 N stands on the bed, or on
+    the slab with its middle 2 mm past the edge, where it tips over."""
+    bed, slab = Pos(0, 0, -8) * Box(120, 60, 8, align=LOW), Pos(-20, 0, 0) * Box(60, 40, 10, align=LOW)
+    block, small = Pos(-20, 0, 10) * Box(20, 20, 10, align=LOW), Pos(*((12, 0, 10) if past else (45, 0, 0))) * Box(12, 12, 6, align=LOW)
+    study = ("voxel", (bed, slab, block, small), [(side(bed, 1), side(slab, -1)), (side(slab, 1), side(block, -1)),
+             (side(slab if past else bed, 1), side(small, -1))], [side(bed, -1)], [(side(block, 1), (0, 0, -large)), (side(small, 1), (0, 0, -1e-3))], 5.0)
+    if past:
+        with pytest.raises(ValueError, match="body 4 is not held: the loads make it turn or tip over"):
+            solve_study(*study)
+    else:
+        assert solve_study(*study)["reaction"][2] == pytest.approx(large + 1e-3, abs=1e-8 * large, rel=0)
 
 
 @pytest.mark.parametrize("size", [0.05, 1.0, 50.0])

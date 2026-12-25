@@ -170,7 +170,7 @@ def connector_rows(con: dict, coords: np.ndarray, a: np.ndarray, share: np.ndarr
     stiffness (kn along the axis, kt across it) and is tied to the point of the other face at nodes b[i] with those weights.
     Only the ways with a stiffness are in it. Returns C, how fast each spring stretches with the nodes' displacements
     (springs, 3 nodes), and its stiffness k: C' k C is what the solver adds; and for the statics (Study.joints) the
-    point halfway along each, the way it pulls and a node of the body at either end."""
+    point halfway along each, how far apart its ends are, the way it pulls and a node of the body at either end."""
     from scipy.sparse import csr_matrix
     ax = connector_axis(con)
     e1 = np.cross(ax, np.eye(3)[int(np.argmin(np.abs(ax)))])
@@ -188,6 +188,7 @@ def connector_rows(con: dict, coords: np.ndarray, a: np.ndarray, share: np.ndarr
                    shape=(len(ways) * m, 3 * len(coords)))
     far = np.einsum("ip,ipd->id", weight, coords[b])
     return {"C": C, "k": np.concatenate([k * share for _w, k in ways] or empty), "at": np.tile(0.5 * (coords[a] + far), (len(ways), 1)),
+            "apart": np.tile(far - coords[a], (len(ways), 1)),
             "way": np.repeat([w for w, _k in ways], m, axis=0).reshape(-1, 3), "a": np.tile(a, len(ways)), "b": np.tile(b[:, 0], len(ways))}
 
 
@@ -824,8 +825,6 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
                 F[3 * c: 3 * c + 3] += ax * sgn * con["preload"] * wc
             for c, wc in zip(nb, wb):
                 F[3 * c: 3 * c + 3] -= ax * sgn * con["preload"] * wc
-    if springs:
-        Kg = Kg + connector_stiffness(springs, nn)
     fdofs = np.array(sorted(3 * c + d for c in fixed for d in range(3)))
     free = np.setdiff1d(np.arange(3 * nn), fdofs)
 
@@ -834,6 +833,8 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     at[conn] = m["region"][:, None]
     contact = contacts_of(contacts, list(body.solids()), h, E, nn, m["shapes"]) if contacts else None
     study = Study(coords, of, body_names(of, at, yields), fixed, springs, F, [(of[nodes[0]], p, f) for nodes, p, f in typed], h, contact)
+    if springs:
+        Kg = Kg + connector_stiffness(study.springs, nn)
     U, reaction, info = solve_loads(Kg, m["ground"], study, free, fdofs, E, _sym_lu if contacts else _factor)
     sig, vm = stresses(m, U, E)
     disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
