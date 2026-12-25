@@ -217,6 +217,11 @@ def _mesh_kind(mesh: str) -> str:
     return mesh
 
 
+TIPPING = ("This study has contact between parts, and openswx does not reliably notice when a part would tip over, slide or "
+           "roll away: it can give a displacement and a factor of safety for a part that would fall. Check yourself that "
+           "the contacts and fixtures can hold every part against its loads.")
+
+
 @command(mutates=False, category="simulation")
 def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of
@@ -228,7 +233,8 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies,
     springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only
     pushes, along its normal) is refused, naming the component, and so is contact between faces that wrap round, such
-    as a pin in a hole (simulation_add_bolt joins those). auto = tetrahedral when it is installed.
+    as a pin in a hole (simulation_add_bolt joins those). With contact the result has a `warning`: a part that would
+    tip over, slide or roll away is not always noticed, so check by statics that every part is held. auto = tetrahedral when it is installed.
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()
@@ -266,6 +272,8 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     if regions:
         r["_materials"] = {c.name: m for c, _, m in mats}
         r["_yields"] = [(reg[0], name, ys) for reg, (name, ys) in zip(regions, yields)]
+    if any(c.get("type") == "contact" for c in doc.study.get("connectors", [])):
+        r["warning"] = TIPPING
     APP.sim_result = (key, r)
     out = {k: v for k, v in r.items() if not k.startswith("_")}
     if regions:
