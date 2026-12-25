@@ -23,7 +23,7 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
     """Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and
     file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its
     parts as they were autosaved, with changes their files may not have; `warning` names those whose file is on a
-    network share, which is not looked at. A part with an Insert Part feature whose file is on a share the user has
+    network share, which is not looked at, or the Insert Part features whose file was not read. A part with an Insert Part feature whose file is on a share the user has
     not allowed is not opened: see open_part, also for network_shares."""
     entry = next((e for e in recovery.recovered() if e["id"] == id), None)
     if entry is None:
@@ -54,12 +54,15 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
         APP.documents[name] = doc
         APP.active = name
         recovery.discard(id)
-        out = {"recovered": name, "path": entry["path"], "model": model}
+        from openswx.commands.document import _not_inserted
+        out = {"recovered": name, "path": entry["path"], "model": model,
+               **(_not_inserted(doc) if entry["kind"] != "assembly" else {})}
         away = [c.name for c in getattr(doc, "components", ()) if isinstance(c.file, str) and shares.share_of(c.file)]
         if away:
             more = f" and {len(away) - 5} more" if len(away) > 5 else ""
-            out["warning"] = (f"{', '.join(away[:5])}{more}: shown as autosaved, not read from the network share. To see "
-                              f"the files as they are there, open the assembly's own file")
+            out["warning"] = (f"{', '.join(away[:5])}{more}: shown as autosaved, not read from the network share."
+                              + (f" To see the files as they are there, close this assembly first and then open its own "
+                                 f"file, {entry['path']}" if entry["path"] else ""))
         return out
 
 

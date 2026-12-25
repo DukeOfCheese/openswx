@@ -46,6 +46,8 @@ formats or commands; files are migrated automatically and the change is listed h
   lists the part files it wrote.
 - A batch that fails no longer drops the oldest undo steps of a document with a long history, and one that goes through
   is one Undo step there too.
+- The messages about files on a network share that you left out say so, and how to load them now. A part opened without
+  the file of an Insert Part feature says it in a message too, not only with a red mark in the tree.
 - A script hears when a file was not opened, and saving with no document open no longer replaces a file with an empty part.
 - A recovered document says what could not be loaded with it.
 - A view-only link opens in a browser that has used openswx before.

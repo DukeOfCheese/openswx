@@ -328,8 +328,10 @@ def may_insert(stored) -> bool:
 
 
 def why_not(stored, known: bool = True) -> str:
-    """Why `may_read` refused `stored`, for the message the user sees."""
-    from openswx.session import agent_workspace
+    """Why `may_read` refused `stored`, for the message: to the user about what they did and can do, to an agent about
+    the user."""
+    from openswx.session import agent_workspace, by_agent
+    from openswx.system import shareask
     share = share_of(stored)
     if share == DEVICE:
         return "it is stored as a device path, which openswx does not follow"
@@ -338,5 +340,9 @@ def why_not(stored, known: bool = True) -> str:
                 f"agent read it")
     if not can_ask(share):
         return f"it is on a network share whose name openswx does not trust ({share!r}): open the file from there yourself"
+    if not by_agent():
+        did = "you left out" if shareask.left_out(share) else "you have not allowed for this document"
+        return (f"it is on the network share {share}, which {did}. To load it, close this document, open it again and "
+                f"choose Load once or Always allow")
     return (f"it is on the network share {share}, which has not been allowed for it: the user can allow it when they open "
             f"the file in openswx")

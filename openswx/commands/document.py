@@ -77,7 +77,7 @@ def open_part(path: str, history: bool = True, include_volume: bool = True, netw
     stored body as an imported part instead; reading the stored body or an assembly's components (component N
     of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open
     falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an
-    .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm
+    .oswasm whose part files are missing, an .oswprt with an Insert Part feature whose file was not read) the result has a "warning" saying what is missing. An .oswprt/.oswasm
     saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why):
     edits are refused, and save_part needs a path (it saves a copy). An .oswprt, .oswasm or .oswdrw that is open
     already and has unsaved changes is not read again: its document is made active as it is, and the result has
@@ -176,7 +176,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         shares.note_parts({"features": doc.features})
         doc.view_only = _local_view_only(p, doc)
         _put(doc, was)
-        return doc.summary(include_volume=include_volume)
+        return {**doc.summary(include_volume=include_volume), **_not_inserted(doc)}
     from openswx.exchange import formats
     fmt = formats.by_extension(ext)
     if fmt is None or not fmt.open:
@@ -236,6 +236,8 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         if asm.view_only is None and asm.has_newer_parts():  # (its parts as they are: editing could rewrite them)
             asm.view_only = {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
         _put(asm, was)
+        if missing and not _S.by_agent():
+            return {**asm.summary(), "missing_files": missing, "warning": _not_loaded(missing, asm.not_loaded)}
         if missing:
             why = "".join(f"; {n}: {w}" for n, w in list(asm.not_loaded.items())[:5])
             return {**asm.summary(), "missing_files": missing,
@@ -357,6 +359,28 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         # nothing could be opened: an error, never an "ok" with no document (issue #54)
         raise DocumentError(f"{p.name} could not be opened: {native_error or 'no geometry was found in it'}")
     raise DocumentError(f"unsupported file type {ext}")
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+
+
+def _not_loaded(missing: list[str], reasons: dict[str, str]) -> str:
+    """What to tell the user about the components `missing`, whose files were not read when their assembly was opened;
+    `reasons`: why, for those that were not looked for."""
+    by_reason: dict[str | None, list[str]] = {}
+    for name in missing:
+        by_reason.setdefault(reasons.get(name), []).append(name)
+    said = [f"The part file of {_some(names)} was not {'found' if why is None else f'loaded: {why}'}."
+            for why, names in by_reason.items()]
+    return " ".join([*said, "The assembly shows the copies of these parts that are stored in it."])
+
+
+def _not_inserted(doc) -> dict:
+    """{"warning": ...} for a part just opened with an Insert Part feature that could not read its file, else {}."""
+    failed = [(f["name"], doc.state.get(f["name"], {}).get("error")) for f in doc.features if f["type"] == "insert_part"]
+    said = [f"{name} is missing from this part: {why}" for name, why in failed if why]
+    return {"warning": ". ".join(said[:3] + ([f"{len(said) - 3} more are missing"] if len(said) > 3 else [])) + "."} if said else {}
 
 
 def _drawing_file(doc, path: str | None) -> None:

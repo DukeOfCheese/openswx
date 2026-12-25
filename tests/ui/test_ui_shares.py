@@ -652,3 +652,15 @@ def test_a_left_out_part_keeps_its_link_and_a_changed_one_says_where_it_went(pag
     page.locator("#toasts .toast.warn", has_text="saved as a new part").wait_for()
     assert any("with Block (2).oswprt" in t for t in toasts(page))
     assert _component(kit)["file"] == "Block (2).oswprt"
+
+
+def test_what_was_left_out_is_said_to_the_reader(page, kit, tmp_path, share):  # noqa: F811
+    host = str(_native_part(tmp_path, "host", HOST + "/Block.oswprt"))
+    for path, what in ((kit, "The part file of Block-1 was not loaded"), (host, "is missing from this part")):
+        page.evaluate("document.querySelectorAll('#toasts .toast').forEach(t => t.remove())")
+        start_open(page, path)
+        ask(page)
+        press(page, "Open without them")
+        assert outcome(page)
+        said = page.locator("#toasts .toast.warn", has_text=what).inner_text()
+        assert "which you left out" in said and "choose Load once or Always allow" in said and "the user" not in said
