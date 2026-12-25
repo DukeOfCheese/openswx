@@ -165,29 +165,23 @@ def sketch_move_dimension(sketch: str, dimension: str, position: Vec2) -> dict:
 
 
 @command(category="sketch")
-def set_dimension(dimension: str, value: float, sketch: str | None = None,
+def set_dimension(dimension: str, value: float | str, sketch: str | None = None,
                   configurations: str | list[str] | None = None) -> dict:
-    """Change a dimension value, e.g. set_dimension('D1@Sketch1', 42). Rebuilds the model. configurations
-    (as in the Modify box): None or 'all' sets it in all configurations (the base value; overrides
-    of it are removed), 'this' only in the active configuration, or a list of configuration names."""
+    """Change a dimension value, e.g. set_dimension('D1@Sketch1', 42) (mm or degrees), or link it to an
+    equation: '="width"/2'. Rebuilds the model. A number replaces the equation that drove the dimension.
+    configurations (as in the Modify box): None or 'all' sets it in all configurations (the base value;
+    overrides of it are removed), 'this' only in the active configuration, or a list of configuration names.
+    `notes` in the reply says what else changed: an equation removed, configurations that lost their own
+    value, or a design table that still has the old one."""
     sk_name, did = _dim_id(dimension)
     sk_name = sk_name or sketch
     if not sk_name:
         raise DocumentError("give the dimension as 'D1@Sketch1' or pass sketch=")
-    doc = APP.doc
-    target = f"{did}@{sk_name}"
+    doc, target = APP.doc, f"{did}@{sk_name}"
     if configurations in (None, "all"):
-        out = _sk(sk_name, lambda sk: sk.set_dimension(did, value))
-        key = doc._config_key(target)
-        if any(key in c.get("values", {}) for c in doc.configurations.values()):
-            for c in doc.configurations.values():
-                c.get("values", {}).pop(key, None)
-            doc.rebuild()
-        return out
-    names = [doc.active_config] if configurations == "this" else list(configurations)
-    for n in names:
-        doc.set_configuration_value(n, target, value)
-    return {"configurations": names, "model": doc.summary()}
+        return doc.set_dimension(target, value)
+    names = [doc.active_config] if configurations == "this" else [configurations] if isinstance(configurations, str) else list(configurations)
+    return {"configurations": names, **doc.set_dimension(target, value, names), "model": doc.summary()}
 
 
 @command(category="sketch")

@@ -666,14 +666,110 @@ class PartDocument(sources.HasPath):
             raise DocumentError(f"{feat['name']}: {err}")
 
     def clear_equation(self, target: str) -> None:
+        """Remove the equation driving a dimension/parameter, which keeps the value the equation gives now. When the
+        active configuration has a formula of its own for it, that one goes."""
         feat, (kind, slot) = self._target_slot(target)
-        self._checkpoint()
         if kind == "dim":
-            slot.pop("expr", None)
+            keys = [f"{dim_name(slot)}@{feat['name']}"]
+        else:  # (a configuration may name it either way)
+            keys = [f"D{i}@{feat['name']}" for i, p in enumerate(FEATURE_DIMS.get(feat["type"], []), 1) if p == slot] + [f"{feat['name']}.{slot}"]
+        values = self._effective_config(self.active_config)["values"]
+        key = next((k for k in keys if k in values), keys[0])
+        own = values.get(key)
+        expr = own if is_expr(own) else slot.get("expr") if kind == "dim" else get_path(feat["params"], slot)
+        if not is_expr(expr):
+            return
+        try:
+            ev = Evaluator(self.variables)
+            ev.values.update(self.dim_values)
+            value = ev.eval(expr)
+        except EquationError as exc:
+            if kind != "dim" or expr is own:
+                raise DocumentError(f"{target} has no value to keep: {exc}") from exc
+            value = slot["value"]  # (the size it had before the equation)
+        self._checkpoint()
+        if expr is own:
+            self.configurations[self.active_config]["values"][key] = value
+        elif kind == "dim":
+            slot["value"] = value
+            del slot["expr"]
         else:
-            cur = self.dim_values.get(f"{target.split('@')[0]}@{feat['name']}") if "@" in target else None
-            set_path(feat["params"], slot, cur if cur is not None else get_path(feat["params"], slot))
+            set_path(feat["params"], slot, value)
         self.rebuild()
+
+    def set_dimension(self, target: str, value: float | str, configurations: list[str] | None = None) -> dict:
+        """Give a dimension a number or a formula ('="width"/2'): in every configuration (None; a sketch's only),
+        where it replaces the equation and the configurations' own values, or only in those named. `notes` in the
+        result says what else that changed."""
+        feat, (kind, d) = self._target_slot(target)
+        if kind == "dim":
+            if d.get("driven"):
+                raise DocumentError(f"{dim_name(d)} is a driven (reference) dimension")
+            key, base = f"{dim_name(d)}@{feat['name']}", d.get("expr")
+        elif configurations is None:
+            raise DocumentError(f"{feat['name']} is not a sketch")
+        else:
+            key, base = self._config_key(target), get_path(feat["params"], d)
+        formula = is_expr(value)
+        if not formula:
+            try:
+                value = float(value)
+            except ValueError:
+                raise DocumentError(f"{value!r} is not a number; a formula starts with '='") from None
+        if configurations is not None and not configurations:
+            raise DocumentError("choose at least one configuration")
+        before = {n: self._effective_config(n)["values"].get(key, base) for n in configurations or []}
+        own = [n for n, c in self.configurations.items() if key in c.get("values", {})]
+        old, old_values = copy.deepcopy(feat["params"]), {n: dict(c.get("values", {})) for n, c in self.configurations.items()}
+        notes, out = [], {}
+        for n in before:
+            self._config(n)
+        self._checkpoint()
+        try:
+            if configurations is None:
+                if is_expr(base) and not formula:
+                    notes.append(f"The equation of {key} ({base}) was removed.")
+                if own:
+                    notes.append(f"{key} had a value of its own in {', '.join(own)}: that was replaced too.")
+                sk = Sketch(feat["params"].get("sketch"))
+                if not formula:
+                    sk.set_dimension(d["id"], value)
+                for e in sk.dimensions:
+                    if e["id"] == d["id"]:
+                        e.pop("expr", None)
+                        if formula:
+                            e["expr"] = value
+                sk.solve()
+                feat["params"]["sketch"] = sk.to_dict()
+                for n in own:
+                    del self.configurations[n]["values"][key]
+                out = {"result": None, "status": sk.status}
+            else:
+                for n, was in before.items():
+                    if is_expr(was) and not formula:
+                        notes.append(f"{key} no longer follows its equation ({was}) in {n}.")
+                    self.configurations[n].setdefault("values", {})[key] = value
+            self.rebuild()
+            err = self.state.get(feat["name"], {}).get("error")
+            if err:
+                raise DocumentError(f"{feat['name']}: {err}")
+        except (SketchError, KeyError, DocumentError) as exc:
+            feat["params"] = old
+            for n, values in old_values.items():
+                self.configurations[n]["values"] = values
+            self._undo.pop()
+            self.rebuild()
+            raise exc if isinstance(exc, DocumentError) else DocumentError(str(exc)) from exc
+        if self._in_design_table(key, configurations):
+            notes.append(f"The design table still has other values for {key}: they come back when it is applied again.")
+        return {**out, **({"notes": notes} if notes else {})}
+
+    def _in_design_table(self, key: str, configurations: list[str] | None) -> bool:
+        """Does the stored design table give this dimension a value in one of the configurations (None: any)?"""
+        table = self.design_table or {"columns": [], "rows": []}
+        at = [i for i, col in enumerate(table["columns"]) if not col.startswith("$STATE@") and self._config_key(col) == key]
+        return any(str(cell).strip() for row in table["rows"] if configurations is None or row["name"] in configurations
+                   for i in at for cell in row.get("values", [])[i:i + 1] if cell is not None)
 
     def equations(self) -> dict:
         ev_globals = {}
@@ -1125,6 +1221,14 @@ class PartDocument(sources.HasPath):
         out["state"] = self.state.get(f["name"], {})
         if f["type"] == "sketch":
             out["sketch"] = Sketch(f["params"].get("sketch")).summary()  # (as solved: ~solved, with labels)
+            own = self._effective_config(self.active_config)["values"]
+            for d in out["sketch"]["dimensions"]:  # (the value it was built with: an equation's, or the configuration's)
+                value = self.dim_values.get(f"{dim_name(d)}@{f['name']}")
+                if value is not None:
+                    d["value"] = out["sketch"]["~solved"]["values"][d["id"]] = value
+                expr = own.get(f"{dim_name(d)}@{f['name']}", d.pop("expr", None))
+                if is_expr(expr):  # (likewise the equation: the one in effect, if any)
+                    d["expr"] = expr
         return out
 
     def face_features(self) -> dict[str, str]:

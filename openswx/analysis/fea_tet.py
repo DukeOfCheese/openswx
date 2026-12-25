@@ -509,7 +509,8 @@ def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
 def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, fdofs, max_iter: int = 30):
     """Frictionless no-penetration contact by node pairs (each node of face a with its nearest node of face b
     across the contact normal): penalty springs active only while the pair is closed, weak springs otherwise so
-    a separated body does not drift. Returns the stiffness with the final springs, and the displacements."""
+    a separated body does not drift. Returns the stiffness with the final springs, the forces with
+    what closes their gaps, and the displacements."""
     from openswx.analysis.fea import _pair_matrix, at_rest, settled
     pairs = []
     for con in contacts:
@@ -545,7 +546,7 @@ def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, fdo
         active = new
     held([p for p, on in zip(pairs, active) if on])
     model.contact_closed = int(active.sum())
-    return (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc(), at_rest(U, loose, fdofs)
+    return (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc(), Fc, at_rest(U, loose, fdofs)
 
 
 def solve_static(body, material: dict, fixtures: list, loads: list, element_size: float | None = None,
@@ -586,8 +587,9 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         body[model.T] = model.dom[:, None] - 1
         at[model.T] = model.region[:, None]
         return check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), ties, pairs, F)
+    held_against = F
     if contacts:
-        K, U = _solve_contact(model, K, F, free, contacts, E, held, fdofs)
+        K, held_against, U = _solve_contact(model, K, F, free, contacts, E, held, fdofs)
     else:
         loose = held([])
         solve = settled(free, loose)
@@ -596,7 +598,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         U = at_rest(U, loose, fdofs)
     if not np.all(np.isfinite(U)):
         raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
-    reaction = (K @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
+    reaction = (K @ U - held_against)[fdofs].reshape(-1, 3).sum(axis=0)
     sig, vm = model.stresses(U, E, nu)
     own, parts = model.element_stress(U, E, nu, yields) if yields else (vm, [])
     disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
