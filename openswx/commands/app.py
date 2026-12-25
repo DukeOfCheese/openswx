@@ -103,7 +103,7 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
         why = S.not_for_agents(c["name"], c.get("args"))
         if why is not None:
             raise DocumentError(f"command {i + 1}: {why}")
-    before = {n: (d, json.dumps(d.to_dict()), len(d._undo), list(d._redo), d.dirty, getattr(d, "path", None),
+    before = {n: (d, json.dumps(d.to_dict()), list(d._undo), list(d._redo), d.dirty, getattr(d, "path", None),
                   getattr(d, "drawing_path", None)) for n, d in APP.documents.items()}
     active = APP.active
     results = []
@@ -131,11 +131,10 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
     except DocumentError:
         if atomic:
             APP.documents.clear()
-            for n, (d, text, n_undo, redo, dirty, path, drawing_path) in before.items():
+            for n, (d, text, undo, redo, dirty, path, drawing_path) in before.items():
                 if json.dumps(d.to_dict()) != text:
                     d.load_dict(json.loads(text))
-                del d._undo[n_undo:]
-                d._redo[:] = redo
+                d._undo[:], d._redo[:] = undo, redo  # (whole: a full list drops its oldest steps for new ones)
                 d.dirty, d.path = dirty, path
                 if getattr(d, "drawing_path", None) != drawing_path:
                     from openswx.commands.document import _drawing_file
@@ -143,9 +142,11 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
                 APP.documents[n] = d
             APP.active = active
         raise
-    for n, (d, _text, n_undo, *_) in before.items():  # one Undo step: back to before the batch
-        if APP.documents.get(n) is d and len(d._undo) > n_undo + 1:
-            del d._undo[n_undo + 1:]
+    for d, _text, undo, *_ in before.values():  # one Undo step: back to before the batch
+        known = {id(s) for s in undo}
+        first = next((s for s in d._undo if id(s) not in known), None)
+        if first is not None and APP.name_of(d) is not None:
+            d._undo[:] = [*undo, first][-len(d._undo):]  # (no more steps than the document keeps)
     return {"results": results, "count": len(results)}
 
 

@@ -44,6 +44,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - An assembly no longer takes another part of the same name for its own, keeps following a part through its first save, a
   rename in Files and an undo, and keeps the file it has when a part is saved under another name. Saving an assembly
   lists the part files it wrote.
+- A batch that fails no longer drops the oldest undo steps of a document with a long history, and one that goes through
+  is one Undo step there too.
 - A script hears when a file was not opened, and saving with no document open no longer replaces a file with an empty part.
 - A recovered document says what could not be loaded with it.
 - A view-only link opens in a browser that has used openswx before.

@@ -424,3 +424,60 @@ def test_an_agent_in_a_workspace_edits_a_copy_of_a_part_outside_it(rig, monkeypa
     ui("open_part", path=str(ws / "Rig.oswasm"))
     r = S.call("edit_in_context", {"component": "Block-1"}, "agent")
     assert "outside the agent workspace" in r["warning"] and S.APP.doc.path is None
+
+
+# ------------------------------------------------------------------------------------------ the undo history
+
+
+def _steps(doc) -> tuple[list, list]:
+    """The undo and the redo steps themselves (held, so no other object can be taken for one of them)."""
+    return list(doc._undo), list(doc._redo)
+
+
+def _same(a: list, b: list) -> bool:
+    return len(a) == len(b) and all(x is y for x, y in zip(a, b))
+
+
+@pytest.fixture(params=["part", "assembly"])
+def full(request):
+    """A document with as many undo steps as it keeps; a command that changes it once more; how many it keeps."""
+    doc = _cube("Block", 10)
+    if request.param == "part":
+        def change(i):
+            return {"name": "edit_feature", "args": {"name": "Boss-Extrude1", "params": {"depth": 10 + i}}}
+        limit = 100
+    else:
+        ui("new_assembly", name="Rig")
+        ui("insert_component", source="Block")
+        doc, limit = S.APP.asm, 50
+
+        def change(i):
+            return {"name": "move_component", "args": {"name": "Block-1", "position": [i, 0, 0]}}
+    for i in range(1, limit + 5):
+        c = change(i)
+        ui(c["name"], **c["args"])
+    assert len(doc._undo) == limit
+    return doc, change, limit
+
+
+@pytest.mark.parametrize("undone", [0, 2])
+def test_a_failed_batch_leaves_the_undo_history_as_it_was(full, undone):
+    doc, change, _ = full
+    for _ in range(undone):
+        ui("undo")
+    undo, redo = _steps(doc)
+    with pytest.raises(S.CommandError):
+        ui("batch", commands=[change(500), change(501), change(502), {"name": "delete_feature", "args": {"name": "none"}}])
+    assert _same(doc._undo, undo) and _same(doc._redo, redo) and len(redo) == undone
+
+
+def test_a_batch_is_one_undo_step_when_the_history_is_full(full):
+    doc, change, limit = full
+    undo, _ = _steps(doc)
+    ui("batch", commands=[change(500), change(501), change(502)])
+    assert len(doc._undo) == limit and _same(doc._undo[:-1], undo[1:])
+    ui("undo")
+    if doc is S.APP.documents.get("Rig"):
+        assert doc.components[0].x[3] == pytest.approx(limit + 4)
+    else:
+        assert doc.body.volume == pytest.approx(100 * (10 + limit + 4))
