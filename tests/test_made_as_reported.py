@@ -1877,8 +1877,9 @@ def test_how_far_off_a_typed_number_may_be(value, size, error):
 # --- pushes are spread as finely as the mesh is, and loads over the face itself
 
 
-@pytest.mark.parametrize("kind, h", [("plain", 6.0), ("plain", 2.5), ("tilted", 6.0), ("near the edge", 6.0), ("on a larger one", 6.0)])
-def test_the_stress_at_a_hole_in_a_contact_is_about_that_of_one_piece(kind, h):
+@pytest.mark.parametrize("kind, h, near", [("plain", 6.0, 0.15), ("plain", 2.5, 0.15), ("tilted", 6.0, 0.3), ("near the edge", 6.0, 0.25),
+                                           ("on a larger one", 6.0, 0.35)])
+def test_the_stress_at_a_hole_in_a_contact_is_about_that_of_one_piece(kind, h, near):
     """Two plates pressed together at the wall of a hole, cut through its middle. They do not part, so the peak is about the
     same with the plates bonded. The contact pushed at points half an element apart, on the much smaller elements round the
     hole, and the peak was seven times as high here."""
@@ -1902,7 +1903,7 @@ def test_the_stress_at_a_hole_in_a_contact_is_about_that_of_one_piece(kind, h):
         Compound([low, high]), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, [end(low, -1)],
         [(wall(high), tuple(-1000 * up)), (wall(low), tuple(1000 * up))], h, connectors=c)["max_von_mises"]
         for c in ([{"a": a, "b": b, "axis": [*up], "contact": True}], None))
-    assert contact == pytest.approx(bonded, rel=0.4)
+    assert contact == pytest.approx(bonded, rel=near)
 
 
 @pytest.mark.parametrize("h", [4.0, 1.7])
@@ -1931,6 +1932,26 @@ def test_closing_a_few_more_contact_points_solves_the_same_equations():
         assert solver.solve(closed, b) == pytest.approx(np.linalg.solve(whole, b), rel=1e-7, abs=1e-9)
         closed = closed ^ (rng.random(40) < 0.05)
     assert len(factors) < 6
+
+
+def test_the_old_factor_is_gone_before_a_new_one_is_made():
+    """The two together took twice the memory: 4.3 GB for two plates with a hole."""
+    import weakref
+    from scipy.sparse import csr_matrix, identity
+    from openswx.analysis.fea import Closing, _sym_lu
+    made = []
+
+    class Factor:
+        def __init__(self, A):
+            assert not [f for f in made if f() is not None]
+            made.append(weakref.ref(self))
+            self.solve = _sym_lu(A).solve
+    n = 300  # (every point opens or closes at once: more than are put into a solution)
+    solver, closed = Closing(identity(n, format="csr"), csr_matrix(identity(n)), np.ones(n), Factor), np.zeros(n, bool)
+    for _ in range(4):
+        assert solver.solve(closed, np.ones(n)) == pytest.approx(np.where(closed, 0.5, 1.0))
+        closed = ~closed
+    assert len(made) == 4
 
 
 @pytest.mark.parametrize("shape", ["hole", "boss", "countersink"])
@@ -2004,3 +2025,69 @@ def test_the_outline_of_points_on_one_line_is_its_two_ends(angle):
         line = np.outer(np.linspace(-15, 15, 11), [math.cos(turn), math.sin(turn)]) + rng.uniform(-10, 10, 2)
         ends = outline(line + rng.uniform(-1e-14, 1e-14, line.shape))
         assert {0, 10} <= set(ends.tolist())
+
+
+# --- parts that balance only because the loads may be off a little
+
+
+def pressed(mesh, down, left, right, turn=(0, 0, 0), digits=None):
+    """A 30 mm block on a held plate with 1000 N down, and these forces on its two sides (N), all of it turned."""
+    from build123d import Location
+    place = Location((3, 4, 5), turn)
+    bed, block = place * Box(60, 40, 10, align=LOW), place * (Pos(0, 0, 10) * Box(30, 30, 20, align=LOW))
+    x, z = (np.array([*(place * Pos(*e)).position - place.position]) for e in ((1, 0, 0), (0, 0, 1)))
+
+    def end(solid, way, axis):
+        return max(solid.faces(), key=lambda f: way * np.array([*f.center()]) @ axis)
+    loads = [(end(block, 1, z), -down * z), (end(block, -1, x), left * x), (end(block, 1, x), -right * x)]
+    loads = [(f, tuple(v if digits is None else np.round(v, digits))) for f, v in loads if np.linalg.norm(v)]
+    return solve_study(mesh, (bed, block), [(end(bed, 1, z), end(block, -1, z))], [end(bed, -1, z)], loads, 6.0 if mesh == "tetrahedral" else 4.0)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_a_part_that_only_just_balances_is_named_with_what_is_left(mesh):
+    """100.5 N against 100.4: 0.1 N is left, which could be rounding and could be meant."""
+    assert re.search(r"body 2 \(0\.1 N\)", pressed(mesh, 1000, 100.5, 100.4)["warning"])
+
+
+def test_a_lever_that_only_just_balances_is_named_with_the_moment_left():
+    """The two ends of a beam on a round support, 195 mm out, carry 100.5 and 100.4 N: 0.1 x 195 = 19.5 N mm are left. A load
+    0.02 mm off the middle of a roller leaves 1000 x 0.02 = 20 N mm."""
+    from build123d import Rot
+    bed, beam = Box(60, 40, 10, align=LOW), Pos(0, 0, 18) * Rot(90, 0, 0) * Cylinder(8, 20) + Pos(0, 0, 20) * Box(400, 20, 10, align=LOW)
+    beam = (beam + Pos(-195, 0, 30) * Box(10, 20, 5, align=LOW) + Pos(195, 0, 30) * Box(10, 20, 5, align=LOW)).solids()[0]
+    ends = sorted((f for f in beam.faces() if abs(f.center().Z - 35) < 1e-6), key=lambda f: f.center().X)
+    curve = max((f for f in beam.faces() if f.geom_type.name == "CYLINDER"), key=lambda f: f.area)
+    r = solve_study("voxel", (bed, beam), [(side(bed, 1), curve)], [side(bed, -1)], [(ends[0], (0, 0, -100.5)), (ends[1], (0, 0, -100.4))], 10.0)
+    assert float(re.search(r"body 2 \((\S+) N mm\)", r["warning"])[1]) == pytest.approx(19.5, abs=0.6)
+    roller, curve = loaded_roller(0.02, 10.0)
+    r = solve_study("voxel", (bed, roller), [(side(bed, 1), curve)], [side(bed, -1)], [(side(roller, 1), (0, 0, -1000))], 3.0)
+    assert float(re.search(r"body 2 \((\S+) N mm\)", r["warning"])[1]) == pytest.approx(20, abs=1)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("turn, digits", [((0, 0, 0), None), ((23, -37, 51), None), ((23, -37, 51), 3), ((23, -37, 51), 2)])
+def test_an_ordinary_study_has_no_such_warning(mesh, turn, digits):
+    """What the decimals of a load on a tilted face leave over is always there, and is not said."""
+    assert "warning" not in pressed(mesh, 1000, 100.5, 100.5, turn, digits)
+
+
+@pytest.mark.parametrize("command", ["simulation_run", "frequency_run", "buckling_run", "simulation_convergence"])
+def test_a_study_that_runs_out_of_memory_says_what_to_do(command, monkeypatch):
+    from openswx.analysis import fea, fea_tet
+
+    def full(*_a, **_k):
+        raise MemoryError("Unable to allocate 3.1 GiB")
+    for module in (fea, fea_tet):
+        for name in ("solve_static", "solve_modal", "solve_buckling"):
+            monkeypatch.setattr(module, name, full)
+    S.call("new_part", {"name": "Bar"})
+    sketch = S.call("create_sketch", {"plane": "Front"})["sketch"]
+    S.call("sketch_rectangle", {"sketch": sketch, "corner1": [0, 0], "corner2": [10, 10]})
+    S.call("extrude", {"sketch": sketch, "depth": 40})
+    S.call("set_material", {"name": "AISI 1020"})
+    ends = {round(f["normal"][2]): f["id"] for f in S.call("get_topology", {})["faces"] if abs(f["normal"][2]) > 0.99}
+    S.call("simulation_add_fixture", {"face": ends[-1]})
+    S.call("simulation_add_force", {"face": ends[1], "force": [0, 0, -100]})
+    with pytest.raises(S.CommandError, match="not enough memory.*larger element_size"):
+        S.call(command, {})

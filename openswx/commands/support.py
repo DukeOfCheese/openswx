@@ -14,6 +14,9 @@ from openswx.core.features import encode_shape
 from openswx.core.geom import edge_ref, face_ref
 from openswx.system import shareask, shares
 
+NO_MEMORY = ("not enough memory to solve this mesh: use a larger element_size, or mesh='voxel' when small holes and rounds make the "
+             "tetrahedral mesh fine")
+
 
 def _face(doc: PartDocument, sel) -> dict:
     """Accept 'Face3' (from get_topology) or a reference dict."""

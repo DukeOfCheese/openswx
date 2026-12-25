@@ -195,7 +195,9 @@ formats or commands; files are migrated automatically and the change is listed h
   much. On a sloping face some of it went to cells that the part barely fills, and a few newtons could move them by many
   millimetres; where that still happens, the study gives an error.
 - Contact on shallow curves settles, and a contact study that does not settle gives an error instead of a result.
-- Contact studies no longer carry the warning that a part which tips over, slides or rolls away may not be noticed.
+- A contact study has a warning only when a part balances just because a small rest of its loads is taken for rounding. It
+  names the part and what is left, such as 0.1 N of 100.5 N against 100.4. It replaces the warning on every contact study.
+- A study that runs out of memory says so, and what to change.
 
 ## 0.7.3 (2026-12-24)
 

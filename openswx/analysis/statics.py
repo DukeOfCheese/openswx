@@ -33,6 +33,7 @@ OFF_MIDDLE = 0.01  # of an element: the same for a body that touches with a roun
 # a mesh places its load no better
 PLACE = 1e-9  # mm: how well the place where two parts touch is known
 BESIDE = 2e-5  # of the radius: how far beside it the solver may have the point on a curved face (only for adding up the result)
+UNSAID = 1e-3  # of an element: how far of OFF_MIDDLE needs no warning, see Study.only_just(). A mesh may place a centred load so
 FAINT = 1e-7  # a part of a unit force or moment that is round-off of the geometry
 MOST = 1e3  # times all loads: a force that has to be larger than that to balance them is not there
 BALANCED = 1e-7  # of the load on a body: what the statics may leave over, as much as FAINT leaves out
@@ -41,8 +42,9 @@ ROUND_OFF = 1e-6  # of the forces on a body: what the solution itself may leave 
 
 def typed_error(value: float, size: float) -> float:
     """How far a component may be off because it was typed with a few decimals: half of the last one, and at most DECIMALS
-    of the load's size. That is less than the component itself, so a side load that was typed is never taken for a typing error.
-    A zero, a whole number and a computed number with all its digits are taken as they are."""
+    of the load's size. That is less than the component itself, so one side load that was typed is never taken for a typing
+    error. What is left of two that nearly cancel (100.5 N against 100.4) can be: Study.only_just() then says so. A zero, a
+    whole number and a computed number with all its digits are taken as they are."""
     places = -Decimal(repr(float(value))).normalize().as_tuple().exponent
     return max(min(0.5 * 10.0 ** -places, DECIMALS * size) if places > 0 else 0.0, 1e-12 * size)
 
@@ -78,7 +80,7 @@ class Study:
 
     def __init__(self, coords, body, names, fixed, springs, F, typed, h, contact=None):
         self.coords, self.body, self.names, self.F, self.h = coords, body, names, F, h
-        self.fixed, self.contact = np.asarray(sorted(fixed), int), contact
+        self.fixed, self.contact, self.warning = np.asarray(sorted(fixed), int), contact, None
         self.n = n = len(names)
         lo, hi = np.full((n, 3), np.inf), np.full((n, 3), -np.inf)
         np.minimum.at(lo, body, coords)
@@ -226,9 +228,10 @@ class Study:
         G[:, :, 3:] += np.cross(step[:, None, :], G[:, :, :3]) / self.length[None, :, None]
         return G.reshape(len(G), -1)
 
-    def leeway(self) -> np.ndarray:
+    def leeway(self, unsaid: bool = False) -> np.ndarray:
         """What the typed loads may be off by at most, in rows (6 bodies), each of them either way. A connector's preload is
-        not one of them, and has none."""
+        not one of them, and has none. unsaid: only what needs no warning. Of the typed decimals that is what they do to the
+        direction of a load, which on a tilted face is always off a little; how large it is was meant as typed."""
         out = []
 
         def add(q, point, force, moment=0.0):
@@ -237,8 +240,9 @@ class Study:
             row[6 * q + 3:6 * q + 6] = (np.cross(point - self.middle[q], force) + moment) / self.length[q]
             out.append(row)
         for q, p, f in self.typed:
+            size = np.linalg.norm(f)
             for k, e in enumerate(np.eye(3)):
-                add(q, p, e * typed_error(f[k], np.linalg.norm(f)))
+                add(q, p, (e - f[k] * f / size ** 2 if unsaid else e) * typed_error(f[k], size))
         for q in np.nonzero(self.net > 1e-9 * self.gross)[0]:
             mine = [(p, np.linalg.norm(f)) for b, p, f in self.typed if b == q]
             at = sum(p * w for p, w in mine) / sum(w for _p, w in mine)
@@ -249,7 +253,7 @@ class Study:
             e2 = np.cross(self.load[q], e1) / self.net[q]
             for turn in np.pi / 4 * np.arange(4):  # (together they reach as far to all sides, within 8%)
                 e = (math.cos(turn) * e1 + math.sin(turn) * e2) / (1 + math.sqrt(2))
-                add(q, at, np.zeros(3), np.cross(self.shift[q] * e, self.load[q]))
+                add(q, at, np.zeros(3), np.cross((min(self.shift[q], UNSAID * self.h) if unsaid else self.shift[q]) * e, self.load[q]))
         return np.array(out).reshape(-1, 6 * self.n)
 
     def balance(self) -> np.ndarray:
@@ -258,12 +262,12 @@ class Study:
 
         It is asked twice when there are connectors: with forces that act along one line, as they do, and with those that the
         solver has, see joints() and midway(). A part that stands by the first alone would lean on and on in the solution."""
-        F = self.nearest(self.joints())
+        F = self.nearest(self.joints(), warn=True)
         if self.springs:  # (only whether: these can hold next to nothing some ways, and what they come to is less exact)
             self.nearest([self.independent((s["C"] @ self.flat).toarray()) for s in self.springs])
         return F
 
-    def nearest(self, joints: list) -> np.ndarray:
+    def nearest(self, joints: list, warn: bool = False) -> np.ndarray:
         """balance() with these forces in the connectors, in rows (6 bodies).
 
         First the least that has to be left over is found, which always has an answer, and nothing may be. Then, with that,
@@ -299,12 +303,33 @@ class Study:
                              "fixture or a connector as well")
         if np.abs(left).sum() > BALANCED:
             self.refuse(P, Q, b - (x[many + nq:many + nq + ns] - x[many + nq + ns:]) @ S, unit, rows)
+        if warn:
+            small, s2 = scaled(self.leeway(unsaid=True), 0.0)
+            most2, least2 = np.concatenate([most[:many + nq], s2, s2]), np.concatenate([least[:many + nq], np.zeros(2 * len(small))])
+            _x, left = self.program(np.zeros(len(most2)), np.vstack([P, Q, small, -small]).T, b, least2, most2, eye)
+            if left is not None and np.abs(left).sum() > BALANCED:
+                _x, left = self.program(np.zeros(many + nq), np.vstack([P, Q]).T, b, least[:many + nq], most[:many + nq], eye)
+                if left is not None:
+                    self.only_just(left * unit, rows)
         # (a push beside its place only when the others do not balance the loads)
         nearest, left = self.program(np.concatenate([1e-3 * off, np.zeros(nq), 1 / s1, 1 / s1]) * s1.min(initial=1.0), A, A @ x, least, most, None)
         x = nearest if nearest is not None and np.abs(left).sum() <= BALANCED else x
         # the loads that these pushes and forces balance to the last digit, with the pushes where the solver has them
         forces = x[:many] / p1 @ there + x[many:many + nq] / q1 @ free
         return self.F + self.spread(np.where(np.repeat(~self.held, 6), -forces - wrench, 0.0))
+
+    def only_just(self, left: np.ndarray, rows: np.ndarray):
+        """Set the warning: these parts balance only because the loads may be off a little, by the force or moment left over."""
+        over = np.zeros(6 * self.n)
+        over[rows] = left
+        said = []
+        for q, each in enumerate(over.reshape(-1, 6)):
+            force, moment = np.linalg.norm(each[:3]), np.linalg.norm(each[3:])
+            if max(force, moment) > 0.01 * np.abs(over).max():
+                said.append(f"{self.names[q]} (" + (f"{force:.2g} N" if force > moment else f"{moment * self.length[q]:.2g} N mm") + ")")
+        self.warning = (f"Only just held: {', '.join(said)}. That much of the loads is left over: no contact, connector or fixture takes it. "
+                        "It is small enough to be rounding, so the study was solved without it. If you meant it, the part would "
+                        "move: add a fixture or a connector.")
 
     @staticmethod
     def program(cost, A, b, least, most, eye):

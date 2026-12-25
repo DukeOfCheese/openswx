@@ -152,7 +152,7 @@ const MIXIN = {
       <div>Max von Mises stress</div><div><b>${r.max_von_mises.toFixed(3)} MPa</b></div>
       <div>Yield strength</div><div>${r.yield_strength || "-"} MPa</div>
       <div>Factor of safety</div><div><b style="color:${(r.factor_of_safety ?? 9) < 1 ? "#d0312d" : "#2f9e44"}">${r.factor_of_safety?.toFixed(3) ?? "-"}</b></div>
-      <div>Reaction (N)</div><div>${r.reaction.map((v) => v.toFixed(2)).join(", ")}</div></div>`, () => this.simPlot("stress"), "sim_run");
+      <div>Reaction (N)</div><div>${r.reaction.map((v) => v.toFixed(2)).join(", ")}</div></div>${r.warning ? `<div class="bi-warn" role="alert">${icon("warning")}<span>${escapeHtml(r.warning)}</span></div>` : ""}`, () => this.simPlot("stress"), "sim_run");
   },
 
   simConnector(kind) { // two faces of separate bodies/components (Ctrl+click both)

@@ -8,6 +8,7 @@ from typing import Literal
 
 from openswx import session as _S
 from openswx.commands.support import (
+    NO_MEMORY,
     _direction,
     _eval_body,
     _face,
@@ -229,7 +230,8 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     springs, bolts and frictionless contact; a study whose loads can push a component away, tip it over an edge or
     roll it (contact only pushes, along its normal) is refused, naming the component, and so is contact between faces
     that wrap round, such as a pin in a hole (simulation_add_bolt joins those), or that does not settle.
-    When the forces of the solution do not balance the loads it gives an error instead of a result. auto = tetrahedral when it is installed.
+    When the forces of the solution do not balance the loads it gives an error instead of a result. A `warning` names a part that
+    balances only when a small rest of its loads (N or N mm) is taken for rounding. auto = tetrahedral when it is installed.
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()
@@ -264,6 +266,8 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
                 r["mesh"] = "voxel (hexahedral, finite-cell)"
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     if regions:
         r["_materials"] = {c.name: m for c, _, m in mats}
         r["_yields"] = [(reg[0], name, ys) for reg, (name, ys) in zip(regions, yields)]
@@ -322,6 +326,8 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
             r = solver(body, material, fixtures, modes, element_size or doc.study.get("element_size"), regions=regions)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.modal_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
@@ -360,6 +366,8 @@ def buckling_run(modes: int = 3, element_size: float | None = None, mesh: Litera
             r = solver(body, doc.material, fixtures, loads, modes, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.buckling_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
@@ -446,6 +454,8 @@ def thermal_run(element_size: float | None = None, transient: bool = False, dura
                 r = solver(body, doc.material.get("thermal_conductivity"), *loads, element_size)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.thermal_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 

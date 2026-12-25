@@ -660,7 +660,8 @@ class Closing:
                 x = x + self.changed(other, closed, self.lu.solve(left))
                 if np.abs(b - self.times(closed, x)).max() <= 1e-11 * np.abs(b).max():
                     return x
-        self.lu, self.closed, self.moves = self.factor(self.matrix(closed).tocsc()), closed.copy(), {}
+        self.lu, self.moves = None, {}  # (before the new one is made: together they take twice the memory)
+        self.lu, self.closed = self.factor(self.matrix(closed).tocsc()), closed.copy()
         return self.lu.solve(b)
 
     def times(self, closed: np.ndarray, x: np.ndarray) -> np.ndarray:
@@ -1023,7 +1024,7 @@ def solve_loads(K, ground, study, free: np.ndarray, fdofs, E: float, factor) -> 
     """A static study on either mesh, study a statics.Study: refused when the loads move a part, solved with the loads that
     balance, and its forces added up afterwards. ground: the part of K that ties nodes to the ground only to keep the matrix
     regular (0: none); it holds nothing in the result. factor: a matrix -> a solver. Returns (displacements, reaction,
-    {contact_pairs_closed, contact_iterations} with contact)."""
+    {contact_pairs_closed, contact_iterations} with contact, and a warning when a part is only just held, see Study.only_just())."""
     from scipy.sparse import csr_matrix, diags
     con, info, nn = study.contact, {}, len(study.body)
     ground = csr_matrix((3 * nn, 3 * nn)) if ground is None else diags(ground).tocsr()
@@ -1045,6 +1046,8 @@ def solve_loads(K, ground, study, free: np.ndarray, fdofs, E: float, factor) -> 
                 break
     if not np.all(np.isfinite(U)):
         raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
+    if study.warning:
+        info["warning"] = study.warning
     U = at_rest(U, loose, fdofs)
     if con:
         push = -con["B"].T @ (closed * con["k"] * (con["gap"] + con["B"] @ U))

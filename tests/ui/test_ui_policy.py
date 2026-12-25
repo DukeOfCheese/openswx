@@ -319,6 +319,39 @@ def test_a_dialog_left_as_it_opened_sends_the_exact_place(page):
     assert page.evaluate("window.sent.offset") == 12.3456
 
 
+STUDY = """async () => { const block = async (name, side) => {
+        await T.run('new_part', {name}); await T.run('create_sketch', {plane: 'Front'});
+        await T.run('sketch_rectangle', {sketch: 'Sketch1', corner1: [0, 0], corner2: [side, side]});
+        await T.run('extrude', {sketch: 'Sketch1', depth: 10}); await T.run('set_material', {name: 'AISI 1020'}); };
+    await block('Base', 40); await block('Block', 20); await T.run('new_assembly', {name: 'Stack'});
+    await T.run('insert_component', {source: 'Base'}); await T.run('insert_component', {source: 'Block', position: [10, 10, 10]});
+    const faces = (await T.run('get_topology')).result.faces;
+    const face = (part, z) => faces.find((f) => f.id.startsWith(part) && Math.round(f.normal[2]) === z).id;
+    await T.run('simulation_add_fixture', {face: face('Base', -1)}); await T.run('simulation_add_pressure', {face: face('Block', 1), pressure: 5});
+    for (const [x, push] of [[-1, 100.5], [1, -100.4]]) {
+        const id = faces.find((f) => f.id.startsWith('Block') && Math.round(f.normal[0]) === x).id;
+        await T.run('simulation_add_force', {face: id, force: [push, 0, 0]}); }
+    await T.run('simulation_add_contact', {face1: face('Base', 1), face2: face('Block', -1)}); await app.refresh(); setTimeout(() => app.simRun()); }"""
+
+
+def test_the_warning_of_a_part_that_only_just_balances_can_be_read(page):
+    """Its icon had no size and took the whole width of the dialog, 479 px, with the words below out of sight."""
+    page.evaluate(STUDY)
+    warning = page.get_by_role("alert").filter(has_text="Block-1 (0.1 N)")
+    warning.wait_for(timeout=90000)
+    for size in ({"width": 1024, "height": 600}, {"width": 1600, "height": 960}):
+        page.set_viewport_size(size)
+        page.wait_for_timeout(100)
+        body, whole = page.locator("#modal-box .mb-body").bounding_box(), warning.bounding_box()
+        mark, words = warning.locator("svg").bounding_box(), warning.locator("span").bounding_box()
+        assert mark["width"] == mark["height"] == 18
+        assert mark["x"] + mark["width"] <= words["x"] and abs(mark["y"] - words["y"]) < 4  # (beside the words, at their top)
+        assert words["width"] > 300 and whole["height"] < 120
+        assert body["y"] <= whole["y"] and whole["y"] + whole["height"] <= body["y"] + body["height"]  # (seen without scrolling)
+    page.set_viewport_size({"width": 1400, "height": 850})
+    page.evaluate("T.close()")
+
+
 def test_an_icon_no_style_gives_a_size_is_small(page):
     got = page.evaluate("""async () => { const { icon } = await import('/static/js/icons.js'); const d = document.createElement('div');
         d.innerHTML = icon('warning') + '<span>Words</span>'; document.body.append(d); const r = d.firstChild.getBoundingClientRect(); d.remove(); return [r.width, r.height]; }""")
