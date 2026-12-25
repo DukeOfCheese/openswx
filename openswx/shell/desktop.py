@@ -567,7 +567,8 @@ def run(port: int = 8765, file: str | None = None) -> int:
             from openswx.server import security
             from openswx.server.web_server import create_app  # imports the session: the geometry kernel
             token = security.user_token()
-            app = create_app(token=token, desktop_user_agent=user_agent)
+            signed = f"{token}&page={security.page_key()}"  # (the window is the user's: see security)
+            app = create_app(token=token, desktop_user_agent=user_agent, page_key=security.page_key())
         except Exception as exc:  # noqa: BLE001 - shown on the splash instead of hanging on it
             import traceback
             done.set()
@@ -581,7 +582,10 @@ def run(port: int = 8765, file: str | None = None) -> int:
         if file:
             show(IMPORT_SHARE, "Opening " + file.replace("\\", "/").rsplit("/", 1)[-1])
             try:
-                S.call("open_part", {"path": file}, "ui")  # (the file the app was opened with: the user's)
+                r = S.call("open_part", {"path": file}, "ui")  # (the file the app was opened with: the user's)
+                if r.get("needs") == "network_shares":  # (the page asks)
+                    from openswx.system import shareask
+                    shareask.at_start(file, r)
             except Exception as exc:  # noqa: BLE001 - the app still opens; the error is reported
                 print(f"openswx: could not open {file}: {exc}", file=sys.stderr)
         show(IMPORT_SHARE + 5, "Starting the user interface")
@@ -598,8 +602,8 @@ def run(port: int = 8765, file: str | None = None) -> int:
         show(100, "Starting the user interface")
         home = f"http://127.0.0.1:{p}/"
         if mac:
-            window.events.response_received += retry_refused_page(window, home, token)
-        window.load_url(f"{home}?token={token}")  # (kept as a cookie; the page reloads without it)
+            window.events.response_received += retry_refused_page(window, home, signed)
+        window.load_url(f"{home}?token={signed}")  # (kept as a cookie; the page reloads without it)
         if sys.platform == "win32" and not gone.is_set():
             taskbar_previews()
         print(f"openswx: agents can connect over MCP at http://127.0.0.1:{p}/mcp "

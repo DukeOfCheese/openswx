@@ -6,8 +6,44 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Added
+
+- **Files on network shares.** When a file uses parts on a network share you have not allowed, openswx asks first: open
+  it without them, load them once, or always allow the share. When an AI agent asks for such a file, a notice in the
+  openswx window waits for your answer. User Settings lists the shares you have used or allowed, and removes them.
+- An agent that wants to read or write on a network share you have not used or allowed waits for your answer too.
+  What you refuse stays refused until you allow it or restart openswx.
+- `S.run_as_user()` marks a Python script as your own and can answer for network shares (see docs/scripts.md).
+- `openswx token --page` prints the whole link to the openswx page.
+
+### Changed
+
+- An agent's files get an ending that belongs to their format, and an agent cannot change a file's ending when it
+  renames it. G-code can end in .nc, .ngc, .gcode, .tap, .cnc, .txt and a few others. Your own exports are not limited.
+- Agent permissions and the agent workspace cover commands, batches, jobs and the files documents name. An open
+  document is shared with the agent, with the parts it uses once you have opened or edited it yourself.
+- Exported scripts hold only openswx commands and their values.
+- A STEP assembly made of several files is read with the part files in its own folder or below. It opens without those
+  that are missing, and a warning lists them. A file that names parts anywhere else is refused.
+- An agent's script does not replace a Python file that openswx did not write.
+- Assemblies more than 100 deep inside each other are refused with a message that says so.
+- The link to the openswx page has a key of its own. Open openswx as usual, or with the full link it prints; a script
+  that only sends the token counts as an agent.
+- Very large compressed files, and SOLIDWORKS assemblies with more than 100,000 components or that contain themselves,
+  are refused with a message that says why.
+- Drawing exports and inspection reports refuse a format they do not know.
+- Replacing a component with an assembly's or a drawing's file says what to do instead.
+
 ### Fixed
 
+- A script hears when a file was not opened, and saving with no document open no longer replaces a file with an empty part.
+- A recovered document says what could not be loaded with it.
+- A view-only link opens in a browser that has used openswx before.
+- Insert works again for parts in the Design Library.
+- A recovered assembly keeps the parts it was autosaved with, also when their files are on a network share.
+- A SOLIDWORKS assembly with a component position that is not a number says what is wrong.
+- Dialogs, lists and messages show names and values from a document exactly as they are written.
+- Local paths written in Windows' long form work like ordinary ones.
 - Assembly meshes and view images preserve the material, part and face colours assigned to components.
 - Opening the home page while the collaboration client is loading can no longer interrupt the first event stream.
 - Assembly mass, centre of mass and inertia use each part’s density and assembled position, including in subassemblies.

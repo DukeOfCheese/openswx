@@ -86,6 +86,7 @@ from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
 from openswx.core.document import (FORMAT, DocumentError, PartDocument, consumed_sketches, feature_refs, part_version,
                                    rename_dimension_refs, rename_refs)
 from openswx.exchange import migrate
+from openswx.system import shares
 
 log = logging.getLogger("openswx.collab")
 
@@ -528,6 +529,7 @@ class DocClient:
         if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
             target.pop("active_config")
         doc.newer_format = migrate.newer(target, self.FORMAT)  # (a newer format: shown as it is, view only)
+        shares.note_parts(target)
         doc.load_dict(target)
 
     def _open_store(self) -> None:

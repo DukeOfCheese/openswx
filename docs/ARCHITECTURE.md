@@ -93,7 +93,7 @@ touching the real document, the undo stack or the journal.
 | `openswx/drawing/` | `drawing.py`, `drawing_sheets/`, `drawing_more.py`: sheets, views, annotations, tables, and export. |
 | `openswx/analysis/` | `fea.py`, `fea_tet.py` (optional Netgen mesher), `cfd.py`, `tolerance.py`, `inspection.py`, `render.py`, `evaluate.py`, `analysis_more.py`, `fea_more.py`. |
 | `openswx/manufacturing/` | `cam.py`, `plastics.py`, `piping.py`, `electrical.py`, `ecosystem.py`: CAM, G-code, fill analysis and routing. |
-| `openswx/system/` | `settings.py`, `recovery.py` (autosave), `snapshots.py` (shared undo storage), `jobs.py` (background jobs), `isolated.py` (child-process file readers), `cache.py`, `plugins.py`, `applog.py`, `security`-adjacent helpers, `recent.py`, `updates.py`, `fileassoc.py`. |
+| `openswx/system/` | `settings.py`, `recovery.py` (autosave), `snapshots.py` (shared undo storage), `jobs.py` (background jobs), `isolated.py` (child-process file readers), `cache.py`, `plugins.py`, `applog.py`, `security`-adjacent helpers, `recent.py`, `shares.py` (which network shares a stored path may lead to), `updates.py`, `fileassoc.py`. |
 | `openswx/server/` | `web_server.py` (FastAPI app, REST, SSE), `mcp_server.py` (tools and toolsets), `mcp_bridge.py` (stdio-to-HTTP relay), `security.py` (token, origin, view-only links). |
 | `openswx/shell/` | `cli.py` (headless one-shot commands: `convert`, `render`, `massprops`, `check`, `drawing`, `script`, `diff`), `desktop.py` (pywebview window around the same server). |
 | `openswx/web/` | The UI: `index.html`, plain ES modules in `js/` (`app.js` plus mixins in `js/mixins/`, `more.js`, `mfg.js`, `home.js`, `files.js`, `collab.js`, `drawing.js`, `sketcher.js`, `viewport.js`, `propman.js`, `keys.js`), styles in `css/` (one file per widget group, imported by `style.css`), SVGs in `svgs/`, vendored libraries in `vendor/`. No build step. |
@@ -185,7 +185,9 @@ touching the real document, the undo stack or the journal.
 - **Access control.** `openswx/server/security.py` requires the per-user token for `/api/` and `/mcp` unless
   started with `--no-token`, checks origins, confines remote access unless `--allow-remote`, and supports a
   view-only share token that the server rejects non-query commands for. `OPENSWX_WORKSPACE` additionally
-  confines agent file arguments (`session._check_workspace`).
+  confines agent file arguments (`session._check_workspace`), also in batches and jobs, and the files that documents
+  name (`shares.may_insert`). An open document is shared with the agent: parts used
+  in one that the user opened, put them into or edited are available to it.
 
 ## Collaboration
 

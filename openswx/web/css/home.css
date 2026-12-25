@@ -491,6 +491,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.us-shares .us-root span {
+  white-space: normal; /* (a share's name is shown to its end) */
+  overflow-wrap: anywhere;
+}
+.us-shares .us-root .muted {
+  display: block;
+}
 .us-root-new {
   margin-top: 6px;
 }

@@ -53,7 +53,7 @@ def test_open_solidworks_drawing(tmp_path, monkeypatch):
     S.extrude(sk, depth=20)
     S.save_part(str(tmp_path / "bracket.oswprt"))
     S.close_document("bracket")
-    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models: tmp_path / "bracket.oswprt")
+    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models, within=None: tmp_path / "bracket.oswprt")
     (tmp_path / "bracket.slddrw").write_bytes(b"")
     r = S.open_part(str(tmp_path / "bracket.slddrw"))
     assert r["open_drawing"] and r["sheets"] == ["Sheet1", "Sheet2"] and r["scale"] == 0.5
@@ -88,7 +88,7 @@ def test_solidworks_drawing_placement(tmp_path, monkeypatch):
     S.extrude(sk, depth=20)
     S.save_part(str(tmp_path / "plate.oswprt"))
     S.close_document("plate")
-    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models: tmp_path / "plate.oswprt")
+    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models, within=None: tmp_path / "plate.oswprt")
     (tmp_path / "plate.slddrw").write_bytes(b"")
     r = S.open_part(str(tmp_path / "plate.slddrw"))
     assert r["views"][0]["dimensions"] == {"placed": 2, "not_found": []}
@@ -453,7 +453,7 @@ def test_solidworks_drawing_notes(tmp_path, monkeypatch):
     S.extrude(sk, depth=10)
     S.save_part(str(tmp_path / "plate.oswprt"))
     S.close_document("plate")
-    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models: tmp_path / "plate.oswprt")
+    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models, within=None: tmp_path / "plate.oswprt")
     (tmp_path / "plate.slddrw").write_bytes(b"")
     r = S.open_part(str(tmp_path / "plate.slddrw"))
     assert r["notes"] == 1

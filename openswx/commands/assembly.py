@@ -7,9 +7,9 @@ from __future__ import annotations
 from typing import Literal
 
 from openswx import session as _S
-from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file
+from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file, _warned
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
-from openswx.system import safefile
+from openswx.system import safefile, shareask, shares
 
 __all__ = ["new_assembly", "insert_component", "add_mate", "redefine_mate", "edit_mate", "delete_mate",
            "move_component", "rotate_component", "fix_component", "delete_component", "component_pattern",
@@ -60,7 +60,7 @@ def _cloud_pin(asm, source: str | None, document_id: str | None, seq, version) -
 @command(category="assembly")
 def insert_component(source: str | None = None, position: Vec3 | None = None, rotation_deg: Vec3 | None = None,
                      fixed: bool | None = None, document_id: str | None = None, seq: int | None = None,
-                     version: str | None = None) -> dict:
+                     version: str | None = None, network_shares: dict | None = None) -> dict:
     """Insert a part into the active assembly. `source` is an open part document name (stays linked: edits
     to the part update the assembly; an open assembly goes in as a subassembly) or a file path
     (.oswprt/.oswasm, which the assembly then refers to, or .step/.x_t/.x_b/.sldprt, which it keeps a copy of).
@@ -71,7 +71,8 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
     (collab_insertable lists them; source may name an open cloud part instead), pinned to its latest state, or to
     `seq` (a change number) or `version` (a named version's name, e.g. 'Rev A'); a local file or part is refused
     there (move it to the Cloud first), and document_id in a local assembly. Inside a batch the state must be
-    on this computer already (collab_fetch_state first). Returns the component's name (e.g. 'Plate-1', for
+    on this computer already (collab_fetch_state first). A file that uses others on a network share the user has
+    not allowed is not inserted: see open_part, also for network_shares. Returns the component's name (e.g. 'Plate-1', for
     add_mate) and the assembly (and, from the Cloud, document_id, seq and version)."""
     asm = APP.asm
     cloud = _cloud_pin(asm, source, document_id, seq, version)
@@ -80,31 +81,40 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
         return insert_cloud(asm, cloud, seq, version, position, rotation_deg, fixed)
     if source is None:
         raise DocumentError("give source: an open part's name or a file")
-    file = None
-    if source in APP.documents:  # an open part, or an open assembly inserted as a subassembly
-        part, link = APP.documents[source], source
-    else:
-        p = Path(source)
-        if not p.exists():
-            raise FileNotFoundError(source)
-        if p.suffix.lower() == ".oswasm":
-            from openswx.core.assembly import AssemblyDocument
-            part = AssemblyDocument(p.stem)
-            part.live_docs = APP.documents
-            part.load_dict(json.loads(p.read_text(encoding="utf-8")))
-            part.path = str(p.resolve())
-            part.refresh_from_files()
-            link, file = None, part.path
-        elif p.suffix.lower() == ".oswprt":
-            part = PartDocument.open(str(p))
-            link, file = None, str(p.resolve())
+    with shareask.opening(network_shares) as ask:
+        file = read = None
+        if source in APP.documents:  # an open part, or an open assembly inserted as a subassembly
+            part, link = APP.documents[source], source
         else:
-            part = PartDocument(p.stem)
-            _import_file(part, str(p))
-            link = None
-    comp = asm.insert(part, link, position or [0, 0, 0], rotation_deg or [0, 0, 0], fixed)
-    comp.file = file
-    return {"component": comp.name, "assembly": asm.summary()}
+            p = Path(source)
+            if not p.exists():
+                raise FileNotFoundError(source)
+            waiting = ask.about(p)
+            if waiting is not None:
+                return waiting
+            shares.remember(p)
+            if p.suffix.lower() == ".oswasm":
+                from openswx.core.assembly import AssemblyDocument, read_json
+                part = AssemblyDocument(p.stem)
+                part.live_docs = APP.documents
+                data = read_json(p.read_text(encoding="utf-8"))
+                shares.note_parts(data)
+                part.load_dict(data)
+                part.path = str(p.resolve())
+                part.refresh_from_files(_S.agent_workspace())
+                link, file = None, part.path
+            elif p.suffix.lower() == ".oswprt":
+                shares.note_file(p.resolve())
+                part = PartDocument.open(str(p))
+                link, file = None, str(p.resolve())
+            else:
+                part = PartDocument(p.stem)
+                read = _import_file(part, str(p))
+                link = None
+        comp = asm.insert(part, link, position or [0, 0, 0], rotation_deg or [0, 0, 0], fixed)
+        comp.file = file
+        asm.shares_once |= shares.allowed_now()  # (what was allowed for the file: when it is refreshed)
+        return {"component": comp.name, "assembly": asm.summary(), **_warned(read)}
 
 
 @command(category="assembly")
@@ -339,14 +349,20 @@ def motion_export(mate: str, start: float, end: float, path: str, frames: int = 
 
 
 @command(category="assembly")
-def open_component(component: str, include_volume: bool = True) -> dict:
+def open_component(component: str, include_volume: bool = True, network_shares: dict | None = None) -> dict:
     """Open Part in its own tab from a local assembly, in the part's own coordinates. Give the full component
     name from get_model, including any subassembly path. A linked part that is open becomes the active document.
     A part with its own .oswprt file opens from that file, and the assembly follows it: edits show there. A part
     stored only in the assembly opens as an independent copy, named "<part> (copy)", whose edits do not change
     the assembly (use edit_in_context for that); so does one whose file is missing, with a "warning". Opening the
     same component again returns to its tab. Returns the active part's summary. Set include_volume to false
-    to omit an uncached volume_mm3 for display."""
+    to omit an uncached volume_mm3 for display. A part file on a network share the user has not allowed, or one that
+    uses such files, is not opened: see open_part, also for network_shares."""
+    with shareask.opening(network_shares) as ask, shares.allowing(APP.asm.shares_once):
+        return _open_component(component, include_volume, ask)
+
+
+def _open_component(component: str, include_volume: bool, ask) -> dict:
     import weakref
     from openswx.core.assembly import component_file
     asm = APP.asm
@@ -360,11 +376,18 @@ def open_component(component: str, include_volume: bool = True) -> dict:
         result = source.summary(include_volume=include_volume)
         APP.active = c.link
         return result
-    file = component_file({"file": c.file}, Path(asm.path).parent if asm.path else Path.cwd())
-    if file is not None and file.is_file():
+    folder = Path(asm.path).parent if asm.path else Path.cwd()
+    file = component_file({"file": c.file}, folder)
+    if file is not None and asm.path:  # (the assembly names it: the question is about the assembly)
+        waiting = ask.about(asm.path, look=lambda scan: scan.met(file, folder) and scan.file(file))
+        if waiting is not None:
+            return waiting
+        asm.shares_once |= shares.allowed_now()
+    may = file is None or shares.may_read(file, folder)
+    if file is not None and may and file.is_file():
         return _open_component_file(asm, file.resolve(), include_volume)
-    missing = {} if file is None else {"warning": f"{file.name} was not found: this is a copy of the part as stored "
-                                                  f"in the assembly"}
+    missing = {} if file is None else {"warning": f"{file.name} was not found{'' if may else f' ({shares.why_not(file)})'}: "
+                                                  f"this is a copy of the part as stored in the assembly"}
     if source.body is None:
         raise DocumentError("the component has no stored body")
     for name, doc in APP.documents.items():
@@ -481,13 +504,15 @@ def return_to_assembly() -> dict:
 
 @command(category="assembly")
 def replace_component(name: str, source: str | None = None, all_instances: bool = False,
-                      document_id: str | None = None, seq: int | None = None, version: str | None = None) -> dict:
-    """Replace Components: swap a component's part for another (an open part document name or a file), in
-    the same place; all_instances replaces every instance of that part. Mates whose faces the new part no
+                      document_id: str | None = None, seq: int | None = None, version: str | None = None,
+                      network_shares: dict | None = None) -> dict:
+    """Replace Components: swap a component's part for another (the name of an open part or assembly, or a part's
+    file), in the same place; all_instances replaces every instance of that part. Mates whose faces the new part no
     longer has show as failing. In a cloud assembly the new part comes from the Cloud: document_id (a part or
     assembly of its organisation; collab_insertable), at its latest state, `seq` or `version` (a named version's
     name), and all_instances takes every component pinned to the same state; a local file is refused there,
-    and document_id in a local assembly. Returns {replaced: names, failing_mates, assembly}."""
+    and document_id in a local assembly. A file that uses others on a network share the user has not allowed is not
+    taken: see open_part, also for network_shares. Returns {replaced: names, failing_mates, assembly}."""
     asm = APP.asm
     cloud = _cloud_pin(asm, source, document_id, seq, version)
     if cloud is not None:
@@ -495,18 +520,32 @@ def replace_component(name: str, source: str | None = None, all_instances: bool 
         return replace_cloud(asm, name, cloud, seq, version, all_instances)
     if source is None:
         raise DocumentError("give source: an open part's name or a file")
-    if source in APP.documents:
-        part, link = APP.documents[source], source
-    else:
-        p = Path(source)
-        if not p.exists():
-            raise FileNotFoundError(source)
-        part, link = (PartDocument.open(str(p)) if p.suffix.lower() == ".oswprt" else None), None
-        if part is None:
-            part = PartDocument(p.stem)
-            _import_file(part, str(p))
-    done = asm.replace_component(name, part, link, all_instances)
-    return {"replaced": done, "failing_mates": asm.status.get("failing", []), "assembly": asm.summary()}
+    with shareask.opening(network_shares) as ask:
+        read = None
+        if source in APP.documents:
+            part, link = APP.documents[source], source
+        else:
+            p = Path(source)
+            if p.suffix.lower() in (".oswasm", ".sldasm"):
+                raise DocumentError(f"{p.name} is an assembly, and only a part's file can replace a component: open the "
+                                    f"assembly first and give its name as the source")
+            if p.suffix.lower() in (".oswdrw", ".slddrw"):
+                raise DocumentError(f"{p.name} is a drawing: give a part to replace the component with")
+            if not p.exists():
+                raise FileNotFoundError(source)
+            waiting = ask.about(p)
+            if waiting is not None:
+                return waiting
+            shares.remember(p)
+            if p.suffix.lower() == ".oswprt":
+                shares.note_file(p.resolve())
+            part, link = (PartDocument.open(str(p)) if p.suffix.lower() == ".oswprt" else None), None
+            if part is None:
+                part = PartDocument(p.stem)
+                read = _import_file(part, str(p))
+        done = asm.replace_component(name, part, link, all_instances)
+        asm.shares_once |= shares.allowed_now()
+        return {"replaced": done, "failing_mates": asm.status.get("failing", []), "assembly": asm.summary(), **_warned(read)}
 
 
 @command(category="assembly")

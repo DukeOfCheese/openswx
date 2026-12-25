@@ -29,12 +29,14 @@ def macro_stop(path: str | None = None) -> dict:
     through the openswx API (default name in the macros folder)."""
     import datetime
     from openswx.manufacturing.ecosystem import macro_source
+    from openswx.system.scriptfile import may_replace
     if APP.macro is None:
         raise DocumentError("no macro is recording")
-    entries, APP.macro = APP.macro, None
     p = Path(path) if path else openswx_home() / "macros" / f"macro-{datetime.datetime.now():%Y%m%d-%H%M%S}.py"
     if p.suffix != ".py":
         p = safefile.with_ext(p, ".py")
+    may_replace(p)  # (before the recording ends: it can be saved under another name)
+    entries, APP.macro = APP.macro, None
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(macro_source(entries), encoding="utf-8")
     return {"path": str(p.resolve()), "commands": len(entries)}

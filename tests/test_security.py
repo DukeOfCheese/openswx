@@ -4,7 +4,7 @@ import re
 
 from fastapi.testclient import TestClient
 
-from openswx.server import security
+from openswx.server import mcp_bridge, security
 from openswx.server.web_server import create_app
 
 BASE = "http://127.0.0.1:8765"
@@ -40,6 +40,49 @@ def test_token_link_sets_the_cookie_and_the_page_then_works():
         c.cookies.set(security.COOKIE, TOKEN)
         assert c.get("/").status_code == 200
         assert c.post("/api/command", json=CMD).json()["ok"]
+
+
+def test_a_token_cookie_from_before_does_not_close_a_view_only_link():
+    view, key = "v" * 40, "k" * 40
+    with client(view_token=view, page_key=key) as c:
+        c.cookies.set(security.COOKIE, TOKEN)
+        assert c.get("/").status_code == 401  # (the token alone does not open the page)
+        c.cookies.set(security.VIEW_COOKIE, view)
+        assert c.get("/").status_code == 200 and c.get("/api/state").status_code == 200
+        r = c.post("/api/command", json={"name": "new_part", "args": {}})
+        assert r.status_code == 403 and "view-only" in r.json()["error"]
+        r = c.post("/api/command", json={"name": "new_part", "args": {}}, headers={"Authorization": f"Bearer {TOKEN}"})
+        assert r.status_code == 200  # (an agent sends the token itself)
+        c.cookies.set(security.PAGE_COOKIE, key)  # the user's own page
+        assert c.post("/api/command", json={"name": "new_part", "args": {}}).status_code == 200
+
+
+def test_what_mcp_prints_has_no_key_and_says_how_to_open_the_page(monkeypatch, capsys):
+    from openswx.__main__ import main
+    key = "p" * 40
+    monkeypatch.setenv("OPENSWX_PAGE_KEY", key)
+    monkeypatch.setenv("OPENSWX_TOKEN", TOKEN)
+    local = mcp_bridge.LocalServer("127.0.0.1", 0, TOKEN, False)
+    monkeypatch.setattr(local, "_free", lambda: 8799)
+
+    class Started:
+        started = True
+
+        def __init__(self, config):
+            pass
+
+        def run(self):
+            pass
+    monkeypatch.setattr("uvicorn.Server", Started)
+    monkeypatch.setattr("openswx.server.web_server.create_app", lambda *a, **kw: None)
+    local()
+    said = capsys.readouterr().err
+    assert "http://127.0.0.1:8799/" in said and "openswx token --page --port 8799" in said
+    assert key not in said and TOKEN not in said
+    main(["token"])
+    assert capsys.readouterr().out.strip() == TOKEN
+    main(["token", "--page", "--port", "8799"])
+    assert capsys.readouterr().out.strip() == f"http://127.0.0.1:8799/?token={TOKEN}&page={key}"
 
 
 def test_the_page_carries_the_icon_sprite():

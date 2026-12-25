@@ -169,7 +169,7 @@ def _stream(app, page=None):
     async def connected():
         return False
     events = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/events")
-    return events(SimpleNamespace(is_disconnected=connected), page=page)
+    return events(SimpleNamespace(scope={}, is_disconnected=connected), page=page)
 
 
 def _collab(monkeypatch, **attrs):

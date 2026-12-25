@@ -937,9 +937,12 @@ def export_drawing(path: str, format: Literal["pdf", "dxf", "dwg", "svg"] | None
             return dxf_to_dwg(dxf, out)
     p = Path(path)
     fmt = (format or p.suffix.lstrip(".") or "pdf").lower()
+    if fmt not in ("pdf", "dxf", "dwg", "svg"):
+        raise DocumentError(f"unsupported drawing format {fmt!r}; formats: pdf, dxf, dwg, svg")
     if p.suffix.lower() != "." + fmt:
         p = safefile.with_ext(p, "." + fmt)
     st = _drawing_state(APP.active_doc)
+    from openswx.core.assembly import _file_name
     if st.get("sheets"):  # every sheet: one PDF page each; DXF / SVG: one file per sheet (name-Sheet2, ...)
         from openswx.drawing.drawing_export import svgs_to_pdf
         from openswx.drawing.drawing_sheets import render_sheet
@@ -949,7 +952,7 @@ def export_drawing(path: str, format: Literal["pdf", "dxf", "dwg", "svg"] | None
             return {"path": str(p.resolve()), "format": fmt, "bytes": p.stat().st_size, "pages": len(svgs)}
         paths = []
         for i, (name, svg) in enumerate(svgs):
-            q = p if i == 0 else p.with_name(f"{p.stem}-{name}{p.suffix}")
+            q = p if i == 0 else p.with_name(f"{p.stem}-{_file_name(name)}{p.suffix}")
             if fmt in ("dxf", "dwg"):
                 svg_to_dxf(svg, str(q))
             else:

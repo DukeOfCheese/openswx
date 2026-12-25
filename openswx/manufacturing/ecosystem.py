@@ -205,12 +205,12 @@ class Vault:
 
 def macro_source(entries: list[dict]) -> str:
     """A Python macro replaying recorded commands through the openswx API."""
+    from openswx.system.scriptfile import call_line
     lines = [f'"""openswx macro, recorded {_dt.datetime.now():%Y-%m-%d %H:%M}. Run it with Tools > Macro > Run (or',
              'headless with `python <file>`); edit it like any Python script: S is the openswx API."""',
              "from openswx import session as S", ""]
     for e in entries:
-        args = ", ".join(f"{k}={v!r}" for k, v in e["args"].items())
-        lines.append(f"S.{e['command']}({args})")
+        lines.append(call_line(e["command"], e["args"]))
     return "\n".join(lines) + "\n"
 
 

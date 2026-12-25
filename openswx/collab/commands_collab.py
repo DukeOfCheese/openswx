@@ -2268,15 +2268,19 @@ def _issue_client(it: dict):
 def _open_local(path) -> dict:
     from pathlib import Path
 
-    from openswx.commands.document import _open
-    from openswx.system import recent
+    from openswx.commands.document import _ask_about, _open, _recent
+    from openswx.system import shareask
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(str(p))
-    APP.drop_throwaway()
-    got = _open(p, True)
-    recent.add(p)
-    return {"opened": str(p), "path": str(p), **got}
+    with shareask.opening() as ask:
+        waiting = _ask_about(ask, p)
+        if waiting is not None:  # (the user's page then opens the file itself, with the answer)
+            return waiting
+        APP.drop_throwaway()
+        got = _open(p, True)
+        _recent(p)
+        return {"opened": str(p), "path": str(p), **got}
 
 
 def _keep_yours(url: str, it: dict):

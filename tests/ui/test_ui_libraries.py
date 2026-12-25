@@ -22,6 +22,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOKEN = "ui-libraries-token-0123456789abcdefghijklmnopqrstuv"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 
 HELPERS = """
 window.T = {
@@ -90,7 +91,7 @@ def _page(server):
         page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
-        page.goto(f"{server}/?token={TOKEN}")
+        page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
         page.wait_for_function("window.app && window.app.version >= 0")
         page.evaluate(HELPERS)
         page.evaluate(STUBBING)

@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->501 commands, 478 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->504 commands, 478 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
@@ -157,7 +157,7 @@ window.
 | MCP over HTTP, `http://127.0.0.1:8765/mcp` | agents that reach this computer over HTTP (Claude Code, Cursor) while the app or `openswx serve` runs | `Authorization: Bearer <token>`; local connections only unless started with `--allow-remote` |
 | MCP over stdio, `openswx mcp` | chat apps that start local programs (Claude Desktop); with openswx open it relays to that window | relays with your token; on its own, the UI it starts is token-protected |
 | REST, `POST /api/command` | scripts and other programs | same token as MCP over HTTP |
-| Python, `openswx.api` | notebooks and scripts in the same process | none (your own process) |
+| Python, `openswx.api` | notebooks and scripts in the same process | none (your own process; [your own scripts](https://github.com/DukeOfCheese/openswx/blob/main/docs/scripts.md)) |
 
 **Claude Code** (HTTP, while openswx runs; the token stays the same between runs, so this is done once):
 
@@ -167,7 +167,8 @@ claude mcp add --transport http openswx http://127.0.0.1:8765/mcp \
 ```
 
 With the desktop app, Help > Agent (MCP) Setup shows the token and copies this command with it filled in; the
-Windows installer can also add openswx to PATH, after which `openswx-cli token` works in place of `python -m openswx token`.
+Windows installer can also add openswx to PATH, after which `openswx-cli token` works in place of `python -m openswx token`. A request with only the token counts as an
+agent's, on the web API too; the page opens with the whole link that `openswx serve` or `openswx token --page` prints.
 
 **Claude Desktop** (and other chat apps that start local MCP servers): add openswx to its config (Claude
 Desktop: *Settings → Desktop App → Extensions → Manage → Edit Config*) and restart it. While openswx is open, `openswx mcp` relays to

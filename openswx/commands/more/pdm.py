@@ -11,16 +11,21 @@ from openswx.session import APP, command
 from .common import openswx_home
 
 
-def _vault():
-    from openswx.manufacturing.ecosystem import Vault
+def vault_folder() -> str:
+    """Where the vault is, as it was set; it is not looked at."""
     cfg = openswx_home() / "pdm.json"
     root = None
     if cfg.is_file():
         try:
             root = json.loads(cfg.read_text(encoding="utf-8")).get("vault")
-        except ValueError:
+        except (ValueError, AttributeError):
             root = None
-    return Vault(Path(root) if root else openswx_home() / "vault")
+    return root if isinstance(root, str) and root else str(openswx_home() / "vault")
+
+
+def _vault():
+    from openswx.manufacturing.ecosystem import Vault
+    return Vault(Path(vault_folder()))
 
 
 def _pdm(fn):
@@ -65,12 +70,17 @@ def pdm_check_in(path: str | None = None, comment: str = "", keep_checked_out: b
 def pdm_check_out(name: str, dest_dir: str | None = None, open: bool = True) -> dict:
     """PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local
     workspace); opens it unless open=False. Others can view but not check in until you check it back in.
-    Returns {name, path, version}, and the open_id of the document that was opened (see list_documents)."""
+    Returns {name, path, version}, and the open_id of the document that was opened (see list_documents). When
+    the file uses others on a network share the user has not allowed, it is checked out and not opened: the result
+    then has `needs`, as open_part's, and open_part opens it once the user has answered."""
     dest = Path(dest_dir) if dest_dir else openswx_home() / "workspace"
     out = _pdm(lambda v: v.check_out(name, dest))
     if open and Path(out["path"]).suffix in (".oswprt", ".oswasm", ".oswdrw"):
         from openswx.session import open_id, open_part
-        open_part(out["path"])
+        got = open_part(out["path"])
+        if got.get("needs"):  # (checked out, not opened: see open_part)
+            return {**out, **got, **({"message": got["message"].replace("call the same command again", "open the file "
+                                                                      "with open_part (it is checked out)")} if "message" in got else {})}
         out["open_id"] = open_id(APP.active_doc)
     return out
 

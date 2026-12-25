@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from openswx import session as S
 from openswx.icons import sprite as icon_sprite
 from openswx.server.mesh_binary import encode_mesh
+from openswx.system import shareask
 
 _log = logging.getLogger("openswx.web")
 
@@ -88,7 +89,8 @@ def _viewport_mesh() -> bytes:
 
 
 def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "127.0.0.1",
-               view_token: str | None = None, *, desktop_user_agent: str | None = None) -> FastAPI:
+               view_token: str | None = None, *, desktop_user_agent: str | None = None,
+               page_key: str | None = None) -> FastAPI:
     """The server application. `token`: what /api/ and /mcp ask for ("auto": the user's saved token; None: no
     token, for tests and --no-token). `host`: the address being served; anything but loopback also accepts
     requests addressed to other names (see security.py). The macOS shell identifies its own webview
@@ -111,7 +113,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             yield
 
     app = FastAPI(title="openswx", lifespan=lifespan)
-    app.add_middleware(security.Guard, token=token, loopback_only=security.is_loopback(host), view_token=view_token)
+    app.add_middleware(security.Guard, token=token, loopback_only=security.is_loopback(host), view_token=view_token,
+                       page_key=page_key)
     # large JSON (the mesh, the model) about 6x smaller on the wire; the event stream is left uncompressed
     from starlette.middleware.gzip import GZipMiddleware
     app.add_middleware(GZipMiddleware, minimum_size=4096, compresslevel=1)
@@ -172,8 +175,12 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                                     status_code=403)
         if not isinstance(body, dict) or not isinstance(body.get("name"), str):
             return JSONResponse({"ok": False, "error": "a command needs a name"}, status_code=400)
+        origin = _origin(req)
+        why = S.not_for_agents(body["name"], body.get("args")) if origin == "agent" and body["name"] in S.COMMANDS else None
+        if why:
+            return JSONResponse({"ok": False, "error": why}, status_code=403)
         try:
-            result = await asyncio.to_thread(S.call, body["name"], body.get("args") or {}, "ui", _document(body))
+            result = await asyncio.to_thread(S.call, body["name"], body.get("args") or {}, origin, _document(body))
         except S.CommandError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         except Exception:  # noqa: BLE001 - a fault outside the command itself: the page still gets an answer it can show
@@ -280,9 +287,13 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
 
         async def stream():
             last, last_collab = -1, 0
+            users = _origin(request) == "ui" and not request.scope.get("openswx.view_only")  # (agents' requests: for the user only)
+            last_asked = -1 if users else 0  # (the first event has their list, also when it is empty)
             sent: dict[str, dict[str, str]] = {}  # (per cloud document: each field as last sent on this stream)
             first = True
             if page:
+                if users:
+                    shareask.window(1)
                 pages[page] = pages.get(page, 0) + 1
                 visits[page] = visits.get(page, 0) + 1
             try:
@@ -291,7 +302,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                         break
                     # (read once: a change while the status below is awaited is the next event's, not lost)
                     version, rev = S.APP.version, collab_revision()
-                    if version != last or rev != last_collab:
+                    asked = shareask.REVISION[0] if users else 0
+                    if version != last or rev != last_collab or asked != last_asked:
                         entry = S.APP.log[-1] if S.APP.log else None
                         event = {"version": version, "last": entry}
                         if rev != last_collab:  # (collaboration: only what changed since this stream last said)
@@ -299,11 +311,15 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                             event["collab"] = st.get("revision", rev)
                             event["collab_status"] = collab_changes(sent, st, first)
                             first = False
-                        last, last_collab = version, rev
+                        if asked != last_asked:
+                            event["network_requests"] = shareask.requests()
+                        last, last_collab, last_asked = version, rev, asked
                         yield f"data: {json.dumps(event, default=str)}\n\n"
                     await asyncio.sleep(0.05 if collab_live() else 0.15)  # (others' pointers: ~20 a second)
             finally:
                 if page:
+                    if users:
+                        shareask.window(-1)
                     pages[page] -= 1
                     task = asyncio.get_running_loop().create_task(page_gone(page))
                     gone_tasks.add(task)
@@ -329,7 +345,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             return {"ok": True, "result": {"path": str(tmp)}}
         cmd = "import_file" if body.get("mode") == "import" else "open_part"
         try:
-            result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, "ui", _document(body))  # (the user's own Open, not an agent)
+            result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, _origin(req), _document(body))
         except S.CommandError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return {"ok": True, "result": result}
@@ -428,6 +444,11 @@ def _presence_problem(args: dict, allowed: dict[str, type]) -> str | None:
 _SAFE_CHARS = re.compile(r"[^\w .()+-]")  # letters and digits of any script survive
 
 
+def _origin(req: Request) -> str:
+    """Whose request this is: the user's own ("ui") when it comes from their page, else an agent's (see security)."""
+    return "ui" if req.scope.get("openswx.user", True) else "agent"
+
+
 def _temp_path(filename: str, fallback: str) -> Path:
     """A path for `filename` in a new private temporary folder. Only the name's last part is kept and odd
     characters become "_", so a name sent by a client (or a document name) cannot point anywhere else."""
@@ -440,6 +461,7 @@ def _temp_path(filename: str, fallback: str) -> Path:
 
 
 def run(host: str = "127.0.0.1", port: int = 8765, mount_mcp: bool = True, log_level: str = "warning",
-        token: str | None = "auto", view_token: str | None = None) -> None:
+        token: str | None = "auto", view_token: str | None = None, page_key: str | None = None) -> None:
     import uvicorn
-    uvicorn.run(create_app(mount_mcp, token=token, host=host, view_token=view_token), host=host, port=port, log_level=log_level)
+    uvicorn.run(create_app(mount_mcp, token=token, host=host, view_token=view_token, page_key=page_key), host=host, port=port,
+                log_level=log_level)

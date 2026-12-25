@@ -201,7 +201,7 @@ def test_a_macro_s_edits_of_a_view_only_document_are_refused(newer, tmp_path):
     look.write_text("S.get_mass_properties()\nS.rollback(to_feature='Sketch1')\nS.rollback()\n", encoding="utf-8")
     assert S.run_macro(str(look))["commands"] >= 2  # (looking, and what view-only mode allows, still run)
     with pytest.raises(S.CommandError, match="update to edit"):  # (each call checked, however deep the macro is)
-        S.batch([{"name": "run_macro", "args": {"path": str(edit)}}])
+        S.call("batch", {"commands": [{"name": "run_macro", "args": {"path": str(edit)}}]}, "ui")
     S.new_part()  # (an editable document: the macro's edits go through)
     sketch = tmp_path / "sketch.py"
     sketch.write_text("S.create_sketch('Top')\n", encoding="utf-8")

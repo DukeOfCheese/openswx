@@ -560,8 +560,8 @@ const MIXIN = {
     this.modal("Render Tools", `<div class="field"><label>Scene</label><select id="rsc">${Object.keys(SCENES).map((k) => `<option value="${k}" ${k === (r.scene || "studio") ? "selected" : ""}>${k.replace("_", " ")}</option>`).join("")}</select></div>
       <label class="pm-check"><input id="rfl" type="checkbox" ${r.floor !== false ? "checked" : ""}> Floor</label>
       <label class="pm-check"><input id="rsh" type="checkbox" ${r.shadows !== false ? "checked" : ""}> Shadows</label>
-      <div class="field"><label>Exposure</label><input id="rex" type="range" min="0.3" max="2.5" step="0.05" value="${r.exposure || 1}" style="width:100%"></div>
-      <div class="field"><label>Background</label><div style="display:flex;gap:8px;align-items:center"><input id="rbg" type="color" value="${r.background || "#e9ebee"}"><label class="pm-check"><input id="rbgu" type="checkbox" ${r.background ? "checked" : ""}> use this colour</label></div></div>
+      <div class="field"><label>Exposure</label><input id="rex" type="range" min="0.3" max="2.5" step="0.05" value="${escapeHtml(r.exposure || 1)}" style="width:100%"></div>
+      <div class="field"><label>Background</label><div style="display:flex;gap:8px;align-items:center"><input id="rbg" type="color" value="${escapeHtml(r.background || "#e9ebee")}"><label class="pm-check"><input id="rbgu" type="checkbox" ${r.background ? "checked" : ""}> use this colour</label></div></div>
       <div class="field"><label>Resolution</label><select id="rres"><option value="1">Screen</option><option value="2" selected>2× screen</option><option value="3">3× screen</option></select></div>
       <div class="field"><label>Quality</label><select id="rq"><option value="0">Fast (real-time shading)</option><option value="64">Path traced, 64 samples</option><option value="256" selected>Path traced, 256 samples</option><option value="1024">Path traced, 1024 samples</option></select></div>
       <div id="rprev" style="margin-top:8px"></div>`, async () => {
@@ -731,7 +731,7 @@ const MIXIN = {
     const on = !(cur && cur[key]);
     const doc = this.docId();
     for (const c of comps) await this.run(cmd, { component: c, [key]: on }, { document: doc }).catch(() => {});
-    this.toast(`${label} ${on ? "on" : "off"}: ${comps.join(", ")}`);
+    this.toast(`${label} ${on ? "on" : "off"}: ${escapeHtml(comps.join(", "))}`);
   },
 
   async packAndGoDialog() {
@@ -813,7 +813,7 @@ const MIXIN = {
       const plane = this.selection.find((s) => s.kind === "face" || s.kind === "plane")?.id || "Top";
       await this.run("insert_library_feature", { name: b.dataset.lf, plane }).catch(() => {}); $("#modal").classList.add("hidden");
     });
-    document.querySelectorAll("[data-lp]").forEach((b) => b.onclick = async () => { await this.run("insert_component", { path: b.dataset.lp }).catch(() => {}); $("#modal").classList.add("hidden"); });
+    document.querySelectorAll("[data-lp]").forEach((b) => b.onclick = async () => { await this.run("insert_component", { source: b.dataset.lp }).catch(() => {}); $("#modal").classList.add("hidden"); });
     document.querySelectorAll("[data-ld]").forEach((b) => b.onclick = async () => { await this.run("delete_library_item", { path: b.dataset.ld }).catch(() => {}); this.designLibraryDialog(); });
     const ap = $("#dlpart"); if (ap) ap.onclick = async () => { await this.run("add_part_to_design_library", {}).catch(() => {}); this.designLibraryDialog(); };
   },
@@ -837,7 +837,7 @@ const MIXIN = {
     $("#pdci").onclick = async () => { const r = await this.run("pdm_check_in", { comment: $("#pdc").value, keep_checked_out: $("#pdk").checked }).catch(() => null); if (r) { this.toast(`Checked in ${escapeHtml(r.result.name)} version ${r.result.version}`); again(); } };
     document.querySelectorAll("[data-po]").forEach((b) => b.onclick = async () => { // (it opens the file: the list is for that document from then on)
       const r = await this.run("pdm_check_out", { name: b.dataset.po }).catch(() => null);
-      this.pdmDialog(filter, r?.result.open_id || doc);
+      this.pdmDialog(filter, r?.result.open_id || this.docId()); // (opened after a question: no open_id, but the page shows it)
     });
     document.querySelectorAll("[data-pu]").forEach((b) => b.onclick = async () => { await this.run("pdm_undo_check_out", { name: b.dataset.pu }).catch(() => null); again(); });
     document.querySelectorAll("[data-pg]").forEach((b) => b.onclick = async () => { const r = await this.run("pdm_get_version", { name: b.dataset.pg }).catch(() => null); if (r) this.toast(`Copied to ${escapeHtml(r.result.path)}`); });
@@ -924,7 +924,7 @@ const MIXIN = {
   async requirementsDialog(doc = this.docId()) {
     const r = await this.evalCall("check_requirements", {}, { document: doc });
     if (!r) return;
-    const rows = r.requirements.map((q) => `<tr><td>${q.passes ? "✔" : "✘"}</td><td>${escapeHtml(q.name)}</td><td>${q.quantity}${q.target ? " " + escapeHtml(q.target) : ""} ${q.op} ${q.value}</td><td>${q.current ?? escapeHtml(q.error || "")}</td><td><button class="btn rq-del" data-n="${escapeHtml(q.name)}">Delete</button></td></tr>`).join("");
+    const rows = r.requirements.map((q) => `<tr><td>${q.passes ? "✔" : "✘"}</td><td>${escapeHtml(q.name)}</td><td>${escapeHtml(q.quantity)}${q.target ? " " + escapeHtml(q.target) : ""} ${escapeHtml(q.op)} ${escapeHtml(q.value)}</td><td>${escapeHtml(q.current ?? q.error)}</td><td><button class="btn rq-del" data-n="${escapeHtml(q.name)}">Delete</button></td></tr>`).join("");
     const quantities = ["mass", "volume", "surface_area", "size_x", "size_y", "size_z", "longest_side", "min_thickness", "dimension", "bodies", "errors", "components", "interferences"];
     this.modal("Requirements", `${r.requirements.length ? `<table class="dw-bom"><tr><th></th><th>Name</th><th>Requirement</th><th>Now</th><th></th></tr>${rows}</table>` : "<p>No requirements yet.</p>"}
       <p style="margin-top:10px"><b>Add</b> (mass in g, lengths in mm; OK adds it)</p>
@@ -987,7 +987,10 @@ const MIXIN = {
       <div class="us-roots"></div>
       <div class="us-root-new"><button class="btn" id="us-root-add">Add folder…</button>
         <span id="us-root-type" class="hidden"><input id="us-root-path" placeholder="Folder path on this computer" style="width:260px"> <button class="btn" id="us-root-ok">Add</button></span></div></div>`;
-    this.modal("User Settings", `${rows}${folders}<p class="muted">Saved in ${escapeHtml(file)}. Autosave and MCP toolsets apply from the next start. Keyboard shortcuts: Tools &gt; Customize Keyboard.</p>`, async () => {
+    // the network shares files may use without a question: Remove takes one back, with OK (shares.js asks again)
+    const net = await this.api("/api/command", { name: "allowed_network_shares", args: {} }), forget = [];
+    const shares = `<div class="field us-roots-box"><label>Network shares files may load parts from without asking</label><div class="us-shares"></div></div>`;
+    this.modal("User Settings", `${rows}${folders}${shares}<p class="muted">Saved in ${escapeHtml(file)}. Autosave and MCP toolsets apply from the next start. Keyboard shortcuts: Tools &gt; Customize Keyboard.</p>`, async () => {
       const values = { local_roots: roots };
       for (const [k, a] of shown) {
         const e = document.getElementById(`op_${k}`);
@@ -996,6 +999,10 @@ const MIXIN = {
       const s = await this.api("/api/command", { name: "set_settings", args: { values } });
       if (!s.ok) { this.toast(s.error, "err"); throw new Error(s.error); }
       this.applyUserSettings(s.result.settings);
+      if (forget.length) {
+        const f = await this.api("/api/command", { name: "allowed_network_shares", args: { forget } });
+        if (!f.ok) { this.toast(f.error, "err"); throw new Error(f.error); }
+      }
       this.toast("Settings saved.");
     }, "properties");
     const drawRoots = () => {
@@ -1006,6 +1013,17 @@ const MIXIN = {
     };
     const addRoot = (p) => { p = String(p || "").trim(); if (p && !roots.includes(p)) roots.push(p); drawRoots(); };
     drawRoots();
+    const drawShares = () => {
+      const box = document.querySelector("#modal-box .us-shares"), left = (net.result?.shares || []).filter((x) => !forget.includes(x.share));
+      box.innerHTML = !net.ok ? `<p class="muted">The list could not be read: ${escapeHtml(net.error)}</p>` : left.length ? left.map((x, i) =>
+        `<div class="us-root"><span><bdi dir="ltr">${escapeHtml(x.share)}</bdi> <span class="muted">${x.always ? "always allowed" : "you have opened or saved files there"}</span></span><button class="btn us-share-rm" data-i="${i}" aria-label="Remove ${escapeHtml(x.share)}">Remove</button></div>`).join("")
+        : `<p class="muted">None. openswx asks when a file uses one.</p>`;
+      for (const b of box.querySelectorAll(".us-share-rm")) b.onclick = () => {
+        forget.push(left[+b.dataset.i].share); drawShares();
+        (box.querySelectorAll(".us-share-rm")[Math.min(+b.dataset.i, left.length - 2)] || $("#us-root-add")).focus(); // (the button that had it is gone)
+      };
+    };
+    drawShares();
     $("#us-root-add").onclick = async () => {
       if (this.desk?.pick_folder) {
         try { const r = await this.desk.pick_folder(); if (r?.path) addRoot(r.path); } catch (err) { this.toast(String(err?.message || err), "err"); }

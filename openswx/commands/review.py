@@ -11,7 +11,7 @@ from typing import Literal
 
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
-from openswx.system import safefile
+from openswx.system import safefile, scriptfile
 
 __all__ = ["export_script", "compare_documents", "add_requirement", "delete_requirement", "check_requirements",
            "review_model", "export_handoff_pack", "tolerance_stack", "design_study", "print_orientation", "sheet_metal_gauge"]
@@ -25,7 +25,9 @@ def _kind(doc) -> str:
 def export_script(path: str | None = None) -> dict:
     """The active document as a Python script: the commands that built it, in order, through the openswx API
     (`S.create_sketch(...)`, `S.extrude(...)`). Run it (Tools > Macro > Run, or `python script.py`) to build the
-    document again; edit it or keep it under version control like any text. Available for documents made in
+    document again; edit it or keep it under version control like any text. When the document came from someone else,
+    read its script before you run it: it repeats the steps written in their file. A file whose recorded steps are not
+    commands that build a model is refused. Available for documents made in
     openswx from scratch - one opened from an older file or imported has no recorded history. `path`: also
     write it there (.py)."""
     doc = APP.active_doc
@@ -33,19 +35,22 @@ def export_script(path: str | None = None) -> dict:
         raise DocumentError(f"{doc.name} has no recorded history: it was imported, or saved by a version of openswx "
                             "that did not record one. Documents made from New onwards can be exported as scripts.")
     asm = _kind(doc) == "assembly"
-    lines = [f'"""{doc.name}: an openswx {"assembly" if asm else "part"} as a script (export_script).',
+    try:
+        steps = scriptfile.journal_lines(doc.journal)
+    except ValueError as exc:
+        raise DocumentError(f"{doc.name} was not exported as a script: {exc}") from exc
+    lines = [f'"""An openswx {"assembly" if asm else "part"} as a script (export_script).',
              'Run with Tools > Macro > Run, or `python <this file>` where openswx is installed. Lengths in mm."""',
-             "from openswx import session as S", "",
+             "from openswx import session as S",
+             f"# Made from the document {doc.name!r}",  # (repr: one line; and not among the first two, which can name an encoding)
              f"S.{'new_assembly' if asm else 'new_part'}({doc.name!r})"]
-    for e in doc.journal:
-        args = ", ".join(f"{k}={v!r}" for k, v in e["args"].items())
-        lines.append(f"S.{e['command']}({args})")
-    text = "\n".join(lines) + "\n"
+    text = "\n".join(lines + steps) + "\n"
     out = {"script": text, "commands": len(doc.journal)}
     if path:
         p = Path(path)
         if p.suffix.lower() != ".py":
             p = safefile.with_ext(p, ".py")
+        scriptfile.may_replace(p)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
         out["path"] = str(p.resolve())
@@ -379,10 +384,11 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     import zipfile
 
     from openswx import session as S
+    from openswx.core.assembly import _file_name
     doc = APP.active_doc
     out = Path(folder)
     out.mkdir(parents=True, exist_ok=True)
-    name, files, skipped = doc.name, [], []
+    name, files, skipped = _file_name(doc.name), [], []
 
     def attempt(label, fn):
         try:

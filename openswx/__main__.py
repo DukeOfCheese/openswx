@@ -35,7 +35,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--workspace", help="folder agents (MCP) may read and write files in; elsewhere is refused")
     s.add_argument("--toolsets", help="MCP tools listed at first: core (default), all, or e.g. core,assembly,drawing")
     s.add_argument("--allow-remote", action="store_true", help="allow --host to be an address other computers can reach")
-    sub.add_parser("token", help="print the token for the web UI link and for agents (MCP over HTTP)")
+    t = sub.add_parser("token", help="print the token for agents (MCP over HTTP)")
+    t.add_argument("--page", action="store_true", help="print the whole link to your openswx page instead: keep it to yourself")
+    t.add_argument("--port", type=int, default=8765, help="with --page: the port openswx runs on")
     m = sub.add_parser("mcp", help="run the MCP server over stdio")
     m.add_argument("--host", default="127.0.0.1")
     m.add_argument("--port", type=int, default=8765)
@@ -96,13 +98,16 @@ def main(argv: list[str] | None = None) -> int:
         from openswx.server.web_server import run
         if a.file:
             try:
-                S.call("open_part", {"path": a.file}, "ui")  # (the file named on the command line: the user's)
+                r = S.call("open_part", {"path": a.file}, "ui")  # (the file named on the command line: the user's)
+                if r.get("needs") == "network_shares":  # (the page asks)
+                    from openswx.system import shareask
+                    shareask.at_start(a.file, r)
             except Exception as exc:  # noqa: BLE001 - as in the window: the app still opens, the error is reported
                 if not in_browser:
                     raise
                 print(f"openswx: could not open {a.file}: {exc}", file=sys.stderr)
         url = f"http://{a.host}:{a.port}/"
-        link = url + (f"?token={token}" if token else "")
+        link = url + (f"?token={token}&page={security.page_key()}" if token else "")
         if a.open:
             from openswx.system.browser import open_url
             threading.Timer(1.0, lambda: open_url(link)).start()
@@ -121,12 +126,13 @@ def main(argv: list[str] | None = None) -> int:
         if in_browser:  # (no window to close: the tray icon quits it)
             from openswx.shell import tray
             tray.start("openswx is running", url=link)
-        run(a.host, a.port, token=token, view_token=view)
+        run(a.host, a.port, token=token, view_token=view, page_key=security.page_key() if token else None)
         return 0
 
     if a.cmd == "token":
         from openswx.server import security
-        print(security.user_token())
+        token = security.user_token()
+        print(f"http://127.0.0.1:{a.port}/?token={token}&page={security.page_key()}" if a.page else token)
         return 0
 
     if a.cmd == "mcp":
@@ -149,12 +155,13 @@ def main(argv: list[str] | None = None) -> int:
             def ui():
                 try:
                     from openswx.server.web_server import run
-                    run(a.host, a.port, mount_mcp=False, log_level="error", token=token)
+                    run(a.host, a.port, mount_mcp=False, log_level="error", token=token, page_key=security.page_key())
                 except (OSError, SystemExit) as exc:  # port busy: agents still work headless
                     print(f"openswx: web UI not started ({exc})", file=sys.stderr)
             threading.Thread(target=ui, daemon=True).start()
-            print(f"openswx: live UI at http://{a.host}:{a.port}/?token={token}", file=sys.stderr)
-        tray.start("openswx MCP server running", url=None if a.no_ui else f"http://{a.host}:{a.port}/?token={token}")
+            link = f"http://{a.host}:{a.port}/?token={token}&page={security.page_key()}"
+            print(f"openswx: live UI at http://{a.host}:{a.port}/  ({security.how_to_open(a.port)})", file=sys.stderr)
+        tray.start("openswx MCP server running", url=None if a.no_ui else link)
         build_mcp().run("stdio")
         return 0
 

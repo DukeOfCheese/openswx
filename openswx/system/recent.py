@@ -26,6 +26,11 @@ def path() -> Path:
     return Path(os.environ.get("OPENSWX_HOME") or Path.home() / ".openswx") / "recent.json"
 
 
+def paths() -> list[str]:
+    """The paths of the local files in the list (nothing is looked up on disk)."""
+    return [e["path"] for e in _read() if "path" in e]
+
+
 def _ok(e) -> bool:
     if not isinstance(e, dict) or not isinstance(e.get("opened_at", 0), (int, float)):
         return False
