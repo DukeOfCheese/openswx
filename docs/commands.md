@@ -742,10 +742,10 @@ Move a sketch dimension's label to position (sketch [x, y]); the geometry does n
 ### `set_dimension`
 
 ```
-set_dimension(dimension: str, value: float, sketch: str | None = None, configurations: str | list[str] | None = None)
+set_dimension(dimension: str, value: float | str, sketch: str | None = None, configurations: str | list[str] | None = None)
 ```
 
-Change a dimension value, e.g. set_dimension('D1@Sketch1', 42). Rebuilds the model. configurations (as in the Modify box): None or 'all' sets it in all configurations (the base value; overrides of it are removed), 'this' only in the active configuration, or a list of configuration names.
+Change a dimension value, e.g. set_dimension('D1@Sketch1', 42) (mm or degrees), or link it to an equation: '="width"/2'. Rebuilds the model. A number replaces the equation that drove the dimension. configurations (as in the Modify box): None or 'all' sets it in all configurations (the base value; overrides of it are removed), 'this' only in the active configuration, or a list of configuration names. `notes` in the reply says what else changed: an equation removed, configurations that lost their own value, or a design table that still has the old one.
 
 ### `sketch_delete`
 
@@ -3169,7 +3169,7 @@ Remove the study's fixtures and/or loads.
 simulation_run(element_size: float | None = None, mesh: Literal['auto', 'tetrahedral', 'voxel'] = 'auto')
 ```
 
-Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of safety (material yield / max stress), reactions (N). In an assembly the factor of safety is the lowest of each component's own yield strength over the highest stress in it: `governing` names that component with its yield strength and stress, `yield_strength` is its, and `components_without_yield` lists components whose material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel = hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies, springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only pushes, along its normal) is refused, naming the component, and so is contact between faces that wrap round, such as a pin in a hole (simulation_add_bolt joins those). auto = tetrahedral when it is installed. Smaller element_size = more accurate and slower (default: ~12k elements).
+Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of safety (material yield / max stress), reactions (N). In an assembly the factor of safety is the lowest of each component's own yield strength over the highest stress in it: `governing` names that component with its yield strength and stress, `yield_strength` is its, and `components_without_yield` lists components whose material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel = hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies, springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only pushes, along its normal) is refused, naming the component, and so is contact between faces that wrap round, such as a pin in a hole (simulation_add_bolt joins those). With contact the result has a `warning`: a part that would tip over, slide or roll away is not always noticed, so check by statics that every part is held. auto = tetrahedral when it is installed. Smaller element_size = more accurate and slower (default: ~12k elements).
 
 ### `simulation_results` *(UI only, read-only)*
 

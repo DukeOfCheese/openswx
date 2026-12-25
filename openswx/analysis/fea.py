@@ -624,12 +624,12 @@ def _solve_contact(m, Kg, F, free, fdofs, pairs, E, nu, material, fixed, held, l
     held([p for p, on in zip(pairs, active) if on])
     U = at_rest(U, loose, fdofs)
     Kt = Kg + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)
-    reaction = (Kt @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
+    reaction = (Kt @ U - Fc)[fdofs].reshape(-1, 3).sum(axis=0)
     sig, vm = stresses(m, U, E)
     disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
     return {"element_size": h, "elements": int(m["mask"].sum()), "nodes": int(nn), "dofs": int(len(free)),
             "mesh_volume": float(m["fr"].sum() * h ** 3), "max_displacement": float(disp.max()),
-            "max_von_mises": float(vm.max()), **strength(material, vm, m["region"], yields), "reaction": reaction.tolist(), "contact_pairs_closed": int(active.sum()),
+            "max_von_mises": float(vm.max()), **strength(material, vm, m["region"], yields), "reaction": reaction.tolist(), "applied": F.reshape(-1, 3).sum(axis=0).tolist(), "contact_pairs_closed": int(active.sum()),
             "contact_iterations": it + 1, "_materials_at": material_stresses(vm, m["region"], yields),
             "_grid": {"origin": m["origin"], "h": h, "n": m["n"], "mask": m["mask"],
                       "elem_ijk": np.stack([m["I"], m["J"], m["K"]], 1), "vm": vm, "U": U.reshape(-1, 3),

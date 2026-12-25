@@ -44,7 +44,6 @@ CSP = (
 # the page and every static file, vendored libraries included, are revalidated on each load (a 304 when
 # unchanged): their names carry no version, so a long-lived cache would serve an old copy after an upgrade
 UI_CACHE = "no-cache"
-_UI_EVAL = os.environ.get("OPENSWX_UI_EVAL", "").strip().lower() not in ("", "0", "false", "no")
 _INLINE_SCRIPT = re.compile(r'<script(?=[\s>])(?![^>]*\bsrc=)(?![^>]*\bnonce=)', re.I)
 
 
@@ -129,12 +128,12 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         for name, value in SECURITY_HEADERS.items():
             response.headers[name] = value
         path = request.url.path
-        # Cocoa pywebview builds its API with new Function and returns results through eval.
+        # The macOS window only: Cocoa pywebview builds its API with new Function and returns results through eval.
         # The user agent selects a policy only after the normal token check.
         bridge = (desktop_user_agent and token and security.is_loopback(host)
                   and path == "/" and response.status_code == 200 and not request.scope.get("openswx.view_only")
                   and request.headers.get("user-agent") == desktop_user_agent)
-        response.headers["Content-Security-Policy"] = CSP.format(nonce=nonce, eval=" 'unsafe-eval'" if _UI_EVAL or bridge else "")
+        response.headers["Content-Security-Policy"] = CSP.format(nonce=nonce, eval=" 'unsafe-eval'" if bridge else "")
         if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = UI_CACHE
         return response

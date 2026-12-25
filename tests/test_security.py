@@ -221,10 +221,21 @@ def test_the_policy_fits_the_ui():
     assert "unsafe-inline" not in second.headers["Content-Security-Policy"].split("style-src")[0]
 
 
-def test_only_the_mac_window_editor_page_allows_the_bridge(monkeypatch):
-    from openswx.server import web_server
+def test_a_users_page_never_allows_eval():
+    """A setting in the environment used to allow it, and the UI tests set that: they missed what the policy broke."""
+    import os
+    import subprocess
+    import sys
+    show = ("from fastapi.testclient import TestClient; from openswx.server.web_server import create_app; "
+            "c = TestClient(create_app(mount_mcp=False, token='t' * 40), base_url='http://127.0.0.1:8765'); "
+            "print(c.get('/?token=' + 't' * 40).headers['Content-Security-Policy'])")
+    got = subprocess.run([sys.executable, "-c", show], env={**os.environ, "OPENSWX_UI_EVAL": "1"}, capture_output=True, text=True, timeout=120)
+    assert "script-src 'self' 'nonce-" in got.stdout, got.stderr
+    assert "unsafe-eval" not in got.stdout
+
+
+def test_only_the_mac_window_editor_page_allows_the_bridge():
     from openswx.shell import desktop
-    monkeypatch.setattr(web_server, "_UI_EVAL", False)
     headers = {"User-Agent": desktop.MAC_USER_AGENT}
 
     def allows_eval(response):
