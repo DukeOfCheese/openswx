@@ -164,6 +164,27 @@ def test_close_with_unsaved_changes_asks(page):
     assert page.evaluate("T.docs()") == ["Gearbox"]
 
 
+def test_closing_a_part_an_assembly_keeps_says_so(page):
+    page.evaluate("""async () => {
+        await T.run('new_part', {name: 'Pin'});
+        const sk = (await T.run('create_sketch', {plane: 'Front'})).result.sketch;
+        await T.run('sketch_circle', {sketch: sk, center: [0, 0], radius: 5});
+        await T.run('extrude', {sketch: sk, depth: 5});
+        await T.run('new_assembly', {name: 'Holder'});
+        await T.run('insert_component', {source: 'Pin'});
+        await window.app.refresh();
+    }""")
+    page.wait_for_function("T.tab('Pin')")
+    page.click(TAB.format("Pin") + " .dt-close")
+    page.wait_for_function(MODAL_SHOWN)
+    body = page.inner_text("#modal-box .mb-body")
+    assert "This part has no file of its own yet. If you don't save it, Holder keeps it as it is now" in body and "are lost" not in body
+    page.click("#modal-box .mb-foot button:has-text(\"Don't Save\")")
+    page.wait_for_function("!T.tabs().includes('Pin')")
+    page.evaluate("T.run('close_document', {name: 'Holder'}).then(() => window.app.refresh())")
+    page.wait_for_function("!T.tabs().includes('Holder')")
+
+
 def test_save_then_close(page, tmp_path):
     path = tmp_path / "Plate.oswprt"
     page.evaluate("""async (path) => {

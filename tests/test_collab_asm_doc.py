@@ -1497,18 +1497,26 @@ def test_a_local_delete_never_moves_a_malformed_mate_or_its_neighbours(net, fetc
 
 
 def test_many_malformed_mates_go_back_in_linear_time():
-    """A peer decides how many malformed mates there are: 20,000 of them (between usable ones) are written back in
-    their order in well under a second."""
+    """A peer decides how many malformed mates there are: they are written back in their order, between the usable ones,
+    and four times as many take about four times as long (16 times would be quadratic)."""
     good = [{"id": f"g{i}", "name": f"Coincident{i}", "type": "coincident", "a": {"component": "A"},
              "b": {"component": "B"}} for i in range(3)]
-    junk = [{"id": f"m{i}", "type": "teleport"} for i in range(20_000)]
-    mates = [good[0], *junk[:10_000], good[1], *junk[10_000:], good[2]]
-    asm = AssemblyDocument("Many")
-    asm.load_dict({"format": "openswx-assembly", "version": 1, "name": "Many", "components": [], "mates": mates},
-                  solve=False, cloud=True)
-    t0 = time.perf_counter()
-    got = asm.to_dict(cloud=True)["mates"]
-    assert time.perf_counter() - t0 < 0.5
+
+    def written(n):
+        """(the mates, the assembly with them, what it writes, the shortest time of three)."""
+        junk = [{"id": f"m{i}", "type": "teleport"} for i in range(n)]
+        mates, times = [good[0], *junk[:n // 2], good[1], *junk[n // 2:], good[2]], []
+        asm = AssemblyDocument("Many")
+        asm.load_dict({"format": "openswx-assembly", "version": 1, "name": "Many", "components": [], "mates": mates},
+                      solve=False, cloud=True)
+        for _ in range(3):
+            t0 = time.perf_counter()
+            got = asm.to_dict(cloud=True)["mates"]
+            times.append(time.perf_counter() - t0)
+        return mates, asm, got, min(times)
+
+    few, (mates, asm, got, many) = written(5_000)[3], written(20_000)
+    assert many < 9 * few
     assert [m["id"] for m in got] == [m["id"] for m in mates]
     asm.mates = [m for m in asm.mates if m["id"] != "g1"]  # (a usable one goes: the rest keep their order)
     assert [m["id"] for m in asm.to_dict(cloud=True)["mates"]] == [m["id"] for m in mates if m["id"] != "g1"]

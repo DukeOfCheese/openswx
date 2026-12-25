@@ -65,6 +65,15 @@ def test_the_app_opens_in_the_browser_without_a_web_view(served, monkeypatch, ca
     assert "opening in the browser instead" in capsys.readouterr().err
 
 
+def test_without_pywebview_it_says_so_and_opens_in_the_browser(served, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "webview", None)  # (as when it is not installed)
+    monkeypatch.setitem(sys.modules, "webview.errors", None)
+    assert cli.main([]) == 0
+    said = capsys.readouterr().err
+    assert "pywebview" in said and "opening in the browser instead" in said and "Traceback" not in said
+    assert served["port"] and served["token"] and served["tray"].startswith("http://127.0.0.1:")
+
+
 def test_the_file_is_opened_and_one_that_cannot_be_does_not_stop_the_app(served, monkeypatch, capsys):
     asked = []
 

@@ -19,7 +19,9 @@ import time
 from pathlib import Path
 from typing import Literal
 
+from openswx.core import sources
 from openswx.core.document import DocumentError
+from openswx.system import shares
 from openswx.session import APP, command
 from openswx.system.browser import child_env
 
@@ -62,12 +64,35 @@ def _open_under(target: Path | None) -> list[tuple]:
             if not v:
                 continue
             try:
-                p = Path(v).resolve()
+                p = shares.real(v, doc)
             except OSError:
                 continue
             if p == target or target in p.parents:
                 found.append((doc, attr, p))
     return found
+
+
+def _free_place(wanted: Path | None, found: list[tuple]) -> None:
+    """Refuse to put something where an open document has its file while that is not there (deleted meanwhile): two
+    documents would then have the same file."""
+    if wanted is None or os.path.lexists(wanted):
+        return  # (something is there: the item gets a name with a number)
+    taken = [d for d, _, _ in _open_under(wanted) if not any(d is x for x, _, _ in found)]
+    if taken:
+        raise DocumentError(f"{wanted.name} is the place of the open document {APP.name_of(taken[0])}: close that first, or "
+                            f"use another name")
+
+
+def _moved(prov, found: list[tuple], old: Path | None, entry) -> None:
+    """After a rename or a move inside a root: the open documents and the assemblies that use the files follow."""
+    if old is None:
+        return
+    from openswx.commands.document import _shown_again
+    new = prov.root.joinpath(*entry.path).resolve()
+    if found:
+        _follow_local(found, old, new)
+    sources.moved(old, new)  # (the assemblies refer to their parts where they are now, open or not)
+    _shown_again()
 
 
 def _follow_local(found: list[tuple], old: Path, new: Path) -> None:
@@ -199,9 +224,9 @@ def files_rename(root: str, key: str, name: str) -> dict:
     if _S.by_agent() and isinstance(prov, Local) and not prov._locate(key).is_dir():
         agentfiles.renamed(prov._locate(key).name, name)
     found = _open_under(old)
+    _free_place(None if old is None else old.parent / name, found)
     e = _run(prov.rename, key, name)
-    if found:
-        _follow_local(found, old, prov.root.joinpath(*e.path).resolve())
+    _moved(prov, found, old, e)
     return _plain(e)
 
 
@@ -248,9 +273,10 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     prov = _root(root)
     old = _target(prov, key)
     found = _open_under(old)
+    into = _target(prov, to_key) if old is not None else None
+    _free_place(None if into is None else into / old.name, found)
     e = _run(prov.move, key, to_key)
-    if found:
-        _follow_local(found, old, prov.root.joinpath(*e.path).resolve())
+    _moved(prov, found, old, e)
     return _plain(e)
 
 

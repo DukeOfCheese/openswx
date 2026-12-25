@@ -147,6 +147,10 @@ touching the real document, the undo stack or the journal.
   `openswx/system/snapshots.py` and keeps the last 100 entries. `snapshots.pack` replaces long strings (an
   imported body, an embedded component) with content-addressed references to one shared store, so a hundred
   undo steps hold the body once. `undo` / `redo` unpack a snapshot and `load_dict` it.
+- **What a component follows.** `core/sources.py` is the one place that says which file or open document a component of a
+  local assembly shows: the document open from its own file, or, for a part without one, the very document it came from;
+  never one that only has the same name. The components of one part share a `Source`, and undo steps hold the same
+  objects, so a save, rename, move or close applies to every state Undo can bring back.
 - **Dirty tracking.** `PartDocument.dirty` is set by rebuilds; the `@command` wrapper additionally compares a
   fingerprint of a previously clean document to catch property-only edits (`_mark_dirty`).
 - **Journal.** `session._journal` appends the command name and arguments to `document.journal` after each

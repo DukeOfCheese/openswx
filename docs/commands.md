@@ -53,7 +53,7 @@ Create a new, empty part document (like File > New > Part) and make it active; i
 open_part(path: str, history: bool = True, include_volume: bool = True, network_shares: dict | None = None)
 ```
 
-Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features, checked against the file's embedded Parasolid body. A feature that cannot be rebuilt ends the editable history there (partial open): the features before it stay editable and the stored body comes in as one imported feature for the rest; feature_history.partial says where it stopped and why, and feature_history.notes why other features were imported or left out. When not even the first solid feature can be rebuilt, the stored body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the stored body as an imported part instead; reading the stored body or an assembly's components (component N of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an .oswasm whose part files are missing) the result has a "warning" saying what is missing. An .oswprt/.oswasm saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why): edits are refused, and save_part needs a path (it saves a copy). An .oswprt, .oswasm or .oswdrw that is open already and has unsaved changes is not read again: its document is made active as it is, and the result has `already_open` (true) and a `note` that says so. To go back to the saved file, close_document (which gives the changes up, unless local parts are saved automatically) and open it again. For display, set include_volume to false to omit an uncached volume_mm3 from a part summary. A file that uses others on a network share the user has not allowed is not opened: the result has `needs` ("network_shares"), the shares, and for an agent a message; the user is asked in the openswx window, and once they have answered the same call opens the file. network_shares is the user's answer ({share: "once", "always" or "skip"}): refused from an agent.
+Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasolid .x_t/.x_b, meshes (.stl, .3mf), FreeCAD .FCStd and formats added by plugins (list_file_formats) are imported as a base feature. .sldprt: with history (default) the feature tree is rebuilt as editable openswx features, checked against the file's embedded Parasolid body. A feature that cannot be rebuilt ends the editable history there (partial open): the features before it stay editable and the stored body comes in as one imported feature for the rest; feature_history.partial says where it stopped and why, and feature_history.notes why other features were imported or left out. When not even the first solid feature can be rebuilt, the stored body is imported as one feature. .sldasm: components (each part read natively) at their saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS, installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the stored body as an imported part instead; reading the stored body or an assembly's components (component N of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an .oswasm whose part files are missing, an .oswprt with an Insert Part feature whose file was not read) the result has a "warning" saying what is missing. An .oswprt/.oswasm saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why): edits are refused, and save_part needs a path (it saves a copy). An .oswprt, .oswasm or .oswdrw that is open already and has unsaved changes is not read again: its document is made active as it is, and the result has `already_open` (true) and a `note` that says so. To go back to the saved file, close_document (which gives the changes up, unless local parts are saved automatically) and open it again. For display, set include_volume to false to omit an uncached volume_mm3 from a part summary. A file that uses others on a network share the user has not allowed is not opened: the result has `needs` ("network_shares"), the shares, and for an agent a message; the user is asked in the openswx window, and once they have answered the same call opens the file. network_shares is the user's answer ({share: "once", "always" or "skip"}): refused from an agent.
 
 ### `save_part`
 
@@ -61,7 +61,7 @@ Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasoli
 save_part(path: str | None = None)
 ```
 
-Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one. Returns {"saved": path}.
+Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. A file that is open in another tab is not replaced: the error names that document (close it first, or use another name). The document is then named after the file (with a number when another open document has that name). Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one. Saving an assembly writes the changed parts it shows to their own files, and a part that has none yet to one beside the assembly. Returns {"saved": path}, with "parts" (those files, when there are any) and a "warning" that names each part whose changes its own file does not have (it was not loaded, or the assembly was recovered), and that is in a new file now. A part saved under another name leaves the assemblies that use it with the file they had; replace_component gives them the new one.
 
 ### `recent_files` *(read-only)*
 
@@ -93,7 +93,7 @@ Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that r
 list_documents()
 ```
 
-List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document)}]}, in the order they were opened.
+List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document), "kept_by" (only for a part without a file of its own: the open assemblies that keep it as it is now when it is closed)}]}, in the order they were opened.
 
 ### `activate_document`
 
@@ -109,7 +109,7 @@ Make an open document the active one (its tab in the window): the one later comm
 close_document(name: str | None = None)
 ```
 
-Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents does.
+Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes, and an open assembly that uses a part without a file of its own keeps the part as it is. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents does.
 
 ### `import_file`
 
@@ -165,7 +165,7 @@ Remove a material from the Custom Materials library.
 pack_and_go(folder: str, prefix: str = '', suffix: str = '', zip_file: str | None = None)
 ```
 
-Pack and Go: save the active document and every open document it uses (an assembly's parts) into a folder, renamed with a prefix / suffix; zip_file also packs the folder into a .zip.
+Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also packs the folder into a .zip. Refused, with nothing written, when a file it would write is open as a document, is the file of a component, or is there already with other content. Returns {files, zip}.
 
 ### `list_recovered` *(read-only)*
 
@@ -181,7 +181,7 @@ Document Recovery: documents with unsaved changes left by an openswx session tha
 recover_document(id: str, network_shares: dict | None = None)
 ```
 
-Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its parts as they were autosaved, with changes their files may not have; `warning` names those whose file is on a network share, which is not looked at. A part with an Insert Part feature whose file is on a share the user has not allowed is not opened: see open_part, also for network_shares.
+Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its parts as they were autosaved; changes their files do not have go into a new file beside it when it is saved, which that save names. When the document's file is open in another tab, `path` is null and Save asks for one. `warning` says so, and names the parts whose file is on a network share, which is not looked at, and the Insert Part features whose file was not read. A part with an Insert Part feature whose file is on a share the user has not allowed is not opened: see open_part, also for network_shares.
 
 ### `discard_recovered`
 
@@ -427,7 +427,7 @@ The photos the user (or you) put on the part's planes to model from: for each it
 undo()
 ```
 
-Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone.
+Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone. In an assembly this undoes the assembly's own steps: the parts keep their changes and files. Only a Hole Series is taken out of all its parts; when one of them was changed, closed or saved under another name since, the parts are left as they are and a `warning` says so.
 
 ### `redo`
 
@@ -1468,7 +1468,7 @@ Cosmetic Thread on a cylindrical face ('FaceN', a hole or a shaft): label like '
 defeature(max_hole_diameter: float | None = None, max_fillet_radius: float | None = None)
 ```
 
-Defeature: a simplified copy of the active part (or of the whole assembly) as a new part document: holes up to max_hole_diameter and fillets up to max_fillet_radius removed (defaults scale with the size), for sharing a model without its details.
+Defeature: a simplified copy of the active part (or of the whole assembly) as a new part document: holes up to max_hole_diameter and fillets up to max_fillet_radius removed (defaults scale with the size), for sharing a model without its details. Returns {document: its name, faces_before, faces_after, model}.
 
 
 ## Bodies
@@ -2063,7 +2063,7 @@ Make a standard part as a new part document (insert it into an assembly with ins
 new_assembly(name: str | None = None)
 ```
 
-Create a new assembly document (File > New > Assembly) and make it active.
+Create a new assembly document (File > New > Assembly) and make it active. When a document named `name` is open, the assembly gets the next free AssemN instead, as new_part does with PartN: see `name` in the result.
 
 ### `insert_component`
 
@@ -2207,7 +2207,7 @@ Open Part in its own tab from a local assembly, in the part's own coordinates. G
 edit_in_context(component: str)
 ```
 
-Edit Part in the context of the assembly: make the component's part the active document, with the other components shown around it (ghosted, in the part's coordinates). Changes update the assembly. return_to_assembly goes back. In a cloud assembly the component's part opens as its cloud document (live, at its latest state; view only when you may only view it), and every component pinned to the same state shows the open part while you edit it; nothing is written to the assembly until return_to_assembly re-pins them. Returns {editing: the part's document name, component, model, view_only (cloud: why it is view only, or None), document_id (cloud)}.
+Edit Part in the context of the assembly: make the component's part the active document, with the other components shown around it (ghosted, in the part's coordinates). Changes update the assembly. return_to_assembly goes back. A part with its own .oswprt file opens from that file: saving the part, or the assembly, writes your changes there. When that file is missing or was not loaded, a copy of the part as stored in the assembly is edited, and `warning` says so: left unchanged, the component keeps its file; changed, saving the assembly puts it in a new file beside the assembly that the component uses from then on, and never writes over the old one. In a cloud assembly the component's part opens as its cloud document (live, at its latest state; view only when you may only view it), and every component pinned to the same state shows the open part while you edit it; nothing is written to the assembly until return_to_assembly re-pins them. Returns {editing: the part's document name, component, model, warning (see above), view_only (cloud: why it is view only, or None), document_id (cloud)}.
 
 ### `return_to_assembly`
 
@@ -2287,7 +2287,7 @@ Interference Detection: volumes (mm3) where components overlap. Envelopes are le
 hole_series(position: Vec3, direction: Vec3, diameters: list[float], components: list[str] | None = None)
 ```
 
-Hole Series: one hole through several components of the assembly, made as a feature in each part (so it is in the part files too). position / direction in assembly coordinates; diameters per component in order along the direction (first = start hole, last = end hole; one value for all); components: those to drill (default: every component the line passes through).
+Hole Series: one hole through several components of the assembly, made as a feature in each part, for a hole that goes through the assembled parts in one line. position (mm) / direction in assembly coordinates; diameters (mm) per component in order along the direction (first = start hole, last = end hole; one value for all); components: those to drill (default: every component the line passes through). Each part opens in its own tab (the assembly stays active) and shows the hole in every component that uses it; saving the assembly saves the parts to their files. A part whose file is missing is drilled as a copy, see edit_in_context, and `warning` says so. If one part cannot be changed (a read-only file, a newer format, outside the agent workspace) or is a subassembly or a mirrored component, nothing is drilled and the error names it; in a cloud assembly, drill each part with edit_in_context. One undo in the assembly takes out all the holes. Returns {holes: [{component, part, diameter, feature}], parts: the documents changed, assembly, warning}. assembly_hole cuts in the assembly only.
 
 ### `smart_mate`
 

@@ -6,19 +6,27 @@ from pathlib import Path
 from typing import Literal
 
 from openswx.core.assembly import _file_name
+from openswx.core import sources
 from openswx.core.document import DocumentError
+from openswx.commands.assembly import UNCHANGED, changing_parts
 from openswx.commands.support import _ext_params, _face
-from openswx.session import APP, Vec3, agent_workspace, by_agent, command
+from openswx.session import APP, Vec3, agent_workspace, command
 from openswx.system import safefile, shares
 
 
 @command(category="assembly")
 def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
                 components: list[str] | None = None) -> dict:
-    """Hole Series: one hole through several components of the assembly, made as a feature in each part (so
-    it is in the part files too). position / direction in assembly coordinates; diameters per component in
-    order along the direction (first = start hole, last = end hole; one value for all); components: those to
-    drill (default: every component the line passes through)."""
+    """Hole Series: one hole through several components of the assembly, made as a feature in each part, for a hole
+    that goes through the assembled parts in one line. position (mm) / direction in assembly coordinates; diameters
+    (mm) per component in order along the direction (first = start hole, last = end hole; one value for all);
+    components: those to drill (default: every component the line passes through). Each part opens in its own tab (the
+    assembly stays active) and shows the hole in every component that uses it; saving the assembly saves the parts to
+    their files. A part whose file is missing is drilled as a copy, see edit_in_context, and `warning` says so. If one
+    part cannot be changed (a read-only file, a newer format, outside the agent workspace) or is a subassembly or
+    a mirrored component, nothing is drilled and the error names it; in a cloud assembly, drill each part with
+    edit_in_context. One undo in the assembly takes out all the holes. Returns {holes: [{component, part, diameter,
+    feature}], parts: the documents changed, assembly, warning}. assembly_hole cuts in the assembly only."""
     import numpy as np
     from build123d import Edge as _E, Vector as _V
     from openswx.core.sketch import Sketch
@@ -29,6 +37,8 @@ def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
     if not diameters:
         raise DocumentError("give at least one diameter")
     d = d / np.linalg.norm(d)
+    for n in components or ():
+        asm.component(n)  # (a name that is not there is refused)
     hits = []
     for c, shape in asm.world_shapes():
         if components and c.name not in components:
@@ -43,24 +53,25 @@ def hole_series(position: Vec3, direction: Vec3, diameters: list[float],
         raise DocumentError("the hole line passes through no component")
     hits.sort(key=lambda h: h[0])
     made = []
-    for k, (_, c) in enumerate(hits):
-        dia = diameters[-1] if k == len(hits) - 1 else diameters[min(k, len(diameters) - 1)]
-        R, t = c.matrix()
-        lp, ld = R.T @ (p0 - t), R.T @ d  # the line in the part's own coordinates
-        doc = c.doc(APP.documents)
-        sk = Sketch()
-        sk.add_circle([0.0, 0.0], dia / 2)
-        sk.solve()
-        sk_feat = doc.add_feature("sketch", {"plane": {"origin": list(map(float, lp)), "normal": list(map(float, ld))},
-                                             "sketch": sk.to_dict()})
-        p = _ext_params(sk_feat["name"], 10.0, "ThroughAllBoth", False, 0.0, False, None, None, True, 0.0, None, 0.0, False)
-        cut = doc.add_feature("cut_extrude", p)
-        if c.link not in APP.documents:  # an embedded part: keep the change in the assembly
-            c.part = doc.to_dict()
-        made.append({"component": c.name, "diameter": dia, "feature": cut["name"]})
-    asm.revision += 1
-    asm.dirty = True
-    return {"holes": made, "assembly": asm.summary()}
+    with changing_parts(asm, [c for _, c in hits]) as (docs, said):
+        for k, ((_, c), doc) in enumerate(zip(hits, docs)):
+            dia = diameters[-1] if k == len(hits) - 1 else diameters[min(k, len(diameters) - 1)]
+            R, t = c.matrix()
+            lp, ld = R.T @ (p0 - t), R.T @ d  # the line in the part's own coordinates
+            sk = Sketch()
+            sk.add_circle([0.0, 0.0], dia / 2)
+            sk.solve()
+            try:
+                sk_feat = doc.add_feature("sketch", {"plane": {"origin": list(map(float, lp)), "normal": list(map(float, ld))},
+                                                     "sketch": sk.to_dict()})
+                p = _ext_params(sk_feat["name"], 10.0, "ThroughAllBoth", False, 0.0, False, None, None, True, 0.0, None, 0.0, False)
+                cut = doc.add_feature("cut_extrude", p)
+            except DocumentError as exc:
+                raise DocumentError(f"{c.name} could not be drilled: {exc}. {UNCHANGED}") from exc
+            doc.journal = None  # (made from the assembly: a script of the part's own commands would leave it out)
+            made.append({"component": c.name, "part": doc.name, "diameter": dia, "feature": cut["name"]})
+    return {"holes": made, "parts": list(dict.fromkeys(h["part"] for h in made)), "assembly": asm.summary(),
+            **({"warning": " ".join(said)} if said else {})}
 
 
 @command(category="assembly")
@@ -256,47 +267,113 @@ def large_assembly_mode(on: bool = True) -> dict:
     return asm.summary()
 
 
+def _holds(file: Path, c) -> bool:
+    """Whether `file`, which may be read, is an openswx file with what the assembly shows of the component `c`: it may have
+    changed since it was read. (The parts in a subassembly's file are as that file has them.)"""
+    from openswx.core.assembly import FORMAT, read_own
+    held = read_own(file)
+    if held is None or (held.get("format") == FORMAT) != c.is_subassembly:
+        return False
+    return c.is_subassembly or sources.same_part(held, c.source.part)
+
+
 @command(mutates=False, category="document")
 def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str | None = None) -> dict:
-    """Pack and Go: save the active document and every open document it uses (an assembly's parts) into a
-    folder, renamed with a prefix / suffix; zip_file also packs the folder into a .zip."""
+    """Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they
+    are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also
+    packs the folder into a .zip. Refused, with nothing written, when a file it would write is open as a document, is the
+    file of a component, or is there already with other content. Returns {files, zip}."""
+    import filecmp
+    import os
     import shutil
+    from openswx.core.assembly import component_file
     out = Path(folder)
-    out.mkdir(parents=True, exist_ok=True)
     doc = APP.active_doc
-    written = []
+    names = {}  # what goes in -> the name of its copy
 
-    def packed(name, ext):
-        return f"{_file_name(f'{prefix}{name}{suffix}')}{ext}"
+    def packed(what, name, ext):
+        if what not in names:
+            free, n = f"{prefix}{name}{suffix}", 1
+            while f"{_file_name(free)}{ext}".lower() in {v.lower() for v in names.values()}:  # (two parts of one name)
+                n += 1
+                free = f"{prefix}{name}{suffix} ({n})"
+            names[what] = f"{_file_name(free)}{ext}"
+            taken = sources.owner(APP.documents, out / names[what])
+            if taken is not None:
+                raise DocumentError(f"{names[what]} in that folder is the file of the open document {APP.name_of(taken)}: pack "
+                                    f"into another folder, or give a prefix or suffix")
+        return names[what]
 
-    def save(d, data=None):
-        ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
-        p = out / packed(d.name, ext)
-        data = data or d.to_dict()
-        data["name"] = f"{prefix}{d.name}{suffix}"
-        p.write_text(json.dumps(data, indent=1), encoding="utf-8")
-        written.append(str(p))
+    def text(name, data):
+        return json.dumps({**data, "name": Path(name).stem}, indent=1)
+
+    def there(p, what):  # whether that very content is in the folder already
+        if isinstance(what, Path):
+            return filecmp.cmp(what, p, shallow=False)
+        held = what.replace("\n", os.linesep).encode("utf-8")
+        return p.stat().st_size == len(held) and p.read_bytes() == held
+
+    def ext_of(d):
+        return ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
+    own, data, files = packed(id(doc), doc.name, ext_of(doc)), doc.to_dict(), []
+    its_own = set()  # the files of the components: a packed copy never takes the place of one
     if getattr(doc, "kind", "part") == "assembly":
-        data = doc.to_dict()
-        linked = sorted({c.link for c in doc.components if c.link in APP.documents})
-        for cd in data["components"]:  # (the packed assembly refers to the packed copies, not the originals)
-            if cd.get("link") in linked:
-                d = APP.documents[cd["link"]]
-                cd["file"] = packed(d.name, ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt")
-            elif cd.get("file") and (not by_agent() or Path(cd["file"]).suffix.lower() in (".oswprt", ".oswasm")) and (shares.may_read(cd["file"], doc.path) or shares.share_of(cd["file"]) in doc.shares_once) \
-                    and shares.inside(cd["file"], agent_workspace()) and Path(cd["file"]).exists():  # a part known only by its file: copied in
-                src = Path(cd["file"])
-                cd["file"] = packed(src.stem, src.suffix)
-                if not (out / cd["file"]).exists():
-                    shutil.copyfile(src, out / cd["file"])
-                    written.append(str(out / cd["file"]))
+        base = Path(doc.path).parent if doc.path else Path.cwd()
+        data = doc.current_dict()
+        for cd, c in zip(data["components"], doc._all_components()):  # (it refers to the packed copies, not the originals)
+            d, f = c.linked(APP.documents), component_file(cd, base)
+            if f is not None:
+                its_own |= {sources.path_key(f), sources.path_key(shares.real(f, doc))}
+            if d is not None or c.source.unsaved and not c.is_subassembly:  # (what is shown, saved or not)
+                what = id(d) if d is not None else id(c.source)
+                new = what not in names
+                cd["file"] = packed(what, d.name if d is not None else c.link or f.stem, ext_of(d))
+                if new:
+                    files.append((cd["file"], cd["part"]))
+            elif f is not None and f.suffix.lower() in (".oswprt", ".oswasm") \
+                    and (shares.may_read(f, doc.own_folder(doc.path)) or shares.share_of(f) in doc.shares_once) \
+                    and shares.inside(f, agent_workspace()) and doc.may_open(c.source, f) and f.exists():  # known only by its file: copied in
+                key = sources.path_key(f)
+                new = key not in names
+                same = new and _holds(f, c)
+                cd["file"] = packed(key, f.stem, ".oswasm" if c.is_subassembly else ".oswprt")
+                if new:
+                    files.append((cd["file"], f if same else cd["part"]))
             else:
                 cd.pop("file", None)
-        save(doc, data)
-        for name in linked:
-            save(APP.documents[name])
-    else:
-        save(doc)
+    files = [(name, what if isinstance(what, Path) else text(name, what)) for name, what in [(own, data), *files]]
+    ready = {name for name, what in files if (out / name).is_file() and there(out / name, what)}
+    taken = [name for name, _ in files if {sources.path_key(out / name), sources.path_key(shares.real(out / name, doc))} & its_own
+             or name not in ready and os.path.lexists(out / name)]
+
+    def refuse(taken):
+        more = f" and {len(taken) - 5} more" if len(taken) > 5 else ""
+        return DocumentError(f"nothing was packed: {', '.join(taken[:5])}{more} in {out} would be replaced, and may be a part's own file "
+                             f"or hold something else. Choose another folder, or give a prefix or suffix")
+    if taken:
+        raise refuse(taken)
+    out.mkdir(parents=True, exist_ok=True)
+    made = []
+    try:
+        for name, what in files:
+            if name in ready:
+                continue
+            try:
+                new = open(out / name, "xb")
+            except FileExistsError:  # (it came there since the check)
+                raise refuse([name]) from None
+            made.append(out / name)
+            with new:
+                if isinstance(what, Path):
+                    with open(what, "rb") as held:
+                        shutil.copyfileobj(held, new)
+                else:
+                    new.write(what.replace("\n", os.linesep).encode("utf-8"))
+    except BaseException:
+        for p in made:
+            p.unlink(missing_ok=True)
+        raise
+    written = [str(out / name) for name, _ in files]
     if zip_file:
         base = str(safefile.with_ext(zip_file, ".zip"))[:-4]
         shutil.make_archive(base, "zip", out)
