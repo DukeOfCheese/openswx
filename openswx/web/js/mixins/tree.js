@@ -413,7 +413,8 @@ const MIXIN = {
     const r = await this.api("/api/command", { document: this.docId(), name: "check_interference", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     const list = r.result.interferences;
-    this.modal("Interference Detection", list.length ? `<div class="kv">${list.map((i) => `<div>${escapeHtml(i.a)} ↔ ${escapeHtml(i.b)}</div><div>${i.volume.toFixed(3)} mm³</div>`).join("")}</div>` : "<p>No interferences.</p>", null, "interference");
+    this.modal("Interference Detection", (list.length ? `<div class="kv">${list.map((i) => `<div>${escapeHtml(i.a)} ↔ ${escapeHtml(i.b)}</div><div>${i.volume.toFixed(3)} mm³</div>`).join("")}</div>` : "<p>No interferences.</p>")
+      + (r.result.warning ? `<p class="muted">${escapeHtml(r.result.warning)}.</p>` : ""), null, "interference");
   },
 
   bodyDialog(kind) {

@@ -361,8 +361,14 @@ SOLIDWORKS' own mass properties as ground truth):
   - After a component's path there can be 9 bytes (u32 0, u32 1, byte 1) and 13 doubles: three axes, a translation in
     metres and a scale, here always 1. They are the component's position in the assembly (all 1593 agree with the
     tree, the ones in subassemblies too).
-  - Several face references can stand before one component (317 times, up to 111). Where the last one names no face of the
-    part, an earlier one often does: the nearest in most files, the 12th in one.
+  - Every string has a stated length: `ff fe ff`, a one-byte count (255: a u16 count follows), UTF-16 (all 10744 texts of three
+    characters or more). The two bytes before it are 0 or a reference to the class of what holds it (its high bit is set).
+    One such reference stands before the names of all mates of a file (144 of 144 files with default names) and of their
+    dimensions (`D1`). Another one stands before a document's path, name and configuration, of which any can be missing. So a
+    string with the first one, not called D and a number, is where a mate starts, also with a name of the user's own. Folders
+    of the tree have it too; the class before their names is that of the string that ends in `___EndTag___` (one file).
+  - Several face references can stand before one component (317 times, up to 111): they are the lines of one string. Where
+    the last one names no face of the part, an earlier one often does: the nearest in most files, the 12th in one.
   - `moDerivedSurfIdRep_c,<feature>,<moEndFaceSurfIdRep_c,...>` is a face made from another one. The face's attribute
     starts with 55 and that feature id (22 of 22) and holds the record of the inner reference (20 of 22).
   - A width mate names four faces, two of each component, as a, a, b, b or as a, b, a, b (both occur).
@@ -375,9 +381,11 @@ SOLIDWORKS' own mass properties as ground truth):
   - The stream `Attachments/<that name>` holds a partition and then a deltas transmit. The partition is what is left
     of the part, in the part's coordinates: in 13 of 13 bodies that could be compared nothing lies outside the part's own body
     and the volume is smaller.
-  - In three of the files a record names a stream that is not in the file (`bolt-1` and `bolthole-1` in pliers, `slider-3` in
-    lens_mount and toolbox-tutorial). One file (pipingassembly) has `__NullBody__` records and no bodies; what they mean
-    is not known.
+  - In three of the files a record names a stream that is not in the file: `bolt-1` and `bolthole-1` in pliers, `slider-3` in
+    lens_mount and toolbox-tutorial. These four have the string `__NullBody__` between the component and the stream's name, and
+    none of the 26 records whose stream is there has it. The two parts of pliers are not in the cuts' scope; the slider is.
+    The four records of pipingassembly, whose parts are in the scope, have `__NullBody__` and no stream's name. Whether it
+    stands for "not cut" is not confirmed.
 - Helix forms: type 163 is the SURFACE helix form (axis_pt, axis_dir, hand, turns, pitch, gap, tol) and 184 the
   CURVE form (axis_pt, axis_dir, point, hand, turns, pitch, tol): the reference has the two swapped.
 - B-surfaces flagged periodic are stored unwrapped; faces bounded only by ring edges need them treated as

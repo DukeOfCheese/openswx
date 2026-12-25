@@ -24,6 +24,7 @@ from openswx.commands.support import (
     _measure_item,
     _open_sldasm_native,
     _recreate_drawing,
+    _surfaces_left_out,
     _sw_properties,
     _warned,
 )
@@ -675,7 +676,8 @@ def export_file(path: str, format: str | None = None) -> dict:
     """Export the active part's (or assembly's) bodies to a file. format: "step", "iges" (solids), "stl", "3mf"
     (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and
     other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export);
-    without format it is inferred from the path's extension. Returns {"exported": path, "format": id}."""
+    without format it is inferred from the path's extension. Returns {"exported": path, "format": id, "warning": names an
+    assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids}."""
     from build123d import export_brep, export_gltf, export_step, export_stl
     from openswx.exchange import formats
     body = APP.active_doc.body
@@ -686,6 +688,12 @@ def export_file(path: str, format: str | None = None) -> dict:
     if spec is None or not spec.export:
         raise DocumentError(f"unsupported export format {key!r}; exports: {', '.join(f.id for f in formats.all_formats() if f.export)}")
     fmt = spec.id
+    left_out = _surfaces_left_out(APP.active_doc)
+    if left_out and not spec.plugin and fmt in ("step", "iges", "brep", "stl", "gltf", "glb"):  # (these hold surfaces too)
+        from build123d import Compound
+        body, left_out = Compound([*body.solids(), *(s for _, s in APP.active_doc.surface_shapes())]), {}
+    elif left_out and not body.solids():
+        raise DocumentError(f"nothing to export: the assembly has surfaces and no solid, which {spec.name} cannot hold")
     from openswx.system import safefile
     safefile.check_writable(path)  # (several writers below only return False, or nothing, when they cannot write)
     ok = True
@@ -726,7 +734,7 @@ def export_file(path: str, format: str | None = None) -> dict:
         raise DocumentError(f"unsupported export format {fmt!r}")
     if ok is False or not Path(path).is_file():
         raise DocumentError(f"the {spec.name} file could not be written: '{Path(path)}'")
-    return {"exported": str(Path(path).resolve()), "format": fmt}
+    return {"exported": str(Path(path).resolve()), "format": fmt, **left_out}
 
 
 @command(mutates=False, category="document")

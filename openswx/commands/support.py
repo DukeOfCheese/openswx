@@ -11,6 +11,7 @@ import zipfile
 from contextlib import nullcontext
 from pathlib import Path
 
+from openswx.core.assembly import NO_BODY, NO_SOLIDS
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import encode_shape
 from openswx.core.geom import edge_ref, face_ref
@@ -120,8 +121,8 @@ def _open_sldasm_native(p: Path):
 
 
 # what is said of a component that is not shown as in the file: the kind, its mark in the tree, how many have it
-_IMPORT_ISSUES = {"no_body": ("No stored body", "without a stored body"),
-                  "surfaces": ("No solid bodies", "with surfaces only"),
+_IMPORT_ISSUES = {"no_body": (NO_BODY, "without a stored body"),
+                  "surfaces": (NO_SOLIDS, "with surfaces only"),
                   "invalid": ("Invalid solid geometry", "with a solid that fails its check"),
                   "other": ("Another configuration is shown", "shown in another configuration, the only one stored"),
                   "cut": ("An assembly cut is missing", "shown whole, because a cut made in the assembly could not be read")}
@@ -139,7 +140,7 @@ def _assemble(p: Path, tree: dict, embedded):
     parts, placed, failed, hidden = {}, {}, [], []
     marked: dict[str, list[str]] = {k: [] for k in _IMPORT_ISSUES}
     comps = [c for c in tree["components"] if not c["suppressed"]]
-    cuts, not_cut = _assembly_cuts(p, tree, comps, embedded)
+    cuts, not_cut = _assembly_cuts(p, tree, embedded)
     for i, c in enumerate(comps):
         name = c["name"]
         jobs.progress(i / len(comps), f"reading component {name} ({i + 1} of {len(comps)})")
@@ -163,7 +164,9 @@ def _assemble(p: Path, tree: dict, embedded):
             continue
         source, config, data, issues = parts[key]
         # placed directly (Euler angles lose information at gimbal lock), and all of them before anything is solved
-        comp = Component(name, copy.deepcopy(data), None, [*Rotation.from_matrix(c["rotation"]).as_rotvec(), *c["translation"]], True)
+        # (the parts' colours of single faces, a list as long as the part has faces, are never changed in place: not copied)
+        own = copy.deepcopy(data, {id(item): item for item in data["appearance"]["faces"]})
+        comp = Component(name, own, None, [*Rotation.from_matrix(c["rotation"]).as_rotvec(), *c["translation"]], True)
         comp.source.holder = weakref.ref(asm)
         if c["exclude_from_bom"]:
             comp.raw["exclude_from_bom"] = True
@@ -185,55 +188,89 @@ def _assemble(p: Path, tree: dict, embedded):
         asm.save_display_state("Imported", hidden)
     asm.evaluate()
     jobs.progress(1.0, "reading the mates")
-    notes, all_mates = _import_sldasm_mates(asm, p, placed, tree["configuration_id"])
+    notes, all_mates, held = _import_sldasm_mates(asm, p, placed, tree["configuration_id"])
     asm._undo.clear()  # (opening is no step to undo)
     asm.dirty = True
     said = [f"{len(failed)} of {len(comps)} components could not be opened and are left out: "
             + "; ".join(failed[:5]) + (f"; and {len(failed) - 5} more" if len(failed) > 5 else "")] if failed else []
-    said += [f"{len(names)} {'component is' if len(names) == 1 else 'components are'} {_IMPORT_ISSUES[k][1]}: "
-             + ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "") for k, names in marked.items() if names]
+    said += [_said_of(names, _IMPORT_ISSUES[k][1]) for k, names in marked.items() if names]
     said += tree["notes"] + not_cut + ([] if all_mates else notes[:1])
+    if held:
+        said.append(_said_of(held, "kept fixed, because solving the mates would move parts"))
     if said:
         asm._extra = {**getattr(asm, "_extra", {}), "import_warning": ". ".join(said)}
     return asm, tree["notes"] + not_cut + notes, failed
 
 
-def _assembly_cuts(p: Path, tree: dict, comps: list[dict], embedded) -> tuple[dict, list[str]]:
+def _said_of(names: list[str], what: str) -> str:
+    return (f"{len(names)} {'component is' if len(names) == 1 else 'components are'} {what}: {', '.join(names[:5])}"
+            f"{f' and {len(names) - 5} more' if len(names) > 5 else ''}")
+
+
+def _surfaces_left_out(doc) -> dict:
+    """What the reply of a command that uses the solids of the document `doc` says of an assembly's components that are
+    made of surfaces only."""
+    names = [n for n, _ in doc.surface_shapes()] if getattr(doc, "kind", "part") == "assembly" else []
+    return {"warning": _said_of(names, "left out, having surfaces and no solid")} if names else {}
+
+
+def _assembly_cuts(p: Path, tree: dict, embedded) -> tuple[dict, list[str]]:
     """What the cuts made in the assembly `p` and its subassemblies leave of their own components, {component: (file of the
-    assembly, stream, what it holds or None)}, and what to say of a subassembly whose cuts could not be read. Each file is
-    read once for a configuration, and only one whose tree says that it has cuts."""
-    from openswx.exchange.sldprt import assembly_cuts, read_streams
+    assembly, stream, what it holds or None)}, and what to say of cuts that are not shown. Each file is read once, and only one
+    whose tree says that it has cuts."""
+    from openswx.exchange.sldprt import assembly_cuts
+    from openswx.system import jobs
     owners = {s["name"]: s for s in tree["subassemblies"] if s["cuts"] and not s["suppressed"]}
     if tree["cuts"]:
         owners[""] = {"path": str(p), "virtual": (), "configuration_id": tree["configuration_id"]}
     held: dict[str, dict] = {}  # assembly -> {(id, name in it): component}
-    for c in comps if owners else ():
+    gone, out_of_scope = set(), set()  # (id, name in its assembly) of suppressed components; names of those no cut may go through
+    for c in tree["components"] if owners else ():
         owner, _, name = c["name"].rpartition("/")
-        if owner in owners and c["type"] == "PART" and c["id"] is not None:
+        if c["id"] is None:
+            continue
+        if owner in owners and c["type"] == "PART":
             held.setdefault(owner, {})[c["id"], name] = c["name"]
-    wanted: dict[tuple, set] = {}  # (file, virtual documents, configuration) -> all that is asked of it
-    for owner, parts in held.items():
-        o = owners[owner]
-        wanted.setdefault((o["path"], o["virtual"], o["configuration_id"]), set()).update(parts)
-    read, why = {}, {}
-    for key, instances in wanted.items():
-        path, virtual, config = key
+            if not c["in_scope"]:
+                out_of_scope.add(c["name"])
+        if c["suppressed"]:
+            gone.add((c["id"], name))
+    wanted: dict[tuple, dict] = {}  # (file, virtual documents) -> {configuration: all that is asked of it}
+    for owner, o in owners.items():
+        wanted.setdefault((o["path"], o["virtual"]), {}).setdefault(o["configuration_id"], set()).update(held.get(owner, ()))
+    read, why, unused = {}, {}, {}
+    for (path, virtual), configs in wanted.items():
+        jobs.progress(None, "reading the cuts made in the assembly")
         try:
             if path is None:
                 raise ValueError("its file was not found")
-            if config is None or config < 0:
-                raise ValueError("its configuration is not known")
             source = embedded.file(path, virtual)
-            read[key] = {k: (source, *v) for k, v in assembly_cuts(read_streams(source), config, instances).items()}
+            streams = embedded.read(source)
         except (OSError, ValueError) as exc:
-            why[key] = str(exc)
+            why.update({(path, virtual, config): str(exc) for config in configs})
+            continue
+        for config, instances in configs.items():
+            jobs.progress(None)
+            key = (path, virtual, config)
+            try:
+                if config is None or config < 0:
+                    raise ValueError("its configuration is not known")
+                bodies, unused[key] = assembly_cuts(streams, config, instances, gone)
+                read[key] = {k: (source, *v) for k, v in bodies.items()}
+            except ValueError as exc:
+                why[key] = str(exc)
+        del streams
     out, notes = {}, []
-    for owner, parts in held.items():
-        o = owners[owner]
-        key = (o["path"], o["virtual"], o["configuration_id"])
+    for owner, o in owners.items():
+        key, called = (o["path"], o["virtual"], o["configuration_id"]), shareask.shown(owner or p.name)
         if key in why:
-            notes.append(f"the cuts made in {owner or p.name} are not shown: {o.get('not_looked_at') or why[key]}")
-        out.update({parts[k]: v for k, v in read.get(key, {}).items()})
+            notes.append(f"the cuts made in {called} are not shown: {o.get('not_looked_at') or why[key]}")
+        if unused.get(key):
+            notes.append(f"{called} has cuts through {unused[key]} more {'part' if unused[key] == 1 else 'parts'}, for example in a "
+                         f"subassembly, that could not be matched and are not shown")
+        parts = held.get(owner, {})
+        out.update({parts[k]: v for k, v in read.get(key, {}).items()
+                    if k in parts and (v[2] is not None or parts[k] not in out_of_scope)})
     return out, notes[:5] + ([f"and in {len(notes) - 5} more"] if len(notes) > 5 else [])
 
 
@@ -241,10 +278,10 @@ def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, i
     """(the file its faces are named in, the configuration shown, what an assembly keeps of the part, what is not as in the
     file: keys of _IMPORT_ISSUES) for the component `c` of `sldprt.assembly_tree`. cut: what a cut in an assembly leaves of
     it (`_assembly_cuts`); where that cannot be read, the part is shown as its own file has it."""
-    from openswx.exchange.sldprt import EmptyPartition, component_configuration, file_properties, read_streams
+    from openswx.exchange.sldprt import EmptyPartition, component_configuration, file_properties
     source = embedded.file(c["path"], c["virtual"])
     part = PartDocument(Path(c["stored_path"].replace(chr(92), "/")).stem if c["virtual"] else Path(c["path"]).stem)
-    streams, config, body, issues = read_streams(source), None, None, []
+    streams, config, body, issues = embedded.read(source), None, None, []
     try:
         config, other = component_configuration(streams, [(c["configuration"], c["configuration_id"]), c["linked_configuration"]])
         body = _cut_body(part, cut, embedded, Path(source).name) if cut is not None else None
@@ -285,8 +322,16 @@ def _cut_body(part, cut: tuple, embedded, source: str) -> str | None:
     return file
 
 
-def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[list[str], bool]:
-    """Rebuild the mates of the configuration `config`; returns (what to say of them, whether all were imported).
+# mm, and 0.001 of a turned axis (0.06 degrees). Where the mates hold as saved, solving still shifts a part a little along what they
+# leave free. That is no reason to fix it: it may be anywhere there. 0.1 mm is the medium general tolerance of the smallest
+# parts (ISO 2768-1), so nobody can take it for a move. In the samples such shifts are at most 0.04, and the next is 1.3,
+# where a part slides or turns to another place.
+DRIFT = 0.1
+
+
+def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[list[str], bool, list[str]]:
+    """Rebuild the mates of the configuration `config`; returns (what to say of them, whether all were imported, the
+    components kept fixed because solving would move parts).
     A mated entity is named in the file by a face (its SOLIDWORKS face id:
     FACE_ID_2001 attributes in the part's Parasolid data, matched to the component's face by position), a
     component reference plane / origin, or nothing (the assembly's own planes / origin). Mates on edges and
@@ -294,7 +339,7 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
     positions satisfy every mate, so the first candidate pair (in the order the file's entity hint suggests)
     on which the mate holds there is taken. Distance / angle values are measured there; for edges and vertices
     the value must be one of the numbers in the mate's record (several edges of a face can hold a distance).
-    Mated components are then freed (all but the first) unless solving would move anything."""
+    Mated components are then freed (all but the first) unless solving would move one visibly (DRIFT)."""
     import itertools
     import math
     import numpy as np
@@ -304,7 +349,7 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
     try:
         mates = assembly_mates(str(p), config)
     except Exception as exc:
-        return [f"mates not read: {exc}"], False
+        return [f"mates not read: {exc}"], False, []
     notes, ids_cache, done = [], {}, 0
     frame = asm.component(ASSEMBLY)
     SUPPORTED = ("coincident", "concentric", "parallel", "perpendicular", "distance", "angle", "tangent")
@@ -457,6 +502,9 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
             notes.append(f"mate {m['name']} ({m['class']}) not imported")
             continue
         absent = list(dict.fromkeys(r["component"] for r in m["refs"] if r["component"] not in placed))
+        if len({r["component"] for r in m["refs"]}) < len(m["refs"]) and not width:
+            notes.append(f"mate {m['name']}: names {m['refs'][0]['component']} on both sides (not imported)")
+            continue
         if absent:
             notes.append(f"mate {m['name']}: {', '.join(absent)} not placed with a body")
             continue
@@ -512,12 +560,13 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
         mated.update((a["component"], b["component"]))
         done += 1
     mated.discard(ASSEMBLY)
+    held = []
     if done:
         before = {c.name: c.x.copy() for c in asm.components}
         ground = asm.components[0].name
-        for c in asm.components:
-            if c.name in mated and c.name != ground and c.name not in anchored:
-                c.fixed = False
+        loose = [c for c in asm.components if c.name in mated and c.name != ground and c.name not in anchored]
+        for c in loose:
+            c.fixed = False
         try:
             asm.solve()
 
@@ -530,12 +579,14 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
             moved = float("inf")
         for c in asm.components:  # (as the file has them: the trial moves them within its tolerance too)
             c.x[:] = before[c.name]
-            c.fixed = c.fixed or moved > 1e-4
-        asm.evaluate()
-        if moved > 1e-4:  # (mm) the imported mates do not hold the saved positions: keep everything fixed
+        if asm.evaluate()["failing"] or moved > DRIFT:
+            held = [c.name for c in loose]
+            for c in loose:
+                c.fixed = True
+            asm.evaluate()
             notes.append("mates imported, components kept fixed (solving them would move parts)")
     notes.insert(0, f"{done} of {len(expanded)} mates imported")
-    return notes, done == len(expanded)
+    return notes, done == len(expanded), held
 
 
 class _Renamed:

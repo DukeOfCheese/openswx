@@ -18,6 +18,7 @@ from openswx.commands.support import (
     _line_dimension,
     _new_balloon,
     _next_ann,
+    _surfaces_left_out,
     _views_edit,
 )
 from openswx.session import (
@@ -48,7 +49,8 @@ def create_drawing(path: str | None = None, sheet: SheetSize = "A3",
                    projection: Literal["third", "first"] = "third", scale: float | None = None) -> dict:
     """Make Drawing from Part/Assembly: Front, Top, Right (third angle) or Left (first angle) and Isometric
     views with hidden lines, overall dimensions and a title block, as an SVG sheet. Writes the SVG to `path`
-    if given; scale is chosen automatically unless given (e.g. 0.5 for 1:2)."""
+    if given; scale is chosen automatically unless given (e.g. 0.5 for 1:2). `warning` names an
+    assembly's components made of surfaces only: a drawing shows solids."""
     from openswx.drawing.drawing import make_drawing
     d = make_drawing(APP.active_doc, sheet, projection, scale)
     if path:
@@ -57,7 +59,8 @@ def create_drawing(path: str | None = None, sheet: SheetSize = "A3",
             p = safefile.with_ext(p, ".svg")
         p.write_text(d["svg"], encoding="utf-8")
         d["path"] = str(p.resolve())
-    return {k: v for k, v in d.items() if k != "svg"} | ({"svg_length": len(d["svg"])} if path else {"svg": d["svg"]})
+    return {k: v for k, v in d.items() if k != "svg"} | ({"svg_length": len(d["svg"])} if path else {"svg": d["svg"]}) \
+        | _surfaces_left_out(APP.active_doc)
 
 
 @command(category="drawing")
@@ -213,7 +216,8 @@ def drawing_new(sheet: SheetSize = "A3", projection: Literal["third", "first"] =
                 scale: float | None = None, standard_views: bool = True) -> dict:
     """New Drawing of the active part or assembly: one sheet; with standard_views, Front, Top, the side view
     (Right in third angle, Left in first) and an Isometric, scaled to fit (scale e.g. 0.5 = 1:2). Replaces the
-    document's automatic drawing; views are then added, moved and edited with the drawing_* commands."""
+    document's automatic drawing; views are then added, moved and edited with the drawing_* commands. `warning` names an
+    assembly's components made of surfaces only: a drawing shows solids."""
     from openswx.drawing.drawing_sheets import new_drawing
     d = APP.active_doc
     try:
@@ -227,7 +231,7 @@ def drawing_new(sheet: SheetSize = "A3", projection: Literal["third", "first"] =
         return st
     out = _drawing_edit(f)
     return {"sheets": [x["name"] for x in out["sheets"]], "views": [v["id"] for v in out["sheets"][0]["views"]],
-            "scale": out["sheets"][0]["scale"]}
+            "scale": out["sheets"][0]["scale"], **_surfaces_left_out(d)}
 
 
 @command(category="drawing")
@@ -303,7 +307,8 @@ def drawing_sheet_properties(name: str | None = None, size: SheetSize | None = N
 def drawing_add_view(orientation: Literal["front", "back", "top", "bottom", "left", "right", "isometric", "dimetric",
                                           "trimetric"], x: float, y: float, scale: float | None = None) -> dict:
     """Model View: a view of the model from a standard orientation, centred at sheet (x, y) mm on the active
-    sheet; scale None uses the sheet scale."""
+    sheet; scale None uses the sheet scale. `warning` names an assembly's components made of surfaces only: a drawing
+    shows solids."""
     def f(st, DS):
         sh = DS.active_sheet(st)
         v = {"id": DS.next_id(st, "Drawing View"), "kind": "model", "orientation": orientation, "x": x, "y": y,
@@ -311,7 +316,7 @@ def drawing_add_view(orientation: Literal["front", "back", "top", "bottom", "lef
         sh["views"].append(v)
         DS.view_geometry(APP.active_doc, st, v)
         return v
-    return {"view": _views_edit(f)}
+    return {"view": _views_edit(f), **_surfaces_left_out(APP.active_doc)}
 
 
 @command(category="drawing")

@@ -125,7 +125,7 @@ Import a STEP (.step/.stp), IGES, BREP, Parasolid (.x_t/.x_b), SOLIDWORKS part (
 export_file(path: str, format: str | None = None)
 ```
 
-Export the active part's (or assembly's) bodies to a file. format: "step", "iges" (solids), "stl", "3mf" (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export); without format it is inferred from the path's extension. Returns {"exported": path, "format": id}.
+Export the active part's (or assembly's) bodies to a file. format: "step", "iges" (solids), "stl", "3mf" (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export); without format it is inferred from the path's extension. Returns {"exported": path, "format": id, "warning": names an assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids}.
 
 ### `list_file_formats` *(read-only)*
 
@@ -1468,7 +1468,7 @@ Cosmetic Thread on a cylindrical face ('FaceN', a hole or a shaft): label like '
 defeature(max_hole_diameter: float | None = None, max_fillet_radius: float | None = None)
 ```
 
-Defeature: a simplified copy of the active part (or of the whole assembly) as a new part document: holes up to max_hole_diameter and fillets up to max_fillet_radius removed (defaults scale with the size), for sharing a model without its details. Returns {document: its name, faces_before, faces_after, model}.
+Defeature: a simplified copy of the active part (or of the whole assembly) as a new part document: holes up to max_hole_diameter and fillets up to max_fillet_radius removed (defaults scale with the size), for sharing a model without its details. Returns {document: its name, faces_before, faces_after, model, warning (names an assembly's components made of surfaces only, which are left out)}.
 
 
 ## Bodies
@@ -2279,7 +2279,7 @@ Smart Fasteners: find the cylindrical holes of `component`, pick the ISO size wh
 check_interference()
 ```
 
-Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded view is ignored: the components are checked where they are assembled.
+Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded view is ignored: the components are checked where they are assembled. `warning` names the components made of surfaces only, which have no volume to check.
 
 ### `hole_series`
 
@@ -2525,7 +2525,7 @@ Electrical: the connectors, harness routes and from-to wire list of the active a
 create_drawing(path: str | None = None, sheet: SheetSize = 'A3', projection: Literal['third', 'first'] = 'third', scale: float | None = None)
 ```
 
-Make Drawing from Part/Assembly: Front, Top, Right (third angle) or Left (first angle) and Isometric views with hidden lines, overall dimensions and a title block, as an SVG sheet. Writes the SVG to `path` if given; scale is chosen automatically unless given (e.g. 0.5 for 1:2).
+Make Drawing from Part/Assembly: Front, Top, Right (third angle) or Left (first angle) and Isometric views with hidden lines, overall dimensions and a title block, as an SVG sheet. Writes the SVG to `path` if given; scale is chosen automatically unless given (e.g. 0.5 for 1:2). `warning` names an assembly's components made of surfaces only: a drawing shows solids.
 
 ### `drawing_settings`
 
@@ -2589,7 +2589,7 @@ Delete a note, datum, GD&T frame, surface finish or weld symbol, or balloon from
 drawing_new(sheet: SheetSize = 'A3', projection: Literal['third', 'first'] = 'third', scale: float | None = None, standard_views: bool = True)
 ```
 
-New Drawing of the active part or assembly: one sheet; with standard_views, Front, Top, the side view (Right in third angle, Left in first) and an Isometric, scaled to fit (scale e.g. 0.5 = 1:2). Replaces the document's automatic drawing; views are then added, moved and edited with the drawing_* commands.
+New Drawing of the active part or assembly: one sheet; with standard_views, Front, Top, the side view (Right in third angle, Left in first) and an Isometric, scaled to fit (scale e.g. 0.5 = 1:2). Replaces the document's automatic drawing; views are then added, moved and edited with the drawing_* commands. `warning` names an assembly's components made of surfaces only: a drawing shows solids.
 
 ### `drawing_add_sheet`
 
@@ -2629,7 +2629,7 @@ Sheet Properties of the active sheet: name, size, scale (views without their own
 drawing_add_view(orientation: Literal['front', 'back', 'top', 'bottom', 'left', 'right', 'isometric', 'dimetric', 'trimetric'], x: float, y: float, scale: float | None = None)
 ```
 
-Model View: a view of the model from a standard orientation, centred at sheet (x, y) mm on the active sheet; scale None uses the sheet scale.
+Model View: a view of the model from a standard orientation, centred at sheet (x, y) mm on the active sheet; scale None uses the sheet scale. `warning` names an assembly's components made of surfaces only: a drawing shows solids.
 
 ### `drawing_projected_view`
 
@@ -3014,7 +3014,7 @@ Evaluate > Curvature: maximum principal curvature (1/mm) per tessellation vertex
 section_view(plane: str = 'Front', offset: float = 0.0, flip: bool = False)
 ```
 
-Evaluate > Section View: cut plane ('Front'/'Top'/'Right', a reference plane or 'FaceN') offset along its normal; returns the plane and the cross-section cap mesh and area.
+Evaluate > Section View: cut plane ('Front'/'Top'/'Right', a reference plane or 'FaceN') offset along its normal; returns the plane and the cross-section cap mesh and area. `warning` names an assembly's components made of surfaces only, which have no cross-section.
 
 ### `section_properties` *(read-only)*
 

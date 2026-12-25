@@ -573,6 +573,7 @@ def _numbers(comps: list[int]) -> list[int]:
     return [6 * i + k for i in comps for k in range(6)]
 
 
+NO_BODY, NO_SOLIDS = "No stored body", "No solid bodies"  # marks of an imported component (its `raw["import_issue"]`)
 MET = 1e-6  # a mate's largest residual when it counts as met
 
 
@@ -1876,7 +1877,7 @@ class AssemblyDocument(sources.HasPath):
         inv = c.location().inverse()
         for f in cuts:
             res = out.cut(_cut_tool(f, self).moved(inv))
-            out = Compound(list(res.solids())) if res is not None else out
+            out = out if res is None else Compound(list(res.solids())) if out.solids() else res  # (or a cut of surfaces)
         if len(cache) > max(64, 4 * len(self.components)):
             cache.clear()
         cache[key] = (body, out)
@@ -2234,6 +2235,35 @@ class AssemblyDocument(sources.HasPath):
     def body(self):
         return self._one_body("_body", [s for c, s in self.world_shapes() if not c.envelope])  # (envelopes are reference only)
 
+    def surface_shapes(self) -> list:
+        """[(component's name, shape)] of the components made of surfaces only, those in subassemblies included, placed as
+        `body` has the others: `body` holds solids and has none of these."""
+        out = []
+        for c in self.components:
+            if c.envelope:
+                continue
+            doc, _mirror = self._source_and_mirror(c, True)
+            if isinstance(doc, AssemblyDocument):
+                inside = [(f"{c.name}/{n}", s) for n, s in doc.surface_shapes()]
+            else:
+                inside = [(c.name, doc.body)] if doc is not None and doc.body is not None and not doc.body.solids() else []
+            off = self._explode_offset(c.name) if inside else None
+            for name, shape in inside:
+                shape = self._modified_body(c, shape, _mirror).moved(c.location(self.shown_pose(c)))
+                out.append((name, shape.moved(Location(Vector(*off))) if off.any() else shape))
+        return out
+
+    def _import_issue(self, c) -> dict:
+        """{"import_issue": what is not as in the SOLIDWORKS file}, while it holds: the part can have got a body since."""
+        issue = c.raw.get("import_issue")
+        if not isinstance(issue, str):
+            return {}
+        if NO_BODY in issue or NO_SOLIDS in issue:
+            body = self._local_body(c)
+            now = {NO_BODY: body is None, NO_SOLIDS: body is not None and not body.solids()}
+            issue = ". ".join(x for x in issue.split(". ") if now.get(x, True))
+        return {"import_issue": issue} if issue else {}
+
     def _one_body(self, use: str, shapes: list):
         """The shapes as one body: the same one while nothing in it changed, as a part has between rebuilds."""
         if not shapes:
@@ -2307,7 +2337,7 @@ class AssemblyDocument(sources.HasPath):
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
                 "components": [{"name": c.name, "fixed": c.fixed is True, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
                                 "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
-                                **({"import_issue": c.raw["import_issue"]} if isinstance(c.raw.get("import_issue"), str) else {}),
+                                **self._import_issue(c),
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,

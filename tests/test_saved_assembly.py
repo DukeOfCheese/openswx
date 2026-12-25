@@ -181,6 +181,80 @@ def test_a_component_without_a_stored_body_stays_in_the_tree_and_the_bom(tmp_pat
     assert "import_issue" not in S.call("get_model", {})["components"][1]
 
 
+def test_the_mark_of_a_part_without_a_body_goes_when_it_gets_one(tmp_path):
+    _part(tmp_path, "block", {0: "cut_thru"})
+    _part(tmp_path, "ghost", {0: ""})
+    S.call("open_part", {"path": _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "p": "block.SLDPRT", "g": "ghost.SLDPRT"}, [
+        ("part", "p", {}, []), ("ghost", "g", {}, []), ("top", "a", {}, [_ref("block", "part"), _ref("ghost", "ghost")])]))})
+    assert S.call("get_model", {})["components"][1]["import_issue"] == "No stored body"
+    S.call("edit_in_context", {"component": "ghost-1"})
+    sketch = S.call("create_sketch", {"plane": "Top"})["sketch"]
+    S.call("sketch_rectangle", {"sketch": sketch, "corner1": [0, 0], "corner2": [10, 10]})
+    S.call("extrude", {"sketch": sketch, "depth": 5})
+    assert "import_issue" not in S.call("return_to_assembly", {})["components"][1] and _volumes()["ghost-1"] == pytest.approx(500)
+
+
+def _with_a_sheet(folder: Path, monkeypatch) -> None:
+    """The block, and 50 mm above it a sheet of 10 x 20 mm that is a component of its own."""
+    from build123d import Face
+    _part(folder, "block", {0: "cut_thru"})
+    _part(folder, "sheet", {0: "cut_thru"})
+    real = support._read_foreign
+    monkeypatch.setattr(support, "_read_foreign", lambda path, config: (Face.make_rect(10, 20), []) if "sheet" in path else real(path, config))
+    S.call("open_part", {"path": _write(folder / "asm.SLDASM", _xml({"a": "asm.SLDASM", "p": "block.SLDPRT", "s": "sheet.SLDPRT"}, [
+        ("part", "p", {}, []), ("sheet", "s", {}, []), ("top", "a", {}, [_ref("block", "part"), _ref("sheet", "sheet", at=(0, 0, 50))])]))})
+
+
+@pytest.mark.parametrize("ext", ["step", "iges", "brep", "stl", "glb"])
+def test_a_component_of_surfaces_is_exported(tmp_path, monkeypatch, ext):
+    _with_a_sheet(tmp_path, monkeypatch)
+    r = S.call("export_file", {"path": str(tmp_path / f"out.{ext}")})
+    assert "warning" not in r
+    if ext in ("step", "brep", "iges"):
+        from build123d import import_brep, import_step
+        out = support._read_iges(r["exported"])[0] if ext == "iges" else (import_step if ext == "step" else import_brep)(r["exported"])
+        assert sum(f.area for f in out.faces()) - sum(f.area for s in out.solids() for f in s.faces()) == pytest.approx(200)
+        assert max(f.center().Z for f in out.faces()) == pytest.approx(50)
+    elif ext == "stl":  # (80 bytes, the count of triangles, 50 bytes for each: normal and corners; two of them are the sheet)
+        raw = Path(r["exported"]).read_bytes()
+        n = struct.unpack_from("<I", raw, 80)[0]
+        assert sum(raw[84 + 50 * k:134 + 50 * k][20:24] == struct.pack("<f", 50) for k in range(n)) == 2
+    else:  # (without the sheet there are two triangles less)
+        import json
+
+        def corners(path) -> int:
+            raw = Path(path).read_bytes()
+            data = json.loads(raw[20:20 + struct.unpack_from("<I", raw, 12)[0]])
+            return sum(data["accessors"][p["indices"]]["count"] for m in data["meshes"] for p in m["primitives"])
+        S.call("delete_component", {"name": "sheet-1"})
+        assert corners(r["exported"]) - corners(S.call("export_file", {"path": str(tmp_path / "less.glb")})["exported"]) == 6
+
+
+def test_what_uses_solids_names_the_components_of_surfaces(tmp_path, monkeypatch):
+    _with_a_sheet(tmp_path, monkeypatch)
+    said = "1 component is left out, having surfaces and no solid: sheet-1"
+    for command, args in (("export_file", {"path": str(tmp_path / "out.x_t")}), ("export_file", {"path": str(tmp_path / "out.3mf")}),
+                          ("check_interference", {}), ("section_view", {}), ("section_properties", {}), ("create_drawing", {}),
+                          ("drawing_new", {}), ("drawing_add_view", {"orientation": "top", "x": 50, "y": 50}), ("defeature", {})):
+        assert S.call(command, args)["warning"] == said, command
+    assert "warning" not in S.call("section_view", {})  # (the simplified part is the active document now)
+
+
+def test_components_share_the_colours_they_do_not_change(tmp_path, monkeypatch):
+    """What is as long as the part has faces is in memory once, and still each component's list is its own."""
+    path = _two_configurations(tmp_path)
+    _part(tmp_path, "block", {0: "cut_thru"})
+    real = support._sw_properties
+
+    def coloured(part, *args):
+        real(part, *args)
+        part.appearance["faces"] = [{"index": 0, "ref": {"kind": "face"}, "color": "#ff0000"}]
+    monkeypatch.setattr(support, "_sw_properties", coloured)
+    S.call("open_part", {"path": path})
+    a, b = (c.part["appearance"]["faces"] for c in S.APP.asm.components)
+    assert a is not b and a[0] is b[0]
+
+
 def test_a_part_of_surfaces_is_shown(tmp_path, monkeypatch):
     from build123d import Face
     _part(tmp_path, "block", {0: "cut_thru"})
@@ -251,6 +325,139 @@ def test_virtual_components_have_limits(tmp_path, monkeypatch):
     monkeypatch.setattr(limits, "MAX_EMBEDDED", 1000)
     with pytest.raises(S.CommandError, match="over the limit"):
         S.call("open_part", {"path": _nested(tmp_path)})
+
+
+def test_a_subassembly_in_its_own_file_hands_its_hidden_state_down(tmp_path):
+    _part(tmp_path, "block", {0: "cut_thru"})
+    _write(tmp_path / "group.SLDASM", _xml({"g": "group.SLDASM", "p": "block.SLDPRT"},
+                                           [("part", "p", {}, []), ("group", "g", {}, [_ref("block", "part")])]))
+    path = _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "g": "group.SLDASM"}, [
+        ("group", "g", {}, []), ("top", "a", {}, [_ref("group", "group", swHidden="YES"), _ref("group", "group", 2)])]))
+    m = S.call("open_part", {"path": path})["model"]
+    assert [c["name"] for c in m["components"]] == ["group-1/block-1", "group-2/block-1"]
+    assert m["hidden_components"] == ["group-1/block-1"]
+
+
+def test_one_embedded_document_has_the_limits_of_a_file(tmp_path, monkeypatch):
+    """Also when all of them together may be larger."""
+    pin = _sw_package({"Contents/Config-0-Partition": _partition("cut_thru")})
+    inner = _sw_package({"VirtualComp/Pin-sldprt": pin, **{f"x{i}": bytes(100_000) for i in range(4)}})
+    top = tmp_path / "top.SLDASM"
+    top.write_bytes(_sw_package({"VirtualComp/Sub-sldasm": inner}))
+    names = ("Sub^top.SLDASM", "Pin^Sub.SLDPRT")
+    assert Path(sldprt.Embedded(tmp_path).file(str(top), names)).read_bytes() == pin
+    monkeypatch.setattr(limits, "MAX_TOTAL", 300_000)
+    monkeypatch.setattr(limits, "MAX_EMBEDDED", 1_200_000)
+    with pytest.raises(ValueError, match="more than 300000 bytes"):
+        sldprt.Embedded(tmp_path).file(str(top), names)
+    monkeypatch.setattr(limits, "MAX_TOTAL", 1000)
+    with pytest.raises(ValueError, match="more than 1000 bytes"):
+        sldprt.Embedded(tmp_path).cut("Attachments/Config-0_caBodyPartition_1", _partition("cut_thru"))
+
+
+def test_a_file_is_read_once_for_all_its_configurations(tmp_path, monkeypatch):
+    """1,000 names that it does not have: one read, and a few notes with short names."""
+    _part(tmp_path, "block", {0: "cut_thru"})
+    _write(tmp_path / "group.SLDASM", _xml({"g": "group.SLDASM", "p": "block.SLDPRT"},
+                                           [("part", "p", {}, []), ("group", "g", {}, [_ref("block", "part")])], [(0, "Only", "group", True)]))
+    n = 1000
+    path = _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "g": "group.SLDASM"}, [
+        ("group", "g", {}, []), ("top", "a", {}, [_ref("group", "group", i + 1, swConfigurationName=f"{i}" + "x" * 200) for i in range(n)])]))
+    read = []
+    real = sldprt.read_streams
+    monkeypatch.setattr(sldprt, "read_streams", lambda p, *a: read.append(Path(p).name) or real(p, *a))
+    tree = sldprt.assembly_tree(path)
+    assert len(tree["components"]) == n and sorted(read) == ["asm.SLDASM", "group.SLDASM"]
+    assert len(tree["notes"]) == 6 and tree["notes"][5] == "and 995 more like these" and max(map(len, tree["notes"])) < 200
+    monkeypatch.setattr(limits, "MAX_TREE_XML", (tmp_path / "asm.SLDASM").stat().st_size)
+    with pytest.raises(ValueError, match="bytes of XML"):
+        sldprt.assembly_tree(path)
+
+
+def _cancelled(monkeypatch, after: int) -> list:
+    """Cancel is pressed after so many reports of progress."""
+    from openswx.system import jobs
+    calls = []
+
+    def progress(*args):
+        calls.append(args)
+        if len(calls) > after:
+            raise jobs.Cancelled("cancelled")
+    monkeypatch.setattr(jobs, "progress", progress)
+    return calls
+
+
+def test_the_cuts_of_many_configurations_are_read_once_and_can_be_cancelled(tmp_path, monkeypatch):
+    from openswx.system import jobs
+    _part(tmp_path, "block", {0: "cut_thru"})
+    _write(tmp_path / "group.SLDASM", _xml({}, []))
+    says = {"swAssemblyFeatureEffectedComponents": "p"}
+    path = _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "g": "group.SLDASM", "p": "block.SLDPRT"}, [
+        ("part", "p", {}, []), *((f"m{i}", "g", {**says, "swConfigurationId": i}, [_ref("block", "part", swID="1")]) for i in range(100)),
+        ("top", "a", {}, [_ref("group", f"m{i}", i + 1) for i in range(100)])]))
+    tree = sldprt.assembly_tree(path)
+    read = []
+    real = sldprt.read_streams
+    monkeypatch.setattr(sldprt, "read_streams", lambda p, *a: read.append(Path(p).name) or real(p, *a))
+    assert support._assembly_cuts(Path(path), tree, sldprt.Embedded(tmp_path)) == ({}, []) and read == ["group.SLDASM"]
+    with monkeypatch.context() as m:
+        calls = _cancelled(m, after=10)
+        with pytest.raises(jobs.Cancelled):
+            support._assembly_cuts(Path(path), tree, sldprt.Embedded(tmp_path))
+        assert len(calls) == 11
+        with pytest.raises(jobs.Cancelled):
+            sldprt.assembly_tree(path)
+
+
+def test_a_part_read_for_each_configuration_counts_each_time(tmp_path, monkeypatch):
+    path = _two_configurations(tmp_path)
+    _part(tmp_path, "block", {0: "cut_thru"})
+    monkeypatch.setattr(limits, "MAX_OPENED", 100)
+    with pytest.raises(S.CommandError, match="over the limit"):
+        S.call("open_part", {"path": path})
+
+
+def test_a_virtual_component_that_is_not_there_is_looked_for_once(tmp_path, monkeypatch):
+    top = tmp_path / "top.SLDASM"
+    top.write_bytes(_sw_package({f"VirtualComp/{i}-sldprt": b"x" for i in range(20)}))
+    docs = sldprt.Embedded(tmp_path)
+    calls = []
+    for name in ("_one", "_own_name"):
+        real = getattr(sldprt.Embedded, name)
+        monkeypatch.setattr(sldprt.Embedded, name, lambda *a, name=name, real=real: calls.append(name) or real(*a))
+    for _ in range(3):
+        with pytest.raises(ValueError, match="the virtual component Pin is not stored"):
+            docs.file(str(top), ("Pin^top.SLDPRT",))
+    assert calls == ["_one"] + ["_own_name"] * 20
+    with pytest.raises(ValueError, match="not stored"):  # (another name: the documents are not read again)
+        docs.file(str(top), ("Nut^top.SLDPRT",))
+    assert calls[21:] == ["_one"]
+    with pytest.raises(ValueError, match="longer than 1000"):
+        docs.file(str(top), ("P" * 1001,))
+
+
+def test_what_unpacked_the_documents_is_let_go(tmp_path):
+    import gc
+    import weakref
+    docs = sldprt.Embedded(tmp_path)
+    (tmp_path / "top.SLDASM").write_bytes(_sw_package({"VirtualComp/Pi-sldprt": _sw_package({"nothing": b"x"})}))
+    with pytest.raises(ValueError):
+        docs.file(str(tmp_path / "top.SLDASM"), ("Pin^top.SLDPRT",))
+    gone = weakref.ref(docs)
+    del docs
+    gc.collect()
+    assert gone() is None
+
+
+def test_the_length_of_a_components_name_has_a_limit(tmp_path):
+    """With the names of the subassemblies it is in."""
+    def tree(name: str) -> str:
+        return _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "g": "group.SLDASM", "p": "block.SLDPRT"}, [
+            ("part", "p", {}, []), ("group", "g", {}, [_ref("block", "part")]), ("top", "a", {}, [_ref(name, "group")])]))
+    [c] = sldprt.assembly_tree(tree("A" * (4096 - len("-1/block-1"))))["components"]
+    assert len(c["name"]) == 4096
+    with pytest.raises(ValueError, match="longer than 4096"):
+        sldprt.assembly_tree(tree("A" * 4096))
 
 
 def test_a_virtual_component_that_is_not_in_the_file_is_said(tmp_path):
@@ -375,8 +582,10 @@ def test_a_width_mate_centres_two_parts(tmp_path, order):
     S.call("move_component", {"name": "cyl-2", "position": [200, 12, 0]})
     assert S.APP.asm.component("cyl-2").x[4] == pytest.approx(0, abs=1e-6)  # (solving brings it back)
     S.call("close_document", {})
-    r = S.call("open_part", {"path": _cylinders(tmp_path, width(0), refs)}, "ui")  # (one face named twice)
-    assert r["model"]["mates"] == [] and r["warning"] == "0 of 1 mates imported"
+    # one face named twice, and where the "middle" of that face is in the middle of the other part
+    S.call("open_part", {"path": _cylinders(tmp_path, width(0), [refs[0], _ref("cyl", "part", 2, at=(200, 15, 0))])}, "ui")
+    r = S.call("get_model", {})
+    assert r["mates"] == [] and r["import_warning"] == "0 of 1 mates imported"
 
 
 def test_a_mate_inside_a_subassembly(tmp_path):
@@ -432,6 +641,88 @@ def test_a_face_made_from_another_one_is_told_from_it():
     assert (ref["derived"], ref["numbers"], ref["previous"]) == (31, [32, 0, 0], [])
 
 
+@pytest.mark.parametrize("inner,count", [("{}, ", 1), ("moDerivedSurfIdRep_c,31,<{}>, ", 0)])
+def test_a_face_that_was_not_made_from_another_one_is_not_taken_for_one(tmp_path, inner, count):
+    """No feature 31 made a face of the cylinder: its cap 32,1 is not the face that is meant."""
+    mates = (_tag(b"moMateCoincident") + _text("Coincident1") + _text(inner.format(_cap(1).strip(", "))) + _text("cyl-1@asm")
+             + _text(_cap(0)) + _text("cyl-2@asm"))
+    path = _cylinders(tmp_path, mates, [_ref("cyl", "part"), _ref("cyl", "part", 2, at=(0, 30, 0))])
+    assert len(S.call("open_part", {"path": path})["model"]["mates"]) == count
+
+
+NAMED, FILED = 0x8009, 0x800f  # (references to the classes of what has a mate's name and a document's)
+
+
+def _string(text: str, holder: int = 0) -> bytes:
+    """A string as SOLIDWORKS writes it: the class of what holds it, a mark, how long it is, UTF-16."""
+    return struct.pack("<H", holder) + b"\xff\xfe\xff" + bytes([len(text)]) + text.encode("utf-16-le")
+
+
+def _pair(name: str, a: str, b: str, *after: bytes) -> bytes:
+    return bytes(4) + _string(name, NAMED) + _string(_cap(1)) + _string(a) + _string(_cap(0)) + _string(b) + b"".join(after)
+
+
+@pytest.mark.parametrize("after", [("E:\\old\\cyl.SLDPRT", "cyl"), ("E:\\old\\cyl.SLDPRT",), ("E:\\old\\cyl.SLDPRT", "cyl", "Default"),
+                                   ("Default",), ()])
+def test_a_documents_strings_do_not_take_a_mates_name(tmp_path, after):
+    """After a mate can come the documents it uses: a path, a name or a configuration, or any of them. Whatever comes, the
+    next mate starts with its own name, however it is called."""
+    names = ["Coincident1", "7", "Käfig", "Coincident4"]
+    documents = b"".join(_string(t, FILED) for t in after)
+    raw = _tag(b"moMateCoincident") + b"".join(
+        _pair(n, f"cyl-{k}@asm", f"cyl-{k + 1}@asm", documents, bytes(4), _string("D1", NAMED)) for k, n in enumerate(names, 1))
+    refs = [_ref("cyl", "part", k + 1, at=(0, 30 * k, 0)) for k in range(5)]
+    r = S.call("open_part", {"path": _cylinders(tmp_path, raw, refs)}, "ui")
+    assert [(m["name"], m["a"]["component"], m["b"]["component"]) for m in r["model"]["mates"]] == \
+        [(n, f"cyl-{k}", f"cyl-{k + 1}") for k, n in enumerate(names, 1)]
+    assert "warning" not in r and r["notes"][0] == "4 of 4 mates imported"
+
+
+def test_several_references_in_one_string_and_a_folder_of_mates():
+    """The lines of one string are the references before a component; the end of a folder in the tree is no mate."""
+    raw = (_tag(b"moMateCoincident") + bytes(4) + _string("Coincident1", NAMED) + _string(_cap(1) + "\n" + _cap(0)) + _string("cyl-1@asm")
+           + b"\0\0\x22\x80" + _string("Pins", NAMED) + b"\0\0\x22\x80" + _string("Folder1___EndTag___", NAMED))
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sldprt, "read_streams", lambda p: {"Contents/Config-0-MatesList": raw})
+        [mate] = sldprt.assembly_mates("a.SLDASM")
+    [ref] = mate["refs"]
+    assert (mate["name"], ref["numbers"], ref["previous"]) == ("Coincident1", [32, 0, 0], [([32, 1, 0], None)])
+
+
+def test_a_default_name_is_a_mate_also_right_after_a_document():
+    """In a list whose strings have no stated class."""
+    raw = (_tag(b"moMateCoincident") + _text("Coincident1") + _text(_cap(1)) + _text("cyl-1@asm") + _text("E:\\old\\cyl.SLDPRT")
+           + _text("Coincident2") + _text(_cap(1)) + _text("cyl-2@asm"))
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sldprt, "read_streams", lambda p: {"Contents/Config-0-MatesList": raw})
+        assert [x["name"] for x in sldprt.assembly_mates("a.SLDASM")] == ["Coincident1", "Coincident2"]
+
+
+def test_a_mate_between_a_component_and_itself_is_refused(tmp_path):
+    raw = _tag(b"moMateParallel") + _pair("Parallel1", "cyl-1@asm", "cyl-1@asm")
+    r = S.call("open_part", {"path": _cylinders(tmp_path, raw, [_ref("cyl", "part"), _ref("cyl", "part", 2, at=(0, 30, 0))])}, "ui")
+    assert r["model"]["mates"] == [] and "mate Parallel1: names cyl-1 on both sides (not imported)" in r["notes"]
+
+
+@pytest.mark.parametrize("shift,fixed", [(0.0, False), (0.05, False), (0.2, True)])
+def test_components_stay_free_when_solving_hardly_moves_them(tmp_path, monkeypatch, shift, fixed):
+    """The mate leaves the second cylinder free to slide. Where solving ends is not where it is shown."""
+    from openswx.core.assembly import AssemblyDocument
+    real = AssemblyDocument.solve
+
+    def solve(self, *args, **kwargs):
+        out = real(self, *args, **kwargs)
+        for c in self.components:
+            c.x[3] += 0.0 if c.fixed else shift
+        return out
+    monkeypatch.setattr(AssemblyDocument, "solve", solve)
+    raw = _tag(b"moMateCoincident") + _pair("Coincident1", "cyl-1@asm", "cyl-2@asm")
+    r = S.call("open_part", {"path": _cylinders(tmp_path, raw, [_ref("cyl", "part"), _ref("cyl", "part", 2, at=(0, 30, 0))])}, "ui")
+    assert [c["fixed"] for c in r["model"]["components"]] == [True, fixed] and not r["model"]["errors"]
+    assert [c.x[3:].tolist() for c in S.APP.asm.components] == [[0, 0, 0], [0, 30, 0]]
+    assert r.get("warning") == ("1 component is kept fixed, because solving the mates would move parts: cyl-2" if fixed else None)
+
+
 def test_of_two_files_of_one_name_in_subfolders_the_first_is_taken(tmp_path):
     for sub, case in (("one", "cut_blind8"), ("two", "cut_thru")):
         (tmp_path / sub).mkdir()
@@ -461,7 +752,7 @@ def _cut_group(folder: Path, record: bytes, bodies: dict, listed=True, scope=Tru
     it. listed: whether the outer file has the group's components too. scope: whether the group says it has cuts."""
     _part(folder, "block", {0: "cut_blind8"})
     refs = [_ref("block", "part", 1, swID="12"), _ref("block", "part", 2, at=(200, 0, 0), swID="15")]
-    says = {**_config("Cut", 3), **({"swAssemblyFeatureEffectedComponents": "p"} if scope else {})}
+    says = {**_config("Cut", 3), **({"swAssemblyFeatureEffectedComponents": "p" if scope is True else scope} if scope else {})}
     _write(folder / Path(group).name, _xml({"g": "group.SLDASM", "p": "block.SLDPRT"}, [("part", "p", {}, []), ("group", "g", says, refs)],
                                            [(3, "Cut", "group", True)]),
            **{"Contents/Config-3-Attachment": record, **{"Attachments/" + k: v for k, v in bodies.items()}})
@@ -487,8 +778,35 @@ def test_a_cut_made_in_an_assembly_is_only_in_the_component_it_goes_through(tmp_
 @pytest.mark.parametrize("record", [_cut(12, "block-2", BODY), _cut(15, "block-1", BODY), _cut(15, "block-2", BODY.replace("-3_", "-9_")),
                                     _cut(12, "block-1", "x") + _cut(15, "block-2", BODY), _cut(15, "block-2", BODY)[:-9], b""])
 def test_a_record_that_names_no_single_component_changes_nothing(tmp_path, record):
+    """The body that is stored for a cut is nobody's then, which is said."""
     r = S.call("open_part", {"path": _cut_group(tmp_path, record, {BODY: _partition("cut_thru")})}, "ui")
-    assert list(_volumes().values()) == pytest.approx([BLIND] * 3) and "warning" not in r
+    assert list(_volumes().values()) == pytest.approx([BLIND] * 3)
+    assert r["warning"] == ("group-1 has cuts through 1 more part, for example in a subassembly, that could not be matched and are "
+                            "not shown")
+
+
+@pytest.mark.parametrize("suppressed", [False, True])
+def test_a_cut_through_a_part_in_a_subassembly_is_said_unless_it_is_suppressed(tmp_path, suppressed):
+    """The outer assembly's own cut goes through a part of the group. It is not shown, and nobody is told of a part that is
+    not there; nor of the body for another configuration."""
+    _part(tmp_path, "block", {0: "cut_blind8"})
+    body = BODY.replace("-3_", "-0_")
+    refs = [_ref("block", "part", 1, swID="12"), _ref("block", "part", 2, swID="15", swSuppressed="YES" if suppressed else "NO")]
+    path = _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "g": "group.SLDASM", "p": "block.SLDPRT"}, [
+        ("part", "p", {}, []), ("group", "g", {}, refs),
+        ("top", "a", {"swAssemblyFeatureEffectedComponents": "p"}, [_ref("group", "group", swID="7")])]),
+        **{"Contents/Config-0-Attachment": _cut(15, "block-2", body), "Attachments/" + body: _partition("cut_thru"),
+           "Attachments/" + BODY: _partition("cut_thru")})
+    r = S.call("open_part", {"path": path}, "ui")
+    assert list(_volumes().values()) == pytest.approx([BLIND] * (1 if suppressed else 2))
+    assert suppressed == ("warning" not in r) and (suppressed or "asm.SLDASM has cuts through 1 more part" in r["warning"])
+
+
+def test_a_part_that_no_cut_may_go_through_has_no_mark(tmp_path):
+    """The record of a part outside the cuts' scope names a body that is not in the file: nothing is missing."""
+    path = _cut_group(tmp_path, _cut(15, "block-2", BODY), {}, scope="other")
+    r = S.call("open_part", {"path": path}, "ui")
+    assert "warning" not in r and [c.get("import_issue") for c in r["model"]["components"]] == [None] * 3
 
 
 @pytest.mark.parametrize("case", ["missing", "damaged", "two bodies"])
