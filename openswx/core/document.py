@@ -683,7 +683,7 @@ class PartDocument(sources.HasPath):
             ev = Evaluator(self.variables)
             ev.values.update(self.dim_values)
             value = ev.eval(expr)
-        except EquationError as exc:
+        except (ValueError, ArithmeticError, TypeError) as exc:  # (an unknown name, the root of a negative number, 1/0)
             if kind != "dim" or expr is own:
                 raise DocumentError(f"{target} has no value to keep: {exc}") from exc
             value = slot["value"]  # (the size it had before the equation)
@@ -714,7 +714,7 @@ class PartDocument(sources.HasPath):
         if not formula:
             try:
                 value = float(value)
-            except ValueError:
+            except (TypeError, ValueError):
                 raise DocumentError(f"{value!r} is not a number; a formula starts with '='") from None
         if configurations is not None and not configurations:
             raise DocumentError("choose at least one configuration")

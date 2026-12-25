@@ -6,6 +6,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+Typed sketch dimensions work again, open documents and the parts of assemblies are kept when names, tabs or files clash,
+and openswx asks before it reads files on a network share. Study results, toolpaths, cut lists and tolerances are
+corrected, large assemblies are much faster, and openswx starts with less memory.
+
 ### Added
 
 - **Files on network shares.** When a file uses parts on a network share you have not allowed, openswx asks first: open
@@ -60,7 +64,8 @@ formats or commands; files are migrated automatically and the change is listed h
   since. They take back the assembly's own steps only.
 - A recovered assembly keeps the changes its parts' files do not have: saving puts them in a new file beside the assembly
   and names it.
-- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. It replaces no file that is a
+- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. A part changed inside a
+  subassembly is packed as the subassembly's file has it: save the subassembly first. It replaces no file that is a
   part's own, is open or holds something else: it names those files and writes nothing. It packs openswx files only.
 - Closing the tab of a part that has no file of its own yet leaves the open assembly that uses it as it is, and the
   question on closing says so. A damaged part file no longer takes the place of the copy an assembly has. When an assembly
