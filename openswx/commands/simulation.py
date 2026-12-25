@@ -228,7 +228,8 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies,
     springs, bolts and frictionless contact; a study whose loads can push a component away, tip it over an edge or
     roll it (contact only pushes, along its normal) is refused, naming the component, and so is contact between faces
-    that wrap round, such as a pin in a hole (simulation_add_bolt joins those), or that does not settle. auto = tetrahedral when it is installed.
+    that wrap round, such as a pin in a hole (simulation_add_bolt joins those), or that does not settle.
+    When the forces of the solution do not balance the loads it gives an error instead of a result. auto = tetrahedral when it is installed.
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()

@@ -1615,3 +1615,209 @@ def test_a_drawing_shows_geometric_tolerances_finish_and_welds_as_typed(units):
     call("drawing_add_weld_symbol", {"x": 150, "y": 60, "leader": [140, 80], "size": "1/4", "length": "2-6"})
     svg = call("create_drawing", {})["svg"]
     assert ">Ra 1.6<" in svg and ">1/4<" in svg and ">2-6<" in svg
+
+
+# --- statics: what the parts have to stand on
+
+def joint(a, b, axis, kn, kt=0.0, **more):
+    return {"a": a, "b": b, "axis": list(axis), "kn": kn, "kt": kt, **more}
+
+
+def solve_study(mesh, solids, contacts, fixed, loads, h, joints=()):
+    """As solve_loads, with springs and bolts too."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    return solve(Compound(list(solids)), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, fixed, loads, h,
+                 connectors=[{"a": a, "b": b, "axis": [*a.normal_at(a.center())], "contact": True} for a, b in contacts] + list(joints))
+
+
+def loaded_roller(off, bottom=0.0, kind="roller"):
+    """Radius 8, resting at that height, with its load on a boss that far off its middle: (solid, round face)."""
+    from build123d import Rot, Sphere
+    whole = Pos(0, 0, bottom + 8) * (Sphere(8) if kind == "ball" else Rot(90, 0, 0) * Cylinder(8, 20))
+    top = ((whole & Pos(0, 0, bottom) * Box(30, 30, 14.5, align=LOW)) + Pos(off, 0, bottom + 14) * Box(4, 8, 5, align=LOW)).solids()[0]
+    return top, max((f for f in top.faces() if f.geom_type.name != "PLANE"), key=lambda f: f.area)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("voxel", 6.0)])
+@pytest.mark.parametrize("where", ["bottom to top", "between the faces"])
+def test_a_spring_that_only_pulls_down_does_not_stop_a_side_load(mesh, h, where):
+    """A block on another, pressed on with 1000 N and held by a spring that has no stiffness across it. 300 N to the side
+    disappeared: the reaction was 1000 N straight up, at a safety factor of 55."""
+    low, high = Box(24, 24, 20, align=LOW), Pos(0, 0, 20) * Box(20, 20, 10, align=LOW)
+    ends = (side(low, -1), side(high, 1)) if where == "bottom to top" else (side(low, 1), side(high, -1))
+    study = lambda push: solve_study(mesh, (low, high), [(side(low, 1), side(high, -1))], [side(low, -1)],  # noqa: E731
+                                     [(side(high, 1), (push, 0, -1000))], h, [joint(*ends, (0, 0, 1), 1e5)])
+    assert study(0)["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+    for push in (1, 50, 300):
+        with pytest.raises(ValueError, match=r"body 2 is not held: the loads make it slide along \[1, 0, 0\]"):
+            study(push)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 7.0), ("voxel", 4.0)])
+@pytest.mark.parametrize("off", [0, 1, 3])
+def test_a_load_on_the_slab_under_a_roller_does_not_hold_the_roller(mesh, h, off):
+    """100 N that far off its middle, on a loose slab with 10 kN: the slab's load excused the roller's, which moved 1 to 6 mm."""
+    bed, slab = Pos(0, 0, -8) * Box(90, 60, 8, align=LOW), Box(70, 40, 10, align=LOW)
+    top, curve = loaded_roller(off, 10)
+    study = (mesh, (bed, slab, top), [(side(bed, 1), side(slab, -1)), (side(slab, 1), curve)], [side(bed, -1)],
+             [(side(top, 1), (0, 0, -100)), (side(slab, 1, "Y"), (0, 0, -5000)), (side(slab, -1, "Y"), (0, 0, -5000))], h)
+    if off:
+        with pytest.raises(ValueError, match="body 3 is not held: the loads make it turn or tip over"):
+            solve_study(*study)
+    else:
+        assert solve_study(*study)["reaction"] == pytest.approx([0, 0, 10100], abs=1e-2)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 7.0), ("voxel", 4.0)])
+@pytest.mark.parametrize("off", [0, 1, 3])
+def test_pressing_on_its_ends_does_not_hold_a_roller(mesh, h, off):
+    """A held wall at one end and a loose block with 5 kN at the other. Without friction they push along the roller, and
+    nothing stops it from turning about itself."""
+    bed, wall, pusher = Pos(0, 0, -8) * Box(60, 60, 8, align=LOW), Pos(0, -15, 0) * Box(30, 10, 20, align=LOW), Pos(0, 20, 0) * Box(14, 20, 14, align=LOW)
+    top, curve = loaded_roller(off)
+
+    def end(sol, way):
+        return max((f for f in sol.faces() if f.geom_type.name == "PLANE" and way * f.normal_at().Y > 0.9), key=lambda f: f.area)
+    study = (mesh, (bed, top, wall, pusher), [(side(bed, 1), curve), (end(wall, 1), end(top, -1)), (end(pusher, -1), end(top, 1)),
+                                             (side(bed, 1), side(pusher, -1))], [side(bed, -1), side(wall, -1)],
+             [(side(top, 1), (0, 0, -100)), (side(pusher, 1), (0, 0, -100)), (side(pusher, 1, "Y"), (0, -5000, 0))], h)
+    if off:
+        with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+            solve_study(*study)
+    else:
+        assert solve_study(*study)["reaction"] == pytest.approx([0, 5000, 200], abs=1e-2)
+
+
+@pytest.mark.parametrize("off", [0, 2])
+def test_a_plate_on_a_round_post_stands_only_on_its_top(off):
+    """A plate over a held bar of radius 20. Loaded 2 mm to the side it tilts, and slides off: contact has no friction."""
+    from build123d import Rot
+    bar = (Pos(0, 0, 0) * Rot(90, 0, 0) * Cylinder(20, 20) & Pos(0, 0, 5) * Box(60, 60, 30, align=LOW)).solids()[0]
+    curve = next(f for f in bar.faces() if f.geom_type.name == "CYLINDER")
+    plate = (Pos(0, 0, 20) * Box(30, 16, 5, align=LOW) + Pos(off, 0, 25) * Box(4, 8, 4, align=LOW)).solids()[0]
+    study = ("voxel", (bar, plate), [(side(plate, -1), curve)], [side(bar, -1)], [(side(plate, 1), (0, 0, -100))], 2.5)
+    if off:
+        with pytest.raises(ValueError, match="body 2 is not held: the loads make it turn or tip over"):
+            solve_study(*study)
+    else:
+        assert solve_study(*study)["reaction"] == pytest.approx([0, 0, 100], abs=1e-3)
+
+
+@pytest.mark.parametrize("off", [2.0, 5.4])
+def test_a_wide_dome_rocks_until_it_stands(off):
+    """Radius 109 on a plate, its load at most 21 mm up: it stands off R / (R - 21) = 1.24 off from its middle, which is well
+    inside the dome."""
+    from build123d import Sphere
+    dome = (Pos(0, 0, 119) * Sphere(109) & Pos(0, 0, 10) * Box(28, 28, 17.6, align=LOW)).solids()[0]
+    dome = (dome + Pos(off, 0, 25.6) * Box(4, 8, 5, align=LOW)).solids()[0]
+    curve = next(f for f in dome.faces() if f.geom_type.name == "SPHERE")
+    plate = Box(60, 60, 10, align=LOW)
+    r = solve_study("voxel", (plate, dome), [(side(plate, 1), curve)], [side(plate, -1)], [(side(dome, 1), (0, 0, -43))], 4.0)
+    assert r["reaction"] == pytest.approx([0, 0, 43], abs=1e-4)
+
+
+@pytest.mark.parametrize("turn, h", [((17, 33, -41), 4.0), ((20, -10, 5), 3.0), ((20, -10, 5), 3.5)])
+def test_a_load_on_a_small_tilted_face_in_the_voxel_mesh(turn, h):
+    """10 N on a boss of 6 x 8 mm. Set at an angle, part of it was put on voxels with next to nothing in them: 0.004, 51 and
+    90 mm. The beam bends by F l^3 / (48 E I) = 1e-4 mm if it only stands on its ends."""
+    from build123d import Location
+    place = Location((3, 4, 5), turn)
+    low, high = Box(30, 30, 15, align=LOW), (Pos(0, 0, 15) * Box(44, 20, 8, align=LOW) + Pos(5, 0, 23) * Box(6, 8, 4, align=LOW)).solids()[0]
+    down = tuple((place * Pos(0, 0, -10)).position - place.position)
+    try:
+        r = solve_study("voxel", (place * low, place * high), [(place * side(low, 1), place * side(high, -1))], [place * side(low, -1)],
+                        [(place * side(high, 1), down)], h)
+    except ValueError as e:
+        assert "so there is no result to give" in str(e)
+        return
+    assert r["max_displacement"] < 1e-3
+    assert r["reaction"] == pytest.approx([-c for c in down], abs=1e-3)
+
+
+@pytest.mark.parametrize("decimals, down", [(2, 10), (2, 1000), (4, 10)])
+def test_loads_that_cancel_but_for_their_rounding(decimals, down):
+    """1000 N against three times 333.33: 0.01 N is left over, and each of the three may be off by half of its last decimal."""
+    bed, block_ = Pos(0, 0, -8) * Box(60, 60, 8, align=LOW), Box(20, 30, 20, align=LOW)
+    for y in (-10, 0, 10):
+        block_ = block_ + Pos(11, y, 0) * Box(2, 6, 20, align=LOW)
+    block_ = block_.solids()[0]
+    ends = [f for f in block_.faces() if f.normal_at(f.center()).X > 0.9 and abs(f.center().X - 12) < 1e-6]
+    loads = [(side(block_, 1), (0, 0, -down)), (side(block_, -1, "X"), (1000, 0, 0)), *((f, (-round(1000 / 3, decimals), 0, 0)) for f in ends)]
+    r = solve_study("voxel", (bed, block_), [(side(bed, 1), side(block_, -1))], [side(bed, -1)], loads, 5.0)
+    assert r["reaction"] == pytest.approx([0, 0, down], abs=0.02)
+
+
+@pytest.mark.parametrize("preload", [0, 1000])
+def test_a_joint_on_too_few_nodes_gives_an_error_and_not_a_wrong_reaction(preload):
+    """A bolt in a 3 mm hole in 8 mm voxels ties one line of nodes, and the block can swing on it. 10 N to the side came out as a
+    reaction of 95 N."""
+    hole = lambda z, high: Pos(0, 0, z) * Cylinder(1.5, high, align=LOW)  # noqa: E731
+    low, high = (Box(30, 30, 20, align=LOW) - hole(0, 20)).solids()[0], (Pos(0, 0, 22) * Box(30, 30, 10, align=LOW) - hole(22, 10)).solids()[0]
+    walls = [next(f for f in b.faces() if f.geom_type.name == "CYLINDER") for b in (low, high)]
+    study = lambda h: solve_study("voxel", (low, high), [], [side(low, -1)], [(side(high, 1, "X"), (10, 0, -100))], h,  # noqa: E731
+                                  [joint(*walls, (0, 0, 1), 1e5, 1e5, preload=preload)])
+    with pytest.raises(ValueError, match="do not balance in the solution|is not held"):
+        study(8.0)
+    assert study(3.0)["reaction"] == pytest.approx([-10, 0, 100], abs=1e-3)
+
+
+@pytest.mark.parametrize("size", [0.05, 1.0, 50.0])
+@pytest.mark.parametrize("load", [1e-3, 1e3, 1e7])
+def test_the_edge_is_where_it_is_at_any_size_and_load(size, load):
+    """Blocks of 1 mm to 2 m. The load is a hundredth of the block inside the edge, or as far outside."""
+    from openswx.analysis.statics import Study
+
+    def study(x, others=()):
+        """A 20 x 20 plate, held, and a block on it with its load at x; the edge is at 10."""
+        def corners(x0, x1, z0, z1):
+            return np.array([(x, y, z) for x in (x0, x1) for y in (-10, 10) for z in (z0, z1)], float) * size
+        coords = np.vstack([corners(-10, 10, 0, 20), corners(-10, 30, 20, 40)])
+        body, F = np.repeat([0, 1], 8), np.zeros((16, 3))
+        top = np.array([9, 11, 13, 15])  # (the four at z = 40, two at x = -10 and two at 30)
+        F[top, 2] = -load * np.array([(30 - x) / 80] * 2 + [(x + 10) / 80] * 2)
+        from scipy.sparse import csr_matrix
+        points = np.array([(x_, y, 20.0) for x_ in (-10, 10) for y in (-10, 10)]) * size
+        rows, cols, vals = [], [], []
+        for k, p in enumerate(points):  # each corner of the overlap, in the edges of both bodies through it
+            for nodes, sign in ((np.nonzero((body == 0) & (coords[:, 2] > 19 * size))[0], -1), (np.nonzero((body == 1) & (coords[:, 2] < 21 * size))[0], 1)):
+                line = nodes[np.abs(coords[nodes, 1] - p[1]) < 1e-9 * size]
+                lo, hi = coords[line, 0]
+                for node, w in zip(line, ((hi - p[0]) / (hi - lo), (p[0] - lo) / (hi - lo))):
+                    rows.append(k)
+                    cols.append(3 * node + 2)
+                    vals.append(sign * w)
+        contact = {"B": csr_matrix((vals, (rows, cols)), shape=(4, 48)), "at": points, "gap": np.zeros(4),
+                   "pairs": [{"rows": slice(0, 4), "bodies": [0, 1], "faces": (None, None), "ax": np.array([0, 0, 1.0]), "round": False,
+                              "first": np.ones(4, bool)}]}
+        return Study(coords, body, ["plate", "block"], np.arange(0, 8, 2), [], F.ravel(), [(1, np.array([x, 0, 40.0]) * size, np.array([0, 0, -load]))],
+                     4 * size, contact)
+    F = study(9.8).balance().reshape(-1, 3)
+    assert F[8:].sum(axis=0) == pytest.approx([0, 0, -load], rel=1e-9, abs=1e-9 * load)
+    with pytest.raises(ValueError, match="block is not held: the loads make it turn or tip over"):
+        study(10.2).balance()
+
+
+def test_a_result_that_something_else_holds_up_is_an_error():
+    """The forces are added up after the solution: a hundredth of the load on a node that nothing holds is not let pass."""
+    from openswx.analysis.statics import Study
+    coords = np.array([(x, y, z) for x in (0, 10) for y in (0, 10) for z in (0, 10)], float)
+    F, left = np.zeros((8, 3)), np.zeros((8, 3))
+    F[1::2, 2], left[::2, 2] = -25, 25
+    study = Study(coords, np.zeros(8, int), ["block"], [0, 2, 4, 6], [], F.ravel(), [(0, np.array([5, 5, 10.0]), np.array([0, 0, -100.0]))], 5.0)
+    none = np.zeros(24)
+    assert study.check_result(none, left.ravel(), none) == pytest.approx([0, 0, 100])
+    left[0, 2], left[1, 2] = 24, 1
+    with pytest.raises(ValueError, match="the forces on block do not balance in the solution"):
+        study.check_result(none, left.ravel(), none)
+
+
+@pytest.mark.parametrize("value, size, error", [(866.03, 1000, 0.005), (-0.5, 1000, 0.01), (0.0, 1e5, 1e-7), (1e5, 1e5, 1e-7),
+                                                (866.0254037844386, 1000, 1e-9)])
+def test_how_far_off_a_typed_number_may_be(value, size, error):
+    """Half of its last decimal, and at most a hundred thousandth of the load. Zero, a whole number and a computed one are exact."""
+    from openswx.analysis.statics import typed_error
+    assert typed_error(value, size) == pytest.approx(error, rel=1e-6)

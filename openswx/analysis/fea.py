@@ -159,253 +159,49 @@ def material_stresses(vm: np.ndarray, region: np.ndarray, yields: list | None) -
     return [(name, np.nonzero(region == k)[0], vm[region == k]) for k, (name, _ys) in enumerate(yields or [])]
 
 
-def _rigid(coords: np.ndarray, body: np.ndarray, n: int) -> tuple[np.ndarray, float]:
-    """The motions of n rigid bodies as columns of (3 nodes, 6 n): along x, y, z and round them, for each body. Also the
-    size of the model: rotations are in units of it, to compare with translations."""
-    x = coords - coords.mean(axis=0)
-    size = float(np.abs(x).max()) or 1.0
-    x = x / size
-    R = np.zeros((len(coords), 3, 6 * n))
-    for q in range(n):
-        own, c = body == q, 6 * q
-        R[own, :, c:c + 3] = np.eye(3)
-        X, Y, Z = x[own].T
-        R[own, 1, c + 3], R[own, 2, c + 3] = -Z, Y
-        R[own, 2, c + 4], R[own, 0, c + 4] = -X, Z
-        R[own, 0, c + 5], R[own, 1, c + 5] = -Y, X
-    return R.reshape(-1, 6 * n), size
+def connector_axis(con: dict) -> np.ndarray:
+    """The unit axis of a spring or bolt connector: x when none was given."""
+    ax = np.asarray(con.get("axis") if con.get("axis") is not None else [1.0, 0.0, 0.0], float)
+    return ax / np.linalg.norm(ax)
 
 
-def _spring_rates(tie: dict, coords: np.ndarray, body: np.ndarray, n: int, size: float) -> np.ndarray:
-    """How fast a connector's springs stretch with the bodies' rigid motions (6 n), each at one place halfway between its
-    ends. The solver's springs join nodes some way apart, and turning two bodies together stretches those: as if a hand
-    held them up. A real connector turns with the bodies, and does not keep the pair of them from tipping."""
-    rows = []
-    x = (tie["at"] - coords.mean(axis=0)) / size
-    for way in tie["ways"]:
-        row = np.hstack([np.tile(way, (len(x), 1)), np.cross(x, way)])
-        out = np.zeros((len(x), n, 6))
-        out[np.arange(len(x)), body[tie["a"]]] -= row
-        out[np.arange(len(x)), body[tie["b"]]] += row
-        rows.append(out.reshape(len(x), -1))
-    return np.concatenate(rows)
-
-
-def _unresisted(flat: np.ndarray, fixed, ties: list, B=None) -> np.ndarray:
-    """The rigid motions that neither the fixed nodes, the connectors nor the contacts B (taken to hold both ways) resist.
-    ties: of each connector its matrix, or its _spring_rates()."""
-    dofs = 3 * np.asarray(sorted(fixed), int)[:, None] + np.arange(3)
-    f = flat[dofs.ravel()]
-    Q = f.T @ f / max(1, len(dofs))
-    for K in ties:
-        Q += K.T @ K / len(K) if isinstance(K, np.ndarray) else flat.T @ (K @ flat)
-    if B is not None and B.shape[0]:
-        g = B @ flat
-        Q += g.T @ g / len(g)
-    w, v = np.linalg.eigh((Q + Q.T) / 2)
-    return v[:, w < 1e-9 * w[-1]]
-
-
-def _way(motion: np.ndarray, coords: np.ndarray, body: np.ndarray, size: float) -> tuple[int, np.ndarray, bool]:
-    """Of a rigid motion: the body that moves most, the way its middle goes, and whether it turns more than it slides."""
-    each = motion.reshape(-1, 6)
-    q = int(np.argmax(np.linalg.norm(each, axis=1)))
-    middle = (coords[body == q].mean(axis=0) - coords.mean(axis=0)) / size
-    t = each[q, :3] + np.cross(each[q, 3:], middle)
-    return q, t, bool(np.linalg.norm(each[q, 3:]) > 0.3 * np.linalg.norm(t))
-
-
-def _own_frames(coords: np.ndarray, body: np.ndarray, n: int, size: float) -> tuple[np.ndarray, list, np.ndarray]:
-    """For each body, how fast its middle goes and how fast it turns over its own length (half the diagonal of its box) in
-    a rigid motion, as a matrix (6 n, 6 n); also the middles and the lengths. What works on these is a net force and a
-    net moment over that length: the same for a small body on a large one as alone, in any mesh and any unit."""
-    own, middles, lengths = np.zeros((6 * n, 6 * n)), [], np.zeros(n)
-    for q in range(n):
-        lo, hi = coords[body == q].min(axis=0), coords[body == q].max(axis=0)
-        middles.append(0.5 * (lo + hi))
-        lengths[q] = 0.5 * np.linalg.norm(hi - lo) or size
-        x, y, z = (middles[q] - coords.mean(axis=0)) / size
-        c = 6 * q
-        own[c:c + 3, c:c + 3] = np.eye(3)
-        own[c:c + 3, c + 3:c + 6] = [[0, z, -y], [-z, 0, x], [y, -x, 0]]
-        own[c + 3:c + 6, c + 3:c + 6] = np.eye(3) * lengths[q] / size
-    return own, middles, lengths
-
-
-SIDEWAYS, TIPPING = 1e-5, 1e-6  # the part of its load that may push a body a way nothing holds, and that may tip it
-OFF_MIDDLE = 0.01  # of an element: how far off the point it stands on a ball may be loaded, as the mesh places it no better
-ROUND_OFF = 1e-10  # of all loads together
-
-
-def left_over(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, rates=None) -> tuple:
-    """What the loads do that nothing balances, with each body as a rigid one. The fixed nodes and the connectors hold a
-    body both ways, a contact point only pushes: the pushes, none of them a pull, are found that balance the loads best
-    (least squares with positive unknowns, Lawson and Hanson), and the remainder is the motion that nothing stops,
-    tipping over an edge included. B and rates: as in check_held.
-
-    It is judged for each group of bodies that would move together, against the load on that group alone: a heavy part
-    elsewhere excuses nothing. Bodies are of one group when a connector, or a contact that carries load, stands in the
-    way of one moving without the other. The load on a group is the sum of the forces on it as arrows, so two that
-    oppose each other count as nothing: they press it on nothing. Or it is what its neighbours put through it, half the
-    sum of their pushes, for a part that is loaded only by those that stand on it.
-
-    Returns (motions that nothing resists even both ways, as columns of (3 nodes, motions), groups), each group with its
-    bodies, its load, the motion (6 n), and what is left over (6 n: force, and moment over the body's length, of each
-    body): slides, along those motions, and all."""
-    from scipy.optimize import nnls
-    n = len(names)
-    flat, size = _rigid(coords, body, n)
-    still = flat @ _unresisted(flat, fixed, [t["matrix"] for t in ties], B)
-    ties = [_spring_rates(t, coords, body, n, size) for t in ties]
-    ways = _unresisted(flat, fixed, ties)
-    if not ways.shape[1]:
-        return still, []
-    own = _own_frames(coords, body, n, size)[0]
-    W = own @ ways
-    ways = ways @ np.linalg.inv(np.linalg.cholesky(W.T @ W)).T
-    left = ways.T @ (flat.T @ F)
-    loose = _unresisted(flat, fixed, ties, B)
-    free = np.linalg.qr(np.linalg.lstsq(ways, loose, rcond=None)[0])[0]
-    slides = own @ ways @ (free @ (free.T @ left))
-    contact = B is not None and B.shape[0] > 0
-    G, push = np.zeros((0, 6 * n)), np.zeros(0)
-    if contact:
-        G = B @ flat if rates is None else rates
-        A = ways.T @ G.T
-        push = nnls(A, -left, maxiter=max(300, 10 * A.shape[1]))[0]
-        left = left + A @ push
-        G, push = G[push > 0], push[push > 0]
-    motion = ways @ left
-    each = [np.where(np.arange(6 * n) // 6 == q, motion, 0.0) for q in range(n)]
-    speed = [np.linalg.norm(own @ m) for m in each]
-    at = np.linalg.norm(G.reshape(len(G), n, 6)[:, :, :3], axis=2) > 1e-6  # which bodies each push is between
-    joined = np.eye(n, dtype=bool)
-    for q in range(n):
-        if speed[q] <= 1e-9 * max(speed):
-            continue
-        for row in at[(np.abs(G @ each[q]) > 1e-3 * speed[q]) & at[:, q]]:
-            joined[q, row] = True
-        for T in ties:
-            if np.linalg.norm(T @ each[q]) > 1e-3 * speed[q]:
-                joined[q, np.abs(T).reshape(len(T), n, 6).max(axis=(0, 2)) > 0] = True
-    held = np.array([np.linalg.norm(ways[6 * q:6 * q + 6]) < 1e-9 for q in range(n)])
-    joined[held], joined[:, held] = False, False
-    from scipy.sparse.csgraph import connected_components
-    kind = connected_components(joined, directed=False)[1]
-    loads = np.array([F.reshape(-1, 3)[body == q].sum(axis=0) for q in range(n)])
-    all_left = own @ motion
-    groups = []
-    for g in np.unique(kind[~held]):
-        mine = np.nonzero((kind == g) & ~held)[0]
-        pushes = 0.0
-        for q in np.setdiff1d(np.arange(n), mine):
-            between = at[:, q] & at[:, mine].any(axis=1)
-            pushes += np.linalg.norm(push[between] @ G[between][:, 6 * q:6 * q + 3])
-        only = np.isin(np.arange(6 * n) // 6, mine)
-        groups.append({"bodies": mine, "load": max(float(np.linalg.norm(loads[mine].sum(axis=0))), 0.5 * float(pushes)),
-                       "motion": np.where(only, motion, 0.0), "slides": np.where(only, slides, 0.0),
-                       "all": np.where(only, all_left, 0.0), "size": size, "free": ways @ free, "own": own})
-    return still, groups
-
-
-def _off_axis(group: dict, left: np.ndarray, motion: np.ndarray) -> float:
-    """How far a group's load passes from the axis that a motion turns it round (mm): the work of what is left over on the
-    motion, over how much it turns and the load."""
-    turn = np.linalg.norm(motion.reshape(-1, 6)[:, 3:], axis=1).max() / group["size"]
-    return float(left @ left) / (turn * group["load"]) if turn * group["load"] > 0 else math.inf
-
-
-def _take_off(F: np.ndarray, coords: np.ndarray, body: np.ndarray, n: int, left: np.ndarray, size: float) -> np.ndarray:
-    """The loads without a net force and moment on each body, (6 n) as left_over gives them. It is taken off where the body
-    is loaded, by how much: spread over the few nodes that happen to be held it made peaks of 30,000 MPa."""
-    _own, middles, lengths = _own_frames(coords, body, n, size)
-    F = F.copy()
-    for q in range(n):
-        want = left[6 * q:6 * q + 6]
-        if not want.any():
-            continue
-        nodes = np.nonzero(body == q)[0]
-        x = (coords[nodes] - middles[q]) / lengths[q]
-        J = np.zeros((len(nodes), 3, 6))
-        J[:, :, :3] = np.eye(3)
-        for k in range(3):
-            J[:, :, 3 + k] = np.cross(np.eye(3)[k], x)
-        load = np.linalg.norm(F.reshape(-1, 3)[nodes], axis=1)
-        for w in (load, np.ones(len(nodes))):  # (a body with no load of its own: over all of it)
-            if not w.any():
-                continue
-            Q = np.einsum("i,ikp,ikr->pr", w / w.sum(), J, J)
-            z = np.linalg.lstsq(Q, want, rcond=1e-9)[0]
-            if np.linalg.norm(Q @ z - want) <= 1e-6 * np.linalg.norm(want):
-                F.reshape(-1, 3)[nodes] -= (w / w.sum())[:, None] * (J @ z)
-                break
-    return F
-
-
-def check_held(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, tol: float | None = None,
-               rates=None, miss: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
-    """Refuse a study when the loads can move one of its bodies freely: such a motion has no answer (the solver's would
-    be round-off, 1e11 mm say). See left_over() for how that is found. body: the body of each node, numbered as names.
-    ties: the connectors, see unit_ties(). B: how fast each contact point opens with the nodes'
-    displacements (None: no contact); rates: the same for the bodies' rigid motions, where it is not B's.
-
-    Left over may be, of the load on the bodies that would move: SIDEWAYS along a motion that nothing resists even both
-    ways, such as a block sliding on a plate. A force typed with two decimals is off by up to 0.005 N in each direction,
-    0.0087 N in all, which is that part of 1000 N, and the least friction would hold it. And TIPPING of what has to be
-    held by pushing: the solver has only weak springs for that, and a part past an edge has to be refused, so it is as
-    little as the places of the contact points allow (1e-5 mm on a 20 mm block). tol: one number for both instead. miss:
-    how far (mm) the load may pass from the axis it would turn a body round.
-
-    Returns the motions that nothing resists and no load pushes, as the columns of (3 nodes, motions), for the solver
-    has to choose among them, see settled(); and the loads without what was left over along those."""
-    loose, groups = left_over(coords, body, names, fixed, ties, B, F, rates)
-    noise = ROUND_OFF * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
-    for g in groups:
-        slides, rest = np.linalg.norm(g["slides"]), np.linalg.norm(g["all"] - g["slides"])
-        if slides <= (tol or SIDEWAYS) * g["load"] + noise and rest <= (tol or TIPPING) * g["load"] + noise:
-            continue
-        if miss and _off_axis(g, g["all"], g["motion"]) <= miss:
-            continue
-        q, t, turns = _way(g["motion"], coords, body, g["size"])
-        how = ("turn or tip over" if turns else
-               "slide along [" + ", ".join(f"{c + 0.0:.2g}" for c in np.round(t / np.linalg.norm(t), 6)) + "]")
-        raise ValueError(f"{names[q]} is not held: the loads make it {how}, and no fixture, connector or closed contact stops "
-                         "that (contact is frictionless and only pushes): add a fixture or a connector")
-    if not groups or tol:
-        return loose, F
-    return loose, _take_off(F, coords, body, len(names), sum(g["slides"] for g in groups), groups[0]["size"])
-
-
-def balanced(coords: np.ndarray, body: np.ndarray, names: list, fixed, ties: list, B, F: np.ndarray, miss: float) -> np.ndarray:
-    """The loads, put straight above the points B that touch first where they miss them by less than that (mm). A ball
-    stands on one point, and it would roll until another one touched. A moment does it, so the force stays as it is."""
-    for g in left_over(coords, body, names, fixed, ties, B, F)[1]:
-        own, free, n = g["own"], g["free"], len(names)
-        motion = free @ (free.T @ (own.T @ g["slides"]))
-        if not g["slides"].any() or not _way(motion, coords, body, g["size"])[2] or _off_axis(g, g["slides"], motion) > miss:
-            continue
-        turns = np.concatenate([np.arange(6 * q + 3, 6 * q + 6) for q in g["bodies"]])
-        left = np.zeros(6 * n)
-        left[turns] = np.linalg.lstsq((own @ free)[turns].T, (own @ free).T @ g["slides"], rcond=1e-6)[0]
-        F = _take_off(F, coords, body, n, left, g["size"])
-    return F
-
-
-def unit_ties(con: dict, ax: np.ndarray, places: tuple, matrix) -> list:
-    """A connector for check_held, once along its axis and once across, where it has any stiffness that way: its matrix at
-    1 N/mm (a soft spring holds a body as surely as a stiff one, it only gives more), matrix(connector), and its springs:
-    places (points halfway along them, a node of the body at each end) and the ways they hold."""
+def connector_rows(con: dict, coords: np.ndarray, a: np.ndarray, share: np.ndarray, b: np.ndarray, weight: np.ndarray) -> dict:
+    """A spring or bolt connector as springs that each stretch one way, on either mesh. Node a[i] has that share of the
+    stiffness (kn along the axis, kt across it) and is tied to the point of the other face at nodes b[i] with those weights.
+    Only the ways with a stiffness are in it. Returns C, how fast each spring stretches with the nodes' displacements
+    (springs, 3 nodes), and its stiffness k: C' k C is what the solver adds; and for the statics (Study.joints) the
+    point halfway along each, the way it pulls and a node of the body at either end."""
+    from scipy.sparse import csr_matrix
+    ax = connector_axis(con)
     e1 = np.cross(ax, np.eye(3)[int(np.argmin(np.abs(ax)))])
     e1 /= np.linalg.norm(e1)
-    return [{"matrix": matrix({**con, "kn": along, "kt": across, "preload": 0.0}), "at": places[0], "a": places[1], "b": places[2], "ways": ways}
-            for along, across, k, ways in ((1.0, 0.0, con["kn"], [ax]), (0.0, 1.0, con["kt"], [e1, np.cross(ax, e1)])) if k > 0]
+    ways = [(w, k) for w, k in ((ax, con["kn"]), (e1, con["kt"]), (np.cross(ax, e1), con["kt"])) if k > 0]
+    m, nodes, coef = len(a), np.column_stack([a, b]), np.column_stack([-np.ones(len(a)), weight])
+    rows, cols, vals = [], [], []
+    for s, (way, _k) in enumerate(ways):
+        for d in range(3):
+            rows.append(np.repeat(s * m + np.arange(m), nodes.shape[1]))
+            cols.append(3 * nodes.ravel() + d)
+            vals.append(coef.ravel() * way[d])
+    empty = [np.zeros(0)]
+    C = csr_matrix((np.concatenate(vals or empty), (np.concatenate(rows or empty), np.concatenate(cols or empty))),
+                   shape=(len(ways) * m, 3 * len(coords)))
+    far = np.einsum("ip,ipd->id", weight, coords[b])
+    return {"C": C, "k": np.concatenate([k * share for _w, k in ways] or empty), "at": np.tile(0.5 * (coords[a] + far), (len(ways), 1)),
+            "way": np.repeat([w for w, _k in ways], m, axis=0).reshape(-1, 3), "a": np.tile(a, len(ways)), "b": np.tile(b[:, 0], len(ways))}
+
+
+def connector_stiffness(springs: list, nn: int):
+    """The stiffness matrix of all connectors together, from their connector_rows()."""
+    from scipy.sparse import csr_matrix, diags
+    return sum((s["C"].T @ diags(s["k"]) @ s["C"] for s in springs), csr_matrix((3 * nn, 3 * nn))).tocsr()
 
 
 def settled(free: np.ndarray, loose: np.ndarray) -> np.ndarray:
-    """The unknowns to solve for when the model has loose motions (check_held): without friction a block pressed on a
-    plate may as well lie anywhere on it, the matrix is singular, and what came out sideways was round-off. As many
-    unknowns are left out (held at zero) as there are motions, the ones that pin them best. Nothing pushes those
-    ways, so this holds no load; at_rest() then takes the motion out of the answer."""
+    """The unknowns to solve for when the model has loose motions (statics.Study.loose): without friction a block pressed on
+    a plate may as well lie anywhere on it, the matrix is singular, and what came out sideways was round-off. As many
+    unknowns are left out (held at zero) as there are motions, the ones that pin them best. The loads balance and push
+    nothing those ways, so this holds no load; at_rest() then takes the motion out of the answer."""
     if not loose.shape[1]:
         return free
     from scipy.linalg import qr
@@ -546,7 +342,7 @@ def contact_points(con: dict, h: float) -> dict:
     a grid, the outlines (their corners decide when a part tips over the edge) and, on a curved face, the crests, where
     it touches first. Nothing is taken beyond the edge of either face, and the places do not depend on which face comes
     first. Returns ax, the points on each face (a, b), the gap between them (negative where they overlap), the angle in
-    degrees between the faces there, the normal of the round face (turn), and the area each stands for."""
+    degrees between the faces there, the outward normals of both (na, nb), and the area each stands for."""
     from build123d import Plane
     ax = contact_axis(con)
     line = ax if tuple(np.round(ax, 9)) > (0, 0, 0) else -ax  # (one frame for either order)
@@ -565,7 +361,7 @@ def contact_points(con: dict, h: float) -> dict:
     boxes = [flat.to_local_coords(f).bounding_box() for f in (con["a"], con["b"])]
     lo = np.max([[b.min.X, b.min.Y] for b in boxes], axis=0)
     hi = np.min([[b.max.X, b.max.Y] for b in boxes], axis=0)
-    none = {"ax": ax, "a": np.zeros((0, 3)), "b": np.zeros((0, 3)), "gap": np.zeros(0), "angle": np.zeros(0), "turn": np.zeros((0, 3)), "area": h * h / 4}
+    none = {"ax": ax, "a": np.zeros((0, 3)), "b": np.zeros((0, 3)), "gap": np.zeros(0), "angle": np.zeros(0), "area": h * h / 4}
     if (hi - lo < -1e-6).any():
         return none
     size = np.maximum(hi - lo, 0)
@@ -576,11 +372,8 @@ def contact_points(con: dict, h: float) -> dict:
     us, vs = (np.linspace(lo[c] + inset[c], hi[c] - inset[c], n[c] + 1) for c in (0, 1))
     step = float(max(size / n))
 
-    round_b = con["b"].geom_type.name != "PLANE"
-
     def meet(uv):
-        """[(uv, height on a, height on b, gap, angle, normal)] of the places where the faces look at each other; the normal
-        is the round face's, if there is one, and points as ax does."""
+        """[(uv, height on a, height on b, gap, angle, normal of a, of b)] of the places where the faces look at each other."""
         if not len(uv):
             return []
         at = np.asarray(uv, float) @ frame[:2]
@@ -589,7 +382,7 @@ def contact_points(con: dict, h: float) -> dict:
             pairs = [(tb - ta, ta, tb, na, nb) for ta, na in ha for tb, nb in hb if na @ ax > 1e-3 and nb @ ax < -1e-3]
             if pairs:
                 g, ta, tb, na, nb = min(pairs, key=lambda c: abs(c[0]))
-                out.append((p, ta, tb, g, math.degrees(math.acos(max(-1.0, min(1.0, -(na @ nb))))), -nb if round_b else na))
+                out.append((p, ta, tb, g, math.degrees(math.acos(max(-1.0, min(1.0, -(na @ nb))))), na, nb))
             else:
                 out.append(None)
         return out
@@ -629,8 +422,8 @@ def contact_points(con: dict, h: float) -> dict:
         return none
     base = np.array([c[0] for c in got]) @ frame[:2]
     ta, tb, g, angle = (np.array([c[k] for c in got]) for k in (1, 2, 3, 4))
-    turn = np.array([c[5] for c in got])
-    return {"ax": ax, "a": base + ta[:, None] * ax, "b": base + tb[:, None] * ax, "gap": g, "angle": angle, "turn": turn,
+    na, nb = (np.array([c[k] for c in got]) for k in (5, 6))
+    return {"ax": ax, "a": base + ta[:, None] * ax, "b": base + tb[:, None] * ax, "gap": g, "angle": angle, "na": na, "nb": nb,
             "area": max(float(np.prod(size / n)), h * h / 16)}
 
 
@@ -654,24 +447,26 @@ def look_away(points: dict, con: dict, solids: list) -> bool:
 
 def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shapes) -> dict:
     """The contacts as equations: B, how fast each contact point opens with the nodes' displacements (points, 3 nodes),
-    the gap of each, its stiffness when closed (N/mm: a layer ten times as stiff as an element) and which contact it is
-    of; for a round face on a flat one also what rolls_away() needs. shapes(face, points, ax) -> (nodes, weights) of the
-    points in the mesh of the face's body, one row each. Contacts whose faces cannot press on each other are refused."""
+    the gap of each, its stiffness when closed (N/mm: a layer ten times as stiff as an element), which contact it is of, and
+    where it is (at); and for the statics (Study) the pairs, one for each contact: its rows, the two bodies and faces, the axis,
+    which points touch first and the middle of them (touch), whether a face is curved (round), how far that one's
+    normal leans off the axis at each point, and the radius of each face (negative: hollow, inf: flat).
+    shapes(face, points, ax) -> (nodes, weights) of the points in the mesh of the face's body, one row each. Contacts whose
+    faces cannot press on each other are refused."""
     from scipy.sparse import csr_matrix
-    rows, cols, vals, gaps, stiff, of = [], [], [], [], [], []
-    rollers, places = [], []
-    exact = {"turn": [], "ax": [], "at": [], "node_a": [], "node_b": []}
+    rows, cols, vals, gaps, stiff, of, at, pairs = [], [], [], [], [], [], [], []
     n = 0
     for k, con in enumerate(contacts):
         c = contact_points(con, h)
         name = con.get("name") or f"contact {k + 1}"
-        if not len(c["gap"]):
+        many = len(c["gap"])
+        if not many:
             raise ValueError(f"{name}: no part of the two faces lies over the other and looks at it, so they cannot press on each "
                              "other: pick the two faces that touch")
         if look_away(c, con, solids):
             raise ValueError(f"{name}: the two faces look away from each other, one on the far side of each body, so they cannot "
                              "press on each other: pick the two faces that touch")
-        first = first_touch({**c, "of": np.zeros(len(c["gap"]), int)}, h)
+        first = c["gap"] <= c["gap"].min() + 1e-6 * h
         angle = c["angle"][first].min()
         if angle > ONE_WAY:
             raise ValueError(f"{name}: where the two faces first touch they are {angle:.0f} degrees off each other, an edge against a "
@@ -679,101 +474,81 @@ def contacts_of(contacts: list, solids: list, h: float, E: float, nn: int, shape
                              "that the faces meet flat, or put the contact on faces that do")
         for face, points, sgn in ((con["b"], c["b"], 1.0), (con["a"], c["a"], -1.0)):
             nodes, w = shapes(face, points, c["ax"])
-            places.append((k, int(nodes[0, 0]), points))
-            row = np.repeat(n + np.arange(len(points)), nodes.shape[1])
+            row = np.repeat(n + np.arange(many), nodes.shape[1])
             for d in range(3):
                 rows.append(row)
                 cols.append(3 * nodes.ravel() + d)
                 vals.append(sgn * w.ravel() * c["ax"][d])
-        flat = [con[f].geom_type.name == "PLANE" for f in "ab"]
-        off = c["turn"] - (c["turn"] @ c["ax"])[:, None] * c["ax"]
-        lean = np.linalg.norm(off, axis=1)
-        if flat[0] != flat[1] and (lean > 0.01).any():
-            which, up = ("b", 1.0) if flat[0] else ("a", -1.0)
-            touch = c[which][first].mean(axis=0)
-            far = np.abs(((c[which] - touch) * off).sum(axis=1))[lean > 0.01] / lean[lean > 0.01] ** 2
-            rollers.append({"of": k, "touch": touch, "up": up * c["ax"], "radius": float(np.median(far)),
-                            "node": next(node for j, node, p in reversed(places) if p is c[which])})
-        many = len(c["gap"])
-        exact["turn"].append(c["turn"])
-        exact["ax"].append(np.tile(c["ax"], (many, 1)))
-        exact["at"].append(c["a" if flat[1] else "b"])  # (on the round face, if there is one)
-        for i, f in ((-2, "node_b"), (-1, "node_a")):
-            exact[f].append(np.full(many, places[i][1]))
+        middle = 0.5 * (c["a"] + c["b"])
+        touch, leans, radius = middle[first].mean(axis=0), [], []
+        for f, points, normals in (("a", c["a"], c["na"]), ("b", c["b"], c["nb"])):
+            lean = normals - (normals @ c["ax"])[:, None] * c["ax"]
+            size = np.linalg.norm(lean, axis=1)
+            on = size > 0.01
+            leans.append(lean)
+            radius.append(math.inf)
+            for _ in range(2 if con[f].geom_type.name != "PLANE" and on.any() else 0):  # its normals meet in the middle of the curve,
+                radius[-1] = float(np.median(((points - touch) * lean).sum(axis=1)[on] / size[on] ** 2))
+                touch = (middle - radius[-1] * lean)[first].mean(axis=0)  # and it touches straight below that
+        most = max((0, 1), key=lambda f: 1 / radius[f])  # the face that bulges most
+        pairs.append({"rows": slice(n, n + many), "bodies": [body_of(con[f], solids) for f in "ab"], "faces": (con["a"], con["b"]), "ax": c["ax"],
+                      "first": first, "touch": touch, "round": min(map(abs, radius)) < math.inf, "lean": leans[most], "radius": radius})
         n += many
         gaps.append(c["gap"])
-        stiff.append(np.full(len(c["gap"]), 10 * E / h * c["area"]))
-        of.append(np.full(len(c["gap"]), k))
+        stiff.append(np.full(many, 10 * E / h * c["area"]))
+        of.append(np.full(many, k))
+        at.append(middle)
     B = csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, 3 * nn))
-    return {"B": B, **{key: np.concatenate(v) for key, v in exact.items()}, "rollers": rollers, "places": places,
-            "gap": np.concatenate(gaps), "k": np.concatenate(stiff), "of": np.concatenate(of)}
+    return {"B": B, "pairs": pairs, "gap": np.concatenate(gaps), "k": np.concatenate(stiff), "of": np.concatenate(of), "at": np.concatenate(at)}
 
 
-def first_touch(con: dict, h: float) -> np.ndarray:
-    """Which of the contact points touch first in their contact."""
-    least = np.full(int(con["of"].max()) + 1, np.inf)
-    np.minimum.at(least, con["of"], con["gap"])
-    return con["gap"] <= least[con["of"]] + 1e-6 * h
+SLIVER = 0.05  # a voxel that is filled less than this is tied to the ground to keep the matrix regular, see solve_loads()
 
 
-def rolls_away(con: dict, coords: np.ndarray, body: np.ndarray, F: np.ndarray):
-    """How fast each contact point opens with the bodies' rigid motions (as in _rigid), with the push of a round face on a
-    flat one along the round face's own normal, where the load on that body acts higher above the plate than the middle
-    of the curve; None if there is no such place. A shaft or a ball turns freely about that middle: on the axis of the
-    contact alone its rim would seem to lift it, and stop it from rolling. A foot with a wide curve and a low load rocks
-    until it stands under the load, and is left as it is."""
-    use = np.zeros(len(con["gap"]), bool)
-    load = np.linalg.norm(F.reshape(-1, 3), axis=1)
-    for r in con["rollers"]:
-        mine = np.nonzero(con["of"] == r["of"])[0]
-        q = body[r["node"]]
-        own = (body == q) & (load > 0)
-        heights = [np.average((coords[own] - r["touch"]) @ r["up"], weights=load[own])] if own.any() else []
-        heights += [float(((p - r["touch"]) @ r["up"]).max()) for k, node, p in con["places"]
-                    if k != r["of"] and body[node] == q]
-        down = -(F.reshape(-1, 3)[own] @ r["up"]) @ ((coords[own] - r["touch"]) @ r["up"] - r["radius"])  # (> 0: rolls on)
-        if heights and (max(heights) > r["radius"] or down > 0):
-            use[mine] = True
-    if not use.any():
-        return None
-    way = np.where(use[:, None], con["turn"], con["ax"])
-    size = float(np.abs(coords - coords.mean(axis=0)).max()) or 1.0
-    x = (con["at"] - coords.mean(axis=0)) / size
-    row = np.hstack([way, np.cross(x, way)])
-    out = np.zeros((len(row), int(body.max()) + 1, 6))
-    for side, sgn in (("a", -1.0), ("b", 1.0)):
-        out[np.arange(len(row)), body[con["node_" + side]]] += sgn * row
-    return out.reshape(len(row), -1)
+def let_go(pull: float, before: float, total: float) -> bool:
+    """Whether springs that are only there to help the solver pull no more: nothing, or as little as it gets."""
+    return pull <= 1e-10 * total or pull <= 1e-6 * total and pull > 0.9 * before
 
 
 CONTACT_STEPS = 200
 
 
-def close_contact(K, F: np.ndarray, free: np.ndarray, con: dict, soft: float, factor) -> tuple:
+def close_contact(K, ground, F: np.ndarray, free: np.ndarray, con: dict, soft: float, factor) -> tuple:
     """The displacements with the contact points as springs that only push, by Newton's method: solve with the points
     that are closed now, then with those that are closed after it. Where that goes round in circles, go each way only as
     far as the energy falls: it is convex, so this settles. Weak springs (soft) keep a separated body from drifting on the
-    way. factor: a matrix -> a solver. Returns (displacements, which points are closed, stiffness, steps)."""
+    way, as ground does, see solve_loads(). They pull towards the last place the contact settled at, and it is solved again from
+    there until they pull no more, so they hold nothing in the result. factor: a matrix -> a solver. Returns (displacements,
+    which points are closed, steps)."""
     from scipy.sparse import diags
     B, gap, k = con["B"], con["gap"], con["k"]
-    base = (K + soft * (B.T @ B)).tocsr()
-    U = np.zeros(len(F))
+    weak = (ground + soft * (B.T @ B)).tocsr()
+    base = (K + weak).tocsr()
+    total = np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
+    small = 1e-9 * total
+    rest, U, load = np.zeros(len(F)), np.zeros(len(F)), F
     closed = np.zeros(len(gap), bool)  # (first whether the loads just part them, then from the points that touch)
     best, seen, plain = (0.5 * (k * np.minimum(gap, 0) ** 2).sum(), U), set(), True
-    small = 1e-9 * np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
+    lu, of_lu, pulled = None, None, math.inf
     for it in range(1, CONTACT_STEPS + 1):
         C = B[closed]
-        Kt = (base + C.T @ diags(k[closed]) @ C).tocsr()
+        if of_lu != closed.tobytes():
+            lu, of_lu = factor((base + C.T @ diags(k[closed]) @ C).tocsr()[free][:, free].tocsc()), closed.tobytes()
         new = np.zeros(len(F))
-        new[free] = factor(Kt[free][:, free].tocsc()).solve((F - C.T @ (k[closed] * gap[closed]))[free])
+        new[free] = lu.solve((load - C.T @ (k[closed] * gap[closed]))[free])
         sep = gap + B @ new
         wrong = (sep <= 0) != closed
         off, on = (np.bincount(con["of"], k * np.abs(sep) * w) for w in (wrong, closed & ~wrong))
         if (off <= 1e-6 * on + small).all():  # (each contact by the force it carries itself)
-            return new, closed, Kt, it
+            pulled, before = np.abs(weak @ (new - rest)).max(), pulled
+            if let_go(pulled, before, total):
+                return new, closed, it
+            rest, U, load, seen, plain = new, new, F + weak @ new, set(), True
+            best = (math.inf, new)
+            continue
         if plain:
             seen.add(closed.tobytes())
-            energy = 0.5 * new @ (base @ new) - F @ new + 0.5 * (k * np.minimum(sep, 0) ** 2).sum()
+            energy = 0.5 * new @ (base @ new) - load @ new + 0.5 * (k * np.minimum(sep, 0) ** 2).sum()
             best = min(best, (energy, new), key=lambda c: c[0])
             closed, U = gap <= 1e-9 if it == 1 and (gap <= 1e-9).any() else sep <= 0, best[1]
             if closed.tobytes() in seen:
@@ -781,7 +556,7 @@ def close_contact(K, F: np.ndarray, free: np.ndarray, con: dict, soft: float, fa
             continue
         d = new - U
         s0, ds = gap + B @ U, B @ d
-        a0, a1 = d @ (base @ U - F), d @ (base @ d)
+        a0, a1 = d @ (base @ U - load), d @ (base @ d)
 
         def slope(t):
             return a0 + t * a1 + (k * np.minimum(s0 + t * ds, 0)) @ ds
@@ -859,7 +634,7 @@ def _build_structural_separate(body, E: float, nu: float, element_size, target_e
 
     return dict(h=h, hh=subs[0]["hh"], frac=None, mask=np.ones(int(e0[-1]), bool), I=cat("I"), J=cat("J"), K=cat("K"),
                 used=None, conn=conn, nn=int(node0[-1]), coords=coords, edofs=edofs, fr=cat("fr"), scale=cat("scale"),
-                rho_scale=cat("rho_scale"), nu=cat("nu"), region=cat("region"), Kg=block_diag([m["Kg"] for m in subs]).tocsr(), origin=subs[0]["origin"],
+                rho_scale=cat("rho_scale"), nu=cat("nu"), region=cat("region"), ground=cat("ground"), Kg=block_diag([m["Kg"] for m in subs]).tocsr(), origin=subs[0]["origin"],
                 n=subs[0]["n"], nodes_near=nodes_near, parts=parts, shapes=shapes)
 
 
@@ -930,7 +705,7 @@ def _build_structural(body, E: float, nu: float, element_size, target_elements, 
                 scale[region == k] = reg[1]
                 rho_scale[region == k] = reg[2] if len(reg) > 2 else reg[1]
                 nus[region == k] = reg[3] if len(reg) > 3 else nu
-    Kall = np.empty((len(I), 24, 24))
+    Kall, stay = np.empty((len(I), 24, 24)), np.zeros(len(I))  # (stay: what ties the nodes of slivers to the ground)
     for v in np.unique(nus):
         Ke = element_stiffness(hh, E, v)
         Kall[nus == v] = Ke
@@ -944,7 +719,9 @@ def _build_structural(body, E: float, nu: float, element_size, target_elements, 
         Kii = np.einsum("eq,qij->eij", fl, ii)
         Kii += np.eye(9)[None] * (1e-9 * np.trace(ii.sum(0)) + 1e-30)  # tiny cut cells: keep Kii invertible
         Kall[cut] = Kcc - Kci @ np.linalg.solve(Kii, np.transpose(Kci, (0, 2, 1)))
-        Kall[cut] += np.eye(24)[None] * (1e-8 * np.trace(Ke) / 24) * (fr[cut] < 0.05)[:, None, None]  # stabilise slivers
+        stay[cut] = 1e-8 * np.trace(Ke) / 24 * (fr[cut] < SLIVER)
+        Kall[cut] += np.eye(24)[None] * stay[cut][:, None, None]  # stabilise slivers
+    ground = np.bincount(edofs.ravel(), np.repeat(stay * scale, 24), 3 * nn)
     kept = {"Kall": Kall.copy(), "rows": rows, "cols": cols} if keep else {}
     Kall *= scale[:, None, None]
     data = Kall.reshape(-1)
@@ -960,7 +737,7 @@ def _build_structural(body, E: float, nu: float, element_size, target_elements, 
         return [int(c) for c in cand if face.distance_to(Vector(*coords[c])) <= 0.75 * h]
 
     return dict(h=h, hh=hh, frac=frac, mask=mask, I=I, J=J, K=K, used=used, conn=conn, nn=nn, coords=coords,
-                edofs=edofs, fr=fr, scale=scale, rho_scale=rho_scale, nu=nus, region=region, Kg=Kg, origin=origin, n=n, nodes_near=nodes_near,
+                edofs=edofs, fr=fr, scale=scale, rho_scale=rho_scale, nu=nus, region=region, Kg=Kg, ground=ground, origin=origin, n=n, nodes_near=nodes_near,
                 **kept)
 
 
@@ -984,6 +761,8 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
     "preload": N}] - each node of face a is tied to its nearest node of face b by a share of the stiffness
     (kn along the axis, kt across it), so the connection also carries moments. yields: (name, yield strength) of
     each region, see strength(). Units: mm, N, MPa."""
+    from build123d import CenterOf
+    from openswx.analysis.statics import Study
     E, nu = material.get("elastic_modulus"), material.get("poisson")
     if not E or nu is None:
         raise ValueError("assign a library material (with elastic modulus and Poisson ratio) first")
@@ -1002,43 +781,42 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         fixed.update(nodes_near(f))
     if not fixed:
         raise ValueError("no mesh nodes found on the fixed faces; reduce element_size")
-    F = np.zeros(3 * nn)
+    F, typed = np.zeros(3 * nn), []
     adj = np.bincount(conn.ravel(), minlength=nn).astype(float)  # tributary weight: elements sharing the node
+    firm = np.zeros(nn, bool)
+    firm[conn[fr >= SLIVER]] = True
     for face, force in loads:
         nodes = nodes_near(face)
         if not nodes:
             raise ValueError("no mesh nodes found on a loaded face; reduce element_size")
+        if m.get("parts") and firm[nodes].any():  # (a node with next to nothing behind it only flies off with its share)
+            nodes = [c for c in nodes if firm[c]]
         w = adj[nodes] / adj[nodes].sum()
         if m.get("parts"):  # whether a part tips depends on where its load is: at the middle of the face, not of its nodes
-            from build123d import CenterOf
             off = coords[nodes] - w @ coords[nodes]
-            miss = np.array([*face.center(CenterOf.MASS)]) - w @ coords[nodes]
-            w = w * (1 + off @ (np.linalg.pinv(off.T @ (w[:, None] * off), rcond=1e-9) @ miss))
+            middle = np.array([*face.center(CenterOf.MASS)])
+            w = w * (1 + off @ (np.linalg.pinv(off.T @ (w[:, None] * off), rcond=1e-9) @ (middle - w @ coords[nodes])))
+            out, miss = np.array([*face.normal_at(face.center(CenterOf.MASS))]), w @ coords[nodes] - middle
+            if np.linalg.norm(miss - (miss @ out) * out) > 1e-6 * h:  # (too few nodes to reach it: on the cell that the middle is in)
+                nodes, w = (v[0] for v in m["shapes"](face, middle[None], None))
         for c, wc in zip(nodes, w):
             F[3 * c: 3 * c + 3] += np.asarray(force, float) * wc
-    ties = []
+        typed.append((nodes, w @ coords[nodes], np.asarray(force, float)))
     contacts = [c for c in connectors or [] if c.get("contact")]
+    springs = []
     for con in connectors or []:  # spring / bolt connectors between faces of separate bodies
         if con.get("contact"):
             continue
         na, nb = nodes_near(con["a"]), nodes_near(con["b"])
         if not na or not nb:
             raise ValueError("no mesh nodes on a connector face; reduce element_size")
-        ax = np.asarray(con.get("axis") if con.get("axis") is not None else [1.0, 0.0, 0.0], float)
-        ax = ax / np.linalg.norm(ax)
+        ax = connector_axis(con)
         Pp = np.eye(3) - np.outer(ax, ax)
-        cb = coords[nb]
-        tied = []
+        to = []
         for i in na:  # pair with the nearest node of b measured across the axis (bolts: same radial position)
-            dvec = cb - coords[i]
-            tied.append((i, nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]))
-
-        def matrix(c, tied=tied, along=np.outer(ax, ax), across=Pp):
-            return _tie_matrix(tied, (c["kn"] * along + c["kt"] * across) / len(tied), nn)
-        Kg = Kg + matrix(con)
-        if m.get("parts"):
-            i, j = np.array(tied).T
-            ties += unit_ties(con, ax, (0.5 * (coords[i] + coords[j]), i, j), matrix)
+            dvec = coords[nb] - coords[i]
+            to.append(nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))])
+        springs.append(connector_rows(con, coords, np.array(na), np.full(len(na), 1 / len(na)), np.array(to)[:, None], np.ones((len(na), 1))))
         if con.get("preload"):  # bolt pretension: equal and opposite clamping forces along the axis
             wa, wb = adj[na] / adj[na].sum(), adj[nb] / adj[nb].sum()
             sgn = np.sign(np.dot(coords[nb].mean(0) - coords[na].mean(0), ax)) or 1.0
@@ -1046,37 +824,17 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
                 F[3 * c: 3 * c + 3] += ax * sgn * con["preload"] * wc
             for c, wc in zip(nb, wb):
                 F[3 * c: 3 * c + 3] -= ax * sgn * con["preload"] * wc
+    if springs:
+        Kg = Kg + connector_stiffness(springs, nn)
     fdofs = np.array(sorted(3 * c + d for c in fixed for d in range(3)))
     free = np.setdiff1d(np.arange(3 * nn), fdofs)
-    U = np.zeros(3 * nn)
 
     of = np.repeat(np.arange(len(m["parts"])), [p["nn"] for p in m["parts"]]) if m.get("parts") else pieces(conn, nn)
     at = np.full(nn, -1)
     at[conn] = m["region"][:, None]
-    bodies = (coords, of, body_names(of, at, yields), fixed, ties)
-    if contacts:
-        con = contacts_of(contacts, list(body.solids()), h, E, nn, m["shapes"])
-        return _solve_contact(m, Kg, F, free, fdofs, con, bodies, E, material, yields)
-    loose, F = check_held(*bodies, None, F)
-    free = settled(free, loose)
-    Kff = Kg[free][:, free]
-    if len(free) <= 90000:  # direct: symmetric minimum-degree ordering is ~10x faster than the default here
-        from scipy.sparse.linalg import splu
-        A = Kff.tocsc()
-        A = (A + A.T) * 0.5  # exact symmetry (condensed cut cells carry round-off asymmetry)
-        lu = splu(A.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True})
-        U[free] = lu.solve(F[free])
-    else:  # large models: Jacobi-preconditioned CG keeps memory bounded
-        from scipy.sparse import diags
-        from scipy.sparse.linalg import cg
-        sol, info = cg(Kff.tocsr(), F[free], M=diags(1 / Kff.diagonal()), rtol=1e-9, maxiter=50000)
-        if info != 0:
-            raise ValueError("the iterative solver did not converge; check fixtures (rigid-body motion?)")
-        U[free] = sol
-    if not np.all(np.isfinite(U)):
-        raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
-    U = at_rest(U, loose, fdofs)
-    reaction = (Kg @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
+    contact = contacts_of(contacts, list(body.solids()), h, E, nn, m["shapes"]) if contacts else None
+    study = Study(coords, of, body_names(of, at, yields), fixed, springs, F, [(of[nodes[0]], p, f) for nodes, p, f in typed], h, contact)
+    U, reaction, info = solve_loads(Kg, m["ground"], study, free, fdofs, E, _sym_lu if contacts else _factor)
     sig, vm = stresses(m, U, E)
     disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
     return {"element_size": h, "elements": int(mask.sum()), "nodes": int(nn), "dofs": int(len(free)),
@@ -1084,58 +842,60 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
             "max_displacement": float(disp.max()), "max_von_mises": float(vm.max()),
             **strength(material, vm, m["region"], yields), "reaction": reaction.tolist(), "applied": F.reshape(-1, 3).sum(axis=0).tolist(),
             "_materials_at": material_stresses(vm, m["region"], yields),
+            **info,
             "_grid": {"origin": origin, "h": h, "n": n, "mask": mask, "elem_ijk": np.stack([I, J, K], 1),
                       "vm": vm, "U": U.reshape(-1, 3), "used": used, "sig": sig, "sys": m, "free": free,
                       "parts": m.get("parts")}}
 
 
-def _tie_matrix(tied, k3, nn):
-    """The stiffness of springs between node pairs (i, j); k3: the 3 x 3 stiffness of all, or of each."""
-    rows, cols, vals = [], [], []
-    k3 = np.broadcast_to(np.asarray(k3, float), (len(tied), 3, 3))
-    for (i, j), kc in zip(tied, k3):
-        if not kc.any():
-            continue
-        for r_, c_, sg in ((i, i, 1), (j, j, 1), (i, j, -1), (j, i, -1)):
-            for d1 in range(3):
-                for d2 in range(3):
-                    rows.append(3 * r_ + d1)
-                    cols.append(3 * c_ + d2)
-                    vals.append(sg * kc[d1, d2])
-    return coo_matrix((vals, (rows, cols)), shape=(3 * nn, 3 * nn)).tocsr()
+def _factor(A):
+    """A solver for a symmetric matrix (condensed cut cells carry a little asymmetry), by conjugate gradients when it is large."""
+    if A.shape[0] <= 90000:  # direct: symmetric minimum-degree ordering is ~10x faster than the default here
+        return _sym_lu(A)
+    from types import SimpleNamespace
+    from scipy.sparse import diags
+    from scipy.sparse.linalg import cg
+
+    def solve(b):  # Jacobi-preconditioned: keeps memory bounded
+        x, info = cg(A.tocsr(), b, M=diags(1 / A.diagonal()), rtol=1e-9, maxiter=50000)
+        if info != 0:
+            raise ValueError("the iterative solver did not converge; check fixtures (rigid-body motion?)")
+        return x
+    return SimpleNamespace(solve=solve)
 
 
-def solve_contact(K, F: np.ndarray, free: np.ndarray, fdofs, con: dict, bodies: tuple, E: float, h: float, factor) -> tuple:
-    """A study with contact, on either mesh: checked, solved (close_contact) and checked again with only the points that
-    are closed in the end. bodies: the first arguments of check_held."""
-    loose, F = check_held(*bodies, con["B"], F)
-    rates = rolls_away(con, bodies[0], bodies[1], F)
-    if rates is not None:
-        check_held(*bodies, con["B"], F, rates=rates, miss=OFF_MIDDLE * h)
-    F = balanced(*bodies, con["B"][first_touch(con, h)], F, OFF_MIDDLE * h)
-    U, closed, Kt, steps = close_contact(K, F, settled(free, loose), con, 1e-6 * E * h / len(con["gap"]), factor)
-    check_held(*bodies, con["B"][closed], F, tol=1e-3)
-    return at_rest(U, loose, fdofs), closed, Kt, steps
-
-
-def _solve_contact(m, Kg, F, free, fdofs, con: dict, bodies: tuple, E, material, yields: list | None = None) -> dict:
-    """Frictionless no-penetration contact on the voxel mesh: contacts_of() con, bodies as check_held takes them."""
-    from scipy.sparse.linalg import splu
-    nn, h = m["nn"], m["h"]
-
-    def factor(A):
-        return splu(((A + A.T) * 0.5).tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True})
-    U, active, Kt, steps = solve_contact(Kg, F, free, fdofs, con, bodies, E, h, factor)
-    reaction = (Kt @ U - F)[fdofs].reshape(-1, 3).sum(axis=0)
-    sig, vm = stresses(m, U, E)
-    disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
-    return {"element_size": h, "elements": int(m["mask"].sum()), "nodes": int(nn), "dofs": int(len(free)),
-            "mesh_volume": float(m["fr"].sum() * h ** 3), "max_displacement": float(disp.max()),
-            "max_von_mises": float(vm.max()), **strength(material, vm, m["region"], yields), "reaction": reaction.tolist(), "contact_pairs_closed": int(active.sum()),
-            "contact_iterations": steps, "_materials_at": material_stresses(vm, m["region"], yields),
-            "_grid": {"origin": m["origin"], "h": h, "n": m["n"], "mask": m["mask"],
-                      "elem_ijk": np.stack([m["I"], m["J"], m["K"]], 1), "vm": vm, "U": U.reshape(-1, 3),
-                      "used": m["used"], "sig": sig, "sys": m, "free": free, "parts": m.get("parts")}}
+def solve_loads(K, ground, study, free: np.ndarray, fdofs, E: float, factor) -> tuple:
+    """A static study on either mesh, study a statics.Study: refused when the loads move a part, solved with the loads that
+    balance, and its forces added up afterwards. ground: the part of K that ties nodes to the ground only to keep the matrix
+    regular (0: none); it holds nothing in the result. factor: a matrix -> a solver. Returns (displacements, reaction,
+    {contact_pairs_closed, contact_iterations} with contact)."""
+    from scipy.sparse import csr_matrix, diags
+    con, info, nn = study.contact, {}, len(study.body)
+    ground = csr_matrix((3 * nn, 3 * nn)) if ground is None else diags(ground).tocsr()
+    F = study.balance()
+    loose = study.loose()
+    free = settled(free, loose)
+    push = np.zeros(len(F))
+    if con:
+        U, closed, steps = close_contact(K - ground, ground, F, free, con, 1e-6 * E * study.h / len(con["gap"]), factor)
+        info = {"contact_pairs_closed": int(closed.sum()), "contact_iterations": steps}
+    else:
+        U, pull, solver = np.zeros(len(F)), math.inf, factor(K[free][:, free].tocsc())
+        total = np.linalg.norm(F.reshape(-1, 3), axis=1).sum()
+        for _ in range(20):
+            rest, U, before = U, np.zeros(len(F)), pull
+            U[free] = solver.solve((F + ground @ rest)[free])
+            pull = np.abs(ground @ (U - rest)).max()
+            if let_go(pull, before, total):
+                break
+    if not np.all(np.isfinite(U)):
+        raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
+    U = at_rest(U, loose, fdofs)
+    if con:
+        push = -con["B"].T @ (closed * con["k"] * (con["gap"] + con["B"] @ U))
+    left = (K - ground) @ U - F - push
+    joints = -connector_stiffness(study.springs, nn) @ U
+    return U, study.check_result(U, left, push + joints), info
 
 
 def _geometric_basis(h):

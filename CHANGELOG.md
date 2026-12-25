@@ -91,6 +91,14 @@ formats or commands; files are migrated automatically and the change is listed h
   away is refused too. The order in which the faces are picked no longer changes the answer.
 - Two loose parts joined by a spring or bolt that would tip over together are refused. The joint held them up as if it
   was tied to the ground.
+- Studies with contact, springs or bolts first work out by statics whether the contacts, joints and fixtures can balance
+  the loads on every part, and are refused, naming the part, when they cannot. A side load beside a spring or bolt that
+  only holds along its axis disappeared before, and a large load on a neighbour, or squeezing a part, could excuse a
+  load that tips or rolls it. A wide dome that rocks a little and then stands is no longer refused.
+- The forces of every such study are added up when it is done. When they do not balance the loads it gives an error, for
+  example for a bolt in a hole smaller than the elements, which could report a reaction of 95 N for a load of 10 N.
+- In voxel studies with several parts a load on a sloping face no longer goes to cells that the part barely fills. That
+  could give displacements of many millimetres for a few newtons; where it still would, the study gives an error.
 - Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
   such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
 - In voxel studies with springs, bolts or contact a load acts at the middle of its face. It acted at the middle of the
