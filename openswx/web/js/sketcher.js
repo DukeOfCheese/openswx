@@ -1,6 +1,7 @@
 // Sketch mode: drawing tools, snapping, inference, Smart Dimension, Modify box, relation glyphs, dragging.
 
 import { icon } from "./icons.js";
+import { typedValue } from "./lib/arithmetic.js";
 import { el, escapeHtml, UNITS } from "./propman.js";
 
 const SNAP_PX = 9, INFER_DEG = 3;
@@ -543,7 +544,7 @@ export class Sketcher {
       if (target && inp.value.trim().startsWith("=")) { // an equation
         await this.app.run("set_equation", { target, expression: inp.value.trim() }, { document: doc }).catch(() => {}); if (close) this.closeModify(); return;
       }
-      const v = evalExpr(inp.value, isAngle); if (v === null) { inp.style.outlineColor = "red"; return; }
+      const v = typedValue(inp.value, isAngle, UNITS.f); if (v === null) { inp.style.outlineColor = "red"; return; }
       await onOK(v, scope ? scope() : undefined, doc); if (close) this.closeModify();
     };
     ok.onclick = () => apply(true); cancel.onclick = () => this.closeModify(); rebuild.onclick = () => apply(false);
@@ -792,14 +793,4 @@ function slotPts(a, b, w) {
   for (let k = 0; k <= 24; k++) { const t = base - Math.PI / 2 + (Math.PI * k) / 24; out.push([b[0] + w * Math.cos(t), b[1] + w * Math.sin(t)]); }
   for (let k = 0; k <= 24; k++) { const t = base + Math.PI / 2 + (Math.PI * k) / 24; out.push([a[0] + w * Math.cos(t), a[1] + w * Math.sin(t)]); }
   out.push([b[0] - nx, b[1] - ny]); return out;
-}
-const UNIT_MM = { mm: 1, cm: 10, m: 1000, in: 25.4, '"': 25.4, ft: 304.8 };
-function evalExpr(s, isAngle = false) { // arithmetic with an optional unit, like the SOLIDWORKS Modify box ("25.4*2", "1in", "30deg")
-  const m = /^(.*?)\s*(mm|cm|m|in|ft|"|°|deg)?\s*$/.exec(String(s).trim()); if (!m) return null;
-  const expr = m[1], unit = m[2];
-  if (!expr || !/^[\d+\-*/().\s]+$/.test(expr)) return null;
-  let v; try { v = Function(`"use strict";return (${expr})`)(); } catch { return null; }
-  if (!Number.isFinite(v)) return null;
-  if (unit && UNIT_MM[unit] && !isAngle) v = v * UNIT_MM[unit] / UNITS.f; // into document units
-  return v;
 }
