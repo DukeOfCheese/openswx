@@ -15,6 +15,8 @@ formats or commands; files are migrated automatically and the change is listed h
   What you refuse stays refused until you allow it or restart openswx.
 - `S.run_as_user()` marks a Python script as your own and can answer for network shares (see docs/scripts.md).
 - `openswx token --page` prints the whole link to the openswx page.
+- A SOLIDWORKS part opens with the material, the density and the colours saved in it, also inside an assembly. Its mass
+  is worked out with that density.
 
 ### Changed
 

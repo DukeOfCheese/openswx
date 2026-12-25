@@ -86,13 +86,16 @@ def _dim_id(dim: str) -> tuple[str | None, str]:
     return None, dim
 
 
-def _sw_properties(doc, info: dict) -> None:
-    """Carry a SOLIDWORKS file's summary and custom properties (docProps) over as custom properties, without
-    replacing any the document already has. Who last saved the file is left out."""
+def _sw_properties(doc, info: dict, streams: dict, config: int | None = None) -> None:
+    """Carry a SOLIDWORKS file's summary and custom properties (docProps) over as custom properties, and the material and
+    colours saved for its configuration `config` (default: the active one), without replacing any the document already
+    has. Who last saved the file is left out."""
+    from openswx.exchange.sw_appearance import apply_appearance
     skip = {"lastmodifiedby", "last saved by", "revision", "totaltime"}
     for k, v in (info.get("properties") or {}).items():
         if isinstance(v, (str, int, float)) and str(v).strip() and k.lower() not in skip and k not in doc.properties:
             doc.properties[str(k)] = str(v)
+    apply_appearance(doc, streams, config)
     doc.dirty = False
 
 
@@ -210,7 +213,7 @@ def _component_part(c: dict, embedded) -> tuple[str, int | None, dict, list[str]
             issues.append("surfaces")
         elif not part.body.is_valid:
             issues.append("invalid")
-    _sw_properties(part, {"properties": file_properties(streams)})
+    _sw_properties(part, {"properties": file_properties(streams)}, streams, config)
     return source, config, part.to_dict(), issues
 
 

@@ -186,7 +186,31 @@ rejected by CRC-32 and size checks. Verified: every stream of the sample files p
 
 Serialized objects use an MFC-style class tag: `FF FF 01 00 <u16 len> <ascii class name>`.
 
+#### Material and display colours of a part
 
+Checked by reading the 919 parts of the SOLIDWORKS 2025 samples and CAM examples; it is what
+`openswx/exchange/sw_appearance.py` relies on.
+
+- `Contents/Config-<n>-LWDATA` has the configuration's density in kg/m³ as a double at byte 84, right before the class
+  tag of `gcXhatch_c` (every such stream of the samples). A part of gold holds 19000, one of cedar 470. A part without a
+  material holds 1000; ten parts of the Plastics examples, without a material too, hold 1.
+- `swXmlContents/MATERIALTREE` is XML: a `classification` holds one or more `material` elements named
+  `library|material`, with a colour (`swatchcolor`, RGB in hex) and `physicalproperties` in SI units (`DENS` in
+  kg/m³; `EX`, `SIGXT` and `SIGYLD` in Pa: 2.1e11 for the modulus of alloy steel). In 23 of 26 parts one of its
+  materials has the density in LWDATA; the other three hold 1000 there.
+- The first `moVisualProperties_c` in `Contents/DisplayLists` is the part's own colour: RGB and a zero byte,
+  4 bytes, another RGB and a zero byte (6 parts have something else in place of a zero), then two strings (`ff fe ff`, a
+  count, UTF-16). The second is `library|material|number` for a
+  part with a material, and "Steel" or nothing for many without one. Where that colour is a strong one, the preview
+  picture in the file has the same hue in 163 of 178 parts (the others show results or painted faces).
+- 81 parts (most of them CAM examples) have triangle strips per face after `uoTempFaceTessData_c`: u32 triangles, strips, 4, 8, 2,
+  strips again, the length of each strip, 12, 100, 2, the number of vertices (triangles + 2 × strips), then the vertices
+  as three float32 each, in metres and part coordinates. On flat faces they are on the face, on curved ones up to
+  0.3 % of its size off.
+- After the strips and the u32 pair 1, 0xffffffff, a u16 links the face to its display properties: 0 for the part's
+  colour, one with the high bit set for new properties that follow, and otherwise the number of properties met before.
+  Class names and objects are numbered in one list, in the order they come. Read like that, 896 of the 897 saved
+  face colours that are not the part's own fit one face of the stored body.
 
 ### 3.3 Geometry: Parasolid binary transmit
 
