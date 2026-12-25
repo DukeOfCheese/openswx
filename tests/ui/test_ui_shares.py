@@ -41,9 +41,8 @@ def browser():
 
 
 @pytest.fixture
-def server(kit, monkeypatch):  # noqa: F811
+def server(kit):  # noqa: F811
     from openswx.server import web_server
-    monkeypatch.setattr(web_server, "_UI_EVAL", True)
     S.APP.log.clear()  # (what the fixtures did is not news to the page)
     app = web_server.create_app(mount_mcp=False, token=TOKEN, page_key=PAGE_KEY)
     with socket.socket() as s:

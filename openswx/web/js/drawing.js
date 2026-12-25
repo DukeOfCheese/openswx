@@ -375,10 +375,11 @@ export class DrawingEditor {
   findDim(id) { for (const s of this.state.sheets || []) for (const d of s.dims || []) if (d.id === id) return d; return null; }
 
   dimDialog(d) {
+    const shown = String(+(d.offset ?? 8).toFixed(2));
     this.app.modal(d.id, `<div class="field"><label>Text (blank: the measured value)</label><input id="dwdt" value="${escapeHtml(d.text || "")}"></div>
-      <div class="field"><label>Offset (mm)</label><input id="dwdo" type="number" step="1" value="${+(d.offset ?? 8).toFixed(2)}"></div>`, () => {
+      <div class="field"><label>Offset (mm)</label><input id="dwdo" type="number" step="1" value="${shown}"></div>`, () => {
       const q = (id) => document.getElementById(id).value;
-      return this.cmd("drawing_edit_dimension", { id: d.id, text: q("dwdt"), offset: parseFloat(q("dwdo")) || 0 });
+      return this.cmd("drawing_edit_dimension", { id: d.id, text: q("dwdt"), offset: q("dwdo") === shown ? d.offset ?? 8 : parseFloat(q("dwdo")) || 0 }); // (shown rounded: unchanged, it stays exact)
     }, "smart_dim");
   }
 

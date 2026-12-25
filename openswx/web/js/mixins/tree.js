@@ -368,14 +368,14 @@ const MIXIN = {
     const v3 = (a) => a.map((x) => +x.toFixed(3)).join(", ");
     const scope = `<div class="field"><label>Components to cut (blank: all it meets)</label><input id="acc" value="" placeholder="${escapeHtml(comps.join(", "))}"></div>`;
     const num = (id) => parseFloat($(id).value);
-    const vec = (id) => $(id).value.split(",").map((x) => parseFloat(x) || 0);
+    const vec = (id, exact) => $(id).value === v3(exact) ? exact : $(id).value.split(",").map((x) => parseFloat(x) || 0); // (shown rounded)
     const list = () => $("#acc").value.split(",").map((s) => s.trim()).filter(Boolean);
     if (kind === "hole") {
       this.modal("Assembly Hole", `<div class="field"><label>Start point (X, Y, Z)</label><input id="ahp" value="${v3(p)}"></div>
         <div class="field"><label>Direction</label><input id="ahd" value="${v3(n.map((x) => -x))}"></div>
         <div class="field"><label>Diameter</label><input id="ahs" type="number" value="8" step="0.5"></div>
         <div class="field"><label>Depth (blank: through all)</label><input id="ahz" type="number" value=""></div>${scope}`,
-      () => this.run("assembly_hole", { position: vec("#ahp"), direction: vec("#ahd"), diameter: num("#ahs"), depth: num("#ahz") || null, components: list() }), "hole", { document: doc });
+      () => this.run("assembly_hole", { position: vec("#ahp", p), direction: vec("#ahd", n.map((x) => -x)), diameter: num("#ahs"), depth: num("#ahz") || null, components: list() }), "hole", { document: doc });
       return;
     }
     // a rectangle on the picked face's plane, cut into the material
@@ -386,7 +386,7 @@ const MIXIN = {
       <div class="field"><label>Width</label><input id="acw" type="number" value="20" step="1"></div>
       <div class="field"><label>Height</label><input id="ach" type="number" value="10" step="1"></div>
       <div class="field"><label>Depth (blank: through all)</label><input id="acz" type="number" value=""></div>${scope}`, () => {
-      const c = vec("#acp"), w = num("#acw") / 2, h = num("#ach") / 2;
+      const c = vec("#acp", p), w = num("#acw") / 2, h = num("#ach") / 2;
       const pts = [[-w, -h], [w, -h], [w, h], [-w, h]].map(([a, b]) => c.map((x, i) => x + U[i] * a + V[i] * b));
       return this.run("assembly_cut_extrude", { profile: pts, depth: num("#acz") || null, reverse: true, components: list() }); // U x V = N: reverse cuts inwards
     }, "cut_extrude", { document: doc });
