@@ -71,11 +71,11 @@ def _chunks(raw: bytes, budget: limits.Budget | None = None):
         k = end
 
 
-def parasolid_blocks(streams: dict[str, bytes]) -> list[dict]:
+def parasolid_blocks(streams: dict[str, bytes], budget: limits.Budget | None = None) -> list[dict]:
     """Find zlib-compressed Parasolid transmit data inside the geometry streams: a blob starts at a chunk that
     inflates to a 'PS' transmit header and continues through the following chunks up to the next header."""
     blocks = []
-    budget = limits.Budget()  # (one for the file, not one for each stream)
+    budget = budget or limits.Budget()  # (one for the file, not one for each stream)
     for name, raw in streams.items():
         if "Partition" not in name and "Bodies" not in name and "Body" not in name:
             continue
@@ -320,8 +320,11 @@ def part_face_ids(path: str, config: int | None = None, body=None) -> list[dict]
     mate references resolve against. The geometry of an entry (centre, normal, surface type in part
     coordinates, mm) is worked out on demand by face_geometry(), since mates name only a few faces. body: the part's
     body as it was read already (a component's): it is not built a second time, and the bodies stored beside an empty
-    partition count too, as they do in `read_sldprt`."""
+    partition count too, as they do in `read_sldprt`. With it, `path` can also be the transmit file of a cut body
+    (`assembly_cuts`)."""
     from openswx.exchange.parasolid import face_attributes
+    if body is not None and path.lower().endswith(".x_b"):
+        return _face_entries([Path(path).read_bytes()], body)
     streams = read_streams(path)
     try:
         n_cfg, name = _partition(streams, config)
@@ -631,7 +634,8 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
     for more than limits.MAX_COMPONENTS components and for an assembly that contains itself. `within`: the agent
     workspace when an agent opens the file, and then a component's file outside it is not looked at.
 
-    Returns {"assembly", "configuration", "configuration_id", "components", "subassemblies", "notes"}. A virtual component is
+    Returns {"assembly", "configuration", "configuration_id", "cuts", "components", "subassemblies", "notes"}. `cuts`, of it and of
+    each subassembly: whether it has cuts of its own that go through its components (see `assembly_cuts`). A virtual component is
     stored in the document that holds it: `path` is that document's file, `virtual` the names of the documents to follow
     inside it, one in the other (`embedded_stream`), and `named` the path as stored of the file that `path` was looked for."""
     import numpy as np
@@ -686,12 +690,14 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
             linked = (sub.get("swConfigurationName"), _number(sub.get("swConfigurationId"))) if sub is not None else (None, None)
             if (not cfg or cfg.casefold() == (linked[0] or "").casefold()) and linked[1] is not None and linked[1] >= 0:
                 cfg, cid = cfg or linked[0], linked[1]  # (the id in the reference can be out of date)
-            entry = {"name": name, "suppressed": skip, "hidden": hide, "exclude_from_bom": ref.get("swExcludeFromBOM") == "YES",
+            entry = {"name": name, "id": _number(ref.get("swID")), "suppressed": skip, "hidden": hide,
+                     "exclude_from_bom": ref.get("swExcludeFromBOM") == "YES",
                      "configuration": cfg, "configuration_id": cid, "linked_configuration": linked,
                      "stored_path": fil.get("swPath") if fil is not None else None, **file,
                      "type": fil.get("swDocType") if fil is not None else None, "error": None,
                      "rotation": Rw.tolist(), "translation": tw.tolist()}
             if entry["type"] == "ASSEMBLY":
+                entry["cuts"] = sub is not None and bool(sub.get(_CUT_SCOPE))
                 subs.append(entry)
             if len(file["virtual"]) > limits.MAX_EMBEDDED_DEPTH:
                 entry["error"] = f"virtual components are nested more than {limits.MAX_EMBEDDED_DEPTH} deep"
@@ -700,7 +706,7 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
                 walk(sub, Rw, tw, name + "/", [*holders, sub], file, skip, hide)  # a subassembly: its own references follow, in world coordinates
             elif entry["type"] == "ASSEMBLY" and entry["path"] and not file["virtual"] and not skip and len(size.files) <= 8:
                 inner = held(entry["path"], cfg)  # subassembly in its own file
-                entry["configuration_id"] = inner["configuration_id"]
+                entry["configuration_id"], entry["cuts"] = inner["configuration_id"], inner["cuts"]
                 notes.extend(x for x in inner["notes"] if x not in notes)
                 for to, items in ((out, inner["components"]), (subs, inner["subassemblies"])):
                     for c in items:
@@ -714,8 +720,40 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
     walk(top, np.eye(3), np.zeros(3), "", [top],
          {"path": str(here), "named": str(here), "not_looked_at": None, "virtual": ()}, False, False)
     size.files.pop()
-    return {"assembly": top.get("swName"), "configuration": config, "configuration_id": config_id, "components": out,
+    return {"assembly": top.get("swName"), "configuration": config, "configuration_id": config_id,
+            "cuts": bool(top.get(_CUT_SCOPE)), "components": out,
             "subassemblies": subs, "notes": notes}
+
+
+_CUT_SCOPE = "swAssemblyFeatureEffectedComponents"  # of a model: the components that its own cuts and holes may go through
+_CUT_BODY = re.compile(r"Config-\d+_caBodyPartition_[0-9a-fA-F]+")
+
+
+def assembly_cuts(streams: dict, config: int, instances: set[tuple[int, str]]) -> dict[tuple[int, str], tuple[str, bytes | None]]:
+    """The bodies that the cuts of an assembly leave of its components, in its configuration `config`: {(id, name with its number)
+    of the component: (its stream, what that holds: see `Embedded.cut`)}. `instances`: the assembly's own components; a record
+    that names no single one of them is no component's. The data is None when it is not in the file, or when two records of
+    a component name different bodies."""
+    raw = streams.get(f"Contents/Config-{config}-Attachment", b"")
+    if len(raw) > limits.MAX_CUT_LIST:
+        raise ValueError(f"the list of cut components holds {len(raw)} bytes, which is over the limit of {limits.MAX_CUT_LIST}")
+    first = raw.find(b"moReplaceBodyPosition_c")
+    found: dict[tuple[int, str], set[str]] = {}
+    met: set[tuple[int, str]] = set()  # the components named since the last body
+    at = raw.find(b"\xff\xfe\xff") if first >= 0 else -1
+    while at >= 0:
+        start, end = at + 4, at + 4 + 2 * raw[at + 3] if at + 3 < len(raw) else len(raw) + 1
+        text = raw[start:end].decode("utf-16-le", "replace") if end <= len(raw) else ""
+        if _CUT_BODY.fullmatch(text):
+            if at > first and len(met) == 1 and text.startswith(f"Config-{config}_"):
+                found.setdefault(next(iter(met)), set()).add("Attachments/" + text)
+            met.clear()
+        elif at >= 6 and raw[at - 1] == 0x80:  # (before the name: the component's id and a reference to its class)
+            key = (struct.unpack_from("<I", raw, at - 6)[0], text)
+            if key in instances:
+                met.add(key)
+        at = raw.find(b"\xff\xfe\xff", at + 3)
+    return {key: (min(names), streams.get(min(names)) if len(names) == 1 else None) for key, names in found.items()}
 
 
 class Embedded:
@@ -725,6 +763,7 @@ class Embedded:
     def __init__(self, scratch: Path):
         self.scratch, self.files = Path(scratch), {}  # (file, stored name) -> the embedded document's file
         self.owners: dict[str, dict] = {}  # file -> {stream name: the file it was written to}
+        self.cuts = 0
         self.written, self.unpacked = limits.Budget(), limits.Budget(limits.MAX_EMBEDDED)
 
     def file(self, path: str, virtual: tuple[str, ...]) -> str:
@@ -735,6 +774,17 @@ class Embedded:
                 self.files[key] = self._one(path, stored)
             path = self.files[key]
         return path
+
+    def cut(self, name: str, data: bytes) -> str:
+        """A Parasolid file with the body in the stream `name` of `assembly_cuts`; ValueError when it holds none."""
+        data = next((b["data"] for b in parasolid_blocks({name: data}, self.unpacked) if b["kind"] == "partition"), None)
+        if data is None:
+            raise ValueError(f"no body in {name}")
+        self.written.take(len(data))
+        self.cuts += 1
+        file = self.scratch / f"cut-{self.cuts}.x_b"
+        file.write_bytes(data)
+        return str(file)
 
     def _one(self, path: str, stored: str) -> str:
         if path not in self.owners:

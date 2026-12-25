@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import re
 import tempfile
@@ -14,6 +15,8 @@ from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import encode_shape
 from openswx.core.geom import edge_ref, face_ref
 from openswx.system import shareask, shares
+
+_LOG = logging.getLogger("openswx")
 
 
 def _face(doc: PartDocument, sel) -> dict:
@@ -120,7 +123,8 @@ def _open_sldasm_native(p: Path):
 _IMPORT_ISSUES = {"no_body": ("No stored body", "without a stored body"),
                   "surfaces": ("No solid bodies", "with surfaces only"),
                   "invalid": ("Invalid solid geometry", "with a solid that fails its check"),
-                  "other": ("Another configuration is shown", "shown in another configuration, the only one stored")}
+                  "other": ("Another configuration is shown", "shown in another configuration, the only one stored"),
+                  "cut": ("An assembly cut is missing", "shown whole, because a cut made in the assembly could not be read")}
 
 
 def _assemble(p: Path, tree: dict, embedded):
@@ -135,6 +139,7 @@ def _assemble(p: Path, tree: dict, embedded):
     parts, placed, failed, hidden = {}, {}, [], []
     marked: dict[str, list[str]] = {k: [] for k in _IMPORT_ISSUES}
     comps = [c for c in tree["components"] if not c["suppressed"]]
+    cuts, not_cut = _assembly_cuts(p, tree, comps, embedded)
     for i, c in enumerate(comps):
         name = c["name"]
         jobs.progress(i / len(comps), f"reading component {name} ({i + 1} of {len(comps)})")
@@ -142,10 +147,11 @@ def _assemble(p: Path, tree: dict, embedded):
             why = f" ({c['not_looked_at']})" if c["not_looked_at"] else ""
             failed.append(f"{name}: {c['error'] or ('file not found: ' + str(c['named']) + why if not c['path'] else 'not a part')}")
             continue
-        key = (c["path"], c["virtual"], c["configuration"], c["configuration_id"], c["linked_configuration"])
+        cut = cuts.get(name)
+        key = (c["path"], c["virtual"], c["configuration"], c["configuration_id"], c["linked_configuration"], cut and cut[:2])
         if key not in parts:
             try:
-                parts[key] = _component_part(c, embedded)
+                parts[key] = _component_part(c, embedded, cut)
             except jobs.Cancelled:
                 raise
             except Exception as exc:
@@ -186,22 +192,66 @@ def _assemble(p: Path, tree: dict, embedded):
             + "; ".join(failed[:5]) + (f"; and {len(failed) - 5} more" if len(failed) > 5 else "")] if failed else []
     said += [f"{len(names)} {'component is' if len(names) == 1 else 'components are'} {_IMPORT_ISSUES[k][1]}: "
              + ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "") for k, names in marked.items() if names]
-    said += tree["notes"] + ([] if all_mates else notes[:1])
+    said += tree["notes"] + not_cut + ([] if all_mates else notes[:1])
     if said:
         asm._extra = {**getattr(asm, "_extra", {}), "import_warning": ". ".join(said)}
-    return asm, tree["notes"] + notes, failed
+    return asm, tree["notes"] + not_cut + notes, failed
 
 
-def _component_part(c: dict, embedded) -> tuple[str, int | None, dict, list[str]]:
-    """(the file it was read from, the configuration shown, what an assembly keeps of the part, what is not as in the
-    file: keys of _IMPORT_ISSUES) for the component `c` of `sldprt.assembly_tree`."""
+def _assembly_cuts(p: Path, tree: dict, comps: list[dict], embedded) -> tuple[dict, list[str]]:
+    """What the cuts made in the assembly `p` and its subassemblies leave of their own components, {component: (file of the
+    assembly, stream, what it holds or None)}, and what to say of a subassembly whose cuts could not be read. Each file is
+    read once for a configuration, and only one whose tree says that it has cuts."""
+    from openswx.exchange.sldprt import assembly_cuts, read_streams
+    owners = {s["name"]: s for s in tree["subassemblies"] if s["cuts"] and not s["suppressed"]}
+    if tree["cuts"]:
+        owners[""] = {"path": str(p), "virtual": (), "configuration_id": tree["configuration_id"]}
+    held: dict[str, dict] = {}  # assembly -> {(id, name in it): component}
+    for c in comps if owners else ():
+        owner, _, name = c["name"].rpartition("/")
+        if owner in owners and c["type"] == "PART" and c["id"] is not None:
+            held.setdefault(owner, {})[c["id"], name] = c["name"]
+    wanted: dict[tuple, set] = {}  # (file, virtual documents, configuration) -> all that is asked of it
+    for owner, parts in held.items():
+        o = owners[owner]
+        wanted.setdefault((o["path"], o["virtual"], o["configuration_id"]), set()).update(parts)
+    read, why = {}, {}
+    for key, instances in wanted.items():
+        path, virtual, config = key
+        try:
+            if path is None:
+                raise ValueError("its file was not found")
+            if config is None or config < 0:
+                raise ValueError("its configuration is not known")
+            source = embedded.file(path, virtual)
+            read[key] = {k: (source, *v) for k, v in assembly_cuts(read_streams(source), config, instances).items()}
+        except (OSError, ValueError) as exc:
+            why[key] = str(exc)
+    out, notes = {}, []
+    for owner, parts in held.items():
+        o = owners[owner]
+        key = (o["path"], o["virtual"], o["configuration_id"])
+        if key in why:
+            notes.append(f"the cuts made in {owner or p.name} are not shown: {o.get('not_looked_at') or why[key]}")
+        out.update({parts[k]: v for k, v in read.get(key, {}).items()})
+    return out, notes[:5] + ([f"and in {len(notes) - 5} more"] if len(notes) > 5 else [])
+
+
+def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, int | None, dict, list[str]]:
+    """(the file its faces are named in, the configuration shown, what an assembly keeps of the part, what is not as in the
+    file: keys of _IMPORT_ISSUES) for the component `c` of `sldprt.assembly_tree`. cut: what a cut in an assembly leaves of
+    it (`_assembly_cuts`); where that cannot be read, the part is shown as its own file has it."""
     from openswx.exchange.sldprt import EmptyPartition, component_configuration, file_properties, read_streams
     source = embedded.file(c["path"], c["virtual"])
     part = PartDocument(Path(c["stored_path"].replace(chr(92), "/")).stem if c["virtual"] else Path(c["path"]).stem)
-    streams, config, issues = read_streams(source), None, []
+    streams, config, body, issues = read_streams(source), None, None, []
     try:
         config, other = component_configuration(streams, [(c["configuration"], c["configuration_id"]), c["linked_configuration"]])
-        _import_file(part, source, config, surfaces=True)
+        body = _cut_body(part, cut, embedded, Path(source).name) if cut is not None else None
+        if cut is not None and body is None:
+            issues.append("cut")
+        if body is None:
+            _import_file(part, source, config, surfaces=True)
     except EmptyPartition:  # (it is in the assembly all the same: in its tree and its bill of materials)
         issues.append("no_body")
     else:
@@ -214,7 +264,25 @@ def _component_part(c: dict, embedded) -> tuple[str, int | None, dict, list[str]
         elif not part.body.is_valid:
             issues.append("invalid")
     _sw_properties(part, {"properties": file_properties(streams)}, streams, config)
-    return source, config, part.to_dict(), issues
+    return body or source, config, part.to_dict(), issues
+
+
+def _cut_body(part, cut: tuple, embedded, source: str) -> str | None:
+    """Give `part` the body of `cut` and return the file that has it, or None when it could not be read. source: the
+    part's file, as its Imported feature names it."""
+    from openswx.system import jobs
+    if cut[2] is None:
+        return None
+    try:
+        file = embedded.cut(cut[1], cut[2])
+        feature = _import_file(part, file)
+    except jobs.Cancelled:
+        raise
+    except Exception:  # (said of the component, which is shown without the cut)
+        _LOG.debug("cut body not read: %s", cut[1], exc_info=True)
+        return None
+    feature["params"]["source"] = source
+    return file
 
 
 def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[list[str], bool]:

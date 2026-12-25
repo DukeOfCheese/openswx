@@ -366,6 +366,18 @@ SOLIDWORKS' own mass properties as ground truth):
   - `moDerivedSurfIdRep_c,<feature>,<moEndFaceSurfIdRep_c,...>` is a face made from another one. The face's attribute
     starts with 55 and that feature id (22 of 22) and holds the record of the inner reference (20 of 22).
   - A width mate names four faces, two of each component, as a, a, b, b or as a, b, a, b (both occur).
+- Cuts made in an assembly leave a body of their own for each component they go through. Checked on the six sample
+  assemblies whose top `swModel` has a non-empty `swAssemblyFeatureEffectedComponents` (ids of the `swFile`s of the parts in the
+  cuts' scope; they are also the only ones where `Contents/Config-<n>-Attachment` holds more than 2 bytes):
+  - `Contents/Config-<n>-Attachment` has a record for each component: its `swID` (u32), a 2-byte class reference and its name
+    with the number (`bolt-1`; `ff fe ff`, a one-byte count, UTF-16). After `moReplaceBodyPosition_c` a string of the same form
+    names `Config-<n>_caBodyPartition_<hex>`. The n is the configuration of the assembly.
+  - The stream `Attachments/<that name>` holds a partition and then a deltas transmit. The partition is what is left
+    of the part, in the part's coordinates: in 13 of 13 bodies that could be compared nothing lies outside the part's own body
+    and the volume is smaller.
+  - In three of the files a record names a stream that is not in the file (`bolt-1` and `bolthole-1` in pliers, `slider-3` in
+    lens_mount and toolbox-tutorial). One file (pipingassembly) has `__NullBody__` records and no bodies; what they mean
+    is not known.
 - Helix forms: type 163 is the SURFACE helix form (axis_pt, axis_dir, hand, turns, pitch, gap, tol) and 184 the
   CURVE form (axis_pt, axis_dir, point, hand, turns, pitch, tol): the reference has the two swapped.
 - B-surfaces flagged periodic are stored unwrapped; faces bounded only by ring edges need them treated as

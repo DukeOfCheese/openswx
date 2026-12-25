@@ -13,6 +13,7 @@ MAX_TOTAL = 1 << 30  # bytes: everything unpacked from one file (14 MB there)
 MAX_FAILED = 1000  # places in one file that look like a geometry chunk and do not unpack (none there)
 PIECE = 1 << 20  # bytes unpacked at a time
 _FEED = 1 << 16  # compressed bytes read at a time
+MAX_CUT_LIST = 16 << 20  # bytes: an assembly's list of the bodies its own cuts leave (a few hundred there)
 MAX_COMPONENTS = 100_000  # in one assembly, with the subassemblies and what they hold (94 there)
 MAX_EMBEDDED = 4 << 30  # bytes: everything unpacked from the documents stored inside one assembly (virtual components)
 MAX_EMBEDDED_DEPTH = 8  # documents one inside the other (2 there)

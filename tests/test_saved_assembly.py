@@ -430,3 +430,127 @@ def test_a_face_made_from_another_one_is_told_from_it():
         m.setattr(sldprt, "read_streams", lambda p: {"Contents/Config-0-MatesList": text + _text("cyl-1@asm")})
         [ref] = sldprt.assembly_mates("a.SLDASM")[0]["refs"]
     assert (ref["derived"], ref["numbers"], ref["previous"]) == (31, [32, 0, 0], [])
+
+
+# ------------------------------------------------------------------------------------------- cuts made in an assembly
+
+
+def _named(text: str) -> bytes:
+    return b"\xff\xfe\xff" + bytes([len(text)]) + text.encode("utf-16-le")
+
+
+def _cut(number: int, name: str, body: str) -> bytes:
+    """The record of one component that a cut goes through: its id, a class reference, its name, then the body left of it."""
+    return struct.pack("<IH", number, 0x800f) + _named(name) + b"moReplaceBodyPosition_c" + bytes(26) + _named(body)
+
+
+BODY = "Config-3_caBodyPartition_00000000000ABC12"
+
+
+def _cut_group(folder: Path, record: bytes, bodies: dict, listed=True, scope=True, group="group.SLDASM", name="asm") -> str:
+    """An assembly with a group of two blind blocks, `record` in the group's own file, and one block beside
+    it. listed: whether the outer file has the group's components too. scope: whether the group says it has cuts."""
+    _part(folder, "block", {0: "cut_blind8"})
+    refs = [_ref("block", "part", 1, swID="12"), _ref("block", "part", 2, at=(200, 0, 0), swID="15")]
+    says = {**_config("Cut", 3), **({"swAssemblyFeatureEffectedComponents": "p"} if scope else {})}
+    _write(folder / Path(group).name, _xml({"g": "group.SLDASM", "p": "block.SLDPRT"}, [("part", "p", {}, []), ("group", "g", says, refs)],
+                                           [(3, "Cut", "group", True)]),
+           **{"Contents/Config-3-Attachment": record, **{"Attachments/" + k: v for k, v in bodies.items()}})
+    return _write(folder / f"{name}.SLDASM", _xml({"a": f"{name}.SLDASM", "g": group, "p": "block.SLDPRT"}, [
+        ("part", "p", {}, []), ("group", "g", says, refs if listed else []),
+        ("top", "a", {}, [_ref("group", "group", **_config("Cut", 9)), _ref("block", "part", 2, at=(0, 200, 0), swID="15")])]))
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_cut_made_in_an_assembly_is_only_in_the_component_it_goes_through(tmp_path, listed):
+    """The cut is in the subassembly's own file, also when the outer one lists the components."""
+    path = _cut_group(tmp_path, _cut(15, "block-2", BODY), {BODY: _partition("cut_thru")}, listed)
+    r = S.call("open_part", {"path": path}, "ui")
+    want = {"group-1/block-1": pytest.approx(BLIND), "group-1/block-2": pytest.approx(THROUGH), "block-2": pytest.approx(BLIND)}
+    assert _volumes() == want and "warning" not in r
+    assert [b["qty"] for b in S.call("assembly_bom", {})["bom"]] == [2, 1]  # (cut or not, it is the same part: two in the group)
+    saved = S.call("save_part", {"path": str(tmp_path / "kept.oswasm")})["saved"]
+    S.call("close_document", {})
+    S.call("open_part", {"path": saved})
+    assert _volumes() == want
+
+
+@pytest.mark.parametrize("record", [_cut(12, "block-2", BODY), _cut(15, "block-1", BODY), _cut(15, "block-2", BODY.replace("-3_", "-9_")),
+                                    _cut(12, "block-1", "x") + _cut(15, "block-2", BODY), _cut(15, "block-2", BODY)[:-9], b""])
+def test_a_record_that_names_no_single_component_changes_nothing(tmp_path, record):
+    r = S.call("open_part", {"path": _cut_group(tmp_path, record, {BODY: _partition("cut_thru")})}, "ui")
+    assert list(_volumes().values()) == pytest.approx([BLIND] * 3) and "warning" not in r
+
+
+@pytest.mark.parametrize("case", ["missing", "damaged", "two bodies"])
+def test_a_component_whose_cut_cannot_be_read_is_shown_whole(tmp_path, case):
+    other = BODY.replace("C12", "C13")
+    record = _cut(15, "block-2", BODY) + (_cut(15, "block-2", other) if case == "two bodies" else b"")
+    bodies = {"missing": {}, "damaged": {BODY: _partition("cut_thru")[:2000]},
+              "two bodies": {BODY: _partition("cut_thru"), other: _partition("cut_blind8")}}[case]
+    r = S.call("open_part", {"path": _cut_group(tmp_path, record, bodies)}, "ui")
+    assert list(_volumes().values()) == pytest.approx([BLIND] * 3)
+    assert r["warning"] == "1 component is shown whole, because a cut made in the assembly could not be read: group-1/block-2"
+    assert [c.get("import_issue") for c in r["model"]["components"]] == [None, "An assembly cut is missing", None]
+
+
+def test_a_body_that_does_not_build_leaves_the_component_whole(tmp_path, monkeypatch):
+    real = support._read_foreign
+
+    def read(path, config):
+        if path.endswith(".x_b"):
+            raise support.DocumentError("no")
+        return real(path, config)
+    monkeypatch.setattr(support, "_read_foreign", read)
+    r = S.call("open_part", {"path": _cut_group(tmp_path, _cut(15, "block-2", BODY), {BODY: _partition("cut_thru")})}, "ui")
+    assert list(_volumes().values()) == pytest.approx([BLIND] * 3) and "group-1/block-2" in r["warning"]
+
+
+def test_only_files_with_cuts_are_read_for_them_and_each_once(tmp_path, monkeypatch):
+    path = _cut_group(tmp_path, _cut(15, "block-2", BODY), {BODY: _partition("cut_thru")}, scope=False)
+    read = []
+    real = sldprt.read_streams
+    monkeypatch.setattr(sldprt, "read_streams", lambda p, *a: read.append(Path(p).name) or real(p, *a))
+    S.call("open_part", {"path": path})
+    assert "group.SLDASM" not in read and list(_volumes().values()) == pytest.approx([BLIND] * 3)
+    path = _cut_group(tmp_path, _cut(15, "block-2", BODY), {BODY: _partition("cut_thru")}, name="other")
+    read.clear()
+    S.call("open_part", {"path": path})
+    assert read.count("group.SLDASM") == 1
+
+
+def test_a_cut_in_a_file_on_a_share_waits_for_the_user(tmp_path, share):  # noqa: F811
+    """All the components are on this computer; only the file that has the cut is on the share."""
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    path = _cut_group(mine, _cut(15, "block-2", BODY), {BODY: _partition("cut_thru")}, group=HOST + "/group.SLDASM")
+    (mine / "group.SLDASM").replace(share.folder / "group.SLDASM")
+    share.touched.clear()
+    asked = S.call("open_part", {"path": path}, "ui")
+    name = "\\\\nowhere.invalid\\parts"
+    assert asked["shares"] == [{"share": name, "files": 1, "examples": ["group.SLDASM"]}] and share.touched == []
+    r = S.call("open_part", {"path": path, "network_shares": {name: "skip"}}, "ui")
+    assert "the cuts made in group-1 are not shown: " in r["warning"] and share.touched == []
+    assert list(_volumes().values()) == pytest.approx([BLIND] * 3)
+    S.call("open_part", {"path": path, "network_shares": {name: "once"}}, "ui")
+    assert _volumes()["group-1/block-2"] == pytest.approx(THROUGH)
+
+
+def test_the_list_of_cuts_has_a_limit(tmp_path, monkeypatch):
+    path = _cut_group(tmp_path, _cut(15, "block-2", BODY), {BODY: _partition("cut_thru")})
+    monkeypatch.setattr(limits, "MAX_CUT_LIST", 50)
+    r = S.call("open_part", {"path": path}, "ui")
+    assert "the cuts made in group-1 are not shown: the list of cut components holds" in r["warning"]
+    assert list(_volumes().values()) == pytest.approx([BLIND] * 3)
+
+
+def test_the_bodies_of_cuts_count_together(tmp_path, monkeypatch):
+    """All that is unpacked for one assembly has one limit; a component past it is shown whole."""
+    bodies = {BODY: _partition("cut_thru"), BODY.replace("C12", "C13"): _partition("cut_thru")}
+    size = sum(len(b["data"]) for b in sldprt.parasolid_blocks({"Partition": bodies[BODY]}))
+    path = _cut_group(tmp_path, b"".join(_cut(n, f"block-{k}", b) for n, k, b in zip((12, 15), (1, 2), bodies)), bodies)
+    S.call("open_part", {"path": path})
+    assert list(_volumes().values()) == pytest.approx([THROUGH, THROUGH, BLIND])
+    monkeypatch.setattr(limits, "MAX_EMBEDDED", int(1.5 * size))
+    r = S.call("open_part", {"path": path}, "ui")
+    assert list(_volumes().values()) == pytest.approx([THROUGH, BLIND, BLIND]) and "group-1/block-2" in r["warning"]
