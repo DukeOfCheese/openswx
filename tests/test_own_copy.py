@@ -267,8 +267,8 @@ def test_a_pattern_along_an_edge_runs_the_way_the_edge_does():
 
 
 def test_a_part_saved_before_features_got_copies_opens_the_same():
-    """tests/data/native/thickened_side.oswprt: the plate with the copy of its side at x = 0 thickened by 2 mm, saved by 0.7.3."""
-    S.call("open_part", {"path": str(Path(__file__).parent / "data" / "native" / "thickened_side.oswprt")})
+    """tests/data/parts/thickened_side.oswprt: the plate with the copy of its side at x = 0 thickened by 2 mm, saved by 0.7.3."""
+    S.call("open_part", {"path": str(Path(__file__).parent / "data" / "parts" / "thickened_side.oswprt")})
     added = H * D * 2
     _expect(PLATE + added, (MIDDLE * PLATE + Vector(-1, H / 2, -D / 2) * added) * (1 / (PLATE + added)))
 
