@@ -14,25 +14,28 @@ MAX_FAILED = 1000  # places in one file that look like a geometry chunk and do n
 PIECE = 1 << 20  # bytes unpacked at a time
 _FEED = 1 << 16  # compressed bytes read at a time
 MAX_COMPONENTS = 100_000  # in one assembly, with the subassemblies and what they hold (94 there)
+MAX_EMBEDDED = 4 << 30  # bytes: everything unpacked from the documents stored inside one assembly (virtual components)
+MAX_EMBEDDED_DEPTH = 8  # documents one inside the other (2 there)
 
 
 class Budget:
-    """What may still be unpacked from one file: `take` each piece's size; ValueError past MAX_TOTAL. `read` what
-    was gone through for it (a stream can be long and unpack to nothing); ValueError past MAX_TOTAL as well. `fail` for each
+    """What may still be unpacked from one file: `take` each piece's size; ValueError past `total` (MAX_TOTAL). `read` what
+    was gone through for it (a stream can be long and unpack to nothing); ValueError past `total` as well. `fail` for each
     chunk that does not unpack; ValueError past MAX_FAILED."""
 
-    def __init__(self):
-        self.left, self.to_read, self.failed = MAX_TOTAL, MAX_TOTAL, 0
+    def __init__(self, total: int | None = None):
+        self.total = MAX_TOTAL if total is None else total
+        self.left, self.to_read, self.failed = self.total, self.total, 0
 
     def take(self, size: int) -> None:
         self.left -= size
         if self.left < 0:
-            raise ValueError(f"the file unpacks to more than {MAX_TOTAL} bytes, which is over the limit")
+            raise ValueError(f"the file unpacks to more than {self.total} bytes, which is over the limit")
 
     def read(self, size: int) -> None:
         self.to_read -= size
         if self.to_read < 0:
-            raise ValueError(f"unpacking the file means reading more than {MAX_TOTAL} bytes, which is over the limit")
+            raise ValueError(f"unpacking the file means reading more than {self.total} bytes, which is over the limit")
 
     def fail(self) -> None:
         self.failed += 1

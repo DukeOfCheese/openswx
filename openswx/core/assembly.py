@@ -309,6 +309,11 @@ class Component:
         self.raw.pop("x", None)
 
     @property
+    def in_bom(self) -> bool:
+        """Whether the bill of materials counts it: not an envelope, nor one that its assembly leaves out of it."""
+        return not self.envelope and self.raw.get("exclude_from_bom") is not True
+
+    @property
     def state_key(self) -> tuple | None:
         """(document, seq) of the state it is pinned to, or None."""
         r = self.ref
@@ -1696,6 +1701,8 @@ class AssemblyDocument(sources.HasPath):
         source = self._source_for(part, copy.deepcopy(part.to_dict()) if hasattr(part, "to_dict") else part, link)
         for x in targets:
             x.source, x.follows = source, None
+            for k in ("import_issue", "source_configuration"):  # (said of the part it had)
+                x.raw.pop(k, None)
         self._unshare(targets)
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
@@ -1732,6 +1739,7 @@ class AssemblyDocument(sources.HasPath):
         comp = Component(f"{base}-{n}", seed.part, seed.link, seed.x.tolist(), False,
                          {"feature": feature, "seed": seed.name, **extra})
         comp.ref, comp.follows = copy.deepcopy(seed.ref), seed.follows
+        comp.raw = {k: seed.raw[k] for k in ("exclude_from_bom", "import_issue") if k in seed.raw}
         if seed.ref is None:
             comp.source = seed.source
         else:
@@ -2292,11 +2300,14 @@ class AssemblyDocument(sources.HasPath):
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
         pending = coll.pending_repin_ids() if marks is not None and hasattr(coll, "pending_repin_ids") else frozenset()
         dup = self.duplicate_names() if marks is not None else frozenset()
-        return {**cloud, "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
+        warning = getattr(self, "_extra", {}).get("import_warning")
+        return {**cloud, **({"import_warning": warning} if isinstance(warning, str) else {}),
+                "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
                 "dirty": self.dirty, "can_undo": bool(self._undo), "can_redo": bool(self._redo),
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
                 "components": [{"name": c.name, "fixed": c.fixed is True, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
                                 "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
+                                **({"import_issue": c.raw["import_issue"]} if isinstance(c.raw.get("import_issue"), str) else {}),
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,

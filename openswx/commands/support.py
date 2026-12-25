@@ -1,6 +1,7 @@
 """Helpers the command modules share: selection specs, foreign-file readers, drawing and simulation edits."""
 from __future__ import annotations
 
+import copy
 import math
 import re
 import tempfile
@@ -96,59 +97,126 @@ def _sw_properties(doc, info: dict) -> None:
 
 
 def _open_sldasm_native(p: Path):
-    """A SOLIDWORKS assembly as an openswx assembly without SOLIDWORKS: the component tree from the file's
-    XML summary, each part's B-rep from its embedded Parasolid data (the component's configuration), placed
-    at its saved position, then the mates. Returns (assembly, notes, failed): failed lists "component: why" for
-    each component that could not be opened. In a job, progress names the component being read (N of M)."""
-    import numpy as np
-    from scipy.spatial.transform import Rotation
-    from openswx.core.assembly import AssemblyDocument
-    from openswx.exchange.sldprt import assembly_tree
+    """A SOLIDWORKS assembly as an openswx assembly without SOLIDWORKS, in the configuration it was saved in: the
+    component tree from the file's XML summary, each part's B-rep from its embedded Parasolid data (the component's
+    configuration), placed at its saved position, then the mates. Returns (assembly, notes, failed): failed lists
+    "component: why" for each component that could not be opened; `import_warning` of the assembly's summary says in a
+    sentence what is not as in the file. In a job, progress names the component being read (N of M)."""
+    from openswx.exchange.sldprt import Embedded, assembly_tree
     from openswx.session import agent_workspace
-    from openswx.system import jobs
     tree = shareask.tree_of(p) or assembly_tree(str(p), within=agent_workspace())
-    asm = AssemblyDocument(p.stem)
-    asm.live_docs = APP.documents
-    parts, notes, placed, failed = {}, [], {}, []
-    comps = [c for c in tree["components"] if not c["suppressed"]]
-    for i, c in enumerate(comps):
-        jobs.progress(i / len(comps), f"reading component {c['name']} ({i + 1} of {len(comps)})")
-        if c["type"] != "PART" or not c["path"]:
-            why = f" ({c['not_looked_at']})" if c["not_looked_at"] else ""
-            failed.append(f"{c['name']}: {'file not found: ' + str(c['stored_path']) + why if not c['path'] else 'not a part'}")
-            continue
-        key = (c["path"], c["configuration_id"])
-        if key not in parts:
-            part = PartDocument(Path(c["path"]).stem)
-            try:
-                _import_file(part, c["path"], c["configuration_id"])
-            except jobs.Cancelled:
-                raise
-            except Exception as exc:
-                failed.append(f"{c['name']}: {exc}")
-                parts[key] = None
-                continue
-            parts[key] = part
-        if parts[key] is None:
-            failed.append(f"{c['name']}: {Path(c['path']).name} could not be read (as above)")
-            continue
-        R = np.array(c["rotation"])
-        comp = asm.insert(parts[key], None, [float(v) for v in c["translation"]], [0, 0, 0], True)
-        comp.x[:3] = Rotation.from_matrix(R).as_rotvec()  # direct: Euler angles lose information at gimbal lock
-        comp.name = c["name"]  # keep the SOLIDWORKS component name (mates refer to it)
-        placed[c["name"]] = (key, R, np.array(c["translation"]))
-    if not asm.components:
-        raise DocumentError("no component could be read" + (f" ({'; '.join(failed[:3])})" if failed else ""))
-    jobs.progress(1.0, "reading the mates")
-    notes += _import_sldasm_mates(asm, p, placed)
+    with tempfile.TemporaryDirectory(prefix="openswx-assembly-") as scratch:  # (for the documents stored inside others)
+        asm, notes, failed = _assemble(p, tree, Embedded(Path(scratch)))
     asm.name = APP.free_name(asm.name)
     APP.documents[asm.name] = asm
     APP.active = asm.name
     return asm, notes, failed
 
 
-def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:
-    """Rebuild the assembly's mates. A mated entity is named in the file by a face (its SOLIDWORKS face id:
+# what is said of a component that is not shown as in the file: the kind, its mark in the tree, how many have it
+_IMPORT_ISSUES = {"no_body": ("No stored body", "without a stored body"),
+                  "surfaces": ("No solid bodies", "with surfaces only"),
+                  "invalid": ("Invalid solid geometry", "with a solid that fails its check"),
+                  "other": ("Another configuration is shown", "shown in another configuration, the only one stored")}
+
+
+def _assemble(p: Path, tree: dict, embedded):
+    """The assembly `tree` (see sldprt.assembly_tree) of the file `p`; `embedded` unpacks its virtual components."""
+    from scipy.spatial.transform import Rotation
+    from openswx.core.assembly import AssemblyDocument, Component
+    from openswx.system import jobs
+    asm = AssemblyDocument(p.stem)
+    asm.live_docs = APP.documents
+    if tree["configuration"] and tree["configuration"] not in asm.configurations:
+        asm.add_configuration(tree["configuration"])
+    parts, placed, failed, hidden = {}, {}, [], []
+    marked: dict[str, list[str]] = {k: [] for k in _IMPORT_ISSUES}
+    comps = [c for c in tree["components"] if not c["suppressed"]]
+    for i, c in enumerate(comps):
+        name = c["name"]
+        jobs.progress(i / len(comps), f"reading component {name} ({i + 1} of {len(comps)})")
+        if c["type"] != "PART" or not c["path"] or c["error"]:
+            why = f" ({c['not_looked_at']})" if c["not_looked_at"] else ""
+            failed.append(f"{name}: {c['error'] or ('file not found: ' + str(c['named']) + why if not c['path'] else 'not a part')}")
+            continue
+        key = (c["path"], c["virtual"], c["configuration"], c["configuration_id"], c["linked_configuration"])
+        if key not in parts:
+            try:
+                parts[key] = _component_part(c, embedded)
+            except jobs.Cancelled:
+                raise
+            except Exception as exc:
+                failed.append(f"{name}: {str(exc).strip() or 'its geometry could not be built'}")
+                parts[key] = None
+                continue
+        if parts[key] is None:
+            failed.append(f"{name}: {Path(c['stored_path'].replace(chr(92), '/')).name} could not be read (as above)")
+            continue
+        source, config, data, issues = parts[key]
+        # placed directly (Euler angles lose information at gimbal lock), and all of them before anything is solved
+        comp = Component(name, copy.deepcopy(data), None, [*Rotation.from_matrix(c["rotation"]).as_rotvec(), *c["translation"]], True)
+        comp.source.holder = weakref.ref(asm)
+        if c["exclude_from_bom"]:
+            comp.raw["exclude_from_bom"] = True
+        if c["configuration"]:
+            comp.raw["source_configuration"] = c["configuration"]
+        for kind in issues:
+            marked[kind].append(name)
+        if issues:
+            comp.raw["import_issue"] = ". ".join(_IMPORT_ISSUES[k][0] for k in issues)
+        if c["hidden"]:
+            hidden.append(name)
+        asm.components.append(comp)
+        if "no_body" not in issues:
+            placed[name] = (source, config)
+    if not placed:
+        why = failed[:3] or [f"{n}: no stored body" for n in marked["no_body"][:3]]
+        raise DocumentError("no component could be read" + (f" ({'; '.join(why)})" if why else ""))
+    if hidden:
+        asm.save_display_state("Imported", hidden)
+    asm.evaluate()
+    jobs.progress(1.0, "reading the mates")
+    notes, all_mates = _import_sldasm_mates(asm, p, placed, tree["configuration_id"])
+    asm._undo.clear()  # (opening is no step to undo)
+    asm.dirty = True
+    said = [f"{len(failed)} of {len(comps)} components could not be opened and are left out: "
+            + "; ".join(failed[:5]) + (f"; and {len(failed) - 5} more" if len(failed) > 5 else "")] if failed else []
+    said += [f"{len(names)} {'component is' if len(names) == 1 else 'components are'} {_IMPORT_ISSUES[k][1]}: "
+             + ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "") for k, names in marked.items() if names]
+    said += tree["notes"] + ([] if all_mates else notes[:1])
+    if said:
+        asm._extra = {**getattr(asm, "_extra", {}), "import_warning": ". ".join(said)}
+    return asm, tree["notes"] + notes, failed
+
+
+def _component_part(c: dict, embedded) -> tuple[str, int | None, dict, list[str]]:
+    """(the file it was read from, the configuration shown, what an assembly keeps of the part, what is not as in the
+    file: keys of _IMPORT_ISSUES) for the component `c` of `sldprt.assembly_tree`."""
+    from openswx.exchange.sldprt import EmptyPartition, component_configuration, file_properties, read_streams
+    source = embedded.file(c["path"], c["virtual"])
+    part = PartDocument(Path(c["stored_path"].replace(chr(92), "/")).stem if c["virtual"] else Path(c["path"]).stem)
+    streams, config, issues = read_streams(source), None, []
+    try:
+        config, other = component_configuration(streams, [(c["configuration"], c["configuration_id"]), c["linked_configuration"]])
+        _import_file(part, source, config, surfaces=True)
+    except EmptyPartition:  # (it is in the assembly all the same: in its tree and its bill of materials)
+        issues.append("no_body")
+    else:
+        if part.body is None:
+            raise DocumentError("no geometry")
+        if other:
+            issues.append("other")
+        if not part.body.solids():
+            issues.append("surfaces")
+        elif not part.body.is_valid:
+            issues.append("invalid")
+    _sw_properties(part, {"properties": file_properties(streams)})
+    return source, config, part.to_dict(), issues
+
+
+def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[list[str], bool]:
+    """Rebuild the mates of the configuration `config`; returns (what to say of them, whether all were imported).
+    A mated entity is named in the file by a face (its SOLIDWORKS face id:
     FACE_ID_2001 attributes in the part's Parasolid data, matched to the component's face by position), a
     component reference plane / origin, or nothing (the assembly's own planes / origin). Mates on edges and
     vertices name a face too, so the face's straight edges and vertices are candidates as well; the saved
@@ -163,17 +231,17 @@ def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:
     from openswx.core.geom import edge_ref, face_ref
     from openswx.exchange.sldprt import assembly_mates, face_geometry, match_face_ref, part_face_ids
     try:
-        mates = assembly_mates(str(p))
+        mates = assembly_mates(str(p), config)
     except Exception as exc:
-        return [f"mates not read: {exc}"]
+        return [f"mates not read: {exc}"], False
     notes, ids_cache, done = [], {}, 0
     frame = asm.component(ASSEMBLY)
     SUPPORTED = ("coincident", "concentric", "parallel", "perpendicular", "distance", "angle", "tangent")
 
     def local_face(ref):
-        key, R, t = placed[ref["component"]]
+        key = placed[ref["component"]]
         if key not in ids_cache:
-            ids_cache[key] = part_face_ids(*key)
+            ids_cache[key] = part_face_ids(*key, body=asm._local_body(asm.component(ref["component"])))
         hit = match_face_ref(ids_cache[key], ref["numbers"])
         hit = face_geometry(hit) if hit is not None else None
         if hit is None:
@@ -297,11 +365,11 @@ def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:
             notes.append(f"mate {m['name']} ({m['class']}) not imported")
             continue
         sides = [candidates(r) for r in m["refs"]]
-        if len(sides) == 1:  # the other entity is the assembly's own plane / origin (origin to origin first)
-            sides.append(assembly_side[::-1] if sides[0][0][1][1] == "vertex" else assembly_side)
-        if not sides[0] or not sides[1]:
+        if not all(sides):
             notes.append(f"mate {m['name']}: a mated face could not be identified")
             continue
+        if len(sides) == 1:  # the other entity is the assembly's own plane / origin (origin to origin first)
+            sides.append(assembly_side[::-1] if sides[0][0][1][1] == "vertex" else assembly_side)
         best = None
         for ca, cb in itertools.islice(itertools.product(*sides), 20000):
             got = fit(typ, ca, cb, m.get("numbers", []))
@@ -359,7 +427,7 @@ def _import_sldasm_mates(asm, p: Path, placed: dict) -> list[str]:
                 c.fixed = True
             notes.append("mates imported, components kept fixed (solving them would move parts)")
     notes.insert(0, f"{done} of {len(expanded)} mates imported")
-    return notes
+    return notes, done == len(expanded)
 
 
 def _recreate_drawing(drw: dict) -> dict:
@@ -568,7 +636,9 @@ def _read_foreign(path: str, config: int | None = None):
         raise DocumentError(str(exc)) from exc
 
 
-def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dict:
+def _import_file(doc: PartDocument, path: str, config: int | None = None, surfaces: bool = False) -> dict:
+    """Read a file into an Imported feature of `doc`. config: of a SOLIDWORKS part. surfaces: also a file that holds
+    surfaces and no solid (a component of an assembly), which is refused otherwise."""
     from build123d import import_brep
     p = Path(path)
     ext, notes, warning = p.suffix.lower(), [], None
@@ -597,9 +667,9 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dic
         shape, warning = got.shape, got.warning
     else:
         shape = import_brep(str(p))
-    if not shape.solids():
+    if not shape.solids() and not (surfaces and shape.faces()):
         raise DocumentError("file contains no solid bodies")
-    params = {"brep": encode_shape(shape), "source": p.name}
+    params = {"brep": encode_shape(shape), "source": p.name, **({} if shape.solids() else {"op": "replace"})}
     if notes:
         params["notes"] = notes
     if warning:

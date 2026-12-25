@@ -26,7 +26,7 @@ def item_numbers(doc, sheet: dict) -> dict:
         return {}
     tb = next((t for t in sheet.get("tables", []) if t["type"] == "bom"), {})
     item = {r["part"]: r["item"] for r in bom_rows(doc, tb)}
-    return {c.name: item.get(c.source_name) for c in doc.components}
+    return {c.name: item.get(c.source_name) if c.in_bom else None for c in doc.components}
 
 
 def _sheet_tables(doc, st, sheet, W, H, margin, cache) -> list[str]:
@@ -66,7 +66,7 @@ def bom_rows(doc, tb: dict) -> list[dict]:
     """The BOM's rows: {"item", "part", "part_number", "description", "qty"} - parts grouped by source, in the
     table's own order (tb["order"]) then as they come, with the user's part number / description overrides."""
     from collections import Counter
-    counts = Counter(c.source_name for c in doc.components if not getattr(c, "envelope", False))
+    counts = Counter(c.source_name for c in doc.components if c.in_bom)
     order = [p for p in tb.get("order", []) if p in counts] + [p for p in counts if p not in tb.get("order", [])]
     over = tb.get("rows", {})
     out = []

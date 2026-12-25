@@ -36,6 +36,11 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A SOLIDWORKS assembly opens in the configuration it was saved in, and each part in the configuration the assembly uses.
+  Parts and subassemblies stored inside the assembly file open too. Hidden and suppressed subassemblies stay that way.
+- A component whose part has no body stored stays in the tree and the bill of materials, with a mark that says so. Parts
+  made of surfaces are shown. A message says which components are not as in SOLIDWORKS.
+- SOLIDWORKS assemblies that stopped with "list index out of range" open.
 - A document no longer takes the place of another open one of the same name. Defeature used twice, New Assembly, opening
   a file named like an open document and Save As under such a name now give the document a name with a number.
 - Edit Part (in context) keeps the link to the part's file. Your changes are saved to that file. When it is missing or

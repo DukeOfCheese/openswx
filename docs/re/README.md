@@ -306,6 +306,25 @@ SOLIDWORKS' own mass properties as ground truth):
 - `.sldasm`: `swXmlContents/COMPINSTANCETREE` (plain XML) lists swFile (doc type, absolute path), swModel
   (configuration id, bounding box in m) and per-component swReference (swTransform: row-major 4x4 in m:
   three rows of [component axis, 0], then [translation, 1]; nested swModels for subassemblies).
+  Checked by reading the 173 assemblies of the SOLIDWORKS 2025 samples:
+  - `swConfigurationList` holds the assembly's own configurations. Each `swConfiguration` names its root `swModel` in
+    `swModelRef`, and the one the file was saved in has `swMostRecentConfiguration="YES"` (exactly one in every
+    file). Its `swID` is the n of `Contents/Config-<n>-MatesList`. 18 of the files hold several configurations, and in 26
+    the first model that has references belongs to another assembly.
+  - A reference gives the configuration's name and id, and so does the model it links to. In 16 references the id is
+    an old one: the name is the same as the model's, and only the model's id has a partition in the part file. An id of
+    -1 stands for none (83 references, on one side or on both), sometimes with an empty name. In one file
+    reference and model name two configurations, and the part stores only the model's.
+  - A component with `swIsVirtualComponent="YES"` is a document stored inside the one that holds it (88 references in 12
+    files). `Pin^Holder.SLDPRT` is the stream `VirtualComp/Pin-sldprt` (`-sldasm` for a subassembly) of the document
+    Holder, a container of its own, which can hold further ones. A long name is cut short in the stream's name (one
+    case); the `swFile` in the embedded document's own XML has the whole name. The path in the reference is a
+    temporary one and no such file exists.
+  - `swHidden`, `swSuppressed` and `swExcludeFromBOM` are "YES" or "NO" on the reference (the last is "YES" once, on a
+    component that is neither hidden nor suppressed).
+  - 24 parts have a partition without a body. 21 of them store the bodies as single transmit files in
+    `Config-<n>-FeatureBodies/LocalBodies`; three hold only sketches. Where a part has solids and sheets, the
+    bounding box of its model is that of the solids (cabinet: a sheet 40 mm outside of it).
 - Mates (`Contents/Config-<n>-MatesList`, MFC-style serialisation: a class name is written once, later
   objects of the class follow untagged): per mate a name, then pairs of a UTF-16 face reference such as
   `moFromSktEntSurfIdRep_c,22,3` / `moEndFaceSurfIdRep_c,22,1,0` and a component `name-1@assembly`. The

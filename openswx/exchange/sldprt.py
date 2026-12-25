@@ -8,10 +8,12 @@ data inside zlib streams. Every stream is verified against its CRC-32 and size.
 from __future__ import annotations
 
 import glob
+import html
 import re
 import struct
 import zlib
-from pathlib import Path
+from functools import cache
+from pathlib import Path, PureWindowsPath
 from xml.etree import ElementTree as ET
 
 from openswx.exchange import limits
@@ -24,12 +26,12 @@ def _swap(b: bytes) -> bytes:
     return bytes(((x & 0x0F) << 4) | (x >> 4) for x in b)
 
 
-def read_streams(path: str) -> dict[str, bytes]:
+def read_streams(path: str, budget: limits.Budget | None = None) -> dict[str, bytes]:
     """The document's streams by name. A record that states more than limits.MAX_STREAM bytes is skipped; ValueError
-    when all of them come to more than limits.MAX_TOTAL."""
+    when all of them come to more than limits.MAX_TOTAL (or than what is left of `budget`)."""
     data = Path(path).read_bytes()
     out: dict[str, bytes] = {}
-    budget = limits.Budget()
+    budget = budget or limits.Budget()
     i = data.find(RECORD)
     while i != -1:
         if i + 30 <= len(data):
@@ -115,6 +117,15 @@ def _xml_props(raw: bytes) -> dict:
     return out
 
 
+def file_properties(streams: dict[str, bytes]) -> dict:
+    """The file's summary and custom properties, by name."""
+    out = {}
+    for key in ("docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"):
+        if key in streams:
+            out.update(_xml_props(streams[key]))
+    return out
+
+
 def read_info(path: str) -> dict:
     streams = read_streams(path)
     info = {"file": str(Path(path).resolve()), "streams": {k: len(v) for k, v in sorted(streams.items())}}
@@ -130,9 +141,8 @@ def read_info(path: str) -> dict:
             info["configurations"] = [c.attrib.get("swName") for c in root.iterfind(f".//{pre}swConfiguration", ns)]
         except ET.ParseError:
             pass
-    for key in ("docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"):
-        if key in streams:
-            info.setdefault("properties", {}).update(_xml_props(streams[key]))
+    if any(key in streams for key in ("docProps/core.xml", "docProps/app.xml", "docProps/custom.xml")):
+        info["properties"] = file_properties(streams)
     info["has_preview_png"] = "PreviewPNG" in streams
     info["parasolid"] = [{k: v for k, v in b.items() if k != "data"} for b in parasolid_blocks(streams)]
     info["geometry_note"] = ("B-rep geometry is stored as Parasolid binary transmit data (see 'parasolid'), "
@@ -147,18 +157,54 @@ def configurations(path: str) -> list[dict]:
     order. (A configuration that was never activated since the last rebuild has no partition of its own and is
     left out: SOLIDWORKS would rebuild it on demand, which needs the feature history.)"""
     streams = read_streams(path)
-    have = {int(m.group(1)) for n in streams if (m := re.fullmatch(r"Contents/Config-(\d+)-Partition", n))}
-    raw = streams.get("swXmlContents/Features")
+    have = _stored(streams)
+    return [c for c in _listed_configurations(streams) if c["id"] in have]
+
+
+def _listed_configurations(streams: dict) -> list[dict]:
+    """Every configuration the part's own list names (swXmlContents/Features): [{"id", "name", "active"}]."""
     out = []
-    if raw:
-        text = raw.lstrip(b"\x86").decode("utf-8", "replace")
-        for m in re.finditer(r"<swConfiguration [^>]*>", text):
-            tag = m.group(0)
-            idm, nm = re.search(r'swID="(\d+)"', tag), re.search(r'swName="([^"]*)"', tag)
-            if idm and int(idm.group(1)) in have:
-                out.append({"id": int(idm.group(1)), "name": nm.group(1) if nm else f"Config {idm.group(1)}",
-                            "active": 'swMostRecentConfiguration="YES"' in tag})
+    text = streams.get("swXmlContents/Features", b"").lstrip(b"\x86").decode("utf-8", "replace")
+    for m in re.finditer(r"<swConfiguration [^>]*>", text):
+        tag = m.group(0)
+        idm, nm = re.search(r'swID="(\d+)"', tag), re.search(r'swName="([^"]*)"', tag)
+        if idm:
+            out.append({"id": int(idm.group(1)), "name": html.unescape(nm.group(1)) if nm else f"Config {idm.group(1)}",
+                        "active": 'swMostRecentConfiguration="YES"' in tag})
     return out
+
+
+def _stored(streams: dict) -> set[int]:
+    """Ids of the configurations that have a partition of their own."""
+    return {int(m.group(1)) for n in streams if (m := re.fullmatch(r"Contents/Config-(\d+)-Partition", n))}
+
+
+def component_configuration(streams: dict, wanted: list[tuple[str | None, int | None]]) -> tuple[int | None, bool]:
+    """(the id of the stored configuration of a part to show in an assembly, whether it is another one than asked for).
+    `wanted`: (name, id) of the configuration the component asks for, then of the model the assembly links it to. An id in
+    an assembly can be out of date, so a name the part lists decides, and its id only where the part does not list the
+    name. A negative or missing id says nothing. (None, False): the assembly does not say, so the part's active one.
+    EmptyPartition when the part has no stored body for any of them."""
+    have, named = _stored(streams), {}
+    if not have:  # (not a part that openswx reads: the reader says so)
+        return None, False
+    for c in _listed_configurations(streams):
+        named.setdefault(c["name"], c["id"])
+        named.setdefault(c["name"].casefold(), c["id"])
+    said = False
+    for i, (name, cid) in enumerate(wanted):
+        found = named.get(name, named.get(name.casefold())) if name else None
+        if found is None:
+            found = cid if cid is not None and cid >= 0 else None
+        if found is None:
+            said = said or bool(name)
+            continue
+        if found in have:
+            return found, said and i > 0
+        said = True
+    if said:
+        raise EmptyPartition(f"no stored geometry for configuration {next((n for n, _ in wanted if n), None) or wanted[0][1]}")
+    return None, False
 
 
 def _active_config(streams: dict) -> int | None:
@@ -189,25 +235,36 @@ def read_sldprt(path: str, config: int | None = None):
     return shape, notes
 
 
+class EmptyPartition(ValueError):
+    """The part has no body stored for the configuration: it has only sketches and planes, or was not saved in it."""
+
+
+def _partition(streams: dict, config: int | None) -> tuple[int, str]:
+    """(configuration id, name of its partition stream). Without `config` the active configuration (the one SOLIDWORKS
+    opens), else the lowest id. The body of another configuration never stands in for one that is asked for."""
+    have = _stored(streams)
+    if not have:
+        raise ValueError("the document holds no Parasolid partition (is it a part file?)")
+    if config is None:
+        config = _active_config(streams)
+        config = config if config in have else min(have)
+    elif config not in have:
+        raise EmptyPartition(f"no stored geometry for configuration {config}")
+    return config, f"Contents/Config-{config}-Partition"
+
+
 def _read_sldprt(path: str, config: int | None = None):
     """B-rep geometry of a .sldprt without SOLIDWORKS: (build123d shape in mm, notes).
 
-    Reads the Parasolid partition of `Contents/Config-<n>-Partition` (the lowest n unless `config` is
-    given) with the clean-room XT reader in parasolid.py. Solid bodies are returned when there are any,
-    otherwise sheet bodies; several bodies come back as a Compound."""
+    Reads the Parasolid partition of `Contents/Config-<n>-Partition` (see `_partition` for n) with the clean-room XT
+    reader in parasolid.py. Solid bodies are returned when there are any, otherwise sheet bodies; several bodies come
+    back as a Compound. EmptyPartition when the file stores no body for the configuration."""
     from build123d import Compound, Shape
 
     from openswx.exchange.parasolid import XTError
     streams = read_streams(path)
-    parts = sorted((int(m.group(1)), n) for n in streams if (m := re.fullmatch(r"Contents/Config-(\d+)-Partition", n)))
-    if not parts:
-        raise ValueError("the document holds no Parasolid partition (is it a part file?)")
-    if config is None:
-        config = _active_config(streams)  # the configuration SOLIDWORKS opens (last saved active)
-    if config is not None:
-        parts = [p for p in parts if p[0] == config] or parts
-    n_cfg, name = parts[0]
-    notes = []
+    n_cfg, name = _partition(streams, config)
+    notes, stored = [], 0
     # the partition normally holds the bodies; some parts (e.g. plastics studies) keep an empty partition and
     # store them as plain body transmit files in Config-<n>-FeatureBodies/LocalBodies
     local = f"Config-{n_cfg}-FeatureBodies/LocalBodies"
@@ -223,6 +280,7 @@ def _read_sldprt(path: str, config: int | None = None):
                 notes.append(f"{stream}: {exc}")
                 continue
             bodies = [(model.nodes[i][1]["body_type"], s) for i, s in zip(b.body_ids(), built)]
+            stored += len(bodies)
             chosen = [Shape.cast(s) for t, s in bodies if t == 1] or [Shape.cast(s) for t, s in bodies if t in (3, 6)]
             found += [s for s in chosen if s.faces()]
             notes += b.warnings
@@ -230,6 +288,8 @@ def _read_sldprt(path: str, config: int | None = None):
                 break
         if found:
             return (found[0] if len(found) == 1 else Compound(found)), notes
+    if not stored and not notes:
+        raise EmptyPartition(f"no bodies found in {name}")
     raise ValueError(f"no bodies found in {name}" + (f" ({'; '.join(notes)})" if notes else ""))
 
 
@@ -254,24 +314,44 @@ def _build(path: str, stream: str, blk: dict):
     return hit
 
 
-def part_face_ids(path: str, config: int | None = None) -> list[dict]:
+def part_face_ids(path: str, config: int | None = None, body=None) -> list[dict]:
     """SOLIDWORKS face ids of a part (FACE_ID_2001 attributes in its Parasolid partition), what assembly
     mate references resolve against. The geometry of an entry (centre, normal, surface type in part
-    coordinates, mm) is worked out on demand by face_geometry(), since mates name only a few faces."""
+    coordinates, mm) is worked out on demand by face_geometry(), since mates name only a few faces. body: the part's
+    body as it was read already (a component's): it is not built a second time, and the bodies stored beside an empty
+    partition count too, as they do in `read_sldprt`."""
     from openswx.exchange.parasolid import face_attributes
     streams = read_streams(path)
-    parts = sorted((int(m.group(1)), n) for n in streams if (m := re.fullmatch(r"Contents/Config-(\d+)-Partition", n)))
-    if config is None:
-        config = _active_config(streams)
-    if config is not None:
-        parts = [q for q in parts if q[0] == config] or parts
-    for blk in parasolid_blocks({parts[0][1]: streams[parts[0][1]]}) if parts else []:
-        if blk["kind"] != "partition":
-            continue
-        model, b, built = _build(path, parts[0][1], blk)
-        ctx = {"model": model, "builder": b, "built": built}
-        return [{"ids": ids, "_ctx": ctx, "_idx": idx} for idx, ids in face_attributes(model).items()]
-    return []
+    try:
+        n_cfg, name = _partition(streams, config)
+    except EmptyPartition:
+        raise
+    except ValueError:
+        return []
+    blk = next((b for b in parasolid_blocks({name: streams[name]}) if b["kind"] == "partition"), None)
+    if body is not None:
+        out = _face_entries([blk["data"]], body) if blk is not None else []
+        local = f"Config-{n_cfg}-FeatureBodies/LocalBodies"
+        if not out and local in streams:
+            out = _face_entries([b["data"] for b in parasolid_blocks({local: streams[local]}) if b["kind"] == "bodies"], body)
+        return out
+    if blk is None:
+        return []
+    model, b, built = _build(path, name, blk)
+    ctx = {"model": model, "builder": b, "built": built}
+    return [{"ids": ids, "_ctx": ctx, "_idx": idx} for idx, ids in face_attributes(model).items()]
+
+
+def _face_entries(transmits: list[bytes], body) -> list[dict]:
+    """The entries of `part_face_ids` for the transmit files `transmits`, whose bodies were read as `body`."""
+    from openswx.exchange.parasolid import _Builder, face_attributes, read_xt_bytes
+    out = []
+    shared = {"built": [body.wrapped]}  # (the body's own faces, looked up once for all of them)
+    for data in transmits:
+        model = read_xt_bytes(data)
+        ctx = {"model": model, "builder": _Builder(model), "in": shared}
+        out += [{"ids": ids, "_ctx": ctx, "_idx": idx} for idx, ids in face_attributes(model).items()]
+    return out
 
 
 def face_geometry(entry: dict) -> dict | None:
@@ -284,6 +364,7 @@ def face_geometry(entry: dict) -> dict | None:
     from nanocct.GeomAPI import GeomAPI_ProjectPointOnSurf
     ctx, idx = entry["_ctx"], entry["_idx"]
     model, b = ctx["model"], ctx["builder"]
+    ctx = ctx.get("in", ctx)
     if "fixed" not in ctx:
         ctx["fixed"] = [f for s in ctx["built"] for f in Shape.cast(s).faces()]
         ctx["fverts"] = [f.vertices() for f in ctx["fixed"]]
@@ -473,7 +554,7 @@ class _TreeSize:
         self.count = 0
         self.files: list[Path] = []  # the assembly files being read, from the top down
         self.found: dict = {}  # (stored path, folder) -> what `_find_component` said
-        self.trees: dict = {}  # (assembly file, how deep) -> (its components, how many were counted)
+        self.trees: dict = {}  # (assembly file, how deep, configuration) -> (its tree, how many were counted)
 
     def add(self, n: int = 1) -> None:
         self.count += n
@@ -481,13 +562,57 @@ class _TreeSize:
             raise ValueError(f"too many components: an assembly may have {limits.MAX_COMPONENTS}")
 
 
-def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None = None) -> dict:
-    """Structure of a .sldasm from its published XML summary (swXmlContents/COMPINSTANCETREE): component
-    names, the part/assembly file and configuration each one uses, and its transform, flattened through
-    subassemblies to world coordinates (mm). Paths are resolved next to the assembly when the stored
-    absolute path does not exist, or is on a network share the assembly is not on (`_find_component`). ValueError
+def _number(text: str | None) -> int | None:
+    return int(text) if text else None
+
+
+def _saved_root(root, models: dict, files: dict, here: Path, wanted: str | None):
+    """(top model, its configuration's name, its id, a note or None) of the assembly file `here`: of the configuration
+    `wanted`, else of the one it was saved in. The file's own list links each configuration to its model."""
+    listed = [(c, models.get(c.get("swModelRef"))) for c in root.findall(".//{*}swConfigurationList/{*}swConfiguration")]
+    listed = [(c, m) for c, m in listed if m is not None]
+    note = None
+    if listed:
+        pick = [x for x in listed if wanted and (x[0].get("swName") or "").casefold() == wanted.casefold()]
+        if wanted and not pick:
+            note = f"{here.name} has no configuration {wanted}; it is shown as it was saved"
+        c, m = (pick or [x for x in listed if x[0].get("swMostRecentConfiguration") == "YES"] or listed)[0]
+        return m, c.get("swName"), _number(c.get("swID")) or 0, note
+    # no list: the model of the file itself, one that no other model holds before one that is held
+    held = {r.get("swModelRef") for m in models.values() for r in m.findall("{*}swReference")}
+
+    def is_assembly(m):
+        f = files.get(m.get("swFileRef"))
+        return f is not None and f.get("swDocType") == "ASSEMBLY"
+
+    def own(m):
+        return PureWindowsPath(files[m.get("swFileRef")].get("swPath", "")).name.casefold() == here.name.casefold()
+
+    found = [m for m in models.values() if is_assembly(m)]
+    free = [m for k, m in models.items() if k not in held and is_assembly(m)]
+    for group in ([m for m in free if own(m)], [m for m in found if own(m)], free,
+                  [m for m in models.values() if m.find("{*}swReference") is not None]):
+        pick = [m for m in group if wanted and (m.get("swConfigurationName") or "").casefold() == wanted.casefold()] or group
+        if pick:
+            if len(pick) > 1:
+                note = (f"{here.name} does not say which configuration it was saved in; "
+                        f"{pick[0].get('swConfigurationName') or 'the first one'} is shown")
+            return pick[0], pick[0].get("swConfigurationName"), max(_number(pick[0].get("swConfigurationId")) or 0, 0), note
+    raise ValueError("no top-level assembly model in the component tree")
+
+
+def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None = None,
+                  configuration: str | None = None) -> dict:
+    """Structure of a .sldasm from its published XML summary (swXmlContents/COMPINSTANCETREE), in `configuration` (default:
+    the one it was saved in): component names, the part/assembly file and configuration each one uses, and its
+    transform, flattened through subassemblies to world coordinates (mm). Paths are resolved next to the assembly when
+    the stored absolute path does not exist, or is on a network share the assembly is not on (`_find_component`). ValueError
     for more than limits.MAX_COMPONENTS components and for an assembly that contains itself. `within`: the agent
-    workspace when an agent opens the file, and then a component's file outside it is not looked at."""
+    workspace when an agent opens the file, and then a component's file outside it is not looked at.
+
+    Returns {"assembly", "configuration", "configuration_id", "components", "subassemblies", "notes"}. A virtual component is
+    stored in the document that holds it: `path` is that document's file, `virtual` the names of the documents to follow
+    inside it, one in the other (`embedded_stream`), and `named` the path as stored of the file that `path` was looked for."""
     import numpy as np
     size = _size or _TreeSize()
     streams = read_streams(path)
@@ -495,21 +620,13 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
     if not raw:
         raise ValueError("the document has no component tree (is it an assembly?)")
     root = ET.fromstring(limits.check_xml(raw).lstrip(b"\x86").decode("utf-8", "replace"))
-    tag = lambda el: el.tag.split("}")[-1]  # noqa: E731
-    files = {el.get("id"): el for el in root.iter() if tag(el) == "swFile"}
-    models = {el.get("id"): el for el in root.iter() if tag(el) == "swModel"}
+    files = {el.get("id"): el for el in root.findall(".//{*}swFile")}
+    models = {el.get("id"): el for el in root.findall(".//{*}swModel")}
     here = Path(path).resolve()
     if here in size.files:
         raise ValueError(f"the assembly {here.name} contains itself")
-    top = next((m for m in models.values()
-                if files.get(m.get("swFileRef")) is not None and files[m.get("swFileRef")].get("swDocType") == "ASSEMBLY"
-                and Path(files[m.get("swFileRef")].get("swPath", "")).name.lower() == here.name.lower()), None)
-    if top is None:
-        top = next((m for m in models.values() if any(tag(c) == "swReference" for c in m)), None)
-    if top is None:
-        raise ValueError("no top-level assembly model in the component tree")
-
-    out = []
+    top, config, config_id, note = _saved_root(root, models, files, here, configuration)
+    out, subs, notes = [], [], [note] if note else []
 
     def find(stored):
         key = (stored, here.parent)
@@ -517,20 +634,18 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
             size.found[key] = _find_component(stored, here, within)
         return size.found[key]
 
-    def held(file):
-        """The components of a subassembly with a file of its own: read once, counted for every use."""
-        key = (Path(file).resolve(), len(size.files))  # (how deep it is decides which files are followed below it)
+    def held(file, cfg):
+        """The tree of a subassembly with a file of its own: read once, counted for every use."""
+        key = (Path(file).resolve(), len(size.files), cfg)  # (how deep it is decides which files are followed below it)
         if key in size.trees:
             size.add(size.trees[key][1])
         else:
             before = size.count
-            size.trees[key] = (assembly_tree(file, within, size)["components"], size.count - before)
+            size.trees[key] = (assembly_tree(file, within, size, cfg), size.count - before)
         return size.trees[key][0]
 
-    def walk(model, R0, t0, prefix, holders):
-        for ref in model:
-            if tag(ref) != "swReference":
-                continue
+    def walk(model, R0, t0, prefix, holders, owner, skip0, hide0):
+        for ref in model.findall("{*}swReference"):
             size.add()
             sub = models.get(ref.get("swModelRef"))
             if sub is not None and any(sub is h for h in holders):
@@ -539,28 +654,102 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
             R, t = _transform(ref.get("swTransform", ""))
             Rw, tw = _placed(R0, t0, R, t)
             name = prefix + ref.get("swComponentName", ref.get("swName", "?")) + "-" + ref.get("swReferenceNumber", "1")
-            found, why = find(fil.get("swPath", "")) if fil is not None else (None, None)
-            entry = {"name": name, "suppressed": ref.get("swSuppressed") == "YES", "hidden": ref.get("swHidden") == "YES",
-                     "configuration": ref.get("swConfigurationName"), "configuration_id": int(ref.get("swConfigurationId", "0") or 0),
-                     "stored_path": fil.get("swPath") if fil is not None else None,
-                     "path": found, "not_looked_at": why,
-                     "type": fil.get("swDocType") if fil is not None else None,
+            stored = fil.get("swPath", "") if fil is not None else None
+            if ref.get("swIsVirtualComponent") == "YES":  # (never looked for on the disk: its stored path is a temporary one)
+                file = {**owner, "virtual": (*owner["virtual"], PureWindowsPath(stored or "").name)}
+            else:
+                found, why = find(stored) if fil is not None else (None, None)
+                file = {"path": found, "named": stored, "not_looked_at": why, "virtual": ()}
+            skip, hide = skip0 or ref.get("swSuppressed") == "YES", hide0 or ref.get("swHidden") == "YES"
+            cfg, cid = ref.get("swConfigurationName"), _number(ref.get("swConfigurationId"))
+            linked = (sub.get("swConfigurationName"), _number(sub.get("swConfigurationId"))) if sub is not None else (None, None)
+            if (not cfg or cfg.casefold() == (linked[0] or "").casefold()) and linked[1] is not None and linked[1] >= 0:
+                cfg, cid = cfg or linked[0], linked[1]  # (the id in the reference can be out of date)
+            entry = {"name": name, "suppressed": skip, "hidden": hide, "exclude_from_bom": ref.get("swExcludeFromBOM") == "YES",
+                     "configuration": cfg, "configuration_id": cid, "linked_configuration": linked,
+                     "stored_path": fil.get("swPath") if fil is not None else None, **file,
+                     "type": fil.get("swDocType") if fil is not None else None, "error": None,
                      "rotation": Rw.tolist(), "translation": tw.tolist()}
-            if sub is not None and any(tag(c) == "swReference" for c in sub):
-                walk(sub, Rw, tw, name + "/", [*holders, sub])  # a subassembly: its own references follow, in world coordinates
-            elif entry["type"] == "ASSEMBLY" and entry["path"] and len(size.files) <= 8:
-                for c in held(entry["path"]):  # subassembly in its own file
-                    Rc, tc = _placed(Rw, tw, np.array(c["rotation"]), np.array(c["translation"]))
-                    out.append({**c, "name": name + "/" + c["name"], "rotation": Rc.tolist(),
-                                "translation": tc.tolist(),
-                                "suppressed": c["suppressed"] or entry["suppressed"]})
+            if entry["type"] == "ASSEMBLY":
+                subs.append(entry)
+            if len(file["virtual"]) > limits.MAX_EMBEDDED_DEPTH:
+                entry["error"] = f"virtual components are nested more than {limits.MAX_EMBEDDED_DEPTH} deep"
+                out.append(entry)
+            elif sub is not None and sub.find("{*}swReference") is not None:
+                walk(sub, Rw, tw, name + "/", [*holders, sub], file, skip, hide)  # a subassembly: its own references follow, in world coordinates
+            elif entry["type"] == "ASSEMBLY" and entry["path"] and not file["virtual"] and not skip and len(size.files) <= 8:
+                inner = held(entry["path"], cfg)  # subassembly in its own file
+                entry["configuration_id"] = inner["configuration_id"]
+                notes.extend(x for x in inner["notes"] if x not in notes)
+                for to, items in ((out, inner["components"]), (subs, inner["subassemblies"])):
+                    for c in items:
+                        Rc, tc = _placed(Rw, tw, np.array(c["rotation"]), np.array(c["translation"]))
+                        to.append({**c, "name": name + "/" + c["name"], "rotation": Rc.tolist(),
+                                   "translation": tc.tolist(), "hidden": hide or c["hidden"]})
             else:
                 out.append(entry)
 
     size.files.append(here)
-    walk(top, np.eye(3), np.zeros(3), "", [top])
+    walk(top, np.eye(3), np.zeros(3), "", [top],
+         {"path": str(here), "named": str(here), "not_looked_at": None, "virtual": ()}, False, False)
     size.files.pop()
-    return {"assembly": top.get("swName"), "components": out}
+    return {"assembly": top.get("swName"), "configuration": config, "configuration_id": config_id, "components": out,
+            "subassemblies": subs, "notes": notes}
+
+
+class Embedded:
+    """The documents stored inside others that opening one assembly needs, as files in the folder `scratch` (their names
+    there are ours, never the document's). Each is unpacked once, and all of them together count against the limits."""
+
+    def __init__(self, scratch: Path):
+        self.scratch, self.files = Path(scratch), {}  # (file, stored name) -> the embedded document's file
+        self.owners: dict[str, dict] = {}  # file -> {stream name: the file it was written to}
+        self.written, self.unpacked = limits.Budget(), limits.Budget(limits.MAX_EMBEDDED)
+
+    def file(self, path: str, virtual: tuple[str, ...]) -> str:
+        """The file of the document that is reached from `path` through the names `virtual`. ValueError when it is not there."""
+        for stored in virtual:
+            key = (path, stored)
+            if key not in self.files:
+                self.files[key] = self._one(path, stored)
+            path = self.files[key]
+        return path
+
+    def _one(self, path: str, stored: str) -> str:
+        if path not in self.owners:
+            inner = {}
+            for name, data in read_streams(path, self.unpacked).items():
+                if name.startswith("VirtualComp/"):
+                    self.written.take(len(data))
+                    ext = ".sldasm" if name.lower().endswith("-sldasm") else ".sldprt"
+                    inner[name] = self.scratch / f"{len(self.owners)}-{len(inner)}{ext}"
+                    inner[name].write_bytes(data)
+            self.owners[path] = inner
+        inner = self.owners[path]
+        hit = [n for n in inner if n.casefold() == embedded_stream(stored).casefold()]
+        if not hit:  # (a long name is cut short in the stream's name: the document says its own)
+            hit = [n for n in inner if self._own_name(inner[n]) == stored.casefold()]
+        if len(hit) != 1:
+            raise ValueError(f"the virtual component {stored.split('^', 1)[0]} is not stored in the document")
+        return str(inner[hit[0]])
+
+    @cache
+    def _own_name(self, file: Path) -> str | None:
+        streams = read_streams(str(file), self.unpacked)
+        raw = streams.get("swXmlContents/Features") or streams.get("swXmlContents/COMPINSTANCETREE")
+        try:
+            root = ET.fromstring(limits.check_xml(raw).lstrip(b"\x86").decode("utf-8", "replace")) if raw else None
+        except ET.ParseError:
+            return None
+        found = root.find(".//{*}swFile") if root is not None else None
+        return PureWindowsPath(found.get("swPath", "")).name.casefold() if found is not None else None
+
+
+def embedded_stream(stored: str) -> str:
+    """The stream of a virtual component's document in the document that holds it, from its file name `stored`
+    ('Pin^Holder.SLDPRT' is in 'VirtualComp/Pin-sldprt')."""
+    stem, _, ext = stored.rpartition(".")
+    return f"VirtualComp/{stem.split('^', 1)[0]}-{ext.lower()}"
 
 
 def extract(path: str, outdir: str) -> list[str]:

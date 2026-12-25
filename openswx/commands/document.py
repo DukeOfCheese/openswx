@@ -284,11 +284,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             else:
                 res = {"model": asm.summary(), "geometry": "read natively (component tree + embedded Parasolid data)",
                        "notes": failed + notes, "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
-                if failed:
-                    n = len(failed) + len(asm.summary().get("components") or [])
-                    res["warning"] = (f"{len(failed)} of {n} components could not be opened and are left out: "
-                                      + "; ".join(failed[:5]) + (f"; and {len(failed) - 5} more" if len(failed) > 5 else ""))
-                return res
+                return {**res, **({"warning": res["model"]["import_warning"]} if "import_warning" in res["model"] else {})}
         history_error = None
         if ext == ".sldprt" and history:
             from openswx.system import cache
