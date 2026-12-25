@@ -30,6 +30,9 @@ formats or commands; files are migrated automatically and the change is listed h
   values in the document's units.
 - Measure gives the square distance between parallel holes and the angle from the face. The viewer file measures in
   the unit it names.
+- More SOLIDWORKS and Parasolid parts open with the right shape: trimmed curves and faces follow the saved direction and
+  units, fillets that cross a seam or run along part of a closed curve are complete, and spherical and ring-shaped faces
+  use the right side. A damaged trim gives a warning and no longer stops the file from opening. (Thanks to @gsibley.)
 - Large assemblies are much faster to open, mate, solve, move and undo.
 - Interference checks skip components that are too far apart to touch.
 - Selecting many faces in a large assembly is faster.
