@@ -51,6 +51,7 @@ formats or commands; files are migrated automatically and the change is listed h
   reaction is also right when a gap closes on a face that is held, on both kinds of mesh.
 - A SOLIDWORKS assembly opens in the configuration it was saved in, and each part in the configuration the assembly uses.
   Parts and subassemblies stored inside the assembly file open too. Hidden and suppressed subassemblies stay that way.
+  (Thanks to @gsibley, also for the material, mates and cuts of SOLIDWORKS files.)
 - A component whose part has no body stored stays in the tree and the bill of materials, with a mark that says so. Parts
   made of surfaces are shown. A message says which components are not as in SOLIDWORKS.
 - SOLIDWORKS assemblies that stopped with "list index out of range" open.
