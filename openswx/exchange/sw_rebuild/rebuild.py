@@ -11,7 +11,7 @@ from openswx.core.document import DocumentError, PartDocument, consumed_sketches
 
 from ._base import (FIXED_BASE, MATCH, NEUTRAL, SKIP, STD_PLANES, TOL, RebuildError, _AVOID, _BASE_TRIALS,
                     _DEADLINE, _LATER_SCALE, _LUMP, _MOVED_LATER, _PROGRESS, _REVOLVE_AXES, _TAGGED, _TRUST,
-                    _Oracle, _check_time, _faces_on_body, _import_delta, _log, _lump, _mesh_volume, _plane,
+                    _Oracle, _check_time, _drop, _faces_on_body, _import_delta, _log, _lump, _mesh_volume, _plane,
                     _tagged_faces, _try, _try_kinds, _volume)
 from .features import (_draft_variants, _fillet_radii, _helix, _hole_variants, _off_boundary_edges, _scale_bytes,
                        _scale_factor)
@@ -213,9 +213,7 @@ def _stop_here(doc: PartDocument, tree: list, f: dict, exc: Exception, mark: int
     body comes in as one imported feature (REST) for it and everything after it; the features before it stay
     editable. Returns the stop record ({feature, class, reason, rest, got}); re-raises `exc` when the stored
     body cannot be brought in."""
-    for x in reversed([x["name"] for x in doc.features[mark:]]):
-        if any(y["name"] == x for y in doc.features):
-            doc.delete_feature(x, with_children=False)
+    _drop(doc, [x["name"] for x in doc.features[mark:]])
     msg = str(exc).removeprefix(f"{f['name']}: ")
     reason = (f"{_kind(f['name'], f['cls'])} not supported" if "not supported" in msg or "not decoded" in msg
               else f"{_kind(f['name'], f['cls'])}: {msg or type(exc).__name__}")
@@ -236,9 +234,7 @@ def _open_partial(doc: PartDocument, fb: dict, exc: RebuildError) -> dict:
     oracle = _Oracle(fb["shape"])
     doc.load_dict(fb["data"])
     cut, at, cls = fb["cut"]
-    for x in reversed([x["name"] for x in doc.features[cut:]]):
-        if any(y["name"] == x for y in doc.features):
-            doc.delete_feature(x, with_children=False)
+    _drop(doc, [x["name"] for x in doc.features[cut:]])
     kept = {x["name"] for x in doc.features}
     imported = [x for x in fb["imported"] if x in kept]
     editable = [x for x in doc.features if x["type"] not in ("sketch", "sketch3d", "import")]
@@ -872,14 +868,14 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                     _log(f"{name}: {exc}")
                     notes[name] = str(exc).removeprefix(f"{name}: ")
                     used = _sketches_of(doc, name) + ([last_sketch] if cls in PROFILE_CLASSES else [])
-                    if any(x["name"] == name for x in doc.features):
-                        doc.delete_feature(name, with_children=False)
+                    _drop(doc, [name])
                     if last_sketch is not None:
                         consumed.add(last_sketch)
                         last_sketch = None
-                    got = _import_delta(doc, oracle, path, config, name, f["id"], face_cache)
+                    out_of_time = time.monotonic() > _DEADLINE[0] and first_solid is not None
+                    got = None if out_of_time else _import_delta(doc, oracle, path, config, name, f["id"], face_cache)
                     if got is None and time.monotonic() > _DEADLINE[0] and first_solid is not None:
-                        # out of time and nothing of its own to import: the rest of the part comes in at once
+                        # out of time (nothing after it will be tried): the rest of the part comes in at once
                         lumped = went_late = True
                         got = _lump(doc, oracle_full, name)
                     if got is None:
@@ -900,9 +896,7 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                         _log(f"{name}: built, but its tagged faces are not on the body")
                         notes[name] = "built, but its faces are not those of the stored body"
                         used = _sketches_of(doc, name)
-                        for nm in (name, f"{name} (cut)"):
-                            if any(x["name"] == nm for x in doc.features):
-                                doc.delete_feature(nm, with_children=False)
+                        _drop(doc, [name, f"{name} (cut)"])
                         got = _import_delta(doc, oracle, path, config, name, f["id"], face_cache)
                         if got is None:
                             raise RebuildError(f"{name}: rebuilt differently from the stored body")

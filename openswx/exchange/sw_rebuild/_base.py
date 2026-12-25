@@ -423,12 +423,35 @@ def _tagged_ok(oracle: "_Oracle", body, s0: float, v0: float, s: float, v: float
     return (faces_ok or (lambda: _faces_on_body(body, _TAGGED[0])))()
 
 
+def _own_copy(body):
+    """A copy of a body with its face names. A boolean widens the tolerances of the shapes it is given, by hundreds
+    of millimetres where two surfaces nearly coincide: given the document's own body, the features after it would
+    build on one that regenerating the document does not give."""
+    if body is None:
+        return None
+    from openswx.core import naming
+    out, labels = copy.deepcopy(body), naming.labels_of(body)
+    if labels:
+        naming.register(out, {hash(b): labels[hash(a)] for a, b in zip(body.faces(), out.faces()) if hash(a) in labels})
+    return out
+
+
+def _drop(doc: PartDocument, names) -> None:
+    """Remove features (those of `names` the document has), last first. What is left is built afresh: building
+    the removed ones changed the body before them (see _own_copy)."""
+    doc.__dict__.get("_rb_cache", {}).clear()
+    for n in reversed(list(names)):
+        if any(f["name"] == n for f in doc.features):
+            doc.delete_feature(n, with_children=False)
+
+
 def _trial(doc: PartDocument, ftype: str, params: dict, name: str):
     """The build state after adding one feature to the end of the part, without touching the document."""
     from openswx.core.features import BUILDERS
     ctx = copy.copy(doc.ctx)
     for fld in ("surfaces", "planes", "sketches", "tools", "info", "axes", "points", "csys", "curves"):
         setattr(ctx, fld, dict(getattr(ctx, fld)))
+    ctx.body = _own_copy(ctx.body)
     if ctx.sheet is not None:
         ctx.sheet = dict(ctx.sheet)
     BUILDERS[ftype](ctx, copy.deepcopy(params), name)
@@ -527,13 +550,20 @@ def _tagged_faces(path: str, config, fid: int, oracle: "_Oracle", cache: dict, a
         out.append(best)
     return out
 
+def _differences(stored, cur) -> tuple[list, list]:
+    """(solids the stored body has and `cur` lacks, solids `cur` has and the stored body lacks), worked
+    out on copies (see _own_copy)."""
+    from openswx.core.features import _valid
+    return tuple(_valid(copy.deepcopy(a) - copy.deepcopy(b)).solids() for a, b in ((stored, cur), (cur, stored)))
+
+
 def _import_delta(doc: PartDocument, oracle: "_Oracle", path: str, config, name: str, fid: int, cache: dict,
                   whole: bool = False) -> str | None:
     """Add a feature that is not decoded as its contribution read off the stored body: the material the stored
     body has and the part lacks (or the reverse, for cuts) next to the faces tagged with the feature's id.
     "imported", "present" (nothing to add: an earlier recovered profile already holds it) or None."""
     from build123d import Vertex
-    from openswx.core.features import _valid, encode_shape
+    from openswx.core.features import encode_shape
     tagged = _tagged_faces(path, config, fid, oracle, cache)
     if not tagged and not whole:  # (an imported base body: all of the material the part lacks so far)
         return None
@@ -541,8 +571,7 @@ def _import_delta(doc: PartDocument, oracle: "_Oracle", path: str, config, name:
     pieces = {"add": oracle.shape.solids() if cur is None else [], "cut": []}
     if cur is not None:
         try:
-            pieces["add"] = _valid(oracle.shape - cur).solids()
-            pieces["cut"] = _valid(cur - oracle.shape).solids()
+            pieces["add"], pieces["cut"] = _differences(oracle.shape, cur)
         except Exception:
             return None
 
@@ -590,11 +619,11 @@ def _lump(doc: PartDocument, oracle: "_Oracle", name: str) -> str | None:
     feature named `name`, carrying the stored body as its result (so no fuse is needed now, and edits to the
     features before it still count)."""
     from build123d import Compound
-    from openswx.core.features import _valid, encode_shape
+    from openswx.core.features import encode_shape
     cur = doc.body
     try:
-        pieces = {"add": oracle.shape.solids() if cur is None else _valid(oracle.shape - cur).solids(),
-                  "cut": [] if cur is None else _valid(cur - oracle.shape).solids()}
+        add, cut = (oracle.shape.solids(), []) if cur is None else _differences(oracle.shape, cur)
+        pieces = {"add": add, "cut": cut}
     except Exception:
         pieces = {"add": [], "cut": []}
     tools = {op: [x for x in v if x.volume > 1e-9] for op, v in pieces.items()}

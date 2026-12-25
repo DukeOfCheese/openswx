@@ -69,6 +69,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - More SOLIDWORKS and Parasolid parts open with the right shape: trimmed curves and faces follow the saved direction and
   units, fillets that cross a seam or run along part of a closed curve are complete, and spherical and ring-shaped faces
   use the right side. A damaged trim gives a warning and no longer stops the file from opening. (Thanks to @gsibley.)
+- More SOLIDWORKS parts keep their editable features when they open. Taking a feature from the body stored in the file
+  could change the features before it, so the whole history was dropped, or opening took minutes.
 - openswx sets much less memory aside when it starts, about 750 MB less on a computer with 16 processor threads.
   `OPENBLAS_NUM_THREADS` sets the number of maths threads yourself; the default is at most 4.
 - Large assemblies are much faster to open, mate, solve, move and undo.
