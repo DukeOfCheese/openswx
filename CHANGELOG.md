@@ -36,6 +36,11 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Typed sketch dimensions work again. A value typed for a dimension, a sketch fillet or chamfer or a conic turned the box
+  red and changed nothing, in 0.7.3 too. The box still takes sums and units, such as 25.4*2, (10+2)/3 or 1in.
+- A sketch dimension driven by an equation, or with a value of its own in a configuration, shows the value it has.
+- The report of a contact study on a voxel mesh gives the load you applied. It said 0 N and a force balance far off. The
+  reaction is also right when a gap closes on a face that is held, on both kinds of mesh.
 - A document no longer takes the place of another open one of the same name. Defeature used twice, New Assembly, opening
   a file named like an open document and Save As under such a name now give the document a name with a number.
 - Edit Part (in context) keeps the link to the part's file. Your changes are saved to that file. When it is missing or

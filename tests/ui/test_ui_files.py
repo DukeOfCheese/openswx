@@ -64,7 +64,7 @@ def start_openswx(home: Path, docs: Path, trash: Path, extra_env: dict | None = 
     env = dict(os.environ, OPENSWX_HOME=str(home), OPENSWX_DOCUMENTS=str(docs), OPENSWX_TEST_TRASH=str(trash),
                OPENSWX_TOKEN=TOKEN,
                OPENSWX_AUTOSAVE="off", OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_SHOW_HOME="1",
-               OPENSWX_UI_EVAL="1", PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]),
+               PYTHONPATH=os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")]),
                **(extra_env or {}))
     proc = subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(port)], cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
