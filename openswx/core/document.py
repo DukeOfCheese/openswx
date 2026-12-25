@@ -1121,6 +1121,10 @@ class PartDocument(sources.HasPath):
         out["state"] = self.state.get(f["name"], {})
         if f["type"] == "sketch":
             out["sketch"] = Sketch(f["params"].get("sketch")).summary()  # (as solved: ~solved, with labels)
+            for d in out["sketch"]["dimensions"]:  # (the value it was built with: an equation's, or the configuration's)
+                value = self.dim_values.get(f"{dim_name(d)}@{f['name']}")
+                if value is not None:
+                    d["value"] = out["sketch"]["~solved"]["values"][d["id"]] = value
         return out
 
     def face_features(self) -> dict[str, str]:

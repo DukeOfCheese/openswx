@@ -685,3 +685,33 @@ def test_removing_entities_keeps_what_their_relations_moved():
     s.remove_entities([b])
     s.solve()
     _same_points({p: s.points[p] for p in shown}, shown)
+
+
+def test_a_dimension_driven_by_an_equation_shows_the_value_it_has(tmp_path):
+    """=80 made the line 80 mm long, and the dimension on it went on saying 50. The same for a value one
+    configuration has of its own. (What the file keeps, 50 and the equation, is not changed by showing it.)"""
+    def shown():
+        sk = S.get_feature("Sketch1")["sketch"]
+        d = sk["dimensions"][0]
+        assert sk["~solved"]["values"][d["id"]] == d["value"]
+        line = sk["entities"][d["refs"][0]]
+        return d["value"], math.dist(sk["points"][line["p1"]], sk["points"][line["p2"]])
+    S.new_part()
+    S.create_sketch("Front")
+    S.sketch_rectangle("Sketch1", [0, 0], [40, 20])
+    S.sketch_dimension("Sketch1", "length", ["Line5"], 50)
+    S.set_equation("D1@Sketch1", "=80")
+    assert shown() == pytest.approx((80, 80))
+    S.set_global_variable("w", 30)
+    S.set_equation("D1@Sketch1", '="w"*2')
+    assert shown() == pytest.approx((60, 60))
+    S.set_global_variable("w", 35)
+    assert shown() == pytest.approx((70, 70))
+    assert S.APP.doc.find("Sketch1")["params"]["sketch"]["dimensions"][0]["value"] == 50
+    S.clear_equation("D1@Sketch1")
+    assert shown()[0] == pytest.approx(shown()[1])
+    S.add_configuration("Long")
+    S.set_dimension("D1@Sketch1", 90, configurations="this")
+    assert shown() == pytest.approx((90, 90))
+    S.activate_configuration("Default")
+    assert shown()[0] == pytest.approx(shown()[1]) and shown()[0] != 90
