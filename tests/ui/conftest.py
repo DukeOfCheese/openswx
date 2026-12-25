@@ -7,10 +7,7 @@ Two things to know when writing one:
 - What a test calls through page.evaluate() may use eval while that call runs, whatever the policy says. A test
   that something works for users has to click and type (page.mouse, page.keyboard, locators).
 """
-import os
 import time
-
-os.environ.pop("OPENSWX_UI_EVAL", None)  # (one left set in a developer's shell would allow it again)
 
 try:
     from playwright import sync_api
