@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from openswx.core.assembly import _file_name
+from openswx.core import sources
 from openswx.core.document import DocumentError
 from openswx.commands.assembly import UNCHANGED, changing_parts
 from openswx.commands.support import _ext_params, _face
@@ -266,47 +267,76 @@ def large_assembly_mode(on: bool = True) -> dict:
     return asm.summary()
 
 
+def _holds(file: Path, source) -> bool:
+    """Whether `file` holds what the assembly shows of it. It may have changed since it was read; one that is not an
+    openswx part is taken as it is."""
+    from openswx.core.assembly import read_json
+    try:
+        held = read_json(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not isinstance(held, dict) or sources.same_part(held, source.part)
+
+
 @command(mutates=False, category="document")
 def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str | None = None) -> dict:
-    """Pack and Go: save the active document and every open document it uses (an assembly's parts) into a
-    folder, renamed with a prefix / suffix; zip_file also packs the folder into a .zip."""
+    """Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they
+    are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also
+    packs the folder into a .zip. Refused when a file it would write is open as a document. Returns {files, zip}."""
     import shutil
     out = Path(folder)
     out.mkdir(parents=True, exist_ok=True)
     doc = APP.active_doc
-    written = []
+    written, names = [], {}  # what goes in -> the name of its copy
 
-    def packed(name, ext):
-        return f"{_file_name(f'{prefix}{name}{suffix}')}{ext}"
+    def packed(what, name, ext):
+        if what not in names:
+            free, n = f"{prefix}{name}{suffix}", 1
+            while f"{_file_name(free)}{ext}".lower() in {v.lower() for v in names.values()}:  # (two parts of one name)
+                n += 1
+                free = f"{prefix}{name}{suffix} ({n})"
+            names[what] = f"{_file_name(free)}{ext}"
+            taken = sources.owner(APP.documents, out / names[what])
+            if taken is not None:
+                raise DocumentError(f"{names[what]} in that folder is the file of the open document {APP.name_of(taken)}: pack "
+                                    f"into another folder, or give a prefix or suffix")
+        return names[what]
 
-    def save(d, data=None):
-        ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
-        p = out / packed(d.name, ext)
-        data = data or d.to_dict()
-        data["name"] = f"{prefix}{d.name}{suffix}"
-        p.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    def save(name, data):
+        p = out / name
+        safefile.write_text(p, json.dumps({**data, "name": p.stem}, indent=1))
         written.append(str(p))
+
+    def ext_of(d):
+        return ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
+    own, data, files = packed(id(doc), doc.name, ext_of(doc)), doc.to_dict(), []
     if getattr(doc, "kind", "part") == "assembly":
-        data = doc.to_dict()
-        linked = sorted({c.link for c in doc.components if c.link in APP.documents})
-        for cd in data["components"]:  # (the packed assembly refers to the packed copies, not the originals)
-            if cd.get("link") in linked:
-                d = APP.documents[cd["link"]]
-                cd["file"] = packed(d.name, ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt")
-            elif cd.get("file") and (not by_agent() or Path(cd["file"]).suffix.lower() in (".oswprt", ".oswasm")) and (shares.may_read(cd["file"], doc.path) or shares.share_of(cd["file"]) in doc.shares_once) \
-                    and shares.inside(cd["file"], agent_workspace()) and Path(cd["file"]).exists():  # a part known only by its file: copied in
-                src = Path(cd["file"])
-                cd["file"] = packed(src.stem, src.suffix)
-                if not (out / cd["file"]).exists():
-                    shutil.copyfile(src, out / cd["file"])
-                    written.append(str(out / cd["file"]))
+        data = doc.current_dict()
+        for cd, c in zip(data["components"], doc._all_components()):  # (it refers to the packed copies, not the originals)
+            d, f = c.linked(APP.documents), cd.get("file")
+            if d is not None or c.source.unsaved and not c.is_subassembly:  # (what is shown, saved or not)
+                what = id(d) if d is not None else id(c.source)
+                new = what not in names
+                cd["file"] = packed(what, d.name if d is not None else c.link or Path(f).stem, ext_of(d))
+                if new:
+                    files.append((cd["file"], cd["part"]))
+            elif f and (not by_agent() or Path(f).suffix.lower() in (".oswprt", ".oswasm")) and (shares.may_read(f, doc.path) or shares.share_of(f) in doc.shares_once) \
+                    and shares.inside(f, agent_workspace()) and Path(f).exists():  # a part known only by its file: copied in
+                src = Path(f)
+                new = sources.path_key(src) not in names
+                same = c.is_subassembly or _holds(src, c.source)
+                cd["file"] = packed(sources.path_key(src), src.stem, src.suffix)
+                if new:
+                    files.append((cd["file"], src if same else cd["part"]))
             else:
                 cd.pop("file", None)
-        save(doc, data)
-        for name in linked:
-            save(APP.documents[name])
-    else:
-        save(doc)
+    save(own, data)
+    for name, what in files:
+        if isinstance(what, Path):
+            shutil.copyfile(what, out / name)
+            written.append(str(out / name))
+        else:
+            save(name, what)
     if zip_file:
         base = str(safefile.with_ext(zip_file, ".zip"))[:-4]
         shutil.make_archive(base, "zip", out)

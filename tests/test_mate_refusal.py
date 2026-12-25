@@ -275,6 +275,7 @@ def test_a_part_loaded_meanwhile_stays_loaded(asm):
     """Rebuilding a part takes long: what a refused command loaded is kept, unless it is of a part the refusal took back."""
     c, d = asm.component("Block-1"), asm.component("Block-2")
     for x in (c, d):
+        x.part = dict(x.part)  # (each loads its own)
         x._doc = x._share = x.link = None
     with pytest.raises(ValueError), asm.all_or_nothing():
         loaded = c.doc()

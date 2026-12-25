@@ -44,6 +44,14 @@ formats or commands; files are migrated automatically and the change is listed h
 - Hole Series puts its holes in the parts' files. They were lost when the assembly was opened again. The parts it drills
   open in tabs and are saved with the assembly. When one part cannot be changed, such as a read-only file, nothing is
   drilled and the message names it. One Undo in the assembly takes the holes out of all the parts, or says why not.
+- Save As no longer replaces a file that is open in another tab, for parts and assemblies: it says which document has it.
+- Undo and Redo in an assembly no longer bring back the old file of a part that was renamed, moved or saved to a new file
+  since. They take back the assembly's own steps only.
+- A recovered assembly keeps the changes its parts' files do not have: saving puts them in a new file beside the assembly
+  and names it.
+- Pack and Go packs the parts as the assembly shows them, two parts of the same name both, and never replaces the file of
+  an open document.
+- Autosaving no longer puts changes you undid later into the assembly.
 - An assembly no longer takes another part of the same name for its own, keeps following a part through its first save, a
   rename in Files and an undo, and keeps the file it has when a part is saved under another name. Saving an assembly
   lists the part files it wrote.

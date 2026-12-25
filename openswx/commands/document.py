@@ -10,6 +10,7 @@ import re
 from typing import Literal
 
 from openswx import session as _S
+from openswx.core import sources
 from openswx.core.features import END_CONDITIONS, mass_properties
 from openswx.commands.support import (
     _context_meshes,
@@ -154,10 +155,23 @@ def _put(doc, was) -> None:
     doc.name = wanted if was is not None else APP.free_name(wanted)  # (another file's document keeps its tab)
     APP.documents[doc.name] = doc
     APP.active = doc.name
-    if doc.name != wanted:  # (assemblies find an open part by its tab's name: they are told this one)
-        for asm in _local_assemblies():
-            if asm is not doc:
-                asm.follow_file(doc.path, doc.name)
+    _shown_again()
+
+
+def _shown_again() -> None:
+    """After a document was opened, closed, saved or got another name: the open assemblies show what their parts are now."""
+    sources.relink(APP.documents)
+    for asm in _local_assemblies():
+        asm.live_docs = APP.documents
+        asm.follow_edits()
+
+
+def _free_file(p: Path, but=None) -> None:
+    """Refuse to write the document `but` to the file of another open document: two of them never have the same file."""
+    d = sources.owner(APP.documents, p, but)
+    if d is not None:
+        raise DocumentError(f"{p.name} is open as {APP.name_of(d)}, so it was not replaced: close that document first, or save "
+                            f"under another name")
 
 
 def _local_assemblies() -> list:
@@ -228,8 +242,8 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         if asm.newer_format:
             asm.newer_source = raw  # (Save a copy writes the file as it was opened: see _save_original)
         shares.note_parts(data)
-        asm.load_dict(data)
         asm.path = str(p)
+        asm.load_dict(data)
         missing = asm.refresh_from_files(_S.agent_workspace())  # (each part from its own file, as saved since)
         asm.dirty = False
         asm.view_only = _local_view_only(p, asm)
@@ -467,7 +481,8 @@ def _same_file(a: Path, b) -> bool:
 @command(category="document")
 def save_part(path: str | None = None) -> dict:
     """Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the
-    extension is added when missing. The document is then named after the file (with a number when another open
+    extension is added when missing. A file that is open in another tab is not replaced: the error names that document
+    (close it first, or use another name). The document is then named after the file (with a number when another open
     document has that name). Without path the document is written to the file it was opened from or last
     saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without
     path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no
@@ -475,9 +490,13 @@ def save_part(path: str | None = None) -> dict:
     view_only) is never saved over: without a path (or with its own) this is refused, and with another path it
     writes a copy ("copy": true) and the open document stays the view-only one. Saving an assembly writes the changed
     parts it shows to their own files, and a part that has none yet to one beside the assembly. Returns {"saved": path},
-    with "parts" (those files, when there are any) and a "warning" that names each part which was changed while its
-    file was not loaded, and is in a new file now."""
+    with "parts" (those files, when there are any) and a "warning" that names each part whose changes its own file does
+    not have (it was not loaded, or the assembly was recovered), and that is in a new file now. A part saved under another
+    name leaves the assemblies that use it with the file they had; replace_component gives them the new one."""
     d = APP.active_doc
+    if path:
+        from openswx.system import safefile
+        _free_file(safefile.with_ext(path, ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"), d)
     c = getattr(d, "_collab", None)
     vo = getattr(d, "view_only", None) if c is None or getattr(c, "closed", True) else None
     if vo is not None:
@@ -515,20 +534,31 @@ def save_part(path: str | None = None) -> dict:
             raise DocumentError(f"no document is open, so {Path(path).name} was not replaced with an empty part: open or "
                                 f"make a document first (new_part makes an empty one)")
     from openswx.core.assembly import rename_open
-    links, was = _links(d), getattr(d, "path", None)
+    left = _left_behind(d)
     saved = d.save(path)
-    _note_links(d, links)
-    old, name = APP.active, APP.free_name(d.name, d)  # (named after its file, unless another open document has that name)
-    rename_open(APP.documents, d, name)
-    APP.active = name
-    if was and getattr(d, "kind", "part") == "part" and not _same_file(Path(was), saved):
-        for asm in _local_assemblies():  # (Save As: what refers to the file it had shows that file, not this document)
-            asm.file_closed(was, old)
+    rename_open(APP.documents, d, APP.free_name(d.name, d))  # (named after its file, unless another open document has that name)
+    APP.active = d.name
+    _shown_again()
     _recent(Path(saved))
     shares.remember(saved)
     wrote = d.saved_parts if getattr(d, "kind", "part") == "assembly" else {"files": [], "changed": []}
+    said = [*wrote["changed"], *([left.format(Path(saved).name)] if left else [])]
     return {"saved": saved, **({"parts": wrote["files"]} if wrote["files"] else {}),
-            **({"warning": " ".join(wrote["changed"])} if wrote["changed"] else {})}
+            **({"warning": " ".join(said)} if said else {})}
+
+
+def _left_behind(d) -> str | None:
+    """What to say when the copy `d`, edited in the place of a part whose file is not loaded, is saved to a file of its
+    own ({}: its name): as for any part saved under another name, the assembly keeps the one it has."""
+    if getattr(d, "path", None):
+        return None
+    for asm in _local_assemblies():
+        for c in asm._all_components():
+            if c.source.doc is d and c.source.file:
+                file = Path(shares.ordinary(c.source.file)).name
+                return (f"{{}} is a part of its own now. {asm.name} still uses {file}, and shows its stored copy of it without "
+                        f"these changes: use Replace Components there to use the new file.").replace("{}", "{0}")
+    return None
 
 
 @command(mutates=False, category="document")
@@ -620,10 +650,9 @@ def close_document(name: str | None = None) -> dict:
     autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)
     closed = APP.documents.get(name)
     APP.discard(name)
-    if getattr(closed, "kind", "part") == "part" and getattr(closed, "path", None):
-        for d in APP.documents.values():
-            if getattr(d, "kind", "part") == "assembly" and not d.cloud:
-                d.file_closed(closed.path, name)
+    if closed is not None:
+        sources.closed(closed)
+        _shown_again()
     if isinstance(APP.context, dict) and isinstance(APP.context.get("cloud"), dict):
         from openswx.collab.commands_collab import settle_cloud_context
         settle_cloud_context()  # (the part edited in a cloud assembly's context closed: as a return)
@@ -887,60 +916,24 @@ def measure_items(items: list[str | Vec3]) -> dict:
     return out
 
 
-def _links(d) -> dict:
-    """{component id: (the document it shows, its file)} of an assembly; {} of a part."""
-    if getattr(d, "kind", "part") != "assembly":
-        return {}
-    return {c.id: (c.link, c.file) for c in d._all_components() if c.id is not None}
-
-
-def _note_links(d, before: dict) -> None:
-    """An assembly was saved, and its parts that had no file yet with it: keep what each such component became
-    (another file and perhaps another name), for the undo steps from before that."""
-    for i, (link, file) in _links(d).items():
-        was, no_file = before.get(i, (None, None))
-        if was is not None and not no_file and file:
-            d.__dict__.setdefault("_saved_links", {})[i, was] = (link, file)
-
-
 def _step(d, which: Literal["undo", "redo"]) -> str | None:
-    """Undo or redo in document `d`. The states it goes through hold the name the document had then, and an
-    assembly's components the names and files of their parts: naming and saving are not undone, so those stay. The
+    """Undo or redo in document `d`. The states it goes through hold the name the document had then: naming is not
+    undone, so it stays (nor what an assembly's parts hold or which files they have: see core/sources.py). The
     drawing of another file comes back with that file. A step that changed the parts of an assembly is taken in them
     too; returns a warning when it was not."""
     name, local = d.name, getattr(d, "kind", "part") == "assembly" and not d.cloud
     coming = (d._undo if which == "undo" else d._redo)[-1:]
-    parts, warning, shown = [], None, {}
+    parts, warning = [], None
     if local and coming:
         from openswx.commands.assembly import step_parts
-        parts, warning = step_parts(coming[0], which)
-        shown = {c.id: (c.file, c.part) for c in d._all_components() if c.file and c.ref is None}
+        d.live_docs = APP.documents
+        parts, warning = step_parts(d, coming[0], which)
     getattr(d, which)()
     if parts:
         (d._redo if which == "undo" else d._undo)[-1].parts = parts
     d.name = name
     if coming and hasattr(coming[0], "drawing_path"):
         _drawing_file(d, coming[0].drawing_path)
-    follow = {}
-    for c in d._all_components() if getattr(d, "_saved_links", None) else ():
-        link, file = d._saved_links.get((c.id, c.link), (None, None))
-        if file and not c.file:
-            c.file = file
-            follow[file] = link
-    for file, link in follow.items():
-        if link in APP.documents:
-            d.follow_file(file, link)
-    if local:
-        from openswx.commands.assembly import follow_again
-        d.live_docs = APP.documents
-        follow_again(d)
-        # (a part with a file is not the assembly's to undo: one that is not open stays as it was shown)
-        stale = [c for c in d._all_components() if c.id in shown and c.file == shown[c.id][0]
-                 and c.linked(APP.documents) is None and c.part != shown[c.id][1]]
-        for c in stale:
-            c.part = shown[c.id][1]
-        if stale:
-            d._parts_changed(stale)
     return warning
 
 
@@ -948,8 +941,9 @@ def _step(d, which: Literal["undo", "redo"]) -> str | None:
 def undo() -> dict:
     """Undo the last change to the active document. In a cloud document (live collaboration) this takes back
     your own last change only, and is refused when someone has changed the same thing since. Saving and the name it
-    gave the document are not undone. A Hole Series is taken out of all its parts; when one of them was changed or
-    closed since, the parts are left as they are and a `warning` says so."""
+    gave the document are not undone. In an assembly this undoes the assembly's own steps: the parts keep their
+    changes and files. Only a Hole Series is taken out of all its parts; when one of them was changed, closed or saved under
+    another name since, the parts are left as they are and a `warning` says so."""
     alt = _S.redirected("undo", APP.active_doc) if _S.COMMAND_HOOKS else None
     if alt is not None:
         return alt

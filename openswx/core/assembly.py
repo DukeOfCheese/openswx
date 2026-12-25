@@ -27,7 +27,9 @@ from scipy.spatial.transform import Rotation
 
 from openswx.collab.ids import new_id  # (stdlib only: core does not need the collaboration extra)
 from openswx.core.document import FORMAT as PART_FORMAT
+from openswx.core import sources
 from openswx.core.document import DocumentError, PartDocument
+from openswx.core.sources import Source
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
 
 from openswx.system import shares, snapshots  # noqa: E402
@@ -87,45 +89,27 @@ MATES = {"coincident", "parallel", "perpendicular", "distance", "angle", "concen
 MOTION_MATES = {"rack_pinion", "screw", "universal_joint", "linear_coupler"}  # measured from the poses when the mate was added
 
 
-def _path_key(p) -> str:
-    """A path as text to compare: nothing is looked up, so it can be one on a share that may not be looked at."""
-    return os.path.normpath(shares.ordinary(p)).replace("\\", "/").lower()
-
-
-def _file_of(doc) -> set[str]:
-    """The file an open document has, as `_path_key` writes it: as it was given, and with links followed (asked once)."""
-    path = str(doc.path)
-    got = doc.__dict__.get("_file_keys")
-    if got is None or got[0] != path:
-        got = doc._file_keys = (path, {_path_key(path), _path_key(Path(path).resolve())})
-    return got[1]
-
-
-def content_of(doc) -> str:
-    """What a document holds, to tell whether it was changed: without its name, and how it was made."""
-    return json.dumps({k: v for k, v in doc.to_dict().items() if k not in ("name", "journal")}, sort_keys=True, default=str)
-
-
-def _new_file_said(doc, stands: dict, who: list[str]) -> str:
-    """That the changed copy `doc` was saved to a file of its own, and that the components `who` use it now."""
+def _new_file_said(doc, name: str, file: str | None, who: list[str], recovered: bool = False) -> str:
+    """That a part whose changes had no file to go to was saved to a new one, `doc.path`, and that the components `who`
+    use it now."""
     names = ", ".join(who[:5]) + (f" and {len(who) - 5} more" if len(who) > 5 else "")
     use = f"{names} {'uses' if len(who) == 1 else 'use'} that file from now on"
-    if not stands["file"]:
-        return f"{stands['name']} was changed and had no file of its own, so it was saved as {doc.path}. {use}."
-    return (f"{stands['name']} was changed, but its file {stands['file']} is not loaded, so the changes were saved as a new "
-            f"part, {doc.path}. {use}; the old file was left as it is.")
+    if not file:
+        return f"{name} was changed and had no file of its own, so it was saved as {doc.path}. {use}."
+    if recovered:
+        return (f"{name}: the recovered assembly had changes to it that its file {file} does not have, so they were saved "
+                f"as a new part, {doc.path}. {use}; the old file was left as it is.")
+    return (f"{name} was changed, but its file {file} is not loaded, so the changes were saved as a new part, {doc.path}. "
+            f"{use}; the old file was left as it is.")
 
 
 def rename_open(docs: dict, doc, name: str) -> None:
-    """The open document `doc` gets the tab name `name` (free, or its own) in `docs`: the open assemblies that show it go
-    on showing it."""
+    """The open document `doc` gets the tab name `name` (free, or its own) in `docs`."""
     old = next(n for n, d in docs.items() if d is doc)
     if name != old:
-        shown = [c for a in docs.values() if isinstance(a, AssemblyDocument) for c in a._all_components() if c.linked(docs) is doc]
         docs[name] = docs.pop(old)
-        for c in shown:
-            c.link = name
     doc.name = name
+    sources.relink(docs)
 
 
 def _pose_of(v) -> list[float] | None:
@@ -218,7 +202,8 @@ class Component:
     def __init__(self, name: str, part: dict, link: str | None, x: list[float], fixed: bool, derived: dict | None = None,
                  id: str | None = None):
         self.given: dict | None = None  # the cloud form: fixed / envelope / speedpak / derived as they came
-        self.name, self.part, self.link, self.fixed = name, part, link, fixed
+        self.source = Source(part, link)  # (shared by the components of the same part, except a cloud assembly's)
+        self.name, self.fixed = name, fixed
         self.shares_once = shares.allowed_now()  # (its document may use them, whenever that is made)
         self.id: str = id if id is not None else new_id()  # (the 2a id form: `<user id>.<client id>.<n>`)
         self.ref: dict | None = None  # {"document", "seq", "version"?}: the state a cloud component is pinned to
@@ -233,13 +218,51 @@ class Component:
         self.speedpak = False  # SpeedPak: shown simplified (small holes and fillets removed)
         self.x = np.array(x, float)  # rotation vector (rad) + translation (mm)
         self.derived = derived  # {"feature", "seed", ...}: placed by a pattern / mirror, not by mates
-        self.file: str | None = None  # the part's own file (.oswprt / .oswasm), when it has one; `part` is its copy
-        self.missing = False  # its file was not found when the assembly was opened (the copy is used)
-        self._doc = None
         self._share: Component | None = None  # (share_state_docs: the component whose document this one uses)
         # a cloud component edited in context: the open cloud part document itself it shows (asmdoc follow); a cloud
         # component follows only that document, never whatever document has the tab name in `link`
         self.follows = None
+
+    # what its source holds (see core/sources.py); a part given to one component is never given to the others
+    @property
+    def part(self) -> dict:
+        return self.source.part
+
+    @part.setter
+    def part(self, value: dict) -> None:
+        self.source = sources.copied(self.source)
+        self.source.part = value
+
+    @property
+    def link(self) -> str | None:
+        return self.source.link
+
+    @link.setter
+    def link(self, value: str | None) -> None:
+        self.source.link = value
+        if value is None:
+            self.source.doc = None
+
+    @property
+    def file(self) -> str | None:
+        """The part's own file (.oswprt / .oswasm), when it has one; `part` is its copy."""
+        return self.source.file
+
+    @file.setter
+    def file(self, value: str | None) -> None:
+        self.source.file = value
+
+    @property
+    def missing(self) -> bool:
+        return self.source.missing
+
+    @property
+    def _doc(self):
+        return self.source.loaded
+
+    @_doc.setter
+    def _doc(self, value) -> None:
+        self.source.loaded = value
 
     @property
     def source_name(self) -> str:
@@ -298,19 +321,8 @@ class Component:
         return isinstance(self.part, dict) and self.part.get("format") == FORMAT
 
     def linked(self, docs: dict | None):
-        """The open document named in `link`, or None: also when that is another part's which only has the same name, so
-        one with another file than this component's, or with none (a new part, a cloud document) while this one has a
-        file, unless it is the copy that is edited in the file's place: see edit_in_context."""
-        d = docs.get(self.link) if docs and isinstance(self.link, str) and self.ref is None else None
-        if d is None or not isinstance(self.file, str) or not self.file:
-            return d
-        if getattr(d, "path", None):
-            mine = _path_key(self.file)
-            if os.path.isabs(shares.ordinary(self.file)) or mine.startswith("//"):
-                return d if mine in _file_of(d) else None
-            return d if mine.rsplit("/", 1)[-1] in {k.rsplit("/", 1)[-1] for k in _file_of(d)} else None  # (relative to a folder not known here)
-        stands = getattr(d, "stands_for", None)
-        return d if stands is not None and stands["file"] == self.file else None
+        """The open document of `docs` that its part is (see sources.Source.open_in), or None."""
+        return self.source.open_in(docs) if self.ref is None else None
 
     def _shows(self, d) -> bool:
         return getattr(d, "body", None) is not None \
@@ -336,6 +348,8 @@ class Component:
             if self.is_subassembly:  # subassembly: a rigid group of its components
                 self._doc = AssemblyDocument(part.get("name", "SubAssem"))
                 self._doc.live_docs = live_docs or {}
+                if self.file:  # (the files its components name are taken from there)
+                    self._doc.folder = Path(self.source.keys()[0]).parent if self.source.keys() else None
             else:
                 self._doc = PartDocument(part.get("name", "Part"))
             # a part (or subassembly) of a newer format is read as it is, not refused: the assembly holding it opens
@@ -594,13 +608,15 @@ def _all_or_nothing(change):
     return method
 
 
-class AssemblyDocument:
+class AssemblyDocument(sources.HasPath):
     kind = "assembly"
 
     def __init__(self, name: str = "Assem1"):
         self.name, self.path = name, None
+        self.folder = None  # where it is, when it is not open itself: a subassembly of an open one
         self.shares_once = shares.allowed_now()  # (see PartDocument.shares_once)
         self.saved_parts: dict = {"files": [], "changed": []}  # what the last save wrote besides the assembly (see save)
+        self._save_failed = False
         self.not_loaded: dict[str, str] = {}  # component -> why its file was not looked for (refresh_from_files)
         self.components: list[Component] = []
         self.mates: list[dict] = []
@@ -799,7 +815,7 @@ class AssemblyDocument:
 
     @shares.of_document
     def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None, cloud: bool = False,
-                  owned: bool = False) -> None:
+                  owned: bool = False, from_: dict | None = None) -> None:
         """Read the assembly from its file or cloud form. solve=False: positions stay as given (a cloud assembly
         shows what the change that wrote them solved) and the mate status is evaluated at them. docs: documents
         already made for pinned states, by (document, seq), that the components pinned to them use instead of
@@ -807,7 +823,8 @@ class AssemblyDocument:
         Either form: a mate openswx cannot use (`usable_mate`) and a configuration that is not a map of the right
         shape (or configurations that are not a map) are kept as they came and written back unchanged; such a mate
         shows failing and is never solved. owned: `d` was made for this call and nobody else holds it (undo), so it is
-        not copied first."""
+        not copied first. from_: {component id: its Source} when `d` is a state of an open assembly: the components are of
+        the same parts and files as they are now, not as they were when `d` was written."""
         from openswx.exchange import migrate
         newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
         if isinstance(d, dict):
@@ -833,6 +850,7 @@ class AssemblyDocument:
         self.name = d.get("name", self.name)
         self.mate_counter = d.get("mate_counter", len(d.get("mates", [])))
         self.components = [self._component_from(cd, cloud) for cd in d.get("components", [])]
+        self._take_sources(from_ or {})
         self.alternate_positions = d.get("alternate_positions", {})
         aap = d.get("active_alternate_position")
         self.active_alternate_position = aap if isinstance(aap, str) else None
@@ -874,6 +892,52 @@ class AssemblyDocument:
             good["Default"] = default["Default"]
             self._made_configs["Default"] = _json(default["Default"])
         self.configurations = good or default
+
+    def _take_sources(self, given: dict) -> None:
+        base, me, seeds = Path(self.path).parent if self.path else self.folder, weakref.ref(self), {}
+        for c in self.components:
+            if c.ref is not None:
+                continue
+            seed = seeds.get(c.derived.get("seed")) if c.derived and c.derived.get("mirror") else None
+            if c.id in given:
+                c.source = given[c.id]
+            elif seed is not None:  # (it shows its seed's part)
+                c.source = seed.source
+            else:
+                c.source.base, c.source.holder = base, me
+            seeds[c.name] = c
+
+    def _share_source(self, c: Component) -> None:
+        """Component `c` gets the source of the first one before it that is of the same file and holds the same."""
+        s = c.source
+        keys = set(s.keys())
+        for o in self._all_components():
+            x = o.source
+            if o is c or not keys:
+                return
+            if o.ref is None and x.doc is None and x.unsaved == s.unsaved and keys & set(x.keys()) and (x.part is s.part or x.part == s.part):
+                c.source = x
+                return
+
+    def _source_for(self, part, data: dict, link: str | None) -> Source:
+        """The source of a component made from the document `part` (`data`: what it holds), open as `link`, or with no
+        link a copy, whose file its `path` is when it is an openswx file."""
+        path = getattr(part, "path", None)
+        file = str(Path(path).resolve()) if path and Path(path).suffix.lower() in (".oswprt", ".oswasm") else None
+        s = Source(data, link, file)
+        s.holder = weakref.ref(self)
+        if file is None and link is not None:
+            s.doc = part
+        keys = set(s.keys())
+        for o in self._all_components():
+            x = o.source
+            if o.ref is None and (x.doc is part if s.doc is not None else keys and x.doc is None and not x.unsaved and keys & set(x.keys())):
+                if link is None and x.part != data:  # (read from the file just now)
+                    x.part, x.loaded, x.missing = data, None, False
+                    self.__dict__.pop("_ent_cache", None)
+                    self.__dict__.pop("_cut_cache", None)
+                return x
+        return s
 
     def _unshare(self, changed: list) -> None:
         """Components whose part was just changed stop sharing a document; the others that shared one of theirs
@@ -955,23 +1019,13 @@ class AssemblyDocument:
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswasm")
         p.parent.mkdir(parents=True, exist_ok=True)
-        self.saved_parts = {"files": [], "changed": []}
-        files, untouched = self._save_parts(p.parent)
-        links = {}  # (component id -> what its link was before a copy was opened that nobody changed)
-        for c in self._all_components():  # the current state of each part, kept as its copy
-            if c.derived and "mirror" in c.derived:
-                continue
-            doc = self._open_doc_of(c)
-            if id(doc) in untouched:
-                links[c.id] = doc.stands_for["links"].get(c.id)
-                continue
-            if id(doc) in files:
-                c.file, c.missing = files[id(doc)], False
-            c.part = c.doc(self.live_docs).to_dict()
+        if not self._save_failed:  # (else what it wrote before it failed is still to be said)
+            self.saved_parts = {"files": [], "changed": []}
+        self._save_failed = True
+        self._save_parts(p.parent)
+        for s in self._sources():  # the current state of each part, kept as its copy
+            s.take(self.live_docs)
         data = self.to_dict()
-        for cd in data["components"]:
-            if cd["id"] in links:
-                cd["link"] = links[cd["id"]]
         # Component paths are resolved. Use the same base even when the save folder is a symlink.
         base = p.parent.resolve()
         for cd in data["components"]:
@@ -979,62 +1033,103 @@ class AssemblyDocument:
                 cd["file"] = _relative(cd["file"], base)
         safefile.write_text(p, json.dumps(data, indent=1))
         _note_saved(p)
-        self.path, self.name, self.dirty = str(p), p.stem, False
+        was, self.path = self.path, str(p)
+        self.name, self.dirty, self._clean, self._save_failed = p.stem, False, None, False
+        sources.saved(self, was)
         return str(p)
 
-    def _open_doc_of(self, c: Component):
-        """The open document that component `c` is linked to, or None."""
-        return self.live_docs.get(c.link) if c.ref is not None else c.linked(self.live_docs)
+    def _sources(self) -> list[Source]:
+        """The sources of its own components, each once (not a cloud component's: that is of a pinned state)."""
+        return list({id(c.source): c.source for c in self._all_components() if c.ref is None}.values())
 
-    def _save_parts(self, folder: Path) -> tuple[dict, set]:
-        """Save each open document a component links to into its own file; ({id of the document: file path}, the ids of
-        those that are unchanged copies and were not saved). A document never saved goes beside the assembly under its own
-        name, unless a file of that name is already there; a changed copy gets a name no file there has."""
-        files: dict[int, str] = {}
-        untouched: set[int] = set()
+    @shares.of_document
+    def note_unsaved(self, names, within: Path | None = None) -> None:
+        """After a recovery: mark the parts whose recovered copy has changes that their file does not have (`names`: the
+        components that were known to be so when the copy was written), so saving keeps them. No file on a share that may
+        not be used, or outside `within`, is looked at."""
+        base, files = Path(self.path).parent if self.path else Path.cwd(), {}
         for c in self._all_components():
-            doc, name = self._open_doc_of(c), c.link
-            if doc is None or id(doc) in files or id(doc) in untouched or (c.derived and "mirror" in c.derived):
+            s = c.source
+            if c.ref is not None or c.is_subassembly or not s.file:
                 continue
-            if getattr(doc, "kind", "part") != ("assembly" if c.is_subassembly else "part") or doc is self:
+            f, d = component_file({"file": s.file}, base), s.open_in(self.live_docs)
+            s.unsaved = c.name in names
+            if d is not None:
+                s.unsaved = not sources.same_part(s.part, d.to_dict())
+            elif not s.unsaved and f is not None and shares.may_read(f, base) and shares.inside(f, within) and f.is_file():
+                if f not in files:
+                    try:
+                        files[f] = read_json(f.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        files[f] = None
+                s.unsaved = isinstance(files[f], dict) and not sources.same_part(s.part, files[f])
+            self._share_source(c)
+
+    def current_dict(self) -> dict:
+        """The assembly with the parts as they are now, open ones included, changing nothing."""
+        data, parts = self.to_dict(), {}
+        for cd, c in zip(data["components"], self._all_components()):
+            if c.ref is None:
+                if id(c.source) not in parts:
+                    parts[id(c.source)] = c.source.current(self.live_docs)
+                cd["part"] = parts[id(c.source)]
+        return data
+
+    def _save_parts(self, folder: Path) -> None:
+        """Save each part that is open and changed to its own file. One that has none goes beside the assembly under its
+        own name, unless a file of that name is already there. Changes that have no file to go to (a copy edited in place
+        of a part, a part of a recovered assembly) go into a new file, under a name that is free there."""
+        for s in self._sources():
+            doc = s.open_in(self.live_docs)
+            users = [c for c in self._all_components() if c.ref is None and c.source is s]
+            kind = "assembly" if users[0].is_subassembly else "part"
+            if doc is None and s.unsaved and kind == "part":
+                doc = PartDocument()  # (not open: a document of its own, only to write the file)
+                doc.load_dict(s.current(None))
+            if doc is None or doc is self or getattr(doc, "kind", "part") != kind:
                 continue
-            stands = getattr(doc, "stands_for", None)
-            wrote = getattr(doc, "dirty", False) or not getattr(doc, "path", None)
             if getattr(doc, "path", None):
-                if wrote:
-                    doc.save()
-                    doc.name = name  # (its tab's name, also when that is not the file's)
-                    self.saved_parts["files"].append(doc.path)
-            elif stands is not None and content_of(doc) == stands["content"]:
-                untouched.add(id(doc))
-                continue
+                if not getattr(doc, "dirty", False):
+                    continue
+                name = doc.name
+                doc.save()
+                doc.name = name  # (its tab's name, also when that is not the file's)
             else:
-                ext = ".oswasm" if getattr(doc, "kind", "part") == "assembly" else ".oswprt"
-                stem = _file_name(name if stands is None else stands["name"])
-                target, n = folder / f"{stem}{ext}", 1
-                while stands is not None and (target.exists() or stands["file"] and _path_key(target) == _path_key(stands["file"])):
+                stands = getattr(doc, "stands_for", None)
+                if stands is not None and s.copy_in_place(doc) and not s.unsaved:
+                    continue
+                file, base, tab, recovered = s.file, s.base, sources.tab_of(self.live_docs, doc), s.unsaved
+                name = stands["name"] if stands else doc.name
+                ext, stem = ".oswasm" if kind == "assembly" else ".oswprt", _file_name(name)
+                target, n, new = folder / f"{stem}{ext}", 1, stands is not None or recovered
+                while new and (target.exists() or sources.owner(self.live_docs, target) or file and sources.same_place(target, file)):
                     n += 1
                     target = folder / f"{stem} ({n}){ext}"
-                if target.exists():
+                if target.exists() or sources.owner(self.live_docs, target) is not None:
                     raise DocumentError(
-                        f"{target.name} is already in {folder}, and {name!r} (used by this assembly) has never been saved: "
-                        f"save {name!r} to a file of its own first (activate_document, then save_part with a path), or "
+                        f"{target.name} is already in {folder}, and {doc.name!r} (used by this assembly) has never been saved: "
+                        f"save {doc.name!r} to a file of its own first (activate_document, then save_part with a path), or "
                         f"save the assembly in another folder")
-                users = [x for x in self._all_components() if self._open_doc_of(x) is doc]
-                doc.save(str(target))
-                for x in users:
-                    x.file = str(Path(doc.path).resolve())
+                if file:  # (the components go with the changes; the old file is nobody's here)
+                    s.file, s.base = None, None
+                s.doc = doc
+                try:
+                    doc.save(str(target))
+                except BaseException:
+                    s.file, s.base, s.doc = file, base, doc if tab is not None else None
+                    raise
+                s.unsaved = False
+                if new:
+                    self.saved_parts["changed"].append(_new_file_said(doc, name, file, [c.name for c in users], recovered))
+                if tab is not None:  # (named after its file, unless another open document has that name)
+                    rename_open(self.live_docs, doc, tab if doc.name in self.live_docs else doc.name)
+                else:
+                    s.link = doc.name
+            if doc.path not in self.saved_parts["files"]:
                 self.saved_parts["files"].append(doc.path)
-                if stands is not None:
-                    self.saved_parts["changed"].append(_new_file_said(doc, stands, [x.name for x in users]))
-                # (Save As names a document after its file, unless another open document has that name)
-                rename_open(self.live_docs, doc, name if doc.name in self.live_docs else doc.name)
-            if wrote and isinstance(doc, AssemblyDocument):  # (what it wrote for its own parts)
+            if isinstance(doc, AssemblyDocument):  # (what it wrote for its own parts)
                 for k, more in doc.saved_parts.items():
                     self.saved_parts[k] += [x for x in more if x not in self.saved_parts[k]]
-            files[id(doc)] = str(Path(doc.path).resolve())
-        return files, untouched
-
 
     @shares.of_document
     def refresh_from_files(self, within: Path | None = None) -> list[str]:
@@ -1044,30 +1139,29 @@ class AssemblyDocument:
         whose file was not looked for ({name: reason}). `within`: the agent workspace when an agent opens the
         assembly, and then no file outside it is read but those the user loaded before (one the user has open is followed)."""
         base = Path(self.path).parent if self.path else Path.cwd()
-        open_files = {str(Path(d.path).resolve()).lower(): n for n, d in self.live_docs.items()
-                      if getattr(d, "path", None) and d is not self}
         missing, cache = [], {}
         self.not_loaded = {}
         for c in self._all_components():
-            if not c.file:
+            s = c.source
+            if not s.file or c.ref is not None:
                 continue
-            c.missing, c._doc = False, None
-            self._unshare([c])
-            f = component_file({"file": c.file}, base)
-            if f is not None and not shares.may_read(f, base):  # (its `file` is kept as it is)
+            s.missing, s.loaded, s.base = False, None, base
+            f = component_file({"file": s.file}, base)
+            if f is not None and not shares.may_read(f, base):  # (its `file` is not looked at, not even to find links)
                 self.not_loaded[c.name] = shares.why_not(f)
-                f = None
+                s.file, f = os.path.abspath(f), None
             if f is None:
-                c.missing = True
+                s.missing = True
                 missing.append(c.name)
+                self._share_source(c)
                 continue
             f = f.resolve()
-            c.file = str(f)
-            if str(f).lower() in open_files:
-                c.link = open_files[str(f).lower()]
+            s.file = str(f)
+            if s.open_in(self.live_docs) is not None:
+                pass
             elif not shares.inside(f, within) and not shares.may_insert(str(f)):  # (or one the user loaded)
                 self.not_loaded[c.name] = shares.OUTSIDE
-                c.missing = True
+                s.missing = True
             elif f.exists():
                 if f not in cache:
                     try:
@@ -1076,13 +1170,15 @@ class AssemblyDocument:
                     except (OSError, ValueError):
                         cache[f] = None
                 if cache[f] is not None:
-                    c.part = cache[f]
+                    s.part = cache[f]
                 else:
-                    c.missing = True
+                    s.missing = True
             else:
-                c.missing = True
-            if c.missing:
+                s.missing = True
+            if s.missing:
                 missing.append(c.name)
+            self._share_source(c)
+        sources.relink(self.live_docs)
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
         self.solve()
@@ -1092,20 +1188,33 @@ class AssemblyDocument:
         """The open documents the components show, each as edited so far: changes when one is edited in its tab
         (a subassembly's own components too, however deep, whether or not it is open itself)."""
         live, seen = {}, set()
-        nested = [(c.link, c.part, c.ref) for c in self.components]
-        while nested:
-            link, part, ref = nested.pop()
-            shown = self.live_docs.get(link) if isinstance(link, str) else None
+        for c in self.components:
+            if c.ref is not None:
+                shown = self.live_docs.get(c.link) if isinstance(c.link, str) else None
+            else:
+                shown = c.linked(self.live_docs)
             if shown is not None:
-                live[link] = shown
-            if getattr(shown, "kind", "part") != "assembly" and ref is None and isinstance(part, dict) and part.get("format") == FORMAT and id(part) not in seen:
-                # a subassembly that is not open: its stored copy names the parts it links to (nothing is loaded)
-                seen.add(id(part))
-                inner = part.get("components")
-                nested += [(c.get("link"), c.get("part"), c.get("ref")) for c in (inner if isinstance(inner, list) else [])
-                           if isinstance(c, dict)]
-        return {n: (id(d), getattr(d, "revision", 0), d._followed() if isinstance(d, AssemblyDocument) else None)
+                live[id(shown)] = shown
+            if getattr(shown, "kind", "part") != "assembly" and c.is_subassembly and c.ref is None and id(c.part) not in seen:
+                # a subassembly that is not open: its stored copy names the files of its parts (nothing is loaded)
+                seen.add(id(c.part))
+                keys = c.source.keys()
+                self._named_in(c.part, Path(keys[0]).parent if keys else None, live, seen)
+        return {n: (getattr(d, "revision", 0), d._followed() if isinstance(d, AssemblyDocument) and d is not self else None)
                 for n, d in live.items()}
+
+    def _named_in(self, part: dict, folder, live: dict, seen: set) -> None:
+        inner = part.get("components")
+        for c in inner if isinstance(inner, list) else []:
+            if not isinstance(c, dict) or c.get("ref") is not None:
+                continue
+            d = sources.open_from(self.live_docs, c.get("file"), folder)
+            if d is not None and d is not self:
+                live[id(d)] = d
+            sub, f = c.get("part"), component_file(c, folder or Path())
+            if d is None and isinstance(sub, dict) and sub.get("format") == FORMAT and id(sub) not in seen:
+                seen.add(id(sub))
+                self._named_in(sub, f.parent if f is not None else None, live, seen)
 
     def follow_edits(self) -> None:
         """Solve again when a part it shows was edited in its own tab since the last solve: its mates may have moved."""
@@ -1115,49 +1224,12 @@ class AssemblyDocument:
     def _solve_again(self) -> None:
         """Solve after a part it shows changed outside it: unsaved changes only when that moved a component (the
         part's own changes are its file's)."""
+        self.__dict__.pop("_ent_cache", None)
+        self.__dict__.pop("_cut_cache", None)
         dirty, before = self.dirty, [c.x.copy() for c in self.components]
         self.revision += 1
         self.solve()
         self.dirty = dirty or any(not np.allclose(c.x, x, atol=1e-9) for c, x in zip(self.components, before))
-
-    @shares.of_document
-    def _of_file(self, file) -> list:
-        """The components whose own file is `file`."""
-        key = str(Path(file).resolve()).lower()
-        base = Path(self.path).parent if self.path else Path.cwd()
-        named = [(c, component_file({"file": c.file}, base)) for c in self._all_components() if c.file]
-        return [c for c, f in named if f is not None and shares.may_read(f, base) and str(f.resolve()).lower() == key]
-
-    def _parts_changed(self, changed: list) -> None:
-        for c in changed:
-            c._doc = None
-        self._unshare(changed)
-        self.__dict__.pop("_ent_cache", None)
-        self.__dict__.pop("_cut_cache", None)
-        self._solve_again()
-
-    def follow_file(self, file, name: str) -> None:
-        """The part in `file` is open as document `name`: the components that refer to the file show it, as they do
-        when the assembly is opened while its parts are open."""
-        changed = [c for c in self._of_file(file) if c.link != name or name not in self.live_docs]
-        if changed:
-            for c in changed:
-                c.link, c.missing = name, False
-            self._parts_changed(changed)
-
-    def file_closed(self, file, name: str) -> None:
-        """Document `name`, the part in `file`, was closed: the components that followed it show the part as it is
-        in the file, not as it was when the assembly was last saved."""
-        changed = [c for c in self._of_file(file) if c.link == name and not c.is_subassembly]
-        if not changed:
-            return
-        try:
-            part = json.loads(Path(file).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return  # (gone or unreadable: the copy in the assembly)
-        for c in changed:
-            c.part = part
-        self._parts_changed(changed)
 
     def has_newer_parts(self) -> bool:
         """Whether a component's part (or a part inside a subassembly) was saved by a newer openswx: open_part then
@@ -1299,8 +1371,17 @@ class AssemblyDocument:
         self.revision += 1
         self.dirty = True
 
+    def snapshot(self):
+        """The assembly as it is now, for `restore`: with what each component is of, which no step takes back."""
+        s = snapshots.pack(self.to_dict())
+        s.sources = {c.id: c.source for c in self._all_components() if c.ref is None}
+        return s
+
+    def restore(self, s) -> None:
+        self.load_dict(snapshots.unpack(s), owned=True, from_=s.sources)
+
     def _checkpoint(self):
-        self._undo.append(snapshots.pack(self.to_dict()))
+        self._undo.append(self.snapshot())
         self._undo = self._undo[-50:]
         self._redo.clear()
 
@@ -1313,6 +1394,7 @@ class AssemblyDocument:
                 "configurations": copy.deepcopy(self.configurations), "revision": self.revision,
                 "components": [(c, {**c.__dict__, "x": c.x.copy(), "raw": dict(c.raw),
                                     "given": None if c.given is None else dict(c.given)}) for c in self._all_components()],
+                "sources": [(s, dict(s.__dict__)) for s in {id(c.source): c.source for c in self._all_components()}.values()],
                 "mates": [(m, dict(m)) for m in self._all_mates()]}
 
     def _put_back(self, was: dict) -> None:
@@ -1327,10 +1409,16 @@ class AssemblyDocument:
         self.__dict__.update(was["values"])
         self.configurations = was["configurations"]
         for c, fields in was["components"]:
-            if fields["_doc"] is None and c.part is fields["part"] and c.ref == fields["ref"]:
-                fields["_doc"] = c._doc  # (loaded meanwhile, of the part it still has)
+            s = fields["source"]
+            if c.source is not s and s.loaded is None and c.part is s.part and c.ref == fields["ref"]:
+                s.loaded = c._doc  # (loaded meanwhile, of the part it still has)
             c.__dict__.clear()
             c.__dict__.update(fields)
+        for s, fields in was["sources"]:
+            if fields["loaded"] is None and s.part is fields["part"]:
+                fields["loaded"] = s.loaded
+            s.__dict__.clear()
+            s.__dict__.update(fields)
         for m, fields in was["mates"]:
             m.clear()
             m.update(fields)
@@ -1351,14 +1439,14 @@ class AssemblyDocument:
     def undo(self):
         if not self._undo:
             raise DocumentError("nothing to undo")
-        self._redo.append(snapshots.pack(self.to_dict()))
-        self.load_dict(snapshots.unpack(self._undo.pop()), owned=True)
+        self._redo.append(self.snapshot())
+        self.restore(self._undo.pop())
 
     def redo(self):
         if not self._redo:
             raise DocumentError("nothing to redo")
-        self._undo.append(snapshots.pack(self.to_dict()))
-        self.load_dict(snapshots.unpack(self._redo.pop()), owned=True)
+        self._undo.append(self.snapshot())
+        self.restore(self._redo.pop())
 
     def duplicate_names(self) -> frozenset[str]:
         """Names (as shown) that more than one component has: a peer of a cloud assembly can write them (two equal
@@ -1415,8 +1503,8 @@ class AssemblyDocument:
         base = part.name
         n = self._instance_number(base)
         rv = Rotation.from_euler("xyz", rotation, degrees=True).as_rotvec()
-        comp = Component(f"{base}-{n}", part.to_dict(), link, [*rv, *position],
-                         fixed if fixed is not None else not self.components)
+        comp = Component(f"{base}-{n}", {}, None, [*rv, *position], fixed if fixed is not None else not self.components)
+        comp.source = self._source_for(part, copy.deepcopy(part.to_dict()), link)
         self.components.append(comp)
         self.solve()
         return comp
@@ -1515,11 +1603,9 @@ class AssemblyDocument:
         c = self.component(name)
         self._checkpoint()
         targets = [x for x in self.components if x.part is c.part] if all_instances else [c]
-        data = part.to_dict() if hasattr(part, "to_dict") else part
+        source = self._source_for(part, copy.deepcopy(part.to_dict()) if hasattr(part, "to_dict") else part, link)
         for x in targets:
-            x.part, x.link, x._doc, x.follows = data, link, None, None
-            f = getattr(part, "path", None) if link is None else None  # (a native file it came from: referred to)
-            x.file = str(Path(f).resolve()) if f and Path(f).suffix.lower() in (".oswprt", ".oswasm") else None
+            x.source, x.follows = source, None
         self._unshare(targets)
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
@@ -1555,7 +1641,11 @@ class AssemblyDocument:
         n = self._instance_number(base)
         comp = Component(f"{base}-{n}", seed.part, seed.link, seed.x.tolist(), False,
                          {"feature": feature, "seed": seed.name, **extra})
-        comp.file, comp.ref, comp.follows = seed.file, copy.deepcopy(seed.ref), seed.follows
+        comp.ref, comp.follows = copy.deepcopy(seed.ref), seed.follows
+        if seed.ref is None:
+            comp.source = seed.source
+        else:
+            comp.file = seed.file
         self.components.append(comp)
         return comp
 

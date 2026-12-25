@@ -61,7 +61,7 @@ Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasoli
 save_part(path: str | None = None)
 ```
 
-Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. The document is then named after the file (with a number when another open document has that name). Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one. Saving an assembly writes the changed parts it shows to their own files, and a part that has none yet to one beside the assembly. Returns {"saved": path}, with "parts" (those files, when there are any) and a "warning" that names each part which was changed while its file was not loaded, and is in a new file now.
+Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. A file that is open in another tab is not replaced: the error names that document (close it first, or use another name). The document is then named after the file (with a number when another open document has that name). Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one. Saving an assembly writes the changed parts it shows to their own files, and a part that has none yet to one beside the assembly. Returns {"saved": path}, with "parts" (those files, when there are any) and a "warning" that names each part whose changes its own file does not have (it was not loaded, or the assembly was recovered), and that is in a new file now. A part saved under another name leaves the assemblies that use it with the file they had; replace_component gives them the new one.
 
 ### `recent_files` *(read-only)*
 
@@ -165,7 +165,7 @@ Remove a material from the Custom Materials library.
 pack_and_go(folder: str, prefix: str = '', suffix: str = '', zip_file: str | None = None)
 ```
 
-Pack and Go: save the active document and every open document it uses (an assembly's parts) into a folder, renamed with a prefix / suffix; zip_file also packs the folder into a .zip.
+Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also packs the folder into a .zip. Refused when a file it would write is open as a document. Returns {files, zip}.
 
 ### `list_recovered` *(read-only)*
 
@@ -181,7 +181,7 @@ Document Recovery: documents with unsaved changes left by an openswx session tha
 recover_document(id: str, network_shares: dict | None = None)
 ```
 
-Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its parts as they were autosaved, with changes their files may not have; `warning` names those whose file is on a network share, which is not looked at, or the Insert Part features whose file was not read. A part with an Insert Part feature whose file is on a share the user has not allowed is not opened: see open_part, also for network_shares.
+Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its parts as they were autosaved; changes their files do not have go into a new file beside it when it is saved, which that save names. When the document's file is open in another tab, `path` is null and Save asks for one. `warning` says so, and names the parts whose file is on a network share, which is not looked at, and the Insert Part features whose file was not read. A part with an Insert Part feature whose file is on a share the user has not allowed is not opened: see open_part, also for network_shares.
 
 ### `discard_recovered`
 
@@ -427,7 +427,7 @@ The photos the user (or you) put on the part's planes to model from: for each it
 undo()
 ```
 
-Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone. A Hole Series is taken out of all its parts; when one of them was changed or closed since, the parts are left as they are and a `warning` says so.
+Undo the last change to the active document. In a cloud document (live collaboration) this takes back your own last change only, and is refused when someone has changed the same thing since. Saving and the name it gave the document are not undone. In an assembly this undoes the assembly's own steps: the parts keep their changes and files. Only a Hole Series is taken out of all its parts; when one of them was changed, closed or saved under another name since, the parts are left as they are and a `warning` says so.
 
 ### `redo`
 

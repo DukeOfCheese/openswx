@@ -324,7 +324,6 @@ def test_a_part_of_an_open_subassembly(rig, missing):
         _missing(rig)
     ui("open_part", path=str(rig))
     ui("activate_document", name="Top")
-    S.APP.asm.follow_file(rig, "Rig")
     before = _stored(rig)
     ui("activate_document", name="Rig")
     ui("edit_in_context", component="Block-1")

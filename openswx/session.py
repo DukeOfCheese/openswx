@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from openswx.system import applog, jobs, shares
+from openswx.core import sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import FeatureError
 from openswx.core.sketch import SketchError
@@ -68,7 +69,7 @@ class _Target:
 class Application:
     def __init__(self):
         self.lock = threading.RLock()
-        self.documents: dict[str, PartDocument] = {}
+        self.documents: dict[str, PartDocument] = sources.OpenDocs()
         self._active: str | None = None
         self._used: list[str] = []  # (open_id of the documents that were active, the last one last: see next_active)
         self.version = 0
@@ -477,9 +478,8 @@ class _Before:
         known = {id(s) for s in self.undo}
         taken = next((s for s in doc._undo if id(s) not in known), None)  # (the document just before the command)
         if taken is not None:
-            was = snapshots.unpack(taken)
-            if json.dumps(doc.to_dict(), default=str) != json.dumps(was, default=str):
-                doc.load_dict(was)
+            if json.dumps(doc.to_dict(), default=str) != json.dumps(snapshots.unpack(taken), default=str):
+                doc.restore(taken)
         if self.counters is not None:
             doc.counters = self.counters
         doc._undo[:], doc._redo[:] = self.undo, self.redo
@@ -1008,7 +1008,10 @@ def _preview_locked(name: str, args: dict) -> dict:
                         if c.state_key is not None and not c.placeholder and c._doc is not None}
         if "_rb_cache" in real.__dict__:  # (the rebuild picks up at the feature being previewed, not from scratch;
             clone.__dict__["_rb_cache"] = real.__dict__["_rb_cache"]  # entries are keyed by content, copied on read)
-        clone.load_dict(real.to_dict(), **({"docs": docs} if docs is not None else {}))
+        if getattr(real, "kind", "part") == "assembly":
+            clone.load_dict(real.to_dict(), docs=docs, from_=real.snapshot().sources)
+        else:
+            clone.load_dict(real.to_dict())
         APP.documents[key] = clone
         _TL.preview = True
         try:

@@ -9,6 +9,7 @@ import weakref
 from typing import Literal
 
 from openswx import session as _S
+from openswx.core import sources
 from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file, _warned
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
 from openswx.system import safefile, shareask, shares
@@ -84,7 +85,7 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
     if source is None:
         raise DocumentError("give source: an open part's name or a file")
     with shareask.opening(network_shares) as ask:
-        file = read = None
+        read = None
         if source in APP.documents:  # an open part, or an open assembly inserted as a subassembly
             part, link = APP.documents[source], source
         else:
@@ -104,17 +105,16 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
                 part.load_dict(data)
                 part.path = str(p.resolve())
                 part.refresh_from_files(_S.agent_workspace())
-                link, file = None, part.path
+                link = None
             elif p.suffix.lower() == ".oswprt":
                 shares.note_file(p.resolve())
                 part = PartDocument.open(str(p))
-                link, file = None, str(p.resolve())
+                link = None
             else:
                 part = PartDocument(p.stem)
                 read = _import_file(part, str(p))
                 link = None
         comp = asm.insert(part, link, position or [0, 0, 0], rotation_deg or [0, 0, 0], fixed)
-        comp.file = file
         asm.shares_once |= shares.allowed_now()  # (what was allowed for the file: when it is refreshed)
         return {"component": comp.name, "assembly": asm.summary(), **_warned(read)}
 
@@ -374,9 +374,10 @@ def _open_component(component: str, include_volume: bool, ask) -> dict:
     if c.is_subassembly or c.placeholder or not c.part or (c.derived and c.derived.get("mirror")):
         raise DocumentError("select a part component")
     source = c.doc(asm.live_docs)
-    if APP.documents.get(c.link) is source:
+    if APP.name_of(source) is not None:
         result = source.summary(include_volume=include_volume)
-        APP.active = c.link
+        sources.relink(APP.documents)
+        APP.active = APP.name_of(source)
         return result
     folder = Path(asm.path).parent if asm.path else Path.cwd()
     file = component_file({"file": c.file}, folder)
@@ -387,7 +388,7 @@ def _open_component(component: str, include_volume: bool, ask) -> dict:
         asm.shares_once |= shares.allowed_now()
     may = file is None or shares.may_read(file, folder)
     there = file is not None and may and file.is_file()
-    if there and not _recovered_changes(asm, c, file):
+    if there and not c.source.unsaved:
         return _open_component_file(asm, file.resolve(), include_volume)
     missing = {"warning": f"{file.name} was not opened: {RECOVERED}. This is a copy of the part as recovered with the "
                           f"assembly"} if there else {} if file is None else {"warning": f"{file.name} was not found{'' if may else f' ({shares.why_not(file)})'}: "
@@ -413,10 +414,7 @@ def _open_component(component: str, include_volume: bool, ask) -> dict:
     base = f"{source.name} (copy)"
     name = base
     suffix = 1
-    # A tab matching a closed link would silently make that occurrence follow the copy.
-    links = {item.link for assembly in APP.documents.values() if getattr(assembly, "kind", None) == "assembly"
-             for item in assembly._all_components()}
-    while name in APP.documents or name in links:
+    while name in APP.documents:
         suffix += 1
         name = f"{base} {suffix}"
     doc.name = name
@@ -430,7 +428,7 @@ def _open_component(component: str, include_volume: bool, ask) -> dict:
 def _open_component_file(asm, file: Path, include_volume: bool) -> dict:
     """Open Part on a component with its own file: its tab when that file is open, else the file opened as
     open_part does. The components of `asm` that refer to the file follow it from then on."""
-    from openswx.commands.document import _same_file
+    from openswx.commands.document import _same_file, _shown_again
     name = next((n for n, d in APP.documents.items() if getattr(d, "kind", "part") == "part"
                  and getattr(d, "path", None) and _same_file(file, d.path)), None)
     if name is None:
@@ -440,7 +438,7 @@ def _open_component_file(asm, file: Path, include_volume: bool) -> dict:
                                 f"name, to open {file}")
         _S.open_part(str(file), include_volume=include_volume)
         name = APP.active
-    asm.follow_file(file, name)
+    _shown_again()
     APP.active = name
     return APP.documents[name].summary(include_volume=include_volume)
 
@@ -483,9 +481,8 @@ def edit_in_context(component: str) -> dict:
 def _part_tab(asm, c) -> str:
     """The tab in which the part of component `c` of a local assembly is edited, opened when it is not open: the part's
     own file, else a copy of the part as the assembly has it."""
-    name = APP.name_of(c.linked(APP.documents) or c.doc(APP.documents))
+    name = APP.name_of(c.linked(APP.documents))
     if name is not None:
-        c.link = name
         return name
     file, why = _own_file(asm, c)
     if file is not None:
@@ -495,7 +492,6 @@ def _part_tab(asm, c) -> str:
         except (DocumentError, OSError, ValueError) as exc:
             why = f"it could not be read: {exc}"
         else:
-            c.link = name
             return name
     return _copy_tab(asm, c, why)
 
@@ -514,7 +510,7 @@ def _own_file(asm, c) -> tuple[Path | None, str | None]:
             return None, shares.OUTSIDE
         if not file.is_file():
             return None, "it was not found"
-        if _recovered_changes(asm, c, file):
+        if c.source.unsaved:
             return None, RECOVERED
         return file.resolve(), None
 
@@ -522,59 +518,37 @@ def _own_file(asm, c) -> tuple[Path | None, str | None]:
 RECOVERED = "the recovered assembly has changes to the part that the file does not have"
 
 
-def _recovered_changes(asm, c, file: Path) -> bool:
-    """Whether component `c` of a recovered assembly shows a part that its file does not hold."""
-    from openswx.core.assembly import content_of
-    if not getattr(asm, "recovered", False):
-        return False
-    try:
-        return content_of(PartDocument.open(str(file), newer_ok=True)) != content_of(c.doc(APP.documents))
-    except (DocumentError, OSError, ValueError):
-        return False  # (said when it is opened)
-
-
 def _file_tab(asm, file: Path) -> str:
-    """The tab of the part file `file`, opened when it is not open. The components of `asm` that refer to it follow it."""
+    """The tab of the part file `file`, opened when it is not open: the components of that file follow it."""
     from openswx.commands.document import _open, _open_from
     open_doc = _open_from(file)
     if open_doc is None:
         _open(file, True, include_volume=False)
         open_doc = APP.active_doc
-    name = APP.name_of(open_doc)
-    asm.follow_file(file, name)
-    return name
+    return APP.name_of(open_doc)
 
 
 def _copy_tab(asm, c, why: str | None) -> str:
     """A tab with the part as the assembly has it, which the components of that part follow. `why`: why the part's own
     file is not used, when it has one."""
-    from openswx.core.assembly import content_of
-    source = c.doc(APP.documents)
-    same = [o for o in asm._all_components() if o.ref is None and o.file == c.file and (o.part is c.part or (c.file and o.part == c.part))]
-    doc = source  # (a part that only the assembly has: closing the tab leaves the changes in the assembly)
-    if c.file:
+    s = c.source
+    doc = source = c.doc(APP.documents)  # (a part that only the assembly has: closing the tab leaves the changes in the assembly)
+    if s.file:
         doc = PartDocument()
         doc.newer_format = getattr(source, "newer_format", None)
         if doc.newer_format:
-            doc.newer_source = c.part
+            doc.newer_source = s.part
         doc._rb_cache = source._rb_cache.copy()
         doc.load_dict(source.to_dict())
         doc.dirty = False
-    was = doc.name
-    links = {o.link for a in APP.documents.values() if getattr(a, "kind", "part") == "assembly" for o in a._all_components()
-             if not any(o is x for x in (c, *same))}
-    doc.name = APP.free_name(doc.name, taken=links)
-    who = c.name if len(same) < 2 else "the components of this part"
-    doc.stands_for = {"file": c.file, "name": was, "part": c.part, "content": content_of(doc),
-                      "links": {o.id: o.link for o in (c, *same)},
-                      "why": f"{Path(shares.ordinary(c.file)).name} was not opened: {why}. This is the copy of the part stored in "
+    was, doc.name = doc.name, APP.free_name(doc.name)
+    who = c.name if sum(o.source is s for o in asm._all_components()) < 2 else "the components of this part"
+    doc.stands_for = {"name": was, "content": sources.content_of(doc),
+                      "why": f"{Path(shares.ordinary(s.file)).name} was not opened: {why}. This is the copy of the part stored in "
                              f"the assembly. If you change it, saving the assembly makes a new file for it beside the "
-                             f"assembly, and {who} will use that one." if c.file else None}
+                             f"assembly, and {who} will use that one." if s.file else None}
     APP.documents[doc.name] = doc
-    for o in (c, *same):
-        o.link = doc.name
-        if not c.file:
-            o._doc = doc
+    s.doc = doc
     return doc.name
 
 
@@ -598,6 +572,7 @@ def changing_parts(asm, components: list):
     kept = [(d, d.name, d.__dict__.get("stands_for"), list(d._undo), list(d._redo), d.dirty)
             for d in {id(d): d for d in (*tabs.values(), *(c._doc for c in components)) if d is not None}.values() if d is not asm]
     try:
+        back = sources.keep()
         with asm.all_or_nothing():
             docs, said, steps = [], [], {}
             for c in components:
@@ -628,7 +603,7 @@ def changing_parts(asm, components: list):
                     doc.dirty = True
                     changed.append((weakref.ref(doc), doc.name, first))
             asm._undo[-1].parts = changed
-            asm._parts_changed([])
+            asm._solve_again()
             asm.dirty = True
     except BaseException:
         from openswx.system import snapshots
@@ -645,6 +620,7 @@ def changing_parts(asm, components: list):
         APP.documents.clear()
         APP.documents.update(tabs)
         APP.active = here
+        back()
         for k in ("_ent_cache", "_cut_cache"):
             asm.__dict__.pop(k, None)
         raise
@@ -653,18 +629,21 @@ def changing_parts(asm, components: list):
 UNCHANGED = "Nothing was changed"
 
 
-def step_parts(step, which: str) -> tuple[list, str | None]:
-    """Before undoing or redoing `step` of an assembly: takes the same step in the parts it changed. Returns (what to
+def step_parts(asm, step, which: str) -> tuple[list, str | None]:
+    """Before undoing or redoing `step` of the assembly `asm`: takes the same step in the parts it changed. Returns (what to
     note as `parts` on the step that takes it back, a warning or None). When one of the parts was changed or closed
-    since, none is touched, so they never differ, and the warning says so."""
+    since, or is another file's now, none is touched, so they never differ, and the warning says so."""
     from openswx.commands.document import _step
+    shown = [c.linked(APP.documents) for c in asm._all_components()]
     parts = [(ref(), name, s) for ref, name, s in getattr(step, "parts", ())]
     stack = f"_{which}"
-    moved = [name for d, name, s in parts if d is None or APP.name_of(d) is None or not getattr(d, stack) or getattr(d, stack)[-1] is not s]
+    moved = [name for d, name, s in parts if d is None or not any(d is x for x in shown) or not getattr(d, stack)
+             or getattr(d, stack)[-1] is not s]
     if moved:
         every = ", ".join(name for _, name, _ in parts)
-        return [], (f"This {which} did not change the parts {every}, for these were changed or closed since: "
-                    f"{', '.join(moved)}. Use Undo or Redo in each part's own tab.")
+        how = "Undo in each part's own tab, or delete the feature there" if which == "undo" else "Redo in each part's own tab"
+        return [], (f"This {which} did not change the parts it belongs to ({every}): it changes all of them or none, and these were "
+                    f"changed, closed or saved under another name since: {', '.join(moved)}. Use {how}.")
     done = []
     try:
         for d, name, _ in parts:
@@ -692,35 +671,6 @@ def one_step(d, first, dropped: list, firsts: dict) -> None:
         parts[id(doc)] = (ref, name, s)
     if parts:
         first.parts = list(parts.values())
-
-
-def follow_again(asm) -> None:
-    """After an undo or redo in `asm`: its components follow the open parts they followed before it, for what a part's tab
-    holds is not undone. A state from before the part was opened has another link, or none."""
-    copies = [d for d in APP.documents.values() if getattr(d, "stands_for", None)]
-    files = {n: d for n, d in APP.documents.items() if getattr(d, "path", None) and d is not asm}
-    changed = False
-    for c in asm._all_components():
-        if c.ref is not None or c.linked(APP.documents) is not None:
-            continue
-        name = None
-        if c.file:
-            was, name = c.link, None
-            for n in files:
-                c.link = n
-                if c.linked(APP.documents) is not None:
-                    name = n
-                    break
-            c.link = was
-        for d in copies if name is None else ():
-            s = d.stands_for
-            if c.id in s["links"] and c.file == s["file"] and (c.file or c.part == s["part"]):
-                name = APP.name_of(d)
-                c.file = d.path or c.file
-        if name is not None:
-            c.link, changed = name, True
-    if changed:
-        asm._parts_changed([])
 
 
 @command(category="assembly")

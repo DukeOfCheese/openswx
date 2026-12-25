@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from openswx.system import recovery, shareask, shares
+from openswx.core import sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.session import APP, command
 
@@ -22,12 +23,16 @@ def list_recovered() -> dict:
 def recover_document(id: str, network_shares: dict | None = None) -> dict:
     """Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and
     file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its
-    parts as they were autosaved, with changes their files may not have; `warning` names those whose file is on a
-    network share, which is not looked at, or the Insert Part features whose file was not read. A part with an Insert Part feature whose file is on a share the user has
-    not allowed is not opened: see open_part, also for network_shares."""
+    parts as they were autosaved; changes their files do not have go into a new file beside it when it is saved, which
+    that save names. When the document's file is open in another tab, `path` is null and Save asks for one. `warning`
+    says so, and names the parts whose file is on a network share, which is not looked at, and the Insert Part features
+    whose file was not read. A part with an Insert Part feature whose file is on a share the user has not allowed is not
+    opened: see open_part, also for network_shares."""
     entry = next((e for e in recovery.recovered() if e["id"] == id), None)
     if entry is None:
         raise DocumentError(f"no recovered document {id!r}; see list_recovered")
+    from openswx import session as _S
+    from openswx.commands.document import _not_inserted, _shown_again
     data = json.loads(Path(entry["file"]).read_text(encoding="utf-8"))
     file = Path(entry["file"])
     with shareask.opening(network_shares) as ask:
@@ -46,21 +51,29 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
             doc = PartDocument(name)
         data["name"] = name
         shares.note_parts(data)
+        taken = sources.owner(APP.documents, entry["path"]) if entry["path"] else None
+        doc.path = None if taken is not None else entry["path"]  # (two documents never have the same file)
         doc.load_dict(data)
-        doc.path, doc.dirty = entry["path"], True
+        doc.dirty = True
         doc._undo.clear()
-        doc.recovered = True  # (the parts of an assembly can have changes that their files do not: see edit_in_context)
+        if entry["kind"] == "assembly":
+            doc.note_unsaved(entry.get("unsaved", ()), _S.agent_workspace())
         model = doc.summary()
         APP.documents[name] = doc
         APP.active = name
+        if entry["kind"] != "assembly":
+            sources.recovered(doc)
+        _shown_again()
         recovery.discard(id)
-        from openswx.commands.document import _not_inserted
-        out = {"recovered": name, "path": entry["path"], "model": model,
+        out = {"recovered": name, "path": doc.path, "model": model,
                **(_not_inserted(doc) if entry["kind"] != "assembly" else {})}
+        if taken is not None:
+            out["warning"] = (f"{entry['path']} is open as {APP.name_of(taken)}, so the recovered {name} has no file: saving it "
+                              f"asks for a new one.")
         away = [c.name for c in getattr(doc, "components", ()) if isinstance(c.file, str) and shares.share_of(c.file)]
         if away:
             more = f" and {len(away) - 5} more" if len(away) > 5 else ""
-            out["warning"] = (f"{', '.join(away[:5])}{more}: shown as autosaved, not read from the network share."
+            out["warning"] = (f"{out['warning']} " if "warning" in out else "") + (f"{', '.join(away[:5])}{more}: shown as autosaved, not read from the network share."
                               + (f" To see the files as they are there, close this assembly first and then open its own "
                                  f"file, {entry['path']}" if entry["path"] else ""))
         return out
@@ -106,8 +119,9 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
         why = S.not_for_agents(c["name"], c.get("args"))
         if why is not None:
             raise DocumentError(f"command {i + 1}: {why}")
-    before = {n: (d, json.dumps(d.to_dict()), list(d._undo), list(d._redo), d.dirty, getattr(d, "path", None),
-                  getattr(d, "drawing_path", None)) for n, d in APP.documents.items()}
+    before = {n: (d, d.snapshot(), list(d._undo), list(d._redo), d.dirty, getattr(d, "path", None),
+                  getattr(d, "drawing_path", None), d.__dict__.get("stands_for")) for n, d in APP.documents.items()}
+    sources_back = sources.keep()
     active = APP.active
     results = []
     try:
@@ -134,9 +148,13 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
     except DocumentError:
         if atomic:
             APP.documents.clear()
-            for n, (d, text, undo, redo, dirty, path, drawing_path) in before.items():
-                if json.dumps(d.to_dict()) != text:
-                    d.load_dict(json.loads(text))
+            sources_back()
+            for n, (d, was, undo, redo, dirty, path, drawing_path, stands) in before.items():
+                now = d.snapshot()
+                if now.text != was.text or now.sources != was.sources:
+                    d.restore(was)
+                if stands is not None:
+                    d.stands_for = stands
                 d._undo[:], d._redo[:] = undo, redo  # (whole: a full list drops its oldest steps for new ones)
                 d.dirty, d.path = dirty, path
                 if getattr(d, "drawing_path", None) != drawing_path:
@@ -146,7 +164,7 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
             APP.active = active
         raise
     firsts, dropped = {}, []
-    for d, _text, undo, *_ in before.values():  # one Undo step: back to before the batch
+    for d, _was, undo, *_ in before.values():  # one Undo step: back to before the batch
         known = {id(s) for s in undo}
         new = [s for s in d._undo if id(s) not in known]
         if new and APP.name_of(d) is not None:
