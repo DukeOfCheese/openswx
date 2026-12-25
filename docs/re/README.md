@@ -299,12 +299,7 @@ SOLIDWORKS' own mass properties as ground truth):
   each fin. On capped sweeps the end plane has a closed quadratic spline and the
   wall has a straight line across one period of its parameter domain. The two fins
   traverse the ring in opposite directions. Their 3D traces can differ within the
-  stored tolerance. Native end extrema agree with the planar trace at both ends,
-  independently of which fin the edge lists first.
-  On 0.5 mm and 2 mm swept cables the planar trace enclosed 1.8% and 0.33% more
-  area than the wall's end section, so a volume integrated face by face depends on
-  its reference point by far more than 0.01%. SOLIDWORKS' body and document mass
-  properties of these bodies differed from each other by 0.012% to 0.16%.
+  stored tolerance.
 - A spindle torus (type 54) can have a negative major radius. For signed radius
   R and minor radius r, the meridian is (R + r cos(v), r sin(v)). Replacing R
   with its magnitude on that sheet maps (u,v) to (u + pi, pi - v), reversing orientation.
