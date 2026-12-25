@@ -102,7 +102,7 @@ const MIXIN = {
     const copy = !!this.viewOnly(m); // (a view-only file is never saved over: Save is Save a Copy)
     if (m.path && !as && !copy) {
       const res = await this.commandOrJob("save_part", {}, { document: doc });
-      if (res.ok) { await this.refresh(); return this.toast(`Saved ${escapeHtml(res.result.saved)}`); }
+      if (res.ok) { await this.refresh(); this.saidSaved(res.result); if (res.result.warning) this.toast(res.result.warning, "warn"); return; }
       await this.refresh();
       m = await this.modelOf(doc, { quiet: true });
       if (!m || m.path) return this.toast(res.error, "err"); // (a real failure: a read-only file, say)
@@ -115,8 +115,15 @@ const MIXIN = {
       async () => {
         const path = $("#savepath").value, fmt = this.exportFormatFor(path);
         const r = fmt ? await this.run("export_file", { path, format: fmt.id }) : await this.run("save_part", { path });
-        if (r?.ok) this.toast(`Saved ${escapeHtml(r.result.saved || r.result.exported)}`);
+        if (r?.ok) this.saidSaved(r.result);
       }, "save", { document: doc });
+  },
+
+  // what was written: the document's file, and those of the parts an assembly saves with it
+  saidSaved(r) {
+    const parts = (r.parts || []).map((p) => p.split(/[\\/]/).pop());
+    const more = parts.length > 5 ? ` and ${parts.length - 5} more` : "";
+    this.toast(escapeHtml(`Saved ${r.saved || r.exported || r.path}${parts.length ? `, with ${parts.slice(0, 5).join(", ")}${more}` : ""}`));
   },
 
   // the open document `doc` as get_model gives it: the page's own, or asked for when the page shows another one
@@ -173,7 +180,8 @@ const MIXIN = {
     if (r?.cancelled) return;
     if (r && !r.ok) return this.toast(r.error, "err");
     await this.refresh();
-    if (r?.result?.saved || r?.result?.exported || r?.result?.path) this.toast(`Saved ${escapeHtml(r.result.saved || r.result.exported || r.result.path)}`);
+    if (r?.result?.saved || r?.result?.exported || r?.result?.path) this.saidSaved(r.result);
+    if (r?.result?.warning) this.toast(r.result.warning, "warn");
   },
 
   exportAs(fmt) { if (this.desk) return this.deskCall("export", fmt); window.open(this.forDoc(`/api/download?format=${fmt}`)); },

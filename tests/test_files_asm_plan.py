@@ -254,9 +254,9 @@ def test_components_following_open_documents_go_as_they_are_shown(root):
                                comp("arm", str(arm), load(arm), link="Arm"),
                                comp("gear", copy=part_dict("Gear"), link="Gear"),
                                comp("nut", copy=part_dict("Nut"), link="Nut")])
-    live = {"Base": {"kind": "part", "path": str(saved)},  # (saved and unchanged: its file)
-            "Arm": {"kind": "part", "data": part_dict("Arm", 33.0), "folder": str(root)},  # (changed)
-            "Gear": {"kind": "part", "data": part_dict("Gear", 9.0), "folder": None}}  # (never saved)
+    live = {("Base", "Base.oswprt"): {"kind": "part", "path": str(saved)},  # (saved and unchanged: its file)
+            ("Arm", str(arm)): {"kind": "part", "data": part_dict("Arm", 33.0), "folder": str(root)},  # (changed)
+            ("Gear", None): {"kind": "part", "data": part_dict("Gear", 9.0), "folder": None}}  # (never saved)
     plan = P.gather([Top(None, None, data=data, live=live)], roots=[root], within=None)
     s = by_name(plan)
     assert s["Base"].key == key(saved) and s["Base"].origin == "file"

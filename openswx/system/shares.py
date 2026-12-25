@@ -242,6 +242,26 @@ def _known(share: str) -> bool:
     return share not in _forgotten and any(share_of(p) == share for p in recent.paths()) and share not in _lists()["forgotten"]
 
 
+def _own(owner) -> set[str]:
+    """The share the document (or folder) `owner` is on. One that is written as on a share is not looked up."""
+    own = share_of(_plain(owner))
+    return shares_of(owner) if own is None else {own}
+
+
+def may_look(p, *docs) -> bool:
+    """Whether the disk may be asked about `p`, the file of a document or of a part, only to compare it: not when it is on
+    a share that neither the user has used nor any of the documents `docs` was allowed."""
+    if share_of(p) is None:
+        return True
+    with allowing({x for d in docs for x in getattr(d, "shares_once", ())}):
+        return may_read(p)
+
+
+def real(p, *docs) -> Path:
+    """The path `p` with links followed when it may be looked at (`may_look`), else as it is written."""
+    return Path(p).resolve() if may_look(p, *docs) else Path(os.path.abspath(ordinary(p)))
+
+
 def may_read(stored, owner=None, known: bool = True) -> bool:
     """Whether the path `stored` in a document may be looked at. `owner`: the document (or its folder), whose own share
     is allowed, as is one the user allowed when asked. known=False: only those, not the shares the user has used before."""
@@ -250,7 +270,7 @@ def may_read(stored, owner=None, known: bool = True) -> bool:
         return True
     if share == DEVICE:
         return False
-    return (owner is not None and share in shares_of(owner)) or share in allowed_now() or share in _always \
+    return (owner is not None and share in _own(owner)) or share in allowed_now() or share in _always \
         or share in _lists()["always"] or (known and _known(share))
 
 
@@ -261,6 +281,15 @@ def inside(p, folder: Path | None) -> bool:
     try:
         return Path(p).resolve().is_relative_to(folder)
     except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def readable(p) -> bool:
+    """Whether `p`, which may be looked at, is a file that can be read whole: no device, pipe or folder, and not huge."""
+    from openswx.files import transfer
+    try:
+        return Path(p).is_file() and Path(p).stat().st_size <= transfer.MAX_ASSEMBLY_BYTES
+    except (OSError, ValueError):
         return False
 
 
@@ -300,7 +329,7 @@ def note_parts(content, *files) -> None:
             return
         seen.add(key)
         _parts.add(key)
-        if key.lower().endswith((".oswprt", ".oswasm")):
+        if key.lower().endswith((".oswprt", ".oswasm")) and readable(key):
             try:
                 todo.append(json.loads(Path(key).read_text(encoding="utf-8")))
             except (OSError, ValueError, RecursionError):  # (missing or damaged: said when it is built)
@@ -328,8 +357,10 @@ def may_insert(stored) -> bool:
 
 
 def why_not(stored, known: bool = True) -> str:
-    """Why `may_read` refused `stored`, for the message the user sees."""
-    from openswx.session import agent_workspace
+    """Why `may_read` refused `stored`, for the message: to the user about what they did and can do, to an agent about
+    the user."""
+    from openswx.session import agent_workspace, by_agent
+    from openswx.system import shareask
     share = share_of(stored)
     if share == DEVICE:
         return "it is stored as a device path, which openswx does not follow"
@@ -338,5 +369,9 @@ def why_not(stored, known: bool = True) -> str:
                 f"agent read it")
     if not can_ask(share):
         return f"it is on a network share whose name openswx does not trust ({share!r}): open the file from there yourself"
+    if not by_agent():
+        did = "you left out" if shareask.left_out(share) else "you have not allowed for this document"
+        return (f"it is on the network share {share}, which {did}. To load it, close this document, open it again and "
+                f"choose Load once or Always allow")
     return (f"it is on the network share {share}, which has not been allowed for it: the user can allow it when they open "
             f"the file in openswx")

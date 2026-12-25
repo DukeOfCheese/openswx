@@ -449,7 +449,7 @@ MAC_USER_AGENT = "openswx (Macintosh)"
 
 
 class NoWebView(RuntimeError):
-    """This computer has nothing to show the window with (on Linux: neither GTK nor Qt for Python)."""
+    """This computer has nothing to show the window with: its text says what is missing."""
 
 
 def retry_refused_page(window, home: str, token: str):
@@ -472,8 +472,11 @@ def retry_refused_page(window, home: str, token: str):
 
 def run(port: int = 8765, file: str | None = None) -> int:
     """Run the app in its own window until it closes. NoWebView when no window can be made here."""
-    import webview
-    from webview.errors import WebViewException
+    try:
+        import webview
+        from webview.errors import WebViewException
+    except ImportError as exc:  # (it comes with the "desktop" extra)
+        raise NoWebView(f"pywebview, which shows the window, cannot be loaded ({exc})") from exc
 
     api = DesktopApi()
     mac = sys.platform == "darwin"  # (there the content goes under a transparent title bar; see integrate_title_bar)
@@ -614,7 +617,7 @@ def run(port: int = 8765, file: str | None = None) -> int:
     except WebViewException as exc:
         if booted.is_set():
             raise
-        raise NoWebView(str(exc)) from exc
+        raise NoWebView("no web view (GTK or Qt) for a window of its own") from exc
     for server in servers:
         server.should_exit = True
     from openswx import collab

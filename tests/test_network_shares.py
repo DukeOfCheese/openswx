@@ -2,6 +2,7 @@
 user's answer. No test reaches a network: the `share` fixture stands in for two shares."""
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -964,3 +965,84 @@ def test_the_file_tree_and_check_out_ask_too(kit, tmp_path, share, monkeypatch):
     assert r["needs"] == "network_shares" and share.touched == [] and "kit" not in S.APP.documents
     r = ui("files_open", root="local", key="kit.oswasm", network_shares={PARTS: "once"})
     assert r["opened"] == "kit.oswasm" and _component_volume() == pytest.approx(20 ** 3)
+
+
+# ------------------------------------------------------------------------------- the link to a part that was left out
+
+
+def is_the_part_on_the_share(assembly, file: str) -> bool:
+    """Whether `file`, as the assembly file `assembly` stores it, is HOST/Block.oswprt. Only Windows has paths on a share:
+    elsewhere that is the ordinary path /nowhere.invalid/parts/Block.oswprt, which an assembly stores relative to its folder."""
+    if os.name == "nt":
+        return Path(file) == Path(HOST + "/Block.oswprt")
+    whole = os.path.normpath(os.path.join(os.path.realpath(Path(assembly).parent), file))
+    return "/" + whole.lstrip("/") == "/" + HOST.strip("/") + "/Block.oswprt"
+
+
+@pytest.mark.parametrize("answer,side,edit", [("once", 20, False), ("skip", 10, False), ("skip", 10, True)])
+def test_a_part_on_a_share_keeps_its_link(kit, tmp_path, share, answer, side, edit):  # noqa: F811
+    """Edit Part and Save: an unchanged part stays the one on the share; one that was left out and is changed goes into a
+    new file, which is said, and the share is not looked at for it."""
+    ui("open_part", path=kit, network_shares={PARTS: answer})
+    share.touched.clear()
+    r = ui("edit_in_context", component="Block-1")
+    assert S.APP.doc.body.volume == pytest.approx(side ** 3) and ("warning" in r) == (answer == "skip")
+    if edit:
+        ui("edit_feature", name="Boss-Extrude1", params={"depth": 7})
+    ui("activate_document", name="kit")
+    saved = ui("save_part")
+    file = json.loads(Path(kit).read_text(encoding="utf-8"))["components"][0]["file"]
+    if edit:
+        assert "Block-1" in saved["warning"] and Path(tmp_path / file).is_file() and "Block (2)" in file
+    else:
+        assert is_the_part_on_the_share(kit, file) and "warning" not in saved
+        assert sorted(p.name for p in tmp_path.glob("Block*")) == ["Block.oswprt"]
+    assert bool(share.touched) == (answer == "once")
+
+
+# ------------------------------------------------------------------------------------------- what the user is told
+
+
+def test_what_was_left_out_is_said_to_the_one_who_did_it(kit, tmp_path, share):  # noqa: F811
+    said = ui("open_part", path=kit, network_shares={PARTS: "skip"})["warning"]
+    assert "Block-1" in said and f"{PARTS}, which you left out" in said and "open it again and choose Load once" in said
+    assert "the user" not in said and "not found" not in said
+    ui("close_document")  # (what it says to do does load them)
+    ui("open_part", path=kit, network_shares={PARTS: "once"})
+    assert _component_volume() == pytest.approx(20 ** 3)
+
+
+def test_a_missing_file_is_still_said_to_be_missing(kit, tmp_path, share):  # noqa: F811
+    data = json.loads(Path(kit).read_text(encoding="utf-8"))
+    data["components"] += [{**data["components"][0], "name": "Peg-1", "file": "Peg.oswprt"}]
+    Path(kit).write_text(json.dumps(data), encoding="utf-8")
+    r = ui("open_part", path=kit, network_shares={PARTS: "skip"})
+    assert "part file of Peg-1 was not found" in r["warning"] and "part file of Block-1 was not loaded" in r["warning"]
+    assert sorted(r["missing_files"]) == ["Block-1", "Peg-1"]
+
+
+def test_an_agent_is_told_about_the_user(kit, share):  # noqa: F811
+    agent("open_part", path=kit)
+    ui("answer_network_share_request", id=_asked()[0]["id"], network_shares={PARTS: "skip"})
+    said = agent("open_part", path=kit)["warning"]
+    assert "the user can allow it" in said and "you" not in said.split()
+
+
+@pytest.mark.parametrize("command", ["open_part", "recover_document"])
+def test_a_part_opened_without_its_inserted_file_says_so(tmp_path, share, monkeypatch, command):  # noqa: F811
+    _saved_block(share.folder / "Block.oswprt", 20)
+    host = _native_part(tmp_path, "host", HOST + "/Block.oswprt")
+    _recovered(monkeypatch, host, "part")
+    r = ui(command, **({"path": str(host)} if command == "open_part" else {"id": "x1"}), network_shares={PARTS: "skip"})
+    feature = next(f for f in S.APP.doc.tree() if f["type"] == "insert_part")
+    for said in (r["warning"], feature["error"]):
+        assert "Block.oswprt" in said and "which you left out" in said and "the user" not in said
+    assert feature["name"] in r["warning"]
+
+
+def test_a_recovered_assembly_says_to_close_it_first(kit, share, monkeypatch):  # noqa: F811
+    from openswx.system import recovery
+    _recovered(monkeypatch, kit, "assembly")
+    recovery.recovered()[0]["path"] = kit
+    said = ui("recover_document", id="x1")["warning"]
+    assert said.index("close this assembly first") < said.index("open its own file") and said.endswith(kit)
