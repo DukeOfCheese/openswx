@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from core_helpers import SW_DATA, S, _sw_package
+from core_helpers import SW_DATA, S, _sw_package, _sw_part
 from test_stored_paths import HOST, share  # noqa: F401
 
 from openswx.commands import support
@@ -432,6 +432,15 @@ def test_a_face_made_from_another_one_is_told_from_it():
     assert (ref["derived"], ref["numbers"], ref["previous"]) == (31, [32, 0, 0], [])
 
 
+def test_of_two_files_of_one_name_in_subfolders_the_first_is_taken(tmp_path):
+    for sub, case in (("one", "cut_blind8"), ("two", "cut_thru")):
+        (tmp_path / sub).mkdir()
+        _part(tmp_path / sub, "block", {0: case})
+    first = next(tmp_path.rglob("block.SLDPRT")).parent.name
+    r = S.call("open_part", {"path": _one(tmp_path, _ref("block", "part"), {})}, "ui")
+    assert _volumes() == {"block-1": pytest.approx({"one": BLIND, "two": THROUGH}[first])} and "warning" not in r
+
+
 # ------------------------------------------------------------------------------------------- cuts made in an assembly
 
 
@@ -554,3 +563,24 @@ def test_the_bodies_of_cuts_count_together(tmp_path, monkeypatch):
     monkeypatch.setattr(limits, "MAX_EMBEDDED", int(1.5 * size))
     r = S.call("open_part", {"path": path}, "ui")
     assert list(_volumes().values()) == pytest.approx([THROUGH, BLIND, BLIND]) and "group-1/block-2" in r["warning"]
+
+
+# --------------------------------------------------------------------------------------------- a part of sketches only
+
+
+def test_a_part_of_sketches_only_opens_with_its_history(tmp_path, monkeypatch):
+    """It has no body to compare the history with, which is told by the kind of error and not by its words."""
+    from openswx.core.document import PartDocument
+    from openswx.exchange import sw_rebuild, sw_tree
+    path = _sw_part(tmp_path, "ext_mid")
+    tree = sw_tree.read_tree(path, None)
+
+    def none(path, config=None):
+        raise sldprt.EmptyPartition("other words")
+    monkeypatch.setattr(sldprt, "read_sldprt", none)
+    with pytest.raises(sldprt.EmptyPartition):  # (its extrusion made a body, which is missing)
+        sw_rebuild.rebuild._rebuild(path, PartDocument("p"), None, 60, trust_built=False)
+    monkeypatch.setattr(sw_tree, "read_tree", lambda *a: [f for f in tree if f.get("cls") == "moProfileFeature_c"])
+    doc = PartDocument("q")
+    sw_rebuild.rebuild._rebuild(path, doc, None, 60, trust_built=False)
+    assert [f["type"] for f in doc.features] == ["sketch"] and doc.body is None
