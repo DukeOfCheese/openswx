@@ -816,7 +816,7 @@ def drawing_auto_balloon(view: str) -> dict:
         done = {items.get(b.get("component")) for b in sh.get("balloons", []) if b["view"] == view}
         placed = [(b["x"], b["y"]) for b in sh.get("balloons", []) if b["view"] == view]
         for c, shape in doc.world_shapes():
-            if items.get(c.name) in done:
+            if not c.in_bom or items.get(c.name) in done:
                 continue
             anchor = None
             for p3 in [shape.center()] + list(shape.vertices())[:12]:  # a point of it the viewer sees

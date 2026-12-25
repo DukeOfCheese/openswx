@@ -1,6 +1,7 @@
 """SOLIDWORKS assemblies open as they were saved: the configuration, virtual components, what is hidden, suppressed or left
 out of the bill of materials, and components whose part has no body stored."""
 
+import json
 import math
 import struct
 from pathlib import Path
@@ -280,6 +281,30 @@ def test_a_virtual_component_in_a_file_on_a_share_waits_for_the_user(tmp_path, s
     assert "Group-1/Pin-1: file not found" in r["warning"] and share.touched == [] and list(_volumes()) == ["block-1"]
     S.call("open_part", {"path": path, "network_shares": {name: "once"}}, "ui")
     assert _volumes()["Group-1/Pin-1"] == pytest.approx(THROUGH)
+
+
+# -------------------------------------------------------------------------------------------------- the bill of materials
+
+
+def test_a_part_left_out_of_the_bom_is_left_out_everywhere(tmp_path):
+    _part(tmp_path, "block", {0: "cut_thru"})
+    _part(tmp_path, "tool", {0: "cut_blind8"})
+    path = _write(tmp_path / "asm.SLDASM", _xml({"a": "asm.SLDASM", "p": "block.SLDPRT", "q": "tool.SLDPRT"}, [
+        ("part", "p", {}, []), ("tool", "q", {}, []),
+        ("top", "a", {}, [_ref("tool", "tool", swExcludeFromBOM="YES"), _ref("block", "part", at=(0, 0, 100))])]))
+    r = S.call("open_part", {"path": path}, "ui")
+    assert r["model"]["volume_mm3"] == pytest.approx(BLIND + THROUGH)  # (still there, and it weighs)
+    saved = S.call("save_part", {"path": str(tmp_path / "kept.oswasm")})["saved"]
+    S.call("close_document", {})
+    S.call("open_part", {"path": saved})
+    assert [b["part"] for b in S.call("assembly_bom", {})["bom"]] == ["block"]
+    assert "tool" not in json.dumps(S.call("build_guide", {}))
+    S.call("drawing_new", {})
+    view = S.call("drawing_add_view", {"orientation": "isometric", "x": 200, "y": 150})["view"]["id"]
+    balloons = S.call("drawing_auto_balloon", {"view": view})["balloons"]
+    assert [b["component"] for b in balloons] == ["block-1"]
+    from openswx.drawing import drawing
+    assert str(drawing._balloons(S.APP.asm, lambda x, y: (x, y), S.APP.asm.body)).count("<text") == 1
 
 
 # ------------------------------------------------------------------------------------------------------------- mates

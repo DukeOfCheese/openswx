@@ -22,7 +22,7 @@ def _parts(doc) -> list[dict]:
         return [{"part": doc.name, "doc": doc, "components": []}]
     out: dict[str, dict] = {}
     for c in doc.components:
-        if c.envelope or c.placeholder:
+        if not c.in_bom or c.placeholder:
             continue
         key = c.source_name  # (grouped as the BOM groups them)
         row = out.setdefault(key, {"part": Path(key.replace("\\", "/")).stem if c.link and re.search(r"[\\/]", key) else key,
