@@ -298,6 +298,27 @@ def test_a_dimension_shown_on_the_model_is_typed_too(page):
     assert page.evaluate("async () => (await T.run('get_mass_properties')).result.volume") == pytest.approx(60 * 30 * 10)
 
 
+def test_a_dialog_left_as_it_opened_sends_the_exact_place(page):
+    """An assembly hole starts on the picked face and a drawing's dimension stays where it is: both show rounded."""
+    page.evaluate("""async (made) => { await T.run('new_part', {name: 'Drilled'}); await T.run('create_sketch', {plane: 'Front'}); await T.run(made[0], {sketch: 'Sketch1', ...made[1]});
+        await T.run('extrude', {sketch: 'Sketch1', depth: 10.00049}); await T.run('new_assembly', {name: 'Holed'}); await T.run('insert_component', {source: 'Drilled'});
+        await app.refresh(); const top = (await T.run('get_topology')).result.faces.find((f) => f.normal && f.normal[2] > 0.99);
+        app.selection = [{kind: 'face', id: top.id}]; setTimeout(() => app.asmCutDialog('hole')); }""", RECTANGLE)
+    page.locator("#ahp").wait_for()
+    assert page.locator("#ahp").input_value().endswith(", 10")
+    with page.expect_request(lambda r: r.method == "POST" and "assembly_hole" in (r.post_data or "")) as sent:
+        page.locator("#modal-box .mb-foot .primary").click()
+    assert sent.value.post_data_json["args"]["position"][2] == pytest.approx(10.00049, abs=1e-9)
+    page.wait_for_function("!T.open()")
+    page.evaluate("""async () => { const { DrawingEditor } = await import('/static/js/drawing.js');
+        setTimeout(() => DrawingEditor.prototype.dimDialog.call({app, cmd: (name, args) => { window.sent = args; }}, {id: 'D1', offset: 12.3456})); }""")
+    page.locator("#dwdo").wait_for()
+    assert page.locator("#dwdo").input_value() == "12.35"
+    page.locator("#modal-box .mb-foot .primary").click()
+    page.wait_for_function("window.sent")
+    assert page.evaluate("window.sent.offset") == 12.3456
+
+
 STUDY = """async () => { const block = async (name, side) => {
         await T.run('new_part', {name}); await T.run('create_sketch', {plane: 'Front'});
         await T.run('sketch_rectangle', {sketch: 'Sketch1', corner1: [0, 0], corner2: [side, side]});
