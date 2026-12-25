@@ -32,7 +32,7 @@ formats or commands; files are migrated automatically and the change is listed h
 - The link to the openswx page has a key of its own. Open openswx as usual, or with the full link it prints; a script
   that only sends the token counts as an agent.
 - Very large compressed files, and SOLIDWORKS assemblies with more than 100,000 components or that contain themselves,
-  are refused with a message that says why.
+  are refused with a message that says why. An assembly with more than 100,000 mates opens without them.
 - Drawing exports and inspection reports refuse a format they do not know.
 - Replacing a component with an assembly's or a drawing's file says what to do instead.
 
@@ -55,8 +55,8 @@ formats or commands; files are migrated automatically and the change is listed h
   made of surfaces are shown. A message says which components are not as in SOLIDWORKS.
 - SOLIDWORKS assemblies that stopped with "list index out of range" open.
 - More mates come along from a SOLIDWORKS assembly: those of parts in subassemblies, width mates, mates to a part that was
-  renamed, and mates that were lost because another one's name was not recognised. A mate whose second face is not found
-  is left out; it used to be tied to the assembly's planes instead.
+  renamed, and mates that were lost because another one's name was not recognised. A mate with a side that cannot be read
+  is left out and counted as such; it used to be tied to the assembly's planes instead.
 - The parts of a SOLIDWORKS assembly stay free to move along what its mates leave free. When they are kept fixed, because
   solving the mates would move parts, a message names them.
 - Cuts and holes made in a SOLIDWORKS assembly show in the parts they go through, and only there. When the file does not

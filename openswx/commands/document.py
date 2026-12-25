@@ -277,6 +277,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         info = read_info(str(p), streams)
         native_error = None
         if ext == ".sldasm":
+            streams = {}  # (its files are read one by one: they need not all be in memory)
             try:
                 asm, notes, failed = _open_sldasm_native(p)
             except jobs.Cancelled:

@@ -218,7 +218,7 @@ def _assembly_cuts(p: Path, tree: dict, embedded) -> tuple[dict, list[str]]:
     """What the cuts made in the assembly `p` and its subassemblies leave of their own components, {component: (file of the
     assembly, stream, what it holds or None)}, and what to say of cuts that are not shown. Each file is read once, and only one
     whose tree says that it has cuts."""
-    from openswx.exchange.sldprt import assembly_cuts
+    from openswx.exchange.sldprt import assembly_cuts, cut_streams
     from openswx.system import jobs
     owners = {s["name"]: s for s in tree["subassemblies"] if s["cuts"] and not s["suppressed"]}
     if tree["cuts"]:
@@ -246,6 +246,7 @@ def _assembly_cuts(p: Path, tree: dict, embedded) -> tuple[dict, list[str]]:
                 raise ValueError("its file was not found")
             source = embedded.file(path, virtual)
             streams = embedded.read(source)
+            stored = cut_streams(streams)
         except (OSError, ValueError) as exc:
             why.update({(path, virtual, config): str(exc) for config in configs})
             continue
@@ -255,7 +256,9 @@ def _assembly_cuts(p: Path, tree: dict, embedded) -> tuple[dict, list[str]]:
             try:
                 if config is None or config < 0:
                     raise ValueError("its configuration is not known")
-                bodies, unused[key] = assembly_cuts(streams, config, instances, gone)
+                bodies, left = assembly_cuts(streams, config, instances, gone, stored)
+                embedded.held.take(sum(len(data) for _, data in bodies.values() if data is not None))
+                unused[key] = left
                 read[key] = {k: (source, *v) for k, v in bodies.items()}
             except ValueError as exc:
                 why[key] = str(exc)
@@ -327,6 +330,9 @@ def _cut_body(part, cut: tuple, embedded, source: str) -> str | None:
 # parts (ISO 2768-1), so nobody can take it for a move. In the samples such shifts are at most 0.04, and the next is 1.3,
 # where a part slides or turns to another place.
 DRIFT = 0.1
+# One solve ends where the mates hold, and the next one can start from there and go on, also far after a tiny step. So it is
+# solved until a round moves nothing at all (in the samples the 2nd to the 4th), this many times at most.
+SETTLE_ROUNDS = 10
 
 
 def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[list[str], bool, list[str]]:
@@ -334,7 +340,8 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
     components kept fixed because solving would move parts).
     A mated entity is named in the file by a face (its SOLIDWORKS face id:
     FACE_ID_2001 attributes in the part's Parasolid data, matched to the component's face by position), a
-    component reference plane / origin, or nothing (the assembly's own planes / origin). Mates on edges and
+    component reference plane / origin, or nothing (the assembly's own planes / origin,
+    in a mate that names one component only). Mates on edges and
     vertices name a face too, so the face's straight edges and vertices are candidates as well; the saved
     positions satisfy every mate, so the first candidate pair (in the order the file's entity hint suggests)
     on which the mate holds there is taken. Distance / angle values are measured there; for edges and vertices
@@ -346,8 +353,11 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
     from openswx.core.assembly import ASSEMBLY, _mate_residual, plane_ref
     from openswx.core.geom import edge_ref, face_ref
     from openswx.exchange.sldprt import assembly_mates, face_geometry, match_face_ref, part_face_ids
+    from openswx.system import jobs
     try:
         mates = assembly_mates(str(p), config)
+    except jobs.Cancelled:
+        raise
     except Exception as exc:
         return [f"mates not read: {exc}"], False, []
     notes, ids_cache, done = [], {}, 0
@@ -390,6 +400,8 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
         """(mate entity reference, entity as the solver sees it) for what a SOLIDWORKS reference may name."""
         name = ref["component"]
         comp = asm.component(name)
+        if ref["kind"] == "unread":
+            return []
         if ref["kind"] == "refgeom":
             nm = ref.get("name", "")
             if nm.lower().startswith("origin"):
@@ -486,6 +498,7 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
     mated, anchored = set(), set()
     expanded, renamed = [], _Renamed(asm.components)
     for m in mates:
+        jobs.progress(None)
         for r in m["refs"]:
             if r["component"] not in placed and "transform" in r:
                 r["component"] = renamed.name(r["component"], r["transform"])
@@ -496,6 +509,7 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
         else:
             expanded.append(m)
     for m in expanded:
+        jobs.progress(None)
         typ = m["type"]
         width = typ == "width" and len(m["refs"]) == 4
         if not width and (typ not in SUPPORTED or not 1 <= len(m["refs"]) <= 2):
@@ -510,6 +524,8 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
             continue
         try:
             sides = [candidates(r) for r in m["refs"]]
+        except jobs.Cancelled:
+            raise
         except Exception as exc:  # (a face that cannot be built stops this mate, not the assembly)
             notes.append(f"mate {m['name']}: a mated face could not be read ({exc})")
             continue
@@ -526,6 +542,7 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
                 continue
             best, second = ("width", None, False, planes[0], planes[2], True), {"a2": planes[1][0], "b2": planes[3][0]}
         for ca, cb in itertools.islice(itertools.product(*sides), 0 if width else 20000):
+            jobs.progress(None)
             got = fit(typ, ca, cb, m.get("numbers", []))
             if got and got[5]:
                 best = got
@@ -541,6 +558,8 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
         mtype, value, aligned, (a, ea), (b, eb), _ = best
         try:
             mate = asm.add_mate(mtype, a, b, value, aligned, **second)
+        except jobs.Cancelled:
+            raise
         except Exception as exc:
             notes.append(f"mate {m['name']}: {exc}")
             continue
@@ -567,14 +586,21 @@ def _import_sldasm_mates(asm, p: Path, placed: dict, config: int = 0) -> tuple[l
         loose = [c for c in asm.components if c.name in mated and c.name != ground and c.name not in anchored]
         for c in loose:
             c.fixed = False
-        try:
-            asm.solve()
 
-            def pose_change(c):  # compare poses, not rotation vectors (equivalent vectors differ near 180 deg)
-                R0, t0 = c.matrix(before[c.name])
-                R1, t1 = c.matrix()
-                return max(float(np.abs(R1 - R0).max()) * 100.0, float(np.abs(t1 - t0).max()))
-            moved = max(pose_change(c) for c in asm.components)
+        def change(poses):  # compare poses, not rotation vectors (equivalent vectors differ near 180 deg)
+            now = [(c.matrix(poses[c.name]), c.matrix()) for c in asm.components]
+            return max(max(float(np.abs(R1 - R0).max()) * 100.0, float(np.abs(t1 - t0).max())) for (R0, t0), (R1, t1) in now)
+        try:
+            moved = 0.0
+            for _ in range(SETTLE_ROUNDS):
+                jobs.progress(None)
+                last = {c.name: c.x.copy() for c in asm.components}
+                asm.solve()
+                moved = max(moved, change(before))
+                if moved > DRIFT or change(last) == 0:
+                    break
+        except jobs.Cancelled:
+            raise
         except Exception:
             moved = float("inf")
         for c in asm.components:  # (as the file has them: the trial moves them within its tolerance too)

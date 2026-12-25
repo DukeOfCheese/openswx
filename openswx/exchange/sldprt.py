@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import glob
 import html
+import os
 import re
 import struct
 import zlib
@@ -433,9 +434,20 @@ _LISTED = re.compile(rb"\xff\xff\x01\x00..([A-Za-z_][A-Za-z0-9_]+)|\xff\xfe\xff|
 def _mate_strings(raw: bytes):
     """What a list of mates is made of, in its order: (where it ends, class name or None, text, tag). Each line of a string is
     one text. The tag is the two bytes before a string: a reference to the class of what holds it, the same for the names
-    of all mates and another one for a document's path, name and configuration. None for text without a stated length."""
-    at = 0
+    of all mates and another one for a document's path, name and configuration. None for text without a stated length.
+    ValueError for more than limits.MAX_MATE_STRINGS."""
+    at = count = 0
+
+    def counted() -> None:
+        nonlocal count
+        count += 1
+        if count > limits.MAX_MATE_STRINGS:
+            raise ValueError(f"the list of mates has more than {limits.MAX_MATE_STRINGS} strings, which is over the limit")
+        if count % 1000 == 0:
+            jobs.progress(None)
+
     while m := _LISTED.search(raw, at):
+        counted()
         at = m.end()
         if m[1]:
             yield at, m[1].decode(), "", None
@@ -449,7 +461,9 @@ def _mate_strings(raw: bytes):
         if start + 2 * size > len(raw):
             continue
         at, tag = start + 2 * size, raw[max(0, m.start() - 2):m.start()]
-        for line in raw[start:at].decode("utf-16-le", "replace").split("\n"):
+        for k, line in enumerate(raw[start:at].decode("utf-16-le", "replace").split("\n")):
+            if k:
+                counted()
             if line:
                 yield at, None, line, tag
 
@@ -469,14 +483,29 @@ def _default_class(name: str) -> str | None:
     return next((c for prefix, c in _NAME_CLASS if name.startswith(prefix) and name[len(prefix):].isdecimal()), None)
 
 
+def _mated_component(text: str, before: str | None) -> tuple[str | None, str]:
+    """(the name of its plane, axis or origin or None, the component as in `assembly_tree`) of a component's path in a list of
+    mates: 'part-2@asm', in a subassembly 'sub-1@asm/part-2@sub', and with a plane 'Front Plane@sub-1@asm/part-2@sub'.
+    before: the path just before it, which introduces the component whose plane follows."""
+    name = None
+    if before is not None and text[-len(before) - 1:].casefold() == "@" + before.casefold():
+        name, text = text[:-len(before) - 1], before
+    elif text.split("/", 1)[0].count("@") > 1:
+        name, text = text.split("@", 1)
+    return name, "/".join(x.split("@")[0] for x in text.split("/"))
+
+
 def assembly_mates(path: str, config: int = 0) -> list[dict]:
     """Mates of a .sldasm from Contents/Config-<n>-MatesList: type, name and, per mated entity, the face
     reference (kind and numbers) and component name, as in `assembly_tree`. Values are not decoded: the saved
     positions satisfy the mates, so they are measured from the geometry instead. A reference can also have `derived` (the
     feature that made the face from the one the numbers name), `previous` (references written just before it, which
     may still name the face when it does not: [(numbers, derived)], the nearest first) and `transform` (where the component was:
-    three axes, a translation in metres and a scale)."""
+    three axes, a translation in metres and a scale). The kind is "refgeom" for a plane, axis or origin with a `name`, and
+    "unread" where the file names a component and nothing of it that can be read. ValueError for a list over the limits."""
     raw = read_streams(path).get(f"Contents/Config-{config}-MatesList", b"")
+    if len(raw) > limits.MAX_MATE_LIST:
+        raise ValueError(f"the list of mates holds {len(raw)} bytes, which is over the limit of {limits.MAX_MATE_LIST}")
     found = list(_mate_strings(raw))
     named, seen, folders = None, False, set()  # the tag of the mates' names; what holds the names of the tree's folders
     for end, cls, text, tag in found:
@@ -485,14 +514,25 @@ def assembly_mates(path: str, config: int = 0) -> list[dict]:
             named = tag or b""
         if named and tag == named and text.endswith("___EndTag___"):
             folders.add(_holder(raw, end, text))
-    mates, cur, pending, skip, entity = [], None, None, 0, "face"
+    mates, cur, pending, skip, entity, before = [], None, None, 0, "face", None
+
+    def finish() -> None:
+        if cur is not None and pending is not None:  # (a face of something without a name: that side is not to be guessed)
+            cur["refs"].append({"kind": "unread", "numbers": [], "component": "(unnamed)"})
+
+    def begin(mate: dict) -> dict:
+        finish()
+        if len(mates) >= limits.MAX_MATES:
+            raise ValueError(f"the assembly has more than {limits.MAX_MATES} mates, which is over the limit")
+        mates.append(mate)
+        return mate
+
     instances: set[str] = set()  # component names met in paths: they come again on their own
     for end, cls, text, tag in found:
         if cls is not None:
             if _is_mate(cls):
-                cur = {"class": cls, "type": _MATE_TYPES.get(cls), "name": None, "refs": [], "_at": end}
-                mates.append(cur)
-                pending = None
+                cur = begin({"class": cls, "type": _MATE_TYPES.get(cls), "name": None, "refs": [], "_at": end})
+                pending = before = None
             elif "Ref" in cls and not cls.endswith("Data_c"):  # the kind of the entity the next reference names
                 entity = "line" if "Line" in cls else "point" if ("Point" in cls or "SketchEnt" in cls) else "face"
             continue
@@ -520,20 +560,25 @@ def assembly_mates(path: str, config: int = 0) -> list[dict]:
             except ValueError:  # (kept: without this side the mate would look like one to the assembly's own plane)
                 pending = {"kind": kind, "numbers": [], "entity": entity, "previous": previous, "derived": None}
         elif "@" in text:
-            parts = text.split("@")
-            path_names = [x.split("@")[0] for x in text.split("/")]  # 'sub-1@asm/part-2@sub': part-2 in sub-1
-            instances.update(path_names)
-            if pending is not None:
+            of, component = _mated_component(text, before)
+            instances.update(component.split("/"))
+            if of is not None:
+                finish()
+                if before is not None and cur["refs"][-1]["component"] == component:  # (the one that introduced it)
+                    cur["refs"].pop()
+                cur["refs"].append({"kind": "refgeom", "numbers": [], "name": of, "component": component})
+                pending = before = None
+            elif pending is not None:
                 at = end
                 if raw.startswith(_PLACED, at) and len(raw) >= at + len(_PLACED) + 104:
                     placed = struct.unpack_from("<13d", raw, at + len(_PLACED))
                     if placed[12] == 1.0:
                         pending["transform"] = placed
-                cur["refs"].append({**pending, "component": "/".join(path_names)})
-                pending, entity = None, "face"
-            elif len(parts) == 3 and "/" not in text:  # a component's reference plane / origin: 'Front@block-1@asm'
-                cur["refs"].append({"kind": "refgeom", "numbers": [], "name": parts[0], "component": parts[1]})
-            # 'comp-1@asm' alone introduces the component of a reference geometry entity that follows
+                cur["refs"].append({**pending, "component": component})
+                pending, entity, before = None, "face", None
+            else:  # it introduces the component of a plane, axis or origin that follows, or of something that is not read
+                cur["refs"].append({"kind": "unread", "numbers": [], "component": component})
+                before = text
         elif not named and text in instances:
             continue
         elif cur["name"] is None:
@@ -541,12 +586,13 @@ def assembly_mates(path: str, config: int = 0) -> list[dict]:
         else:  # a class name is written only once: a later mate starts with just its name, so its class is
             # taken from SOLIDWORKS' default mate name when it has one, else from the previous mate
             cls = _default_class(text) or cur["class"]
-            cur = {"class": cls, "type": _MATE_TYPES.get(cls), "name": text, "refs": [], "_at": end}
-            mates.append(cur)
-            pending = None
+            cur = begin({"class": cls, "type": _MATE_TYPES.get(cls), "name": text, "refs": [], "_at": end})
+            pending = before = None
+    finish()
     # the numbers in each mate's record (its value is among them: metres / radians; which one is not decoded)
     import numpy as np
     for i, mt in enumerate(mates):
+        jobs.progress(None)
         a, b = mt.pop("_at"), (mates[i + 1]["_at"] if i + 1 < len(mates) else len(raw))
         vals = set()
         for k in range(8):
@@ -623,24 +669,41 @@ def _find_component(stored: str, here: Path, within: Path | None = None) -> tupl
     return None, why
 
 
+class _Opened:
+    """What reading the files of one assembly may unpack: each file once as any file, and all that is read again of a file
+    limits.MAX_OPENED together."""
+
+    def __init__(self):
+        self.again = limits.Budget(limits.MAX_OPENED)
+        self.seen: set = set()
+
+    def budget(self, file) -> limits.Budget:
+        """The budget to read `file` with. One file can be reached under several names: it is known by what the disk says."""
+        there = os.stat(file)
+        key = (there.st_dev, there.st_ino) if there.st_ino else os.path.normcase(os.path.realpath(file))
+        first = key not in self.seen
+        self.seen.add(key)
+        return limits.Budget(parent=None if first else self.again)
+
+
 class _TreeSize:
     """What `assembly_tree` has met so far, the subassemblies in files of their own included."""
 
     def __init__(self):
-        self.count = 0
+        self.count = self.names = 0
         self.files: list[Path] = []  # the assembly files being read, from the top down
         self.found: dict = {}  # (stored path, folder) -> what `_find_component` said
         self.trees: dict = {}  # (assembly file, how deep, configuration) -> (its tree, how many were counted)
         self.parsed: dict[Path, _TreeFile] = {}  # assembly file -> what `read` gave, the first limits.MAX_XML bytes of it
         self.xml = self.kept = 0
-        self.unpacked = limits.Budget(limits.MAX_OPENED)
+        self.opened = _Opened()
         self.notes: dict[str, None] = {}  # what to say of the files, each once
 
     def read(self, file: Path) -> _TreeFile:
         if file in self.parsed:
             return self.parsed[file]
         jobs.progress(None)  # (raises when the open was cancelled)
-        raw = read_streams(str(file), limits.Budget(parent=self.unpacked)).get("swXmlContents/COMPINSTANCETREE")
+        raw = read_streams(str(file), self.opened.budget(file)).get("swXmlContents/COMPINSTANCETREE")
         if not raw:
             raise ValueError("the document has no component tree (is it an assembly?)")
         self.xml += len(limits.check_xml(raw))
@@ -662,10 +725,14 @@ class _TreeSize:
             raise ValueError(f"too many components: an assembly may have {limits.MAX_COMPONENTS}")
 
 
-def _full_name(prefix: str, name: str) -> str:
-    if len(prefix) + len(name) > limits.MAX_COMPONENT_NAME:
-        raise ValueError(f"a component's name in the assembly is longer than {limits.MAX_COMPONENT_NAME} characters")
-    return prefix + name
+    def full_name(self, prefix: str, name: str) -> str:
+        size = len(prefix) + len(name)
+        if size > limits.MAX_COMPONENT_NAME:
+            raise ValueError(f"a component's name in the assembly is longer than {limits.MAX_COMPONENT_NAME} characters")
+        self.names += size
+        if self.names > limits.MAX_ALL_NAMES:
+            raise ValueError(f"the names of the assembly's components have more than {limits.MAX_ALL_NAMES} characters together")
+        return prefix + name
 
 
 def _number(text: str | None) -> int | None:
@@ -785,7 +852,7 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
             fil = files.get(sub.get("swFileRef")) if sub is not None else None
             R, t = _transform(ref.get("swTransform", ""))
             Rw, tw = _placed(R0, t0, R, t)
-            name = _full_name(prefix, ref.get("swComponentName", ref.get("swName", "?")) + "-" + ref.get("swReferenceNumber", "1"))
+            name = size.full_name(prefix, ref.get("swComponentName", ref.get("swName", "?")) + "-" + ref.get("swReferenceNumber", "1"))
             stored = fil.get("swPath", "") if fil is not None else None
             if ref.get("swIsVirtualComponent") == "YES":  # (never looked for on the disk: its stored path is a temporary one)
                 file = {**owner, "virtual": (*owner["virtual"], PureWindowsPath(stored or "").name)}
@@ -818,7 +885,7 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
                 for to, items in ((out, inner["components"]), (subs, inner["subassemblies"])):
                     for c in items:
                         Rc, tc = _placed(Rw, tw, np.array(c["rotation"]), np.array(c["translation"]))
-                        to.append({**c, "name": _full_name(name + "/", c["name"]), "rotation": Rc.tolist(),
+                        to.append({**c, "name": size.full_name(name + "/", c["name"]), "rotation": Rc.tolist(),
                                    "translation": tc.tolist(), "hidden": hide or c["hidden"]})
             else:
                 out.append(entry)
@@ -836,20 +903,30 @@ _CUT_SCOPE = "swAssemblyFeatureEffectedComponents"  # of a model: the components
 _CUT_BODY = re.compile(r"Config-\d+_caBodyPartition_[0-9a-fA-F]+")
 
 
-def assembly_cuts(streams: dict, config: int, instances: set[tuple[int, str]],
-                  suppressed: frozenset | set = frozenset()) -> tuple[dict[tuple[int, str], tuple[str, bytes | None]], int]:
+def cut_streams(streams: dict) -> dict[str, set[str]]:
+    """The streams of the bodies that cuts leave, by the configuration in their names."""
+    out: dict[str, set[str]] = {}
+    for name in streams:
+        if m := re.match(r"Attachments/Config-(\d+)_caBodyPartition_", name):
+            out.setdefault(m[1], set()).add(name)
+    return out
+
+
+def assembly_cuts(streams: dict, config: int, instances: set[tuple[int, str]], suppressed: frozenset | set = frozenset(),
+                  stored: dict[str, set[str]] | None = None) -> tuple[dict[tuple[int, str], tuple[str, bytes | None]], int]:
     """The bodies that the cuts of an assembly leave of its components, in its configuration `config`: {(id, name with its number)
     of the component: (its stream, what that holds: see `Embedded.cut`)}, and how many stored bodies are of no component.
     `instances`: the assembly's own components; a record that names no single one of them is no component's. The data is
     None when it is not in the file, or when two records of a component name different bodies. `suppressed`: components
-    further down that are not shown, so that a body of theirs is not missed."""
+    further down that are not shown, so that a body of theirs is not missed. `stored`: the `cut_streams` of the file, when it
+    is asked for several configurations."""
     raw = streams.get(f"Contents/Config-{config}-Attachment", b"")
     if len(raw) > limits.MAX_CUT_LIST:
         raise ValueError(f"the list of cut components holds {len(raw)} bytes, which is over the limit of {limits.MAX_CUT_LIST}")
     first = raw.find(b"moReplaceBodyPosition_c")
     found: dict[tuple[int, str], set[str]] = {}
     met: set[tuple[int, str]] = set()  # the components named since the last body
-    unused = {n for n in streams if n.startswith(f"Attachments/Config-{config}_caBodyPartition_")}
+    unused = set((cut_streams(streams) if stored is None else stored).get(str(config), ()))
     at = raw.find(b"\xff\xfe\xff") if first >= 0 else -1
     while at >= 0:
         start, end = at + 4, at + 4 + 2 * raw[at + 3] if at + 3 < len(raw) else len(raw) + 1
@@ -879,12 +956,17 @@ class Embedded:
         self.owners: dict[str, dict] = {}  # file -> {stream name in lower case: the files written of streams so named}
         self.named: dict[str, dict] = {}  # file -> the same by the names the embedded documents give themselves
         self.cuts = 0
-        self.opened = limits.Budget(limits.MAX_OPENED)  # (what is unpacked of files that are no embedded documents too)
-        self.written, self.unpacked = limits.Budget(), limits.Budget(limits.MAX_EMBEDDED, self.opened)
+        self.unread: dict[str, str] = {}  # file -> why its embedded documents could not be written
+        self.count = 0  # documents written
+        self.opened = _Opened()
+        self.written, self.unpacked = limits.Budget(), limits.Budget(limits.MAX_EMBEDDED, self.opened.again)
+        self.held = limits.Budget(limits.MAX_CUT_BODIES)  # the bodies of cuts that are kept until their components are read
 
     def read(self, file: str) -> dict[str, bytes]:
         """The streams of one of the assembly's files."""
-        return read_streams(file, limits.Budget(parent=self.opened))
+        if Path(file).parent == self.scratch:  # (one we wrote: a small assembly can hold many that unpack to much)
+            return read_streams(file, limits.Budget(parent=self.opened.again))
+        return read_streams(file, self.opened.budget(file))
 
     def file(self, path: str, virtual: tuple[str, ...]) -> str:
         """The file of the document that is reached from `path` through the names `virtual`. ValueError when it is not there."""
@@ -913,19 +995,30 @@ class Embedded:
         file.write_bytes(data)
         return str(file)
 
+    def _write(self, path: str) -> dict[str, list[Path]]:
+        """Write the documents that are stored in the file `path`."""
+        inner: dict[str, list[Path]] = {}
+        docs = [x for x in read_streams(path, limits.Budget(parent=self.unpacked)).items() if x[0].startswith("VirtualComp/")]
+        self.count += len(docs)
+        if self.count > limits.MAX_EMBEDDED_COUNT:
+            raise ValueError(f"more than {limits.MAX_EMBEDDED_COUNT} documents are stored inside the assembly, which is over the limit")
+        for k, (name, data) in enumerate(docs):
+            jobs.progress(None)
+            self.written.take(len(data))
+            file = self.scratch / f"{len(self.owners)}-{k}{'.sldasm' if name.lower().endswith('-sldasm') else '.sldprt'}"
+            file.write_bytes(data)
+            inner.setdefault(name.casefold(), []).append(file)
+        return inner
+
     def _one(self, path: str, stored: str) -> str:
+        if path in self.unread:
+            raise ValueError(self.unread[path])
         if path not in self.owners:
-            inner: dict[str, list[Path]] = {}
-            count = 0
-            for name, data in read_streams(path, limits.Budget(parent=self.unpacked)).items():
-                if name.startswith("VirtualComp/"):
-                    self.written.take(len(data))
-                    ext = ".sldasm" if name.lower().endswith("-sldasm") else ".sldprt"
-                    file = self.scratch / f"{len(self.owners)}-{count}{ext}"
-                    count += 1
-                    file.write_bytes(data)
-                    inner.setdefault(name.casefold(), []).append(file)
-            self.owners[path] = inner
+            try:
+                self.owners[path] = self._write(path)
+            except (OSError, ValueError) as exc:
+                self.unread[path] = str(exc)
+                raise
         hit = self.owners[path].get(embedded_stream(stored).casefold())
         if not hit:  # (a long name is cut short in the stream's name: the document says its own)
             if path not in self.named:

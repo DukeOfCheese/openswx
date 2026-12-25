@@ -17,10 +17,16 @@ MAX_CUT_LIST = 16 << 20  # bytes: an assembly's list of the bodies its own cuts 
 MAX_COMPONENTS = 100_000  # in one assembly, with the subassemblies and what they hold (94 there)
 MAX_EMBEDDED = 4 << 30  # bytes: everything unpacked from the documents stored inside one assembly (virtual components)
 MAX_EMBEDDED_DEPTH = 8  # documents one inside the other (2 there)
-MAX_OPENED = 32 << 30  # bytes: everything unpacked from the files of one assembly, a file as often as it is read
+MAX_EMBEDDED_COUNT = 10_000  # documents stored inside one assembly and inside each other
+MAX_OPENED = 32 << 30  # bytes: what is unpacked again of files of one assembly that were read before
 MAX_TREE_XML = 256 << 20  # bytes: XML of the assembly files of one assembly, parsed (under 1 MB there)
 MAX_COMPONENT_NAME = 4096  # characters of a component's name with those of the subassemblies it is in (under 100 there)
+MAX_ALL_NAMES = 64_000_000  # characters: the names of all components of an assembly
 MAX_STORED_NAME = 1000  # characters of the file name of a virtual component
+MAX_CUT_BODIES = 256 << 20  # bytes: the stored bodies that the cuts of one assembly leave, kept while it opens
+MAX_MATE_LIST = 8 << 20  # bytes: an assembly's list of mates (366 KB there)
+MAX_MATE_STRINGS = 1_000_000  # strings and class names in that list (752 there)
+MAX_MATES = 100_000  # in one assembly (86 there)
 
 
 class Budget:

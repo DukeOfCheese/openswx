@@ -371,6 +371,10 @@ SOLIDWORKS' own mass properties as ground truth):
     the last one names no face of the part, an earlier one often does: the nearest in most files, the 12th in one.
   - `moDerivedSurfIdRep_c,<feature>,<moEndFaceSurfIdRep_c,...>` is a face made from another one. The face's attribute
     starts with 55 and that feature id (22 of 22) and holds the record of the inner reference (20 of 22).
+  - A plane, axis or origin of a component takes two strings: the component's path alone, then the name, `@` and the same path
+    (`Front Plane@sub-1@asm/part-2@sub`). A path alone, with no reference before it and no such string after it, also
+    occurs: what is meant there is not known. A mate with the assembly's own planes or origin names one component only (106 such
+    mates hold on one of them at the saved positions).
   - A width mate names four faces, two of each component, as a, a, b, b or as a, b, a, b (both occur).
 - Cuts made in an assembly leave a body of their own for each component they go through. Checked on the six sample
   assemblies whose top `swModel` has a non-empty `swAssemblyFeatureEffectedComponents` (ids of the `swFile`s of the parts in the
