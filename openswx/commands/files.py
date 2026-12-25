@@ -21,6 +21,7 @@ from typing import Literal
 
 from openswx.core import sources
 from openswx.core.document import DocumentError
+from openswx.system import shares
 from openswx.session import APP, command
 from openswx.system.browser import child_env
 
@@ -63,7 +64,7 @@ def _open_under(target: Path | None) -> list[tuple]:
             if not v:
                 continue
             try:
-                p = Path(v).resolve()
+                p = shares.real(v, doc)
             except OSError:
                 continue
             if p == target or target in p.parents:

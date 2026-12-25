@@ -268,14 +268,16 @@ def large_assembly_mode(on: bool = True) -> dict:
 
 
 def _holds(file: Path, source) -> bool:
-    """Whether `file` holds what the assembly shows of it. It may have changed since it was read; one that is not an
-    openswx part is taken as it is."""
+    """Whether `file`, which may be read, holds what the assembly shows of it: it may have changed since it was read. One
+    that is of another program is taken as it is."""
     from openswx.core.assembly import read_json
+    if file.suffix.lower() != ".oswprt":
+        return True
     try:
         held = read_json(file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return True
-    return not isinstance(held, dict) or sources.same_part(held, source.part)
+        return False
+    return isinstance(held, dict) and sources.same_part(held, source.part)
 
 
 @command(mutates=False, category="document")
@@ -320,7 +322,7 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
                 cd["file"] = packed(what, d.name if d is not None else c.link or Path(f).stem, ext_of(d))
                 if new:
                     files.append((cd["file"], cd["part"]))
-            elif f and (not by_agent() or Path(f).suffix.lower() in (".oswprt", ".oswasm")) and (shares.may_read(f, doc.path) or shares.share_of(f) in doc.shares_once) \
+            elif f and (not by_agent() or Path(f).suffix.lower() in (".oswprt", ".oswasm")) and (shares.may_read(f, doc.own_folder(doc.path)) or shares.share_of(f) in doc.shares_once) \
                     and shares.inside(f, agent_workspace()) and Path(f).exists():  # a part known only by its file: copied in
                 src = Path(f)
                 new = sources.path_key(src) not in names

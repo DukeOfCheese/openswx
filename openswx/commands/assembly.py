@@ -386,7 +386,7 @@ def _open_component(component: str, include_volume: bool, ask) -> dict:
         if waiting is not None:
             return waiting
         asm.shares_once |= shares.allowed_now()
-    may = file is None or shares.may_read(file, folder)
+    may = file is None or shares.may_read(file, asm.own_folder(folder))
     there = file is not None and may and file.is_file()
     if there and not c.source.unsaved:
         return _open_component_file(asm, file.resolve(), include_volume)
@@ -504,7 +504,7 @@ def _own_file(asm, c) -> tuple[Path | None, str | None]:
     if file is None:
         return None, None
     with shares.allowing(asm.shares_once):
-        if not shares.may_read(file, folder):
+        if not shares.may_read(file, asm.own_folder(folder)):
             return None, shares.why_not(file)
         if not shares.inside(file, _S.agent_workspace()):
             return None, shares.OUTSIDE
@@ -532,6 +532,8 @@ def _copy_tab(asm, c, why: str | None) -> str:
     """A tab with the part as the assembly has it, which the components of that part follow. `why`: why the part's own
     file is not used, when it has one."""
     s = c.source
+    if not s.file:
+        s.loaded = None  # (a document of its own to edit: the one that was shown may share what it holds with `s.part`)
     doc = source = c.doc(APP.documents)  # (a part that only the assembly has: closing the tab leaves the changes in the assembly)
     if s.file:
         doc = PartDocument()
@@ -584,7 +586,7 @@ def changing_parts(asm, components: list):
                 if getattr(getattr(doc, "_collab", None), "closed", True) is False:  # (its changes go through its own tab)
                     raise DocumentError(f"{c.name} shows the cloud part {doc.name}: change it in its own tab. {UNCHANGED}")
                 path = Path(doc.path) if doc.path else None
-                vo = _S.view_only(doc) or (_local_view_only(path, doc) if path is not None and path.is_file() else None)
+                vo = _S.view_only(doc) or (_local_view_only(path, doc) if path is not None and shares.may_look(path, doc) and path.is_file() else None)
                 if vo is not None:
                     raise DocumentError(f"{c.name} cannot be changed, its part {doc.name} is view only: {vo['message']} {UNCHANGED}")
                 why = None if doc.path else (getattr(doc, "stands_for", None) or {}).get("why")

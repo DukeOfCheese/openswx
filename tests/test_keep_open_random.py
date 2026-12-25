@@ -18,25 +18,45 @@ from openswx.core import sources  # noqa: E402
 from openswx.core.assembly import AssemblyDocument  # noqa: E402
 from openswx.core.document import PartDocument  # noqa: E402
 from openswx.system import recovery  # noqa: E402
-from test_keep_open_work import _cube, _file, _rig, ui  # noqa: E402
+from test_keep_open_work import _cube, _file, _rig  # noqa: E402
+from test_network_shares import PARTS  # noqa: E402
+from test_stored_paths import HOST, share  # noqa: E402,F401  (a fixture)
+
+MARK = "only in the file that is left out"
+who = ["ui"]
+
+
+def ui(name, /, **args):
+    return S.call(name, args, who[0])
+
 
 ACTS = ("context context context edit edit edit undo asm_undo asm_undo asm_undo asm_redo asm_redo move move save_tab save_tab save_as "
         "save_onto rename relocate close_tab close_tab save save save reopen crash crash_asm lose_file back_file drill drill pack "
         "other new insert replace delete autosave batch_fails").split()
 # what a step may be refused for, without anything being wrong
 FINE = ("nothing to undo", "nothing to redo", "has never been saved to a file", "passes through no component", "is open as", "no component",
-        "already in", "is a mirror", "another document", "(as planned)", "no feature", "place of the open document")
+        "agent workspace", "already in", "is a mirror", "another document", "(as planned)", "no feature", "place of the open document")
 
 
 class World:
-    def __init__(self, folder: Path, seed: int):
+    def __init__(self, folder: Path, seed: int, far: str | None = None, touched: list | None = None):
+        """far: the path of a part that is left out; touched: the paths on a share that were looked at (none may be)."""
+        self.far, self.touched, self.asks = far, touched, {"network_shares": {PARTS: "skip"}} if touched is not None else {}
         self.dir, self.rnd, self.log, self.n = folder, random.Random(seed), [], 10
         S.APP.documents.clear()
         block, peg = _file(folder / "parts" / "Block.oswprt", 10), _file(folder / "parts" / "Peg.oswprt", 5)
         _file(folder / "else" / "Block.oswprt", 20)
-        self.rig = _rig(folder, block, block, peg)
+        more = [_file(folder / "parts" / "Far.oswprt", 4)] if far else []
+        self.rig = _rig(folder, block, block, *more, peg)
+        if far:
+            more[0].unlink()
+            data = json.loads(self.rig.read_text(encoding="utf-8"))
+            data["components"][2]["file"] = far
+            self.rig.write_text(json.dumps(data), encoding="utf-8")
+            os.environ["OPENSWX_WORKSPACE" if touched is None else "OPENSWX_DOCUMENTS"] = str(folder.parent if touched is None else folder)
+            who[0] = "agent" if touched is None else "ui"
         self.gone = folder.parent / f"{folder.name}-gone"
-        ui("open_part", path=str(self.rig))
+        ui("open_part", path=str(self.rig), **self.asks)
         self.named: set[str] = set()
         self.returned = None  # a file that was put back from outside: only opening the assembly again reads it
 
@@ -55,13 +75,12 @@ class World:
     def shown(asm, docs) -> dict:
         return {c.name: round(c.doc(docs).body.volume, 3) for c in asm.components}
 
-    @staticmethod
-    def fresh(path) -> AssemblyDocument:
+    def fresh(self, path) -> AssemblyDocument:
         """The assembly file as another session opens it."""
         asm = AssemblyDocument("fresh")
         asm.path = str(path)
         asm.load_dict(json.loads(Path(path).read_text(encoding="utf-8")))
-        asm.refresh_from_files()
+        asm.refresh_from_files(self.dir.parent if who[0] == "agent" else None)
         return asm
 
     def same(self, got: dict, want: dict) -> bool:
@@ -167,7 +186,7 @@ class World:
         self.save()
         shown, path = self.shown(self.asm(), S.APP.documents), self.asm().path
         S.APP.documents.clear()
-        ui("open_part", path=path)
+        ui("open_part", path=path, **self.asks)
         assert self.same(self.shown(self.asm(), S.APP.documents), shown), "reopened is not what was shown"
         self.returned = None
 
@@ -208,7 +227,7 @@ class World:
                 self.say(ui("save_part")) if S.APP.active_doc.path else None
                 ui("close_document", name=S.APP.name_of(self.asm())) if not self.asm().dirty else None
                 if not any(getattr(d, "kind", "part") == "assembly" for d in S.APP.documents.values()):
-                    ui("open_part", path=str(self.rig))
+                    ui("open_part", path=str(self.rig), **self.asks)
 
     def back_file(self):
         f = self.dir / "parts" / "Block.oswprt"
@@ -223,7 +242,7 @@ class World:
 
     def pack(self):
         self.go()
-        out = Path(tempfile.mkdtemp(prefix="pack"))
+        out = Path(tempfile.mkdtemp(prefix="pack", dir=self.dir.parent))
         try:
             ui("pack_and_go", folder=str(out))
             assert self.shown(self.fresh(next(out.glob("*.oswasm"))), {}) == self.shown(self.asm(), S.APP.documents), "packed is not what is shown"
@@ -271,28 +290,36 @@ class World:
 
     def step(self) -> None:
         act = self.rnd.choice(ACTS)
+        if act.startswith("crash") and who[0] == "agent":
+            return
         self.log.append(act)
         self.named, before = set(), self.disk()
         try:
             getattr(self, act)()
         except S.CommandError as exc:
             assert any(x in str(exc) for x in FINE), str(exc)
+            wrote = str(exc).partition("these part files were: ")[2]
+            self.named |= {str(Path(p).resolve()).lower() for p in wrote.split(", ") if p}
         now = self.disk()
+        if self.far:
+            assert not self.touched, f"looked at {self.touched}"
+            held = [*(p.decode("utf-8", "replace") for p in now.values()), *(json.dumps(d.to_dict()) for d in S.APP.documents.values())]
+            assert not any(MARK in text for text in held), "a part that was left out was read"
         changed = {p for p in {*before, *now} if before.get(p) != now.get(p)}
         assert changed <= self.named, f"changed without a word: {changed - self.named}"
         docs = [d for d in S.APP.documents.values() if d.path]
         assert not [d.path for i, d in enumerate(docs) for e in docs[:i] if sources.same_place(d.path, e.path)], "two documents have one file"
         for c in self.asm().components:
-            if c.linked(S.APP.documents) is None and c.file and Path(c.file).exists() and not c.source.unsaved and not c.missing \
+            if c.linked(S.APP.documents) is None and c.file and not c.source.refused and Path(c.file).exists() and not c.source.unsaved and not c.missing \
                     and str(Path(c.file)).lower() != self.returned:
                 held = PartDocument.open(c.file).body.volume
                 assert c.doc(S.APP.documents).body.volume == pytest.approx(held, abs=1e-3), f"{c.name} shows something else than its file"
 
 
-def _run(folder: Path, seed: int, steps: int) -> None:
+def _run(folder: Path, seed: int, steps: int, *left_out) -> None:
     folder.mkdir(parents=True)
     os.environ["OPENSWX_DOCUMENTS"] = str(folder)
-    world = World(folder.resolve(), seed)
+    world = World(folder.resolve(), seed, *left_out)
     ui("files_roots")
     for _ in range(steps):
         try:
@@ -310,6 +337,27 @@ def test_random_work_loses_nothing(tmp_path, monkeypatch, seed):
     try:
         _run(tmp_path / "work", seed, 25)
     finally:
+        recovery.clean_exit()
+
+
+@pytest.mark.parametrize("seed", range(int(os.environ.get("RANDOM_FIRST", 0)), int(os.environ.get("RANDOM_FIRST", 0)) + int(os.environ.get("RANDOM_SEEDS", 3))))
+@pytest.mark.parametrize("where", ["share", "workspace"])
+def test_random_work_with_a_part_that_is_left_out(tmp_path, monkeypatch, share, seed, where):  # noqa: F811
+    """The same with a part on a share the user left out, and, by an agent, with one outside its workspace."""
+    monkeypatch.setenv("OPENSWX_DOCUMENTS", str(tmp_path))
+    monkeypatch.setenv("OPENSWX_WORKSPACE", "")
+    file = (share.folder if where == "share" else tmp_path / "far") / "Far.oswprt"
+    S.APP.documents.clear()
+    _file(file, 9)
+    data = json.loads(file.read_text(encoding="utf-8"))
+    file.write_text(json.dumps({**data, "properties": {"Note": MARK}}), encoding="utf-8")
+    recovery.clean_exit()
+    recovery._state["stop"].clear()
+    share.touched.clear()
+    try:
+        _run(tmp_path / "ws" / "work", seed, 40, *((HOST + "/Far.oswprt", share.touched) if where == "share" else (str(file),)))
+    finally:
+        who[0] = "ui"
         recovery.clean_exit()
 
 

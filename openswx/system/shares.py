@@ -242,6 +242,26 @@ def _known(share: str) -> bool:
     return share not in _forgotten and any(share_of(p) == share for p in recent.paths()) and share not in _lists()["forgotten"]
 
 
+def _own(owner) -> set[str]:
+    """The share the document (or folder) `owner` is on. One that is written as on a share is not looked up."""
+    own = share_of(_plain(owner))
+    return shares_of(owner) if own is None else {own}
+
+
+def may_look(p, *docs) -> bool:
+    """Whether the disk may be asked about `p`, the file of a document or of a part, only to compare it: not when it is on
+    a share that neither the user has used nor any of the documents `docs` was allowed."""
+    if share_of(p) is None:
+        return True
+    with allowing({x for d in docs for x in getattr(d, "shares_once", ())}):
+        return may_read(p)
+
+
+def real(p, *docs) -> Path:
+    """The path `p` with links followed when it may be looked at (`may_look`), else as it is written."""
+    return Path(p).resolve() if may_look(p, *docs) else Path(os.path.abspath(ordinary(p)))
+
+
 def may_read(stored, owner=None, known: bool = True) -> bool:
     """Whether the path `stored` in a document may be looked at. `owner`: the document (or its folder), whose own share
     is allowed, as is one the user allowed when asked. known=False: only those, not the shares the user has used before."""
@@ -250,7 +270,7 @@ def may_read(stored, owner=None, known: bool = True) -> bool:
         return True
     if share == DEVICE:
         return False
-    return (owner is not None and share in shares_of(owner)) or share in allowed_now() or share in _always \
+    return (owner is not None and share in _own(owner)) or share in allowed_now() or share in _always \
         or share in _lists()["always"] or (known and _known(share))
 
 

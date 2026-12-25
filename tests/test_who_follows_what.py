@@ -11,6 +11,8 @@ from core_helpers import S
 from openswx.core import sources
 from openswx.system import recovery
 from test_hole_series import BLOCK, PEG, _drill
+from test_network_shares import PARTS, kit  # noqa: F401
+from test_stored_paths import HOST, share  # noqa: F401
 from test_keep_open_work import _cube, _deeper, _file, _files, _missing, _rig, _stored, rig, ui  # noqa: F401
 
 PLAIN = 2 * 10 ** 3 + 5 ** 3  # (the rig: two 10 mm cubes and a 5 mm one)
@@ -415,6 +417,127 @@ def test_a_failed_batch_leaves_a_part_only_the_assembly_has_as_it_was(tmp_path):
                               {"name": "edit_feature", "args": {"name": "Boss-Extrude1", "params": {"depth": 77}}},
                               {"name": "delete_feature", "args": {"name": "nothing"}}])
     assert _total() == pytest.approx(10 * 10 * 30) and list(S.APP.documents) == ["Rig"]
+
+
+# -------------------------------------------------------------------------------- closing a tab, and what is left out
+
+
+def _leave_out(kit) -> None:  # noqa: F811
+    ui("open_part", path=kit, network_shares={PARTS: "skip"})
+
+
+@pytest.mark.parametrize("depth", [None, 7])
+@pytest.mark.parametrize("then", ["close", "save", "close_and_save"])
+def test_a_part_left_out_stays_left_out(kit, share, depth, then):  # noqa: F811
+    _leave_out(kit)
+    share.touched.clear()
+    ui("edit_in_context", component="Block-1")
+    if depth:
+        _deeper(depth)
+    if then != "save":
+        ui("close_document")
+    ui("activate_document", name="kit")
+    assert _total() == pytest.approx(10 * 10 * (depth or 10) if then == "save" else 10 ** 3)
+    if then != "close":
+        ui("save_part")
+    assert not share.touched
+
+
+@pytest.mark.parametrize("kind", ["assembly", "part"])
+@pytest.mark.parametrize("other", [False, True])
+def test_recovering_a_document_does_not_look_for_its_file_on_a_share(kit, share, tmp_path, monkeypatch, kind, other):  # noqa: F811
+    block = tmp_path / "Block.oswprt"
+    copy = Path(shutil.copy(kit if kind == "assembly" else block, tmp_path / "copy"))
+    if other:
+        ui("open_part", path=str(block))
+    share.touched.clear()
+    _recoverable(monkeypatch, {"name": "N", "kind": kind, "path": f"{HOST}/N.osw{'asm' if kind == 'assembly' else 'prt'}", "file": str(copy)})
+    ui("recover_document", id="0")
+    if kind == "assembly":
+        ui("edit_in_context", component="Block-1")
+        ui("close_document")
+        ui("pack_and_go", folder=str(tmp_path / "out"))
+    ui("open_part", path=str(block))
+    assert not share.touched
+
+
+@pytest.mark.parametrize("content", [None, {"note": "x"}, {"format": "openswx-part", "features": 3}])
+def test_an_agent_closing_a_copy_leaves_the_part_as_it_was(tmp_path, monkeypatch, content):
+    ws, far = tmp_path / "ws", tmp_path / "far" / "Far.oswprt"
+    block = _file(ws / "Block.oswprt", 10)
+    path = _rig(ws, block)
+    _file(far, 20)
+    if content:
+        far.write_text(json.dumps(content), encoding="utf-8")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["components"][0]["file"] = str(far)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    S.APP.documents.clear()
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
+    for name, args in (("open_part", {"path": str(path)}), ("edit_in_context", {"component": "Block-1"}), ("close_document", {}),
+                       ("activate_document", {"name": "Rig"}), ("save_part", {"path": str(ws / "Out.oswasm")})):
+        S.call(name, args, "agent")
+    assert _total() == pytest.approx(10 ** 3) and _depth_in(ws / "Out.oswasm") == 10
+
+
+@pytest.mark.parametrize("held", ["[1]", "{", '{"note": "x"}', '{"format": "openswx-part", "version": 1, "features": 3}'])
+@pytest.mark.parametrize("when", ["closing", "opening"])
+def test_a_damaged_file_does_not_replace_the_copy(rig, held, when):  # noqa: F811
+    block = rig.parent / "parts" / "Block.oswprt"
+    if when == "closing":
+        ui("open_part", path=str(rig))
+        ui("open_part", path=str(block))
+    block.write_text(held, encoding="utf-8")
+    if when == "closing":
+        ui("close_document", name="Block")
+        ui("activate_document", name="Rig")
+    else:
+        assert "damaged" in ui("open_part", path=str(rig))["warning"]
+    assert _total() == pytest.approx(PLAIN)
+    ui("save_part")
+    assert _depth_in(rig) == 10
+
+
+def test_a_part_without_a_file_stays_as_it_was_when_its_tab_is_closed(tmp_path):
+    _cube("P", 10)
+    ui("new_assembly", name="Rig")
+    ui("insert_component", source="P")
+    ui("insert_component", source="P", position=[50, 0, 0])
+    ui("activate_document", name="P")
+    _deeper(30)
+    docs = {d["name"]: d for d in ui("list_documents")["documents"]}
+    assert docs["P"]["kept_by"] == ["Rig"] and "kept_by" not in docs["Rig"]
+    ui("close_document", name="P")
+    assert _total() == pytest.approx(2 * 10 * 10 * 30)
+    ui("undo")
+    assert _total() == pytest.approx(10 * 10 * 30)
+    ui("redo")
+    ui("save_part", path=str(tmp_path / "Rig.oswasm"))
+    assert _reopened(tmp_path / "Rig.oswasm") == pytest.approx(2 * 10 * 10 * 30)
+
+
+def test_only_a_part_that_an_assembly_keeps_is_said_to_be_kept(rig):  # noqa: F811
+    _cube("Alone", 3)
+    _copy(rig)
+    assert not [d for d in ui("list_documents")["documents"] if "kept_by" in d]
+
+
+def test_a_save_that_fails_halfway_names_the_parts_it_wrote(rig, monkeypatch):  # noqa: F811
+    from openswx.system import safefile
+    ui("open_part", path=str(rig))
+    ui("edit_in_context", component="Block-1")
+    _deeper(30)
+    ui("activate_document", name="Rig")
+    real = safefile.write_text
+
+    def fails(path, *a, **k):
+        if Path(path).suffix == ".oswasm":
+            raise PermissionError(13, "in use", str(path))
+        return real(path, *a, **k)
+    monkeypatch.setattr(safefile, "write_text", fails)
+    with pytest.raises(S.CommandError, match=r"Rig\.oswasm.*The assembly was not saved, but these part files were: .*Block\.oswprt"):
+        ui("save_part")
+    assert _depth(rig.parent / "parts" / "Block.oswprt") == 30
 
 
 def test_a_path_is_compared_without_looking_at_a_share():

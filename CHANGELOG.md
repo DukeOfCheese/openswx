@@ -51,6 +51,9 @@ formats or commands; files are migrated automatically and the change is listed h
   and names it.
 - Pack and Go packs the parts as the assembly shows them, two parts of the same name both, and never replaces the file of
   an open document.
+- Closing the tab of a part that has no file of its own yet leaves the open assembly that uses it as it is, and the
+  question on closing says so. A damaged part file no longer takes the place of the copy an assembly has. When an assembly
+  cannot be saved after some of its parts were, the message names those files.
 - Autosaving no longer puts changes you undid later into the assembly.
 - An assembly no longer takes another part of the same name for its own, keeps following a part through its first save, a
   rename in Files and an undo, and keeps the file it has when a part is saved under another name. Saving an assembly

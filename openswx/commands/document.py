@@ -215,7 +215,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         if not shares.may_read(ref, p.parent):
             raise DocumentError(f"the drawing's model {ref} was not opened: {shares.why_not(ref)}")
         model = (ref if ref.is_absolute() else p.parent / ref).resolve()
-        doc = next((d for d in APP.documents.values() if getattr(d, "path", None) and Path(d.path).resolve() == model), None)
+        doc = next((d for d in APP.documents.values() if getattr(d, "path", None) and shares.real(d.path, d) == model), None)
         if doc is None:
             _S.confine("open_part", model, "drawing's model")  # (no argument names it: the drawing does)
             if not model.exists():
@@ -472,6 +472,8 @@ def _same_file(a: Path, b) -> bool:
     import os
     if b is None:
         return False
+    if not (shares.may_look(a) and shares.may_look(b)):
+        return sources.path_key(a) == sources.path_key(b)
     try:
         return a.exists() and os.path.samefile(a, b)
     except OSError:
@@ -613,10 +615,11 @@ def list_documents() -> dict:
     (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true
     when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open,
     also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this
-    tab before it, whose file was read again or that became this cloud document)}]}, in the order they were opened."""
+    tab before it, whose file was read again or that became this cloud document), "kept_by" (only for a part without a
+    file of its own: the open assemblies that keep it as it is now when it is closed)}]}, in the order they were opened."""
     return {"active": APP.active, "documents": [
         {"name": n, "open_id": _S.open_id(d), "path": d.path, "dirty": d.dirty, "kind": getattr(d, "kind", "part"), "drawing": bool(getattr(d, "drawing_path", None)),
-         **({"replaces": _S.replaced(d)} if _S.replaced(d) else {})}
+         **({"replaces": _S.replaced(d)} if _S.replaced(d) else {}), **({"kept_by": k} if (k := sources.keep_it(APP.documents, d)) else {})}
         for n, d in APP.documents.items()]}
 
 
@@ -642,7 +645,8 @@ def activate_document(name: str, include_volume: bool = True) -> dict:
 @command(category="document")
 def close_document(name: str | None = None) -> dict:
     """Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local
-    parts automatically" on, a local part with a file is written before it closes. The active document stays active;
+    parts automatically" on, a local part with a file is written before it closes, and an open assembly that uses a part
+    without a file of its own keeps the part as it is. The active document stays active;
     when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents
     does."""
     name = name or APP.active

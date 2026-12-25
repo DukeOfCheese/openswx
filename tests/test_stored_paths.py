@@ -1,6 +1,8 @@
 """Paths stored inside a document: a network share is only looked at when the document is on it or the user has used it
 here before, and a path the user gives always works. No test reaches a network: `share` stands in for one."""
 
+import builtins
+import io
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,7 @@ OTHER = "//other.invalid/lib"
 
 
 class Share:
-    """Folders on this computer that answer for HOST and OTHER; `touched` lists every path on a share that was looked at."""
+    """Folders on this computer that answer for HOST and OTHER; `touched` lists every path on a share that the disk was asked about."""
 
     def __init__(self, folder: Path, other: Path):
         self.folder, self.other, self.touched = folder, other, []
@@ -41,19 +43,26 @@ def share(tmp_path, monkeypatch):
     (tmp_path / "other").mkdir()
     s = Share(folder, tmp_path / "other")
 
-    def through(owner, name, own_path=False):
+    def through(owner, name, own_path=False, paths=1):
         real = getattr(owner, name)
 
-        def call(p, *a, **kw):
-            there = s.real(p)
-            if there is None:
-                return real(p, *a, **kw)
-            return p if name == "resolve" else real(Path(there) if own_path else there, *a, **kw)
+        def call(*a, **kw):
+            there = [s.real(p) if isinstance(p, (str, Path)) else None for p in a[:paths]]
+            if not any(there):
+                return real(*a, **kw)
+            if name in ("resolve", "realpath"):  # (it has no links)
+                return a[0] if name == "resolve" else os.path.normpath(a[0])
+            return real(*[p if t is None else Path(t) if own_path else t for p, t in zip(a, there)], *a[paths:], **kw)
         monkeypatch.setattr(owner, name, call)
-    for name in ("exists", "is_file", "resolve", "read_text", "read_bytes", "stat"):
-        through(Path, name, own_path=True)
-    for name in ("exists", "getmtime"):
-        through(os.path, name)
+    for name in ("exists", "is_file", "is_dir", "is_symlink", "resolve", "read_text", "read_bytes", "stat", "lstat", "open", "iterdir", "glob",
+                 "rglob", "mkdir", "samefile"):
+        through(Path, name, own_path=True, paths=2 if name == "samefile" else 1)
+    for name in ("exists", "lexists", "isfile", "isdir", "islink", "getmtime", "getsize", "realpath", "samefile"):
+        through(os.path, name, paths=2 if name == "samefile" else 1)
+    for name in ("stat", "lstat", "access", "listdir", "scandir", "readlink", "mkdir", "remove", "unlink", "replace", "rename"):
+        through(os, name, paths=2 if name in ("replace", "rename") else 1)
+    through(io, "open")
+    through(builtins, "open")
     monkeypatch.setenv("OPENSWX_HOME", str(tmp_path / "home"))
     new_session(monkeypatch)
     return s

@@ -64,11 +64,12 @@ class OpenDocs(dict):
 
 
 def file_keys(doc) -> set[str]:
-    """The file an open document has, as `path_key` writes it: as it was given, and with links followed (asked once)."""
+    """The file an open document has, as `path_key` writes it: as it was given, and with links followed (asked once), on a
+    share only when that may be looked at."""
     path = str(doc.path)
     got = doc.__dict__.get("_file_keys")
     if got is None or got[0] != path:
-        got = doc._file_keys = (path, {path_key(path), path_key(Path(path).resolve())})
+        got = doc._file_keys = (path, {path_key(path), path_key(shares.real(path, doc))})
     return got[1]
 
 
@@ -89,10 +90,14 @@ def _index(docs) -> tuple[dict, dict]:
     return names, files
 
 
-def same_place(a, b) -> bool:
+def same_place(a, b, *docs) -> bool:
     """Whether two paths are one file, however they are written (case, slashes, short names, links); also when no file
-    is there."""
+    is there. One on a share that may not be looked at (see shares.may_look, also for `docs`) is only compared as text."""
     if a is None or b is None:
+        return False
+    if path_key(a) == path_key(b):
+        return True
+    if not (shares.may_look(a, *docs) and shares.may_look(b, *docs)):
         return False
     try:
         return os.path.samefile(a, b)
@@ -102,7 +107,7 @@ def same_place(a, b) -> bool:
 
 def owner(docs, file, but=None):
     """The open document other than `but` whose file is `file`, or None: two documents never have the same file."""
-    return next((d for d in docs.values() if d is not but and getattr(d, "path", None) and same_place(file, d.path)), None)
+    return next((d for d in docs.values() if d is not but and getattr(d, "path", None) and same_place(file, d.path, d, but)), None)
 
 
 def open_from(docs, file, base) -> object | None:
@@ -146,6 +151,7 @@ class Source:
         self.loaded = None  # the document made from `part`, to show it while none is open
         self.missing = False  # its file was not found when the assembly was opened (the copy is used)
         self.unsaved = False  # `part` has changes that `file` does not have (a recovered assembly)
+        self.refused = False  # its file was left out when the assembly was opened: not looked at until the user loads it
         self.holder = None  # (a weak reference to the assembly: it never follows itself)
         self._found: tuple = (None, None, ())
         with _MU:
@@ -179,10 +185,11 @@ class Source:
         return self.part if d is None or self.copy_in_place(d) else d.to_dict()
 
     def take(self, docs) -> None:
-        """Make that its copy. (A copy: what `to_dict` returns shares the document's features, which go on changing.)"""
+        """Make that its copy. (Of an open document really a copy: what `to_dict` returns shares its features, which go on
+        changing. Nobody changes one that is only shown: see commands/assembly.py, _copy_tab.)"""
         now = self.current(docs)
         if now is not self.part:
-            self.part = copy.deepcopy(now)
+            self.part = copy.deepcopy(now) if self.open_in(docs) is not None else now
 
     def not_in_file(self, docs) -> bool:
         """Whether what it shows is not in its file (or, for a part without one, in none)."""
@@ -210,16 +217,11 @@ def every() -> list[Source]:
 
 
 def _reread(s: Source) -> None:
-    """The part as it is in its file, when that can be read; else the copy stays."""
-    from openswx.core.assembly import component_file, read_json
+    """The part as it is in its file, when its assembly may read that now; else the copy stays."""
+    asm = s.holder() if s.holder is not None else None
     s.loaded = None
-    f = component_file({"file": s.file}, Path(s.base) if s.base else Path())
-    try:
-        part = read_json(f.read_text(encoding="utf-8"))
-    except (AttributeError, OSError, ValueError):
-        return
-    if isinstance(part, dict):
-        s.part = part
+    if asm is not None and not s.refused:
+        asm.read_again(s)
 
 
 def saved(doc, was: str | None) -> None:
@@ -231,18 +233,20 @@ def saved(doc, was: str | None) -> None:
         if s.doc is doc:
             s.doc = None
             if s.file is None:
-                s.file, s.base, s.loaded, s.missing = str(Path(doc.path).resolve()), None, None, False
+                s.file, s.base, s.loaded, s.missing, s.refused = str(Path(doc.path).resolve()), None, None, False, False
                 s._changed()
     doc.__dict__.pop("stands_for", None)
     if was:
         old = set(_keys(str(was), None)) - keys
         for s in every() if old else ():
             if not s.unsaved and old & set(s.keys()):
+                s.refused = False  # (it was open here)
                 _reread(s)
 
 
 def closed(doc) -> None:
-    """The tab of `doc` was closed: what followed it shows its file, or the copy the assembly has."""
+    """The tab of `doc` was closed: what followed it shows its file, or the copy the assembly has. A part that has no
+    file yet stays as it was."""
     keys = file_keys(doc) if getattr(doc, "path", None) else set()
     for s in every():
         if s.doc is doc:
@@ -255,10 +259,23 @@ def closed(doc) -> None:
                 doc.name = doc.stands_for["name"]
             elif not s.file:
                 s.link = None
+                if getattr(doc, "body", None) is not None:  # (else the assembly showed its copy)
+                    s.part, s.loaded = copy.deepcopy(doc.to_dict()), None
+                    s._changed()
             elif not s.unsaved:  # (the file can be there again)
                 _reread(s)
         elif keys and not s.unsaved and keys & set(s.keys()):
+            s.refused = False
             _reread(s)
+
+
+def keep_it(docs, doc) -> list[str]:
+    """The tab names of the open assemblies that show `doc`, which has no file, and keep it as it is when it is closed."""
+    if getattr(doc, "path", None) or getattr(doc, "body", None) is None:
+        return []
+    mine = [s for s in every() if s.doc is doc and not s.file]
+    return [n for n, a in docs.items() if mine and getattr(a, "kind", "part") == "assembly" and not a.cloud
+            and any(c.source is s for c in a._all_components() for s in mine)]
 
 
 def recovered(doc) -> None:

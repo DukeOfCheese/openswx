@@ -93,7 +93,7 @@ Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that r
 list_documents()
 ```
 
-List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document)}]}, in the order they were opened.
+List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document), "kept_by" (only for a part without a file of its own: the open assemblies that keep it as it is now when it is closed)}]}, in the order they were opened.
 
 ### `activate_document`
 
@@ -109,7 +109,7 @@ Make an open document the active one (its tab in the window): the one later comm
 close_document(name: str | None = None)
 ```
 
-Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents does.
+Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes, and an open assembly that uses a part without a file of its own keeps the part as it is. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents does.
 
 ### `import_file`
 
