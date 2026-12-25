@@ -30,6 +30,7 @@ from openswx.core.document import FORMAT as PART_FORMAT
 from openswx.core.document import DocumentError, PartDocument
 from openswx.exchange import migrate
 from openswx.files import transfer
+from openswx.system import shares
 
 MAX_SOURCES = asmform.MAX_STATES  # distinct files and copies in one move, at most
 
@@ -38,6 +39,7 @@ WHY_GONE = "its file is gone"
 WHY_IMPORTED = "it was imported, so it lives only in the assembly"
 WHY_UNREADABLE = "its file cannot be read"
 WHY_WORKSPACE = "its file is outside the agent workspace"
+WHY_NETWORK = "its file is on a network share no file was opened from here"
 WHY_NOT_OPENSWX = "its file is not an openswx file"
 WHY_UNSAVED = "it was never saved to a file"
 
@@ -431,6 +433,8 @@ class _Gather:
                     return key
                 return self.copy(key, c, path, link, WHY_WORKSPACE, holder, path.parent, level, label,
                                  link.stem or "Part")
+            if not shares.may_read(link, folder):  # (never looked at either)
+                return self.copy(None, c, None, None, WHY_NETWORK, holder, folder, level, label)
             try:
                 path = link.resolve()  # (inside as written: a link may still lead out, checked below)
             except (OSError, RuntimeError, ValueError):

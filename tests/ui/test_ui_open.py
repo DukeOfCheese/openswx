@@ -21,6 +21,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 ROOT = Path(__file__).resolve().parent.parent.parent
 XT = ROOT / "tests" / "data" / "xt" / "drafted_cylinder_partition.xtp"
 TOKEN = "ui-open-token-0123456789abcdefghijklmnopqrstuvwx"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 NS = "http://www.solidworks.com/sw2003/schema"
 IDENTITY = "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"
 
@@ -91,7 +92,7 @@ def page(server):
         page = browser.new_page(viewport={"width": 1400, "height": 800})
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
-        page.goto(f"{server}/?token={TOKEN}")
+        page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
         page.wait_for_function("window.app && window.app.version >= 0")
         page.evaluate(HELPERS)
         page.evaluate("async () => { await T.run('new_part', {name: 'Kept'}); await window.app.refresh(); }")

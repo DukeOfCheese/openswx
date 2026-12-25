@@ -237,7 +237,7 @@ def test_frames_of_a_solidworks_drawing_keep_their_number_without_a_guessed_unit
                   + u("DetailItem40") + u("<IGTOL-FLAT>") + u("0.005") + u("<Gtol>") + at(120.0, 40.0) + at(300.0, 210.0) + b"\x00" * 24)
     monkeypatch.setattr(sw_drawing, "read_streams", lambda p: {"Contents/Definition": definition,
                                                                 "SheetPreviews/SheetNames": b"\x01\x00" + u("Sheet1")})
-    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models: tmp_path / "plate.oswprt")
+    monkeypatch.setattr(sw_drawing, "find_model", lambda p, models, within=None: tmp_path / "plate.oswprt")
     (tmp_path / "plate.slddrw").write_bytes(b"")
     call("open_part", {"path": str(tmp_path / "plate.slddrw")})
     (g,) = frames()

@@ -7,11 +7,15 @@ data inside zlib streams. Every stream is verified against its CRC-32 and size.
 
 from __future__ import annotations
 
+import glob
 import re
 import struct
 import zlib
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+from openswx.exchange import limits
+from openswx.system import shares
 
 RECORD = b"\x14\x00\x06\x00\x08\x00"  # version 20, flags 6, method 8
 
@@ -21,21 +25,21 @@ def _swap(b: bytes) -> bytes:
 
 
 def read_streams(path: str) -> dict[str, bytes]:
+    """The document's streams by name. A record that states more than limits.MAX_STREAM bytes is skipped; ValueError
+    when all of them come to more than limits.MAX_TOTAL."""
     data = Path(path).read_bytes()
     out: dict[str, bytes] = {}
+    budget = limits.Budget()
     i = data.find(RECORD)
     while i != -1:
         if i + 30 <= len(data):
             _dos, crc, csize, usize, nlen = struct.unpack_from("<5I", data, i + 6)
             start = i + 26
-            if 0 < nlen < 1024 and start + nlen + csize <= len(data):
+            if 0 < nlen < 1024 and start + nlen + csize <= len(data) and usize <= limits.MAX_STREAM:
                 name = _swap(data[start:start + nlen])
                 if all(32 <= c < 127 for c in name):
-                    payload = data[start + nlen:start + nlen + csize]
-                    try:
-                        raw = zlib.decompressobj(-15).decompress(payload)
-                    except zlib.error:
-                        raw = None
+                    raw, _size, _end = limits.inflate(data, budget, start + nlen, start + nlen + csize, wbits=-15,
+                                                      limit=usize + 1)
                     if raw is not None and len(raw) == usize and zlib.crc32(raw) == crc:
                         out[name.decode()] = raw
                         i = data.find(RECORD, start + nlen + csize)
@@ -46,37 +50,35 @@ def read_streams(path: str) -> dict[str, bytes]:
     return out
 
 
-def _chunks(raw: bytes):
+def _chunks(raw: bytes, budget: limits.Budget | None = None):
     """Consecutive zlib chunks of a geometry stream as (offset, inflated bytes). Each chunk is preceded by an
     8-byte header (uncompressed size, compressed size); a large transmit file is split over several chunks
-    (the first 1 MiB, the rest in 4 KiB pieces)."""
+    (the first 1 MiB, the rest in 4 KiB pieces). ValueError when they come to more than limits.MAX_TOTAL, or more than
+    limits.MAX_FAILED places look like a chunk and are none, both counted on in `budget` when the file has more such
+    streams."""
+    budget = budget or limits.Budget()
+    start = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
     k = 0
-    while True:
-        m = re.compile(rb"\x78[\x01\x5e\x9c\xda]").search(raw, k)
-        if m is None:
-            return
-        d = zlib.decompressobj()
-        try:
-            out = d.decompress(raw[m.start():])
-        except zlib.error:
-            k = m.start() + 1
-            continue
-        if not d.eof:
+    while m := start.search(raw, k):
+        out, _size, end = limits.inflate(raw, budget, m.start())
+        if end is None:
+            budget.fail()
             k = m.start() + 1
             continue
         yield m.start(), out
-        k = len(raw) - len(d.unused_data)
+        k = end
 
 
 def parasolid_blocks(streams: dict[str, bytes]) -> list[dict]:
     """Find zlib-compressed Parasolid transmit data inside the geometry streams: a blob starts at a chunk that
     inflates to a 'PS' transmit header and continues through the following chunks up to the next header."""
     blocks = []
+    budget = limits.Budget()  # (one for the file, not one for each stream)
     for name, raw in streams.items():
         if "Partition" not in name and "Bodies" not in name and "Body" not in name:
             continue
         cur = None
-        for off, out in _chunks(raw):
+        for off, out in _chunks(raw, budget):
             if out.startswith(b"PS") and b"TRANSMIT FILE" in out[:128]:
                 cur = {"stream": name, "offset": off, "parts": [out]}
                 blocks.append(cur)
@@ -97,7 +99,7 @@ def parasolid_blocks(streams: dict[str, bytes]) -> list[dict]:
 
 def _xml_props(raw: bytes) -> dict:
     try:
-        root = ET.fromstring(raw.lstrip(b"\x86").decode("utf-8", "replace"))
+        root = ET.fromstring(limits.check_xml(raw).lstrip(b"\x86").decode("utf-8", "replace"))
     except ET.ParseError:
         return {}
     out = {}
@@ -119,7 +121,7 @@ def read_info(path: str) -> dict:
     feat_xml = streams.get("swXmlContents/Features")
     if feat_xml:
         try:
-            root = ET.fromstring(feat_xml.lstrip(b"\x86").decode("utf-8", "replace"))
+            root = ET.fromstring(limits.check_xml(feat_xml).lstrip(b"\x86").decode("utf-8", "replace"))
             ns = {"sw": root.tag.split("}")[0].strip("{")} if root.tag.startswith("{") else {}
             pre = "sw:" if ns else ""
             f = root.find(f".//{pre}swFile", ns)
@@ -417,32 +419,88 @@ def _transform(text: str, row_major: bool = True):
     component's X, Y and Z axes in parent coordinates, each followed by 0; row 4 is the translation and 1.
     Returns (R mapping component -> parent coordinates, t in mm). The row layout reproduces the stored assembly
     bounding boxes exactly on the SOLIDWORKS sample assemblies; reading the axes as columns is off by up to
-    87 mm."""
+    87 mm. ValueError for a number that is not finite."""
     import numpy as np
     v = [float(x) for x in text.split()]
+    if not np.isfinite(v).all():
+        raise ValueError("a component's position in the assembly holds a number that is not finite")
     if len(v) < 15:
         return np.eye(3), np.zeros(3)
     m = np.array(v[:12]).reshape(3, 4)[:, :3]  # rows = component axes
     R = m.T if row_major else m
-    t = np.array(v[12:15]) * 1000.0
+    with np.errstate(over="ignore"):  # (`_placed` refuses what is no longer finite)
+        t = np.array(v[12:15]) * 1000.0
     return R, t
 
 
-def assembly_tree(path: str, _depth: int = 0) -> dict:
+def _placed(R0, t0, R, t):
+    """A component's rotation and translation in the coordinates of what holds it, itself at R0, t0. ValueError when a
+    number of the result is not finite."""
+    import numpy as np
+    with np.errstate(over="ignore", invalid="ignore"):
+        Rw, tw = R0 @ R, R0 @ t + t0
+    if not (np.isfinite(Rw).all() and np.isfinite(tw).all()):
+        raise ValueError("a component's position in the assembly comes to a number that is not finite")
+    return Rw, tw
+
+
+def _find_component(stored: str, here: Path, within: Path | None = None) -> tuple[str | None, str | None]:
+    """(the file on this computer that the path `stored` in the assembly file `here` stands for, None), or (None, why
+    the stored path was not looked at, if it was not). The stored path itself, else a file of that name beside the
+    assembly or in a folder below it. `within`: only files in that folder (an agent's workspace)."""
+    if not stored:
+        return None, None
+    why, stored = None, shares.ordinary(stored)
+    if not shares.may_read(stored, here, known=False):
+        why = shares.why_not(stored, known=False)
+    elif not shares.inside(stored, within):
+        why = shares.OUTSIDE
+    elif Path(stored).is_file():
+        return str(Path(stored)), None
+    name = Path(stored.replace("\\", "/")).name
+    if name in ("", "..") or "*" in name or "?" in name:  # (no file's name)
+        return None, why
+    for cand in [here.parent / name, *here.parent.rglob(glob.escape(name))]:
+        if shares.inside(cand, within) and cand.is_file():
+            return str(cand), None
+    return None, why
+
+
+class _TreeSize:
+    """What `assembly_tree` has met so far, the subassemblies in files of their own included."""
+
+    def __init__(self):
+        self.count = 0
+        self.files: list[Path] = []  # the assembly files being read, from the top down
+        self.found: dict = {}  # (stored path, folder) -> what `_find_component` said
+        self.trees: dict = {}  # (assembly file, how deep) -> (its components, how many were counted)
+
+    def add(self, n: int = 1) -> None:
+        self.count += n
+        if self.count > limits.MAX_COMPONENTS:
+            raise ValueError(f"too many components: an assembly may have {limits.MAX_COMPONENTS}")
+
+
+def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None = None) -> dict:
     """Structure of a .sldasm from its published XML summary (swXmlContents/COMPINSTANCETREE): component
     names, the part/assembly file and configuration each one uses, and its transform, flattened through
     subassemblies to world coordinates (mm). Paths are resolved next to the assembly when the stored
-    absolute path does not exist."""
+    absolute path does not exist, or is on a network share the assembly is not on (`_find_component`). ValueError
+    for more than limits.MAX_COMPONENTS components and for an assembly that contains itself. `within`: the agent
+    workspace when an agent opens the file, and then a component's file outside it is not looked at."""
     import numpy as np
+    size = _size or _TreeSize()
     streams = read_streams(path)
     raw = streams.get("swXmlContents/COMPINSTANCETREE")
     if not raw:
         raise ValueError("the document has no component tree (is it an assembly?)")
-    root = ET.fromstring(raw.lstrip(b"\x86").decode("utf-8", "replace"))
+    root = ET.fromstring(limits.check_xml(raw).lstrip(b"\x86").decode("utf-8", "replace"))
     tag = lambda el: el.tag.split("}")[-1]  # noqa: E731
     files = {el.get("id"): el for el in root.iter() if tag(el) == "swFile"}
     models = {el.get("id"): el for el in root.iter() if tag(el) == "swModel"}
     here = Path(path).resolve()
+    if here in size.files:
+        raise ValueError(f"the assembly {here.name} contains itself")
     top = next((m for m in models.values()
                 if files.get(m.get("swFileRef")) is not None and files[m.get("swFileRef")].get("swDocType") == "ASSEMBLY"
                 and Path(files[m.get("swFileRef")].get("swPath", "")).name.lower() == here.name.lower()), None)
@@ -451,46 +509,57 @@ def assembly_tree(path: str, _depth: int = 0) -> dict:
     if top is None:
         raise ValueError("no top-level assembly model in the component tree")
 
-    def resolve(stored: str) -> str | None:
-        p = Path(stored)
-        if p.exists():
-            return str(p)
-        name = Path(stored.replace("\\", "/")).name
-        for cand in [here.parent / name, *here.parent.rglob(name)]:
-            if cand.exists():
-                return str(cand)
-        return None
-
     out = []
-    depth = _depth
 
-    def walk(model, R0, t0, prefix):
+    def find(stored):
+        key = (stored, here.parent)
+        if key not in size.found:
+            size.found[key] = _find_component(stored, here, within)
+        return size.found[key]
+
+    def held(file):
+        """The components of a subassembly with a file of its own: read once, counted for every use."""
+        key = (Path(file).resolve(), len(size.files))  # (how deep it is decides which files are followed below it)
+        if key in size.trees:
+            size.add(size.trees[key][1])
+        else:
+            before = size.count
+            size.trees[key] = (assembly_tree(file, within, size)["components"], size.count - before)
+        return size.trees[key][0]
+
+    def walk(model, R0, t0, prefix, holders):
         for ref in model:
             if tag(ref) != "swReference":
                 continue
+            size.add()
             sub = models.get(ref.get("swModelRef"))
+            if sub is not None and any(sub is h for h in holders):
+                raise ValueError(f"the model {sub.get('swName')} contains itself")
             fil = files.get(sub.get("swFileRef")) if sub is not None else None
             R, t = _transform(ref.get("swTransform", ""))
-            Rw, tw = R0 @ R, R0 @ t + t0
+            Rw, tw = _placed(R0, t0, R, t)
             name = prefix + ref.get("swComponentName", ref.get("swName", "?")) + "-" + ref.get("swReferenceNumber", "1")
+            found, why = find(fil.get("swPath", "")) if fil is not None else (None, None)
             entry = {"name": name, "suppressed": ref.get("swSuppressed") == "YES", "hidden": ref.get("swHidden") == "YES",
                      "configuration": ref.get("swConfigurationName"), "configuration_id": int(ref.get("swConfigurationId", "0") or 0),
                      "stored_path": fil.get("swPath") if fil is not None else None,
-                     "path": resolve(fil.get("swPath")) if fil is not None else None,
+                     "path": found, "not_looked_at": why,
                      "type": fil.get("swDocType") if fil is not None else None,
                      "rotation": Rw.tolist(), "translation": tw.tolist()}
             if sub is not None and any(tag(c) == "swReference" for c in sub):
-                walk(sub, Rw, tw, name + "/")  # a subassembly: its own references follow, in world coordinates
-            elif entry["type"] == "ASSEMBLY" and entry["path"] and depth < 8:
-                for c in assembly_tree(entry["path"], _depth=depth + 1)["components"]:  # subassembly in its own file
-                    Rc, tc = np.array(c["rotation"]), np.array(c["translation"])
-                    out.append({**c, "name": name + "/" + c["name"], "rotation": (Rw @ Rc).tolist(),
-                                "translation": (Rw @ tc + tw).tolist(),
+                walk(sub, Rw, tw, name + "/", [*holders, sub])  # a subassembly: its own references follow, in world coordinates
+            elif entry["type"] == "ASSEMBLY" and entry["path"] and len(size.files) <= 8:
+                for c in held(entry["path"]):  # subassembly in its own file
+                    Rc, tc = _placed(Rw, tw, np.array(c["rotation"]), np.array(c["translation"]))
+                    out.append({**c, "name": name + "/" + c["name"], "rotation": Rc.tolist(),
+                                "translation": tc.tolist(),
                                 "suppressed": c["suppressed"] or entry["suppressed"]})
             else:
                 out.append(entry)
 
-    walk(top, np.eye(3), np.zeros(3), "")
+    size.files.append(here)
+    walk(top, np.eye(3), np.zeros(3), "", [top])
+    size.files.pop()
     return {"assembly": top.get("swName"), "components": out}
 
 

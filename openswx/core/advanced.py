@@ -374,22 +374,99 @@ def build_tooling_split(ctx: Ctx, p: dict, name: str) -> None:
     ctx.info[name] = {"level": level, "direction": list(d), "core_volume": core.volume, "cavity_volume": cavity.volume}
 
 
-_PART_CACHE: dict = {}
+_PART_CACHE: dict = {}  # (path, time of its last change) -> what `_load_part` returns
 
 
-def _load_part_body(path: str):
+def _unread(path: str) -> str | None:
+    """Why the part file `path` is not read for the request being run (None: it may be), without looking at it."""
+    from openswx.system import shares
+    if not shares.may_read(path):  # (the path comes from the document: the user's own was remembered when given)
+        return f"part file not loaded: {path}: {shares.why_not(path)}"
+    if not shares.may_insert(path):  # (before anything tells whether there is such a file)
+        return f"part file not loaded: {path}: {shares.OUTSIDE}"
+    return None
+
+
+def _as_it_is(path: str):
+    """What decides whether a part file would give the same again: why it is not read, or its time and size, or None
+    when there is none."""
+    why = _unread(path)
+    if why is not None:
+        return why
+    from openswx.exchange.step import stamp
+    return stamp(path)
+
+
+def still_holds(files, lacks, known: dict | None = None) -> bool:
+    """Whether what was made from the part files `files`, while those of `lacks` [(path, _as_it_is then)] gave nothing or
+    belong to a set, holds for the request being run: an agent's gets nothing made from a file it may not read, and a
+    file that can be read by now, or has changed, is. known: what this said of each file, for the rebuild going on."""
+    from openswx.system import shares
+    known = {} if known is None else known
+    for f in files:
+        if f not in known:
+            known[f] = shares.may_insert(f)
+        if not known[f]:
+            return False
+    for f, was in lacks:
+        if (f, 0) not in known:
+            known[f, 0] = _as_it_is(f)
+        if known[f, 0] != was:
+            return False
+    return True
+
+
+def _load_part_body(path: str, ctx: Ctx | None = None, name: str = ""):
+    """The body of a part file. `ctx`: the rebuild that wants it for the feature `name`, told which files were read, which
+    gave nothing, and what the user should hear."""
+    from openswx.system import shares
+    if not isinstance(path, str):
+        raise FeatureError("the feature names no part file")
+    path = shares.ordinary(path)
+    was = _as_it_is(path)
+    try:
+        body, files, lacks, warning = _load_part(path)
+    except Exception as exc:
+        if ctx is not None:
+            ctx.lacks += [(path, was), *getattr(exc.__cause__, "seen", {}).items()]
+        raise
+    if ctx is not None:
+        ctx.files += [path, *files]
+        ctx.lacks += lacks
+        if warning:
+            ctx.info.setdefault(name, {})["warning"] = warning
+    if body is None or not body.solids():
+        raise FeatureError(f"{os.path.basename(path)} has no solid body")
+    return body
+
+
+def _load_part(path: str) -> tuple:
+    """(the body of a part file or None, the other files read for it, those that gave nothing or are of a set: see
+    still_holds, what the user should hear or None)."""
+    why = _unread(path)
+    if why is not None:
+        raise FeatureError(why)
     if not os.path.exists(path):
         raise FeatureError(f"part file not found: {path}")
     key = (os.path.abspath(path), os.path.getmtime(path))
-    if key in _PART_CACHE:
-        return _PART_CACHE[key]
-    ext = os.path.splitext(path)[1].lower()
+    hit = _PART_CACHE.get(key)
+    if hit is not None and still_holds(*hit[1:3]):
+        return hit
+    ext, files, lacks = os.path.splitext(path)[1].lower(), [], []
+    warning = None
     if ext == ".oswprt":
         from openswx.core.document import PartDocument
-        body = PartDocument.open(path).body
+        part = PartDocument.open(path)
+        body, files, lacks = part.body, part.ctx.files, part.ctx.lacks
+        warning = " ".join(dict.fromkeys(st["warning"] for st in part.state.values() if st.get("warning"))) or None
     elif ext in (".step", ".stp"):
-        from build123d import import_step
-        body = import_step(path)
+        from openswx.exchange.step import StepFilesError, read_step
+        try:
+            got = read_step(path)
+            body, files, lacks = got.shape, got.files, list(got.seen.items())
+            warning = got.warning
+        except (StepFilesError, OSError) as exc:
+            raise FeatureError(str(exc)) from exc
     elif ext in (".x_t", ".x_b"):
         from openswx.exchange.parasolid import read_xt_shape
         body = read_xt_shape(path)
@@ -398,22 +475,20 @@ def _load_part_body(path: str):
         body = read_sldprt(path)
     else:
         raise FeatureError(f"cannot insert a {ext} file as a part")
-    if body is None or not body.solids():
-        raise FeatureError(f"{os.path.basename(path)} has no solid body")
-    _PART_CACHE[key] = body
-    return body
+    out = _PART_CACHE[key] = (body, tuple(files), tuple(lacks), warning)
+    return out
 
 
 def build_insert_part(ctx: Ctx, p: dict, name: str) -> None:
     """Insert Part (a derived part): another part file's body, placed by position / rotation (degrees about
     X, Y, Z) and optionally mirrored about a plane (Mirror Part); it follows changes to that file on rebuild."""
-    shape = _load_part_body(p["path"])
+    shape = _load_part_body(p["path"], ctx, name)
     if p.get("mirror"):
         shape = shape.mirror(resolve_plane(ctx, p["mirror"]))
     rx, ry, rz = (float(v) for v in (p.get("rotation") or [0, 0, 0]))
     shape = shape.moved(Location(tuple(float(v) for v in (p.get("position") or [0, 0, 0])), (rx, ry, rz)))
     apply_op(ctx, "cut" if p.get("op") == "cut" else "add", Compound(shape.solids()), p.get("merge", True))
-    ctx.info[name] = {"source": p["path"], "volume": shape.volume}
+    ctx.info[name] = {"source": p["path"], "volume": shape.volume, **ctx.info.get(name, {})}
 
 
 def build_cosmetic_thread(ctx: Ctx, p: dict, name: str) -> None:

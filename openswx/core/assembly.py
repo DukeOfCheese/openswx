@@ -29,15 +29,48 @@ from openswx.core.document import FORMAT as PART_FORMAT
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
 
-from openswx.system import snapshots  # noqa: E402
+from openswx.system import shares, snapshots  # noqa: E402
 
 FORMAT = "openswx-assembly"
 
 
+MAX_NESTED = 100  # assemblies inside assemblies
+
+
+def _too_deep() -> DocumentError:
+    return DocumentError(f"it has assemblies more than {MAX_NESTED} deep inside each other, which openswx does not open")
+
+
+def read_json(text: str):
+    """The content of an assembly's or a component's file."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise _too_deep() from None
+
+
+def check_nesting(d) -> None:
+    """DocumentError when the assembly dictionary `d` holds assemblies more than MAX_NESTED deep in each other."""
+    level = [d]
+    for _ in range(MAX_NESTED + 1):
+        inside = {}
+        for x in level:
+            for c in x.get("components") if isinstance(x.get("components"), list) else ():
+                part = c.get("part") if isinstance(c, dict) else None
+                if isinstance(part, dict) and part.get("components"):
+                    inside[id(part)] = part  # (a part many components share counts once)
+        level = list(inside.values())
+        if not level:
+            return
+    raise _too_deep()
+
+
 def _file_name(name: str) -> str:
-    """A document name as a file name (characters Windows does not allow in one become '_')."""
-    import re
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or "Part"
+    """A document name as a file name (characters Windows does not allow in one become '_', and a device's name such as
+    CON gets one in front)."""
+    from openswx.system.agentfiles import DEVICE
+    out = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .") or "Part"
+    return f"_{out}" if DEVICE.fullmatch(out.split(".")[0].rstrip(" ")) else out
 
 
 def _relative(path: str, folder: Path) -> str:
@@ -144,6 +177,7 @@ class Component:
                  id: str | None = None):
         self.given: dict | None = None  # the cloud form: fixed / envelope / speedpak / derived as they came
         self.name, self.part, self.link, self.fixed = name, part, link, fixed
+        self.shares_once = shares.allowed_now()  # (its document may use them, whenever that is made)
         self.id: str = id if id is not None else new_id()  # (the 2a id form: `<user id>.<client id>.<n>`)
         self.ref: dict | None = None  # {"document", "seq", "version"?}: the state a cloud component is pinned to
         self.placeholder: str | None = None  # "no_access" / "not_here": its state cannot be had (shown as a marker)
@@ -225,6 +259,7 @@ class Component:
         return getattr(d, "body", None) is not None \
             and getattr(d, "kind", "part") == ("assembly" if self.is_subassembly else "part")
 
+    @shares.of_document
     def doc(self, live_docs: dict | None = None):
         f = self.follows
         if self.ref is not None or f is not None:  # (a cloud component: only the open cloud part it follows)
@@ -305,7 +340,8 @@ def _note_saved(p: Path) -> None:
 
 def referenced_files(path: str | Path) -> list[Path]:
     """The files an .oswasm refers to (each component's `file`, a part or a subassembly), resolved, in the order
-    first met; read-only: the assembly is not loaded or solved. Raises OSError or ValueError for a file that
+    first met, without those on a network share openswx may not look at (`shares.may_read`); read-only: the
+    assembly is not loaded or solved. Raises OSError or ValueError for a file that
     cannot be read as an assembly."""
     p = Path(path)
     data = json.loads(p.read_text(encoding="utf-8"))
@@ -314,7 +350,7 @@ def referenced_files(path: str | Path) -> list[Path]:
     out: list[Path] = []
     for c in data.get("components") or []:
         q = component_file(c, p.parent)
-        if q is None:
+        if q is None or not shares.may_read(q, p.parent):
             continue
         try:
             q = q.resolve()
@@ -330,12 +366,13 @@ MAX_FILE_NAME = 4096  # characters: a component's `file` longer than this is not
 
 def component_file(c, folder: Path) -> Path | None:
     """The file component `c` names (its `file`; a relative one is taken from `folder`, the folder of the assembly
-    that holds it), not resolved. None when it names none: no `file`, or one that is not a usable path (not text,
+    that holds it), not resolved: ask `shares.may_read` before looking at it on disk. None when it names none: no
+    `file`, or one that is not a usable path (not text,
     empty, with the zero character, or longer than MAX_FILE_NAME)."""
     f = c.get("file") if isinstance(c, dict) else None
     if not isinstance(f, str) or not f or "\0" in f or len(f) > MAX_FILE_NAME:
         return None
-    q = Path(f)
+    q = Path(shares.ordinary(f))
     return q if q.is_absolute() else folder / q
 
 
@@ -505,6 +542,8 @@ class AssemblyDocument:
 
     def __init__(self, name: str = "Assem1"):
         self.name, self.path = name, None
+        self.shares_once = shares.allowed_now()  # (see PartDocument.shares_once)
+        self.not_loaded: dict[str, str] = {}  # component -> why its file was not looked for (refresh_from_files)
         self.components: list[Component] = []
         self.mates: list[dict] = []
         self.status: dict = {}
@@ -700,6 +739,7 @@ class AssemblyDocument:
             c.raw["ref"] = cd["ref"]
         return c
 
+    @shares.of_document
     def load_dict(self, d: dict, solve: bool = True, docs: dict | None = None, cloud: bool = False,
                   owned: bool = False) -> None:
         """Read the assembly from its file or cloud form. solve=False: positions stay as given (a cloud assembly
@@ -712,6 +752,8 @@ class AssemblyDocument:
         not copied first."""
         from openswx.exchange import migrate
         newer = getattr(self, "newer_format", None)  # (opened view-only for it: see PartDocument.load_dict)
+        if isinstance(d, dict):
+            check_nesting(d)
         try:
             d = migrate.migrate(d if owned else copy.deepcopy(d), FORMAT, newer_ok=bool(newer))
         except migrate.FormatError as exc:
@@ -902,27 +944,43 @@ class AssemblyDocument:
             files[name] = files[doc.name] = str(Path(doc.path).resolve())
         return files
 
-    def refresh_from_files(self) -> list[str]:
+    @shares.of_document
+    def refresh_from_files(self, within: Path | None = None) -> list[str]:
         """After opening the assembly from its file: read each component's part from its own file (so changes
         saved to the part since show), or follow it when that file is open as a document. Components whose file
-        is gone keep the copy stored in the assembly; their names are returned."""
+        is gone keep the copy stored in the assembly; their names are returned, and `not_loaded` says why for those
+        whose file was not looked for ({name: reason}). `within`: the agent workspace when an agent opens the
+        assembly, and then no file outside it is read but those the user loaded before (one the user has open is followed)."""
         base = Path(self.path).parent if self.path else Path.cwd()
         open_files = {str(Path(d.path).resolve()).lower(): n for n, d in self.live_docs.items()
                       if getattr(d, "path", None) and d is not self}
         missing, cache = [], {}
+        self.not_loaded = {}
         for c in self._all_components():
             if not c.file:
                 continue
-            f = Path(c.file)
-            f = (f if f.is_absolute() else base / f).resolve()
-            c.file, c.missing, c._doc = str(f), False, None
+            c.missing, c._doc = False, None
             self._unshare([c])
+            f = component_file({"file": c.file}, base)
+            if f is not None and not shares.may_read(f, base):  # (its `file` is kept as it is)
+                self.not_loaded[c.name] = shares.why_not(f)
+                f = None
+            if f is None:
+                c.missing = True
+                missing.append(c.name)
+                continue
+            f = f.resolve()
+            c.file = str(f)
             if str(f).lower() in open_files:
                 c.link = open_files[str(f).lower()]
+            elif not shares.inside(f, within) and not shares.may_insert(str(f)):  # (or one the user loaded)
+                self.not_loaded[c.name] = shares.OUTSIDE
+                c.missing = True
             elif f.exists():
                 if f not in cache:
                     try:
-                        cache[f] = json.loads(f.read_text(encoding="utf-8"))
+                        cache[f] = read_json(f.read_text(encoding="utf-8"))
+                        shares.note_file(f)
                     except (OSError, ValueError):
                         cache[f] = None
                 if cache[f] is not None:
@@ -970,12 +1028,13 @@ class AssemblyDocument:
         self.solve()
         self.dirty = dirty or any(not np.allclose(c.x, x, atol=1e-9) for c, x in zip(self.components, before))
 
+    @shares.of_document
     def _of_file(self, file) -> list:
         """The components whose own file is `file`."""
         key = str(Path(file).resolve()).lower()
         base = Path(self.path).parent if self.path else Path.cwd()
         named = [(c, component_file({"file": c.file}, base)) for c in self._all_components() if c.file]
-        return [c for c, f in named if f is not None and str(f.resolve()).lower() == key]
+        return [c for c, f in named if f is not None and shares.may_read(f, base) and str(f.resolve()).lower() == key]
 
     def _parts_changed(self, changed: list) -> None:
         for c in changed:

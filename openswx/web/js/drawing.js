@@ -195,7 +195,7 @@ export class DrawingEditor {
   revisionDialog() {
     const revs = this.sheet.revisions || []; const last = revs.length ? revs[revs.length - 1].rev : "";
     const next = last ? (/^[A-Y]$/.test(last) ? String.fromCharCode(last.charCodeAt(0) + 1) : last + "1") : "A";
-    this.app.modal("Revision", `<div class="field"><label>Revision</label><input id="dwrv" value="${next}" maxlength="4"></div>
+    this.app.modal("Revision", `<div class="field"><label>Revision</label><input id="dwrv" value="${escapeHtml(next)}" maxlength="4"></div>
       <div class="field"><label>Description</label><input id="dwrd" value="${revs.length ? "" : "Initial release"}"></div>
       <div class="field"><label>Approved</label><input id="dwra" value=""></div>`, () => {
       const q = (id) => document.getElementById(id).value;
@@ -519,8 +519,8 @@ export class DrawingEditor {
     const tb = (info.sheets || []).flatMap((s) => s.tables || []).find((x) => x.type === "bom");
     const rows = (tb && tb.rows) || [];
     this.app.modal("Bill of Materials", `<table class="dw-bom"><tr><th>Item</th><th>Part number</th><th>Description</th><th>Qty</th></tr>${rows.map((r, i) =>
-      `<tr><td><input id="dwbi${i}" type="number" min="1" value="${r.item}" style="width:4em"></td><td><input id="dwbp${i}" value="${escapeHtml(r.part_number)}"></td>
-      <td><input id="dwbd${i}" value="${escapeHtml(r.description)}"></td><td>${r.qty}</td></tr>`).join("")}</table>`, async () => {
+      `<tr><td><input id="dwbi${i}" type="number" min="1" value="${escapeHtml(r.item)}" style="width:4em"></td><td><input id="dwbp${i}" value="${escapeHtml(r.part_number)}"></td>
+      <td><input id="dwbd${i}" value="${escapeHtml(r.description)}"></td><td>${escapeHtml(r.qty)}</td></tr>`).join("")}</table>`, async () => {
       const q = (id) => document.getElementById(id).value;
       const order = rows.map((r, i) => [parseInt(q(`dwbi${i}`)) || r.item, i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
       for (const [, i] of order) {
@@ -535,7 +535,7 @@ export class DrawingEditor {
   // A GD&T tolerance with the unit its number is in: the document's unit unless the frame has its own.
   toleranceField(value, unit) {
     const own = unit || this.app.model?.units || "mm";
-    return `<div class="field"><label>Tolerance</label><input id="dwt" type="number" step="any" min="0" value="${value ?? (own === "in" ? 0.005 : 0.1)}"></div>
+    return `<div class="field"><label>Tolerance</label><input id="dwt" type="number" step="any" min="0" value="${escapeHtml(value ?? (own === "in" ? 0.005 : 0.1))}"></div>
       <div class="field"><label>Unit</label><select id="dwtu">${["mm", "cm", "m", "in", "ft"].map((u) => `<option${u === own ? " selected" : ""}>${u}</option>`).join("")}</select></div>`;
   }
 
@@ -589,7 +589,7 @@ export class DrawingEditor {
 
   layersDialog() {
     const layers = this.state?.layers || {};
-    const rows = Object.entries(layers).map(([n, l]) => `<tr><td>${escapeHtml(n)}</td><td><input type="color" data-lc="${escapeHtml(n)}" value="${l.color}"></td>
+    const rows = Object.entries(layers).map(([n, l]) => `<tr><td>${escapeHtml(n)}</td><td><input type="color" data-lc="${escapeHtml(n)}" value="${escapeHtml(l.color)}"></td>
       <td><input type="checkbox" data-lv="${escapeHtml(n)}" ${l.visible ? "checked" : ""}></td></tr>`).join("");
     this.app.modal("Layers", `<table class="dw-bom"><tr><th>Layer</th><th>Colour</th><th>Show</th></tr>${rows || "<tr><td colspan=3>No layers yet.</td></tr>"}</table>
       <div class="field"><label>New layer</label><input id="dwln" placeholder="Name"></div>
@@ -620,7 +620,7 @@ export class DrawingEditor {
 
   noteDialog(at, note = null, leader = null) {
     this.app.modal(note ? `Edit ${note.id}` : "Note", `<div class="field"><label>Text</label><textarea id="dwn" rows="4" style="width:100%">${escapeHtml(note?.text || "")}</textarea></div>
-      <div class="field"><label>Height (mm)</label><input id="dws" type="number" value="${note?.size || 3.5}" step="0.5"></div>`, () => {
+      <div class="field"><label>Height (mm)</label><input id="dws" type="number" value="${escapeHtml(note?.size || 3.5)}" step="0.5"></div>`, () => {
       const text = document.getElementById("dwn").value;
       if (note) return this.cmd("drawing_edit_annotation", { id: note.id, text });
       return this.cmd("drawing_add_note", { text, x: at[0], y: at[1], size: parseFloat(document.getElementById("dws").value) || 3.5, leader });
@@ -634,7 +634,7 @@ export class DrawingEditor {
     const def = m.drawing_document || m.path.replace(/\.[^.\\/]+$/, ".oswdrw");
     const doc = this.doc, path = await this.app.askPath("save", def, ["openswx drawing (*.oswdrw)"], "Save Drawing");
     if (!path) return;
-    try { const r = await this.app.run("save_drawing_document", { path }, { document: doc }); this.app.toast(`Saved ${r.result.saved}`); } catch { /* toast shown */ }
+    try { const r = await this.app.run("save_drawing_document", { path }, { document: doc }); this.app.toast(`Saved ${escapeHtml(r.result.saved)}`); } catch { /* toast shown */ }
   }
 
   async export(fmt) {

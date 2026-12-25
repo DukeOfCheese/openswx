@@ -148,10 +148,11 @@ def drawing_save_sheet_format(name: str) -> dict:
     """Save the drawing's current sheet format under a name, for other drawings."""
     from openswx.drawing.drawing_more import formats_dir
     from openswx.commands.support import _drawing_state
+    from .common import plain_name
     fmt = _drawing_state().get("format")
     if not fmt:
         raise DocumentError("the drawing uses the standard title block: set a sheet format first")
-    p = formats_dir() / f"{name}.json"
+    p = formats_dir() / f"{plain_name(name)}.json"
     p.write_text(json.dumps({**fmt, "name": name}, indent=1), encoding="utf-8")
     return {"saved": str(p)}
 

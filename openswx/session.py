@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from openswx.system import applog, jobs
+from openswx.system import applog, jobs, shares
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import FeatureError
 from openswx.core.sketch import SketchError
@@ -234,6 +234,81 @@ class CommandError(RuntimeError):
     pass
 
 
+def by_agent() -> bool:
+    """Whether the request being run is an agent's: any that is not known to be the user's own ("ui")."""
+    return getattr(_TL, "origin", None) != "ui"
+
+
+def served() -> bool:
+    """Whether the request being run came to openswx from its page, an agent's connection or another program, which gets
+    its result back. Not so for a Python script that calls the commands itself."""
+    return bool(getattr(_TL, "served", False))
+
+
+@contextlib.contextmanager
+def serving(on: bool = True):
+    """Around a command that is run for someone who gets its result (see `served`). on=False: for a script's job."""
+    before = served()
+    _TL.served = on
+    try:
+        yield
+    finally:
+        _TL.served = before
+
+
+A_SCRIPT = ("If this is a script of your own, call S.run_as_user() at its start (from openswx import session as S): see "
+            "docs/scripts.md")
+
+
+def run_as_user(network_shares: dict | None = None) -> None:
+    """For a Python script of your own: from here on, what this thread runs is your own request, not an agent's, so the
+    limits for agents do not apply. network_shares: what to do with the files that documents use on network shares you
+    have not allowed yet, {r"\\\\server\\share": "once", "always" or "skip"}, as the openswx window would ask you.
+
+    This is no command: nothing sent to openswx can call it, and export_script and a recorded macro, which hold
+    commands only, cannot contain it."""
+    from openswx.system import shareask
+    if served() or getattr(_TL, "depth", 0):
+        if by_agent() or network_shares:
+            raise CommandError("run_as_user is for a script that you start yourself with Python" if by_agent() else
+                               "network shares are answered for when the user opens the file, not in a macro")
+        return  # (a macro the user runs is the user's already)
+    answers = shareask.checked(network_shares)
+    _TL.origin, _TL.answers = "ui", answers
+
+
+def _said(name: str, result):
+    """`result`, unless it is a question about network shares and there is nobody to give it to: a script then hears
+    that nothing was opened, instead of going on with the document it had."""
+    if served() or not isinstance(result, dict) or result.get("needs") != "network_shares" or name == "pdm_check_out":
+        return result  # (pdm_check_out: the file is checked out, and the result says both)
+    names = ", ".join(s["share"] for s in result["shares"])
+    raise CommandError(f"{name}: {result.get('path')} was not opened: it uses files on {names}, which you have not allowed. "
+                       f"Say what to do with each share, e.g. S.run_as_user(network_shares={{r\"{result['shares'][0]['share']}\": "
+                       f"\"once\"}}) at the start of the script (\"once\", \"always\" or \"skip\"): see docs/scripts.md")
+
+
+ONLY_THE_USER = "only the user can answer which network shares a file may use: call it without network_shares"
+
+
+def not_for_agents(name, args=None) -> str | None:
+    """Why an agent's batch or start_job may not run command `name` (None: it may, or the request is the user's):
+    a command that is not offered to agents (mcp=False), itself or anywhere in the batch or job it would run."""
+    if not by_agent() or name not in COMMANDS:
+        return None
+    if not COMMANDS[name].get("mcp"):
+        return f"{name} is not available to agents: ask the user to do this in the openswx window"
+    args = args if isinstance(args, dict) else {}
+    if args.get("network_shares") is not None:
+        return ONLY_THE_USER
+    inner = args.get("commands") if name == "batch" else [args] if name == "start_job" else None
+    for c in inner if isinstance(inner, list) else ():
+        why = not_for_agents(c.get("name"), c.get("args")) if isinstance(c, dict) else None
+        if why is not None:
+            return why
+    return None
+
+
 # Command hooks: optional add-ons (live collaboration) that watch the outermost mutating commands. A hook is an
 # object with
 #     before(name, arguments) -> token    (called with the command lock held, before the command runs; may
@@ -409,6 +484,10 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             @functools.wraps(fn)
             def free(*args, **kwargs):
                 try:
+                    if by_agent() and getattr(_TL, "depth", 0) == 0:
+                        waiting = check_agent_files(fn.__name__, inspect.signature(fn).bind(*args, **kwargs).arguments)
+                        if waiting is not None:
+                            return waiting
                     return fn(*args, **kwargs)
                 except CommandError:
                     raise
@@ -425,8 +504,15 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             bound = inspect.signature(fn).bind(*args, **kwargs)
             origin = getattr(_TL, "origin", "agent")
             depth = getattr(_TL, "depth", 0)  # (commands called by commands are not the agent's own requests)
-            if origin == "agent" and depth == 0:
-                _check_workspace(fn.__name__, bound.arguments)
+            if by_agent() and bound.arguments.get("network_shares") is not None:
+                raise CommandError(f"{fn.__name__}: {ONLY_THE_USER}")
+            if by_agent() and depth == 0:
+                try:
+                    waiting = check_agent_files(fn.__name__, bound.arguments)
+                except CommandError as exc:
+                    raise exc if served() else CommandError(f"{exc}. {A_SCRIPT}") from None
+                if waiting is not None:  # (the user is asked first: nothing was done)
+                    return waiting
             if not APP.lock.acquire(timeout=30):  # never hang a client forever behind a stuck command
                 busy = getattr(APP, "busy", None)
                 raise CommandError(f"openswx is busy with {busy[0] if busy else 'another command'}; try again")
@@ -465,7 +551,8 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                     done, hooked = hooked, None
                     _hooks_after(done, True)
                 before = None  # (it went through)
-                if mutates and not getattr(_TL, "preview", False):
+                asks = isinstance(result, dict) and result.get("needs") == "network_shares"  # (a question: nothing was done)
+                if mutates and not asks and not getattr(_TL, "preview", False):
                     # still under the lock: once it is let go another client may switch documents, and this command
                     # would be written into the journal of the wrong one
                     warning = result.get("warning") if isinstance(result, dict) else None  # (in the log: a fallback)
@@ -510,7 +597,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 recovery.start(APP)  # (autosave thread: started by the first change, see recovery.py)
                 from openswx.system import autosave
                 autosave.schedule_changed(APP)  # (local autosave, off by default)
-            return result
+            return _said(fn.__name__, result) if depth == 0 else result
         COMMANDS[fn.__name__] = {"fn": wrapper, "mutates": mutates, "category": category, "mcp": mcp,
                                  "doc": inspect.getdoc(fn) or ""}
         return wrapper
@@ -524,7 +611,8 @@ FILE_ARGS = {
     "replace_component": ("source",), "motion_export": ("path",), "export_bom": ("path",), "import_dxf": ("path",),
     "export_sketch_dxf": ("path",), "export_flat_pattern_dxf": ("path",), "insert_part": ("path",),
     "mirror_part": ("path",), "add_part_to_design_library": ("path",), "pack_and_go": ("folder", "zip_file"),
-    "pdm_set_vault": ("path",), "pdm_check_in": ("path",), "export_edrawing": ("path",), "macro_stop": ("path",),
+    "pdm_set_vault": ("path",), "pdm_check_in": ("path",), "pdm_check_out": ("dest_dir",),
+    "pdm_get_version": ("dest_dir",), "add_decal": ("image",), "export_edrawing": ("path",), "macro_stop": ("path",),
     "run_macro": ("path",), "cam_gcode": ("path",), "inspection_report": ("path",), "electrical_import_wires": ("path",),
     "electrical_formboard": ("path",), "composer_export": ("path",), "save_diagnostic_report": ("path",),
     "export_script": ("path",), "simulation_report": ("path",), "sketch_from_image": ("path",), "add_reference_photo": ("path",), "import_sw_configurations": ("path",), "export_handoff_pack": ("folder",), "build_files": ("folder",), "compare_documents": ("a", "b"),
@@ -540,6 +628,16 @@ def workspace() -> Path | None:
     """The folder agents are confined to (OPENSWX_WORKSPACE / --workspace), or None: no limit."""
     w = os.environ.get("OPENSWX_WORKSPACE", "").strip()
     return Path(w).resolve() if w else None
+
+
+def _in_workspace(p, ws: Path) -> Path | None:
+    """The file `p` (a relative path is taken from the workspace `ws`), links followed, when it is in the workspace;
+    None when it is not. A device path, or one on another network share than the workspace, is never looked at."""
+    whole = Path(p) if Path(p).is_absolute() else ws / p
+    if shares.share_of(p) == shares.DEVICE or shares.share_of(whole) not in (None, shares.share_of(ws)):
+        return None
+    target = whole.resolve()
+    return target if target == ws or ws in target.parents else None
 
 
 def _check_workspace(name: str, arguments) -> None:
@@ -561,9 +659,10 @@ def _check_workspace(name: str, arguments) -> None:
             continue
         if arg in ("source", "a", "b") and v in APP.documents:  # (an open document's name, not a file)
             continue
-        p = Path(v)
-        target = (p if p.is_absolute() else ws / p).resolve()  # (resolve follows links: no way out through one)
-        if target != ws and ws not in target.parents:
+        if arg == "image" and v.startswith("data:"):  # (the picture itself, not a file)
+            continue
+        target = _in_workspace(v, ws)
+        if target is None:
             raise CommandError(f"{name}: {v!r} is outside the agent workspace {str(ws)!r}; agents may only read and "
                                f"write files there (relative paths are taken from it)")
         arguments[arg] = str(target)
@@ -573,20 +672,34 @@ def agent_workspace() -> Path | None:
     """The workspace the request being run is confined to: workspace() for an agent's request, None for the
     user's own (or with no workspace set)."""
     ws = workspace()
-    return ws if ws is not None and getattr(_TL, "origin", "agent") == "agent" else None
+    return ws if ws is not None and by_agent() else None
+
+
+def check_agent_files(name: str, arguments) -> dict | None:
+    """Before a command an agent asked for runs: the files it names are in the workspace, if one is set, and those it
+    writes have an ending of their format (see agentfiles). Without a workspace the user is asked before a path on a
+    network share they have not used or allowed is looked at: then what to return instead of running the command."""
+    from openswx.system import agentfiles, shareask
+    _check_workspace(name, arguments)
+    agentfiles.check_names(name, arguments)
+    waiting = shareask.about_paths(name, arguments)
+    if waiting is not None:
+        return waiting
+    agentfiles.check_places(name, arguments)
+    return None
 
 
 def confine(name: str, path, what: str = "file") -> None:
     """Inside a command, for a local file it is about to open or change that no argument names (a Sync issue's
     copy, say): with a workspace set and the request an agent's, refuse it when it is outside the workspace."""
     ws = workspace()
-    if ws is None or getattr(_TL, "origin", "agent") != "agent":
+    if ws is None or not by_agent():
         return
     try:
-        target = Path(path).resolve()
+        target = _in_workspace(Path(path).absolute(), ws)  # (relative: as the command would open it)
     except (OSError, TypeError, ValueError):
         target = None
-    if target is None or (target != ws and ws not in target.parents):
+    if target is None:
         raise CommandError(f"{name}: the {what} {str(path)!r} is outside the agent workspace {str(ws)!r}; agents "
                            f"may only read and write files there")
 
@@ -602,11 +715,17 @@ NO_JOURNAL = {"new_part", "new_assembly", "open_part", "open_component", "save_p
 NO_JOURNAL_PREFIXES = ("pdm_", "macro_", "collab_", "files_")
 
 
+def in_journal(name: str) -> bool:
+    """Whether a command that changes something is a step of how the document was built."""
+    return name not in NO_JOURNAL and not name.startswith(NO_JOURNAL_PREFIXES) and name != "run_macro"
+
+
 def _record(name: str, arguments) -> None:
     """Write a command that went through into the macro being recorded and the document's journal. Never raises: the
     document is changed already, so a step that cannot be written down is logged, not reported as a failed command."""
     try:
         if APP.macro is not None and not name.startswith("macro_"):
+            arguments = {k: v for k, v in arguments.items() if k != "network_shares"}  # (an answer for this time)
             APP.macro.append({"command": name, "args": json.loads(json.dumps(dict(arguments), default=str))})
     except Exception:  # noqa: BLE001
         _LOG.exception("%s is not in the macro being recorded", name)
@@ -627,12 +746,13 @@ def _journal(name: str, arguments) -> None:
         if doc is not None and getattr(doc, "journal", None) == [] and getattr(doc, "features", None):
             doc.journal = [{"command": "import_file", "args": {"path": str(arguments.get("path"))}}]
         return
-    if name in NO_JOURNAL or name.startswith(NO_JOURNAL_PREFIXES) or name == "run_macro":
+    if not in_journal(name):
         return
     doc = APP.documents.get(APP.active)
     if doc is None or getattr(doc, "journal", None) is None:
         return
     try:
+        arguments = {k: v for k, v in arguments.items() if k != "network_shares"}
         doc.journal.append({"command": name, "args": json.loads(json.dumps(dict(arguments), default=str))})
     except (TypeError, ValueError):
         doc.journal = None  # (an argument that cannot be written down: the script would be incomplete)
@@ -765,16 +885,17 @@ def for_document() -> str | None:
     return None if target is None else open_id(target.doc) or ""
 
 
-def call(name: str, args: dict | None = None, origin: str | None = None, document: str | None = None) -> Any:
+def call(name: str, args: dict | None = None, origin: str | None = None, document: str | None = None,
+         served: bool = True) -> Any:
     """Run a command. document: the open_id of the document it is for (list_documents, get_model), which it then acts
-    on whichever is active; when that one is no longer open the command is refused. None: the active document."""
+    on whichever is active; when that one is no longer open the command is refused. None: the active document. served: see `serving`."""
     if document is not None and name not in NAMES_ITS_OWN and not name.startswith("files_"):
         if not APP.lock.acquire(timeout=30):
             busy = APP.busy
             raise CommandError(f"openswx is busy with {busy[0] if busy else 'another command'}; try again")
         try:
             with APP.on_document(document):
-                return call(name, args, origin)
+                return call(name, args, origin, served=served)
         finally:
             APP.lock.release()
     if name not in COMMANDS:
@@ -783,10 +904,12 @@ def call(name: str, args: dict | None = None, origin: str | None = None, documen
     if problem:
         raise CommandError(problem)
     prev = getattr(_TL, "origin", None)
-    if origin:
-        _TL.origin = origin
-    try:
+    if not origin:
         return COMMANDS[name]["fn"](**(args or {}))
+    _TL.origin = origin
+    try:
+        with serving(served):
+            return COMMANDS[name]["fn"](**(args or {}))
     finally:
         if origin:
             _TL.origin = prev if prev is not None else "agent"
@@ -861,6 +984,7 @@ def _preview_locked(name: str, args: dict) -> dict:
         real = APP.active_doc  # (makes a part when the last one was closed meanwhile: so before its name is read)
         key = APP.active
         clone = type(real)(real.name)
+        clone.shares_once = real.shares_once
         docs = None
         if getattr(real, "kind", "part") == "assembly":
             clone.live_docs = APP.documents

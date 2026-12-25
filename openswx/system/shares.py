@@ -1,0 +1,342 @@
+"""Which network folders a path stored inside a document may lead to.
+
+On Windows, only looking at a path such as `//server/share/part.sldprt` makes the computer connect to that server and
+sign in. A path the user typed or picked may do that. A path that merely stands in a file may not, unless the file is
+on the same share or (openswx documents) the user has opened, inserted or saved a file on that share here before.
+Those shares are kept in `<home>/shares.json`; the files in Recent count too. Mapped drive letters are ordinary paths.
+The user can also allow a share when asked (`shareask`): always (`<home>/shares_allowed.json`), or for one document.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import re
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+LIMIT = 200  # shares remembered
+DEVICE = "a device path"  # what share_of says of a network-style path that names no plain host and share
+_MU = threading.Lock()
+_seen: set[str] = set()  # (also when the list cannot be written)
+_now = threading.local()  # .shares: those of the files the command running on this thread was given (see `given`)
+# .once: those the user allowed for the document this thread works on (see `allowing`)
+_dropped: set[str] = set()  # shares the user took back in this session: no document has them "once" any more
+
+
+def path() -> Path:
+    return Path(os.environ.get("OPENSWX_HOME") or Path.home() / ".openswx") / "shares.json"
+
+
+def ordinary(stored) -> str:
+    r"""A stored path as the ordinary path it is when it is the long form of one on a drive: `\\?\C:\x` is `C:\x`. Any
+    other is returned as it came."""
+    s = str(stored)
+    return s[4:] if re.match(r"\\\\\?\\[A-Za-z]:\\", s) else s
+
+
+def share_of(p) -> str | None:
+    r"""The share a path is on, as `\\host\share` in lower case; DEVICE for `\\?\`, `\\.\`, `\??\` and anything else
+    that starts with two slashes; None for an ordinary path (see `ordinary`). Either slash counts, and nothing is
+    looked up."""
+    s = ordinary(p).replace("/", "\\")
+    if s.startswith("\\??\\"):
+        return DEVICE
+    if not s.startswith("\\\\"):
+        return None
+    host, _, rest = s[2:].partition("\\")
+    host, share = host.rstrip(". "), rest.partition("\\")[0].rstrip(". ")  # (Windows leaves these out: one name)
+    if host in ("", "?", "??") or not share:
+        return DEVICE
+    return f"\\\\{host}\\{share}".lower()
+
+
+def _plain(p) -> str:
+    r"""A path the user gave without the long-path prefix: `\\?\C:\x` is `C:\x`, `\\?\UNC\host\share` is `\\host\share`."""
+    s = str(p)
+    if s.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + s[8:]
+    return s[4:] if s.startswith("\\\\?\\") and s[5:6] == ":" else s
+
+
+_HOST = re.compile(r"[a-z0-9_]([a-z0-9._-]{0,251}[a-z0-9_])?(@ssl)?(@[0-9]{1,5})?")  # (@ssl, @port: a web folder)
+_BAD_IN_SHARE = frozenset('<>:"|?*')
+
+
+def can_ask(share) -> bool:
+    """Whether the user can be asked about `share` (as `share_of` gives it): its name says plainly which server it is.
+    Any other name (a device path, letters that look like others, signs a server's name does not have) stays refused."""
+    if not isinstance(share, str) or not share.startswith("\\\\"):
+        return False
+    host, _, name = share[2:].partition("\\")
+    return bool(_HOST.fullmatch(host)) and 0 < len(name) <= 80 and name.isprintable() and not _BAD_IN_SHARE & set(name)
+
+
+def shares_of(p) -> set[str]:
+    """The share the user's own path `p` is on: as written, and behind a mapped drive letter or a link."""
+    s = _plain(p)
+    found = {share_of(s)}
+    try:
+        found.add(share_of(Path(s).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return {x for x in found if x is not None and x != DEVICE}
+
+
+def _read() -> list[str]:
+    try:
+        d = json.loads(path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [x for x in d if isinstance(x, str)][-LIMIT:] if isinstance(d, list) else []
+
+
+def _write(f: Path, value) -> None:
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps(value, indent=1), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:  # (known until openswx closes)
+        pass
+
+
+def remember(p) -> str:
+    """The user opened, inserted or saved the file `p`: documents may load parts from its share from now on.
+    Returns the path without a long-path prefix, for a document to store. A share that was allowed for one document
+    only is not remembered, and nothing an agent does is: the document it works on may use the share, no other."""
+    from openswx import session as S
+    if S.by_agent():
+        doc = S.APP.documents.get(S.APP.active)
+        if shares_of(p) and hasattr(doc, "shares_once"):
+            doc.shares_once |= shares_of(p)
+        return _plain(p)
+    new = shares_of(p) - allowed_now()
+    if new:
+        with _MU:
+            _seen.update(new)
+            old = _read()
+            if not new <= set(old):
+                _write(path(), [*old, *sorted(new - set(old))][-LIMIT:])
+            _forgotten.difference_update(new)
+            lists = _lists()
+            if new & set(lists["forgotten"]):
+                _write(allowed_path(), {**lists, "forgotten": [x for x in lists["forgotten"] if x not in new]})
+    return _plain(p)
+
+
+# ------------------------------------------------------------------------- what the user allowed when asked
+
+_always: set[str] = set()  # (also when the list cannot be written)
+_forgotten: set[str] = set()
+
+
+def allowed_path() -> Path:
+    return path().with_name("shares_allowed.json")
+
+
+def _lists() -> dict:
+    """{"always": the shares every document may use, "forgotten": those that files in Recent do not make known}."""
+    try:
+        d = json.loads(allowed_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    return {k: [x for x in d.get(k) or () if isinstance(x, str)][-LIMIT:] if isinstance(d.get(k), list) else []
+            for k in ("always", "forgotten")}
+
+
+def always(share: str) -> bool:
+    """Whether every document may use `share` for good, as the user said here or in another openswx."""
+    return share in _always or share in _lists()["always"]
+
+
+def allow_always(share: str) -> None:
+    with _MU:
+        _always.add(share)
+        _dropped.discard(share)
+        lists = _lists()
+        if share not in lists["always"]:
+            _write(allowed_path(), {**lists, "always": [*lists["always"], share][-LIMIT:]})
+
+
+def answered(share: str) -> None:
+    """The user allowed `share` again after taking it back."""
+    with _MU:
+        _dropped.discard(share)
+
+
+def allow_now(*names: str) -> None:
+    """For the work going on inside `allowing`, and the documents made there."""
+    _now.once = allowed_now() | set(names)
+
+
+def allowed_now() -> frozenset:
+    return frozenset(getattr(_now, "once", ()))
+
+
+@contextmanager
+def allowing(names):
+    """The shares `names` may be used by this thread meanwhile, besides those that may already."""
+    before = allowed_now()
+    _now.once = before | (set(names) - _dropped)
+    try:
+        yield
+    finally:
+        _now.once = before
+
+
+def of_document(method):
+    """A method of a document (or a component) during which it may use the shares the user allowed for it."""
+    @functools.wraps(method)
+    def with_its_shares(self, *args, **kwargs):
+        with allowing(self.shares_once):
+            return method(self, *args, **kwargs)
+    return with_its_shares
+
+
+def listed() -> list[dict]:
+    """The shares documents may use without asking: [{"share", "always": allowed for good, "used": the user has opened
+    or saved files there}]."""
+    from openswx.system import recent
+    lists = _lists()
+    always = set(lists["always"]) | _always
+    used = _seen | set(_read()) | ({share_of(p) for p in recent.paths()} - {None, DEVICE} - set(lists["forgotten"]) - _forgotten)
+    return [{"share": x, "always": x in always, "used": x in used} for x in sorted(always | used)]
+
+
+def forget(names) -> None:
+    """The user takes `names` back: documents ask about them again. Files in Recent stay there."""
+    names = set(names)
+    with _MU:
+        _always.difference_update(names)
+        _seen.difference_update(names)
+        _forgotten.update(names)
+        _dropped.update(names)
+        old, lists = _read(), _lists()
+        _write(path(), [x for x in old if x not in names])
+        _write(allowed_path(), {"always": [x for x in lists["always"] if x not in names],
+                                "forgotten": [*[x for x in lists["forgotten"] if x not in names], *sorted(names)][-LIMIT:]})
+
+
+@contextmanager
+def given(p):
+    """The user names the file `p` in a command: `with given(p) as stored:` around the work. Meanwhile this thread may
+    look at its share; once the work went through, the share is remembered. `stored`: the path for a document to keep."""
+    before = getattr(_now, "shares", frozenset())
+    _now.shares = before | shares_of(p)
+    try:
+        yield _plain(p)
+    finally:
+        _now.shares = before
+    remember(p)
+    note_file(_plain(p))
+
+
+def _known(share: str) -> bool:
+    from openswx.system import recent
+    if share in getattr(_now, "shares", ()) or share in _seen or share in _read():
+        return True
+    return share not in _forgotten and any(share_of(p) == share for p in recent.paths()) and share not in _lists()["forgotten"]
+
+
+def may_read(stored, owner=None, known: bool = True) -> bool:
+    """Whether the path `stored` in a document may be looked at. `owner`: the document (or its folder), whose own share
+    is allowed, as is one the user allowed when asked. known=False: only those, not the shares the user has used before."""
+    share = share_of(stored)
+    if share is None:
+        return True
+    if share == DEVICE:
+        return False
+    return (owner is not None and share in shares_of(owner)) or share in allowed_now() or share in _always \
+        or share in _lists()["always"] or (known and _known(share))
+
+
+def inside(p, folder: Path | None) -> bool:
+    """Whether `p` is in `folder` (an agent's workspace, resolved) once links are followed; None: no limit."""
+    if folder is None:
+        return True
+    try:
+        return Path(p).resolve().is_relative_to(folder)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+OUTSIDE = "it is outside the agent workspace"
+
+_parts: set[str] = set()  # the files that the documents the user opened or put together are made of, links followed
+
+
+def _file_key(stored) -> str | None:
+    """The file a path is, links followed; None for a path that may not be looked at (`may_read`) or is none."""
+    if not isinstance(stored, str) or not may_read(stored):
+        return None
+    try:
+        return os.path.normcase(Path(ordinary(stored)).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def note_file(p) -> None:
+    """The user opens the file `p`, puts it in a document or has it read for one: it may be read for that document from
+    now on, also when an agent edits it, and so may the files its Insert Part features name. Only for what the user asks
+    for by name (opening, recovering, inserting, replacing, refreshing from files), never for a rebuild, an undo or a
+    preview, which can be of a document an agent opened. Nothing is noted for an agent kept in a workspace."""
+    note_parts(None, p)
+
+
+def note_parts(content, *files) -> None:
+    """`note_file` for the files that Insert Part features name in `content`, the dictionary of a part or an assembly."""
+    from openswx.session import agent_workspace, workspace
+    if workspace() is None or agent_workspace() is not None:  # (no workspace: nothing is kept from an agent)
+        return
+    todo, seen = [content], set()
+
+    def note(stored) -> None:
+        key = _file_key(stored)
+        if key is None or key in seen:
+            return
+        seen.add(key)
+        _parts.add(key)
+        if key.lower().endswith((".oswprt", ".oswasm")):
+            try:
+                todo.append(json.loads(Path(key).read_text(encoding="utf-8")))
+            except (OSError, ValueError, RecursionError):  # (missing or damaged: said when it is built)
+                pass
+    for p in files:
+        note(str(p))
+    while todo:
+        d = todo.pop()
+        if not isinstance(d, dict):
+            continue
+        for f in d.get("features") if isinstance(d.get("features"), list) else ():
+            if isinstance(f, dict) and f.get("type") == "insert_part" and isinstance(f.get("params"), dict):
+                note(f["params"].get("path"))
+        todo += [c.get("part") for c in (d.get("components") if isinstance(d.get("components"), list) else ()) if isinstance(c, dict)]
+
+
+def may_insert(stored) -> bool:
+    """Whether a document may read the part file `stored`: always for the user; for an agent with a workspace a file in
+    it, or one of the user's (`note_file`)."""
+    from openswx.session import agent_workspace
+    if not isinstance(stored, str) or not may_read(stored):
+        return False
+    folder = agent_workspace()
+    return folder is None or inside(ordinary(stored), folder) or _file_key(stored) in _parts
+
+
+def why_not(stored, known: bool = True) -> str:
+    """Why `may_read` refused `stored`, for the message the user sees."""
+    from openswx.session import agent_workspace
+    share = share_of(stored)
+    if share == DEVICE:
+        return "it is stored as a device path, which openswx does not follow"
+    if agent_workspace() is not None:
+        return (f"it is on the network share {share}, outside the agent workspace: allowing the share would not let an "
+                f"agent read it")
+    if not can_ask(share):
+        return f"it is on a network share whose name openswx does not trust ({share!r}): open the file from there yourself"
+    return (f"it is on the network share {share}, which has not been allowed for it: the user can allow it when they open "
+            f"the file in openswx")

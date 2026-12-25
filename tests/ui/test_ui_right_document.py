@@ -16,6 +16,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOKEN = "ui-right-document-token-0123456789abcdefghijklmnopqrstu"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 
 HELPERS = """
 window.T = {
@@ -121,7 +122,7 @@ def browser():
 def tab(server, browser):
     page = browser.new_page(viewport={"width": 1400, "height": 800})
     page.set_default_timeout(15000)
-    page.goto(f"{server}/?token={TOKEN}")
+    page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function("window.app && window.app.version >= 0")
     page.evaluate(HELPERS)
     return page
@@ -828,7 +829,7 @@ def cloud_page(browser, tmp_path, monkeypatch):
         port = app.servers[0].sockets[0].getsockname()[1]
         page = browser.new_page(viewport={"width": 1400, "height": 800})
         page.set_default_timeout(15000)
-        page.goto(f"http://127.0.0.1:{port}/?token={TOKEN}")
+        page.goto(f"http://127.0.0.1:{port}/?token={TOKEN}&page={PAGE_KEY}")
         page.wait_for_function("window.app && window.app.version >= 0")
         page.evaluate(HELPERS)
         yield page

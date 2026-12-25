@@ -257,8 +257,52 @@ SOLIDWORKS' own mass properties as ground truth):
 - Rolling-ball fillets (BLENDED_EDGE, type 56): `range` = [-r, +r] metres; the spine is an INTERSECTION of
   the two supports offset by the range, and its chart often runs past a support's knot range: Parasolid
   evaluates B-surfaces there by continuing the end polynomials ("implicit extension", SURFACE_DATA unchanged).
-  Contact edges are INTERSECTIONs with BLEND_BOUND (59) surfaces; LIMITs of type `L` at chart ends are real
-  vertices for edges but artificial ends for spines.
+  Contact edges are INTERSECTIONs with BLEND_BOUND (59) surfaces; LIMITs of type `L` at chart ends are
+  artificial ends for spines. On the edges of the installed samples about 4170 of 6690 lie on a vertex (within
+  0.1 microns) and 730 more within a micron; the rest lie 1 micron to over 100 mm away and can be off the true curve.
+- A surface-parameter curve (type 137) on a plane stores both coordinates as
+  lengths in metres. A cylinder and a cone store angle and axial distance
+  (radians, metres). OCCT uses slant distance on a cone, requiring division
+  by the cosine of its half angle. Extrusions use section parameter and length,
+  revolutions use profile parameter then angle, and a sphere uses two angles.
+  A torus uses two angles as well (for a negative major radius see below).
+  On a B-surface (type 124) both coordinates are values in the surface's own
+  U and V knot ranges, with no unit and no scaling. The wall side of a sweep's
+  end ring is a straight line: one parameter stays at an end of its range (0 or 1
+  on the elbow, bottle, bolt and bike frame samples), the other runs across one
+  whole period, which can lie a period outside the knot range. These mappings
+  reproduce the stored 3D endpoints of trimmed parameter curves. The two fins can describe the same edge in these different
+  units, including closed end rings with no vertices.
+  An offset (type 60) of a B-surface has the parameters of its base: on 236
+  tolerant edges of the installed samples the trim on the offset meets the other
+  trim at both ends within the edge tolerance, and 206 follow it that closely all
+  along. Not covered: offsets of any other surface (none seen), and rolling-ball
+  blends (56), which are rebuilt here as a tube with parameters of its own. The
+  second trim of an edge on one of these is not used; the edge is projected onto
+  the surface instead.
+- A rolling-ball blend can have an unbounded hyperbolic intersection as its spine.
+  Its intersection chart samples the finite portion used by the blend.
+- A partial blend can use an arc of a closed intersection. The ordered chart points
+  can run across the parameter origin of the reconstructed intersection or the seam
+  of either support. In one fourfold pattern the same cone/cylinder intersection
+  appeared in four orientations. At one orientation the cone seam divided the chart
+  between two intersection curves. Rotating the cone's parameter origin recovered
+  one continuous curve through the same points.
+- On threads the chart can cross a cone seam several times. Consecutive groups
+  of points lie on separate intersection segments with coincident endpoints.
+  Concatenating those segments in chart order reproduces the intervening turns.
+- A blend spine can have several normal projections onto an extended B-surface.
+  The contact point lies one rolling radius from the spine. On a trimmed blend,
+  the nearest projection switched branches near an end while the projection at the
+  specified radius continued through the saved edge endpoints.
+- A tolerant ring edge with no vertices can carry one trimmed surface curve on
+  each fin. On capped sweeps the end plane has a closed quadratic spline and the
+  wall has a straight line across one period of its parameter domain. The two fins
+  traverse the ring in opposite directions. Their 3D traces can differ within the
+  stored tolerance.
+- A spindle torus (type 54) can have a negative major radius. For signed radius
+  R and minor radius r, the meridian is (R + r cos(v), r sin(v)). Replacing R
+  with its magnitude on that sheet maps (u,v) to (u + pi, pi - v), reversing orientation.
 - `.sldasm`: `swXmlContents/COMPINSTANCETREE` (plain XML) lists swFile (doc type, absolute path), swModel
   (configuration id, bounding box in m) and per-component swReference (swTransform: row-major 4x4 in m:
   three rows of [component axis, 0], then [translation, 1]; nested swModels for subassemblies).
@@ -370,6 +414,38 @@ SOLIDWORKS' own mass properties as ground truth):
 - `.sldprt`: `Contents/Config-<n>-Partition` holds a *partition* transmit (root WORLD, type 101) whose BODY
 
   nodes are the part's bodies; the second zlib stream in that record is a *deltas* transmit (rollback).
+
+- On a tolerant XT edge with no 3D curve, both fins can carry a TRIMMED_CURVE over an
+  SP_CURVE. The trims can have different parameterizations and opposite directions.
+  Their endpoints can differ within the edge tolerance. On a threaded cylinder one
+  trim ends exactly at both topological vertices while the other runs past the end
+  plane by a fraction of a micron. The positive fin need not be the closer one.
+  The reader builds the edge from the first trim it finds and attaches the other
+  one only when its 3D trace follows the edge from end to end within the edge's
+  tolerance (metres, like all lengths).
+
+- A spherical zone can have two circular boundary loops whose common axis differs
+  from the stored sphere's polar axis. A loop can visit a pole and immediately
+  retrace the same edge using the opposite fin. Such an excursion contributes
+  no boundary to the zone. The area between parallel cuts separated by h is
+  2πrh, independent of the sphere's parameterization.
+- A trimmed circle can have positive trim sense, negative basis sense and
+  decreasing parameters. Its arc follows the decreasing parameters. The shared
+  vertex can differ from the end of the arc by the stored vertex tolerance
+  (in metres), particularly at a cylinder intersection.
+  Decreasing parameters on a trimmed SP curve also reverse a closed ring
+  without vertices. This distinguishes complementary bands of a revolution.
+- A type 68 revolution can describe a spherical patch: the circular profile
+  is centred on the rotation axis and its plane contains that axis. The saved
+  profile can run through a pole interior to a boundary arc. Each half of the
+  full circle sweeps the whole sphere. The surface normal is profile direction x
+  rotation: outward on the half where the profile runs against the axis, inward
+  on the other. The start and end parameters bound the half in use. Where they are
+  null, the x axis points from the rotation axis to the profile's side (so on
+  every off-axis circular profile with an x axis in the installed samples).
+- A cone can have a one-fin loop naming only the vertex at the apex, with
+  no edge. This is a full turn at zero radius in the surface chart. It can
+  coexist with an outer trimming loop and a separate internal cutout.
 
 - Result: 16/16 parts (planes, cylinders, cones, spheres, tori, B-spline extrusions and revolutions, a drafted
 

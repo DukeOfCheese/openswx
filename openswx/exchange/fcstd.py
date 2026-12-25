@@ -19,6 +19,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from openswx.exchange import limits
+
 
 class FcstdError(ValueError):
     pass
@@ -31,11 +33,21 @@ def _open(path: str) -> zipfile.ZipFile:
         raise FcstdError(f"not a FreeCAD document: {exc}") from exc
 
 
-def _read_member(z: zipfile.ZipFile, name: str) -> bytes:
-    """A member's bytes: zipfile's own errors (bad CRC, corrupt stream, encrypted member) become FcstdError."""
+def _read_member(z: zipfile.ZipFile, name: str, budget: limits.Budget) -> bytes:
+    """A member's bytes: zipfile's own errors (bad CRC, corrupt stream, encrypted member) and a member over the size
+    limits become FcstdError. `budget`: what the document may still unpack to."""
     try:
-        return z.read(name)
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, zlib.error, RuntimeError) as exc:
+        return limits.read_member(z, name, budget)
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, zlib.error, RuntimeError, ValueError) as exc:
+        raise FcstdError(f"unreadable {name} in the archive: {exc}") from exc
+
+
+def _read_xml(z: zipfile.ZipFile, name: str, budget: limits.Budget) -> ET.Element:
+    """An XML member, parsed: FcstdError when it cannot be, or is larger than limits.MAX_XML."""
+    raw = _read_member(z, name, budget)
+    try:
+        return ET.fromstring(limits.check_xml(raw))
+    except ValueError as exc:
         raise FcstdError(f"unreadable {name} in the archive: {exc}") from exc
 
 
@@ -50,12 +62,13 @@ def _bool_property(obj, name: str) -> bool | None:
 
 def shape_files(path: str) -> list[tuple[str, str]]:
     """[(object name, B-rep file in the archive)] of the bodies to import."""
+    budget = limits.Budget()
     with _open(path) as z:
         names = set(z.namelist())
         if "Document.xml" not in names:
             raise FcstdError("not a FreeCAD document (no Document.xml inside)")
         try:
-            doc = ET.fromstring(_read_member(z, "Document.xml"))
+            doc = _read_xml(z, "Document.xml", budget)
         except ET.ParseError as exc:
             raise FcstdError(f"unreadable Document.xml: {exc}") from exc
         shapes, used = {}, set()
@@ -78,7 +91,7 @@ def shape_files(path: str) -> list[tuple[str, str]]:
         visible = None
         if "GuiDocument.xml" in names:
             try:
-                gui = ET.fromstring(_read_member(z, "GuiDocument.xml"))
+                gui = _read_xml(z, "GuiDocument.xml", budget)
                 visible = {vp.get("name") for vp in gui.iter("ViewProvider") if _bool_property(vp, "Visibility")}
             except (ET.ParseError, FcstdError):  # (no usable visibility list: fall back to the links)
                 visible = None
@@ -94,12 +107,12 @@ def read_fcstd(path: str):
     """(shape, notes): the visible solid bodies of a FreeCAD document as one shape."""
     from build123d import Compound, import_brep
     picked = shape_files(path)
-    solids, skipped = [], []
+    solids, skipped, budget = [], [], limits.Budget()
     with _open(path) as z, tempfile.TemporaryDirectory(prefix="openswx_fc_") as tmp:
         for i, (name, member) in enumerate(picked):
             f = Path(tmp) / f"shape{i}.brp"  # (a name of our own: nothing from the archive is used as a path)
             try:
-                f.write_bytes(_read_member(z, member))
+                f.write_bytes(_read_member(z, member, budget))
                 shape = import_brep(str(f))
             except Exception as exc:  # noqa: BLE001 - one unreadable shape does not lose the others
                 skipped.append(f"{name}: {exc}")

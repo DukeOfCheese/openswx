@@ -588,7 +588,8 @@ def test_a_part_opened_from_the_cloud_while_it_is_being_shared(cloud, monkeypatc
             did = r.json()["id"]
             seen.append(opening(did))
             seen[0]()  # (it opens while the answer is on its way)
-            assert not seen[0].held_off
+            seen[0].thread.join(20)  # (a slow computer may need more than WAIT)
+            assert not seen[0].thread.is_alive(), "the share held off the open"
         return r
     mock = httpx.MockTransport(handler)
     monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(

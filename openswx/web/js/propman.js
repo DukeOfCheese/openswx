@@ -911,7 +911,7 @@ export class PropertyManager {
   render() {
     const s = this.spec, v = this.values, root = this.root;
     root.innerHTML = "";
-    const head = el("div", "pm-head", `${icon(s.icon)}<span>${this.opts.title || s.title}</span>`);
+    const head = el("div", "pm-head", `${icon(s.icon)}<span>${escapeHtml(this.opts.title || s.title)}</span>`);
     const actions = el("div", "pm-actions");
     const ok = el("button", "pm-btn", icon("ok")); ok.title = "OK"; ok.onclick = () => this.opts.onOK?.(this.args());
     const cancel = el("button", "pm-btn", icon("cancel")); cancel.title = "Cancel"; cancel.onclick = () => this.opts.onCancel?.();

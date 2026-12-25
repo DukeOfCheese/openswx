@@ -37,7 +37,8 @@
   background: var(--chrome-2);
   margin: 4px 6px;
 }
-#modal {
+#modal,
+#ask {
   position: fixed;
   inset: 0;
   background: var(--scrim);
@@ -45,7 +46,8 @@
   place-items: center;
   z-index: 90;
 }
-#modal-box {
+#modal-box,
+#ask-box {
   background: var(--panel);
   border: 1px solid var(--chrome-2);
   border-radius: var(--r-pane);
@@ -159,6 +161,57 @@
   height: auto;
   box-shadow: none;
 }
+/* the question about network shares (mixins/shares.js), over whatever is open */
+#ask {
+  z-index: 110;
+}
+#ask-box {
+  min-width: min(340px, 94vw);
+  max-width: min(560px, 94vw);
+  outline: none;
+}
+#ask-box p {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+#ask-box .mb-foot {
+  flex-wrap: wrap;
+}
+.ask-share {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  min-width: 0;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-field);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.ask-share legend {
+  float: left; /* (inside the frame, as the text of the one-share question) */
+  width: 100%;
+  padding: 0;
+}
+.ask-name {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+.ask-files {
+  margin-top: 2px;
+  color: var(--text-2);
+}
+.ask-choices {
+  clear: both;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding-top: 8px;
+}
+.ask-err {
+  color: var(--err-fg);
+}
 #toasts {
   position: fixed;
   right: 40px;
@@ -186,6 +239,25 @@
 }
 .toast.agent {
   border-left-color: var(--brand);
+}
+/* an AI agent's question waits: stays until it is answered; `quiet`: just shown, a click goes to what is under it */
+#net-notice {
+  position: fixed;
+  right: 40px;
+  bottom: 150px; /* (above the view cube, clear of the toasts and the prompt line) */
+  z-index: 95; /* (over a dialog, under a question) */
+  overflow-wrap: anywhere;
+}
+@media (min-width: 900px) {
+  body:has(#taskpane:not(.collapsed)) #net-notice {
+    right: 298px; /* (beside the open task pane) */
+  }
+}
+#net-notice.quiet {
+  pointer-events: none;
+}
+#net-notice .btn {
+  margin-top: 6px;
 }
 @keyframes tin {
   from {

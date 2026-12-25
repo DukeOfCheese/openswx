@@ -3,6 +3,18 @@
 __version__ = "0.7.3"
 
 
+def _limit_maths_threads() -> None:
+    """numpy and scipy each bring an OpenBLAS that sets memory aside for every processor thread when it loads: about
+    1 GB on a computer with 16, nearly all of it never used. More than four threads do not make openswx's studies
+    faster. Runs before numpy loads; a number the user has set stays."""
+    import os
+    if not any(os.environ.get(k) for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")):
+        os.environ["OPENBLAS_NUM_THREADS"] = str(min(4, os.cpu_count() or 4))
+
+
+_limit_maths_threads()
+
+
 def _defer_sklearn() -> None:
     """build123d imports scikit-learn (DBSCAN, for STL primitive detection, which openswx never uses) when it
     loads: 1-2 s of every start. Until something actually uses it, stand-in modules take its place; the first

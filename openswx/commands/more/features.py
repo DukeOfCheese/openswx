@@ -5,7 +5,7 @@ from typing import Literal
 
 from openswx.core.document import DocumentError
 from openswx.core.geom import defeature_shape
-from openswx.commands.support import _edge, _face, _feat
+from openswx.commands.support import _edge, _face, _feat, _given_file
 from openswx.session import APP, Vec3, command
 
 
@@ -75,15 +75,18 @@ def fillet_xpert(edges: list[str], radius: float) -> dict:
 def insert_part(path: str, position: Vec3 | None = None, rotation_deg: Vec3 | None = None,
                 op: Literal["add", "cut"] = "add", merge: bool = True) -> dict:
     """Insert Part: bring another part file's body (.oswprt, STEP, Parasolid, .sldprt) into this part, linked
-    to the file (it updates on rebuild), placed by position and rotation (deg about X, Y, Z)."""
-    return _feat("insert_part", {"path": str(path), "position": position, "rotation": rotation_deg, "op": op, "merge": merge})
+    to the file (it updates on rebuild), placed by position and rotation (deg about X, Y, Z). Returns {feature, info,
+    model}, and a "warning" when files that a STEP file uses are not there."""
+    with _given_file(path) as file:
+        return _feat("insert_part", {"path": file, "position": position, "rotation": rotation_deg, "op": op, "merge": merge})
 
 
 @command(category="features")
 def mirror_part(path: str, plane: str = "Right", position: Vec3 | None = None) -> dict:
     """Mirror Part: a mirrored (opposite-hand) copy of another part file's body, about plane (Front / Top /
     Right or a plane name), linked to the file."""
-    return _feat("insert_part", {"path": str(path), "mirror": plane, "position": position, "merge": False})
+    with _given_file(path) as file:
+        return _feat("insert_part", {"path": file, "mirror": plane, "position": position, "merge": False})
 
 
 @command(category="features")
