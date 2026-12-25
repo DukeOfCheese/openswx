@@ -927,6 +927,7 @@ class AssemblyDocument:
             if getattr(doc, "path", None):
                 if getattr(doc, "dirty", False):
                     doc.save()
+                    doc.name = name  # (its tab's name, also when that is not the file's)
             else:
                 ext = ".oswasm" if getattr(doc, "kind", "part") == "assembly" else ".oswprt"
                 target = folder / f"{_file_name(name)}{ext}"
@@ -936,7 +937,9 @@ class AssemblyDocument:
                         f"save {name!r} to a file of its own first (activate_document, then save_part with a path), or "
                         f"save the assembly in another folder")
                 doc.save(str(target))
-                if doc.name != name:  # (Save As names a document after its file)
+                if doc.name in self.live_docs:
+                    doc.name = name  # (another open document has the file's name)
+                elif doc.name != name:  # (Save As names a document after its file)
                     self.live_docs[doc.name] = self.live_docs.pop(name)
                     for x in self._all_components():
                         if x.link == name:

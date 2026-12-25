@@ -100,7 +100,7 @@ def cosmetic_thread(face: str, label: str | None = None, length: float | None = 
 def defeature(max_hole_diameter: float | None = None, max_fillet_radius: float | None = None) -> dict:
     """Defeature: a simplified copy of the active part (or of the whole assembly) as a new part document:
     holes up to max_hole_diameter and fillets up to max_fillet_radius removed (defaults scale with the size),
-    for sharing a model without its details."""
+    for sharing a model without its details. Returns {document: its name, faces_before, faces_after, model}."""
     from openswx.core.document import PartDocument
     from openswx.core.features import encode_shape
     src = APP.active_doc
@@ -108,7 +108,7 @@ def defeature(max_hole_diameter: float | None = None, max_fillet_radius: float |
     if body is None:
         raise DocumentError("nothing to defeature")
     simple = defeature_shape(body, max_hole_diameter, max_fillet_radius)
-    name = f"{src.name}-Defeature"
+    name = APP.free_name(f"{src.name}-Defeature")
     doc = PartDocument(name)
     doc.add_feature("import", {"brep": encode_shape(simple)})
     APP.documents[name] = doc

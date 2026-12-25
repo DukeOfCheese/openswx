@@ -21,11 +21,11 @@ __all__ = ["new_assembly", "insert_component", "add_mate", "redefine_mate", "edi
 
 @command(category="assembly")
 def new_assembly(name: str | None = None) -> dict:
-    """Create a new assembly document (File > New > Assembly) and make it active."""
+    """Create a new assembly document (File > New > Assembly) and make it active. When a document named `name` is
+    open, the assembly gets the next free AssemN instead, as new_part does with PartN: see `name` in the result."""
     from openswx.core.assembly import AssemblyDocument
     APP.drop_throwaway()
-    APP._doc_counter += 1
-    name = name or f"Assem{APP._doc_counter}"
+    name = APP.new_name(name, "Assem")
     asm = AssemblyDocument(name)
     APP.documents[name] = asm
     APP.active = name

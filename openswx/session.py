@@ -166,13 +166,27 @@ class Application:
         if d is not None and self.is_throwaway(d):
             self.discard(self.active)
 
-    def new_document(self, name: str | None = None) -> PartDocument:
-        self.drop_throwaway()
+    def free_name(self, name: str, doc=None, taken=()) -> str:
+        """`name`, or `name (2)`, `name (3)`, ... while another open document than `doc` has it, or it is in `taken`."""
+        free, n = name, 1
+        while free in taken or self.documents.get(free, doc) is not doc:
+            n += 1
+            free = f"{name} ({n})"
+        return free
+
+    def new_name(self, name: str | None, kind: str) -> str:
+        """The name of a new document: the one asked for, or `kind` with the next number when there is none or an open
+        document has it."""
         self._doc_counter += 1
-        name = name or f"Part{self._doc_counter}"
+        name = name or f"{kind}{self._doc_counter}"
         while name in self.documents:
             self._doc_counter += 1
-            name = f"Part{self._doc_counter}"
+            name = f"{kind}{self._doc_counter}"
+        return name
+
+    def new_document(self, name: str | None = None) -> PartDocument:
+        self.drop_throwaway()
+        name = self.new_name(name, "Part")
         doc = PartDocument(name)
         doc.dirty = False
         self.documents[name] = doc

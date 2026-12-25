@@ -150,8 +150,18 @@ def _put(doc, was) -> None:
     if was is not None:
         doc.name = APP.name_of(was)
         _S.takes_place(doc, was, same=json.dumps(doc.to_dict()) == json.dumps(was.to_dict()))
+    wanted = doc.name
+    doc.name = wanted if was is not None else APP.free_name(wanted)  # (another file's document keeps its tab)
     APP.documents[doc.name] = doc
     APP.active = doc.name
+    if doc.name != wanted:  # (assemblies find an open part by its tab's name: they are told this one)
+        for asm in _local_assemblies():
+            if asm is not doc:
+                asm.follow_file(doc.path, doc.name)
+
+
+def _local_assemblies() -> list:
+    return [d for d in APP.documents.values() if getattr(d, "kind", "part") == "assembly" and not d.cloud]
 
 
 def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
@@ -433,7 +443,8 @@ def _same_file(a: Path, b) -> bool:
 @command(category="document")
 def save_part(path: str | None = None) -> dict:
     """Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the
-    extension is added when missing. Without path the document is written to the file it was opened from or last
+    extension is added when missing. The document is then named after the file (with a number when another open
+    document has that name). Without path the document is written to the file it was opened from or last
     saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without
     path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no
     saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's
@@ -479,6 +490,7 @@ def save_part(path: str | None = None) -> dict:
     links = _links(d)
     saved = d.save(path)
     _note_links(d, links)
+    d.name = APP.free_name(d.name, d)  # (named after its file, unless another open document has that name)
     if APP.active != d.name:
         APP.documents[d.name] = APP.documents.pop(APP.active)
         APP.active = d.name

@@ -36,6 +36,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A document no longer takes the place of another open one of the same name. Defeature used twice, New Assembly, opening
+  a file named like an open document and Save As under such a name now give the document a name with a number.
 - A script hears when a file was not opened, and saving with no document open no longer replaces a file with an empty part.
 - A recovered document says what could not be loaded with it.
 - A view-only link opens in a browser that has used openswx before.
