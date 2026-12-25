@@ -38,6 +38,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 - Typed sketch dimensions work again. A value typed for a dimension, a sketch fillet or chamfer or a conic turned the box
   red and changed nothing, in 0.7.3 too. The box still takes sums and units, such as 25.4*2, (10+2)/3 or 1in.
+- A number typed over a dimension driven by an equation now replaces the equation, as one Undo step. Before, it was
+  ignored without a message. The box shows the equation when it opens, and a notice says when an equation or the
+  value of another configuration was removed. An equation can also be typed for one configuration.
+- Pressing Enter in a box without typing keeps the exact size. The box shows rounded numbers and used to write them
+  back: in an inch document 40 mm became 40.005 mm.
+- Clearing an equation keeps the size it gave. The dimension used to go back to the number typed before the equation.
 - A sketch dimension driven by an equation, or with a value of its own in a configuration, shows the value it has.
 - The report of a contact study on a voxel mesh gives the load you applied. It said 0 N and a force balance far off. The
   reaction is also right when a gap closes on a face that is held, on both kinds of mesh.

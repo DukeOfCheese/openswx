@@ -463,7 +463,7 @@ export class Sketcher {
     const res = r?.result?.result; if (!res) return;
     if (this.app.docId() !== doc) return; // (the page has gone to another document: its dimension of that name is not this one)
     if (res.driven) { this.app.toast("This dimension would over-define the sketch, so it was added as a driven (reference) dimension."); return; }
-    this.openModify(e.x, e.y, res.dimension, res.value, spec.type === "angle", (v, sc, doc) => this.app.run("set_dimension", { dimension: res.dimension, value: v, configurations: sc }, { document: doc }), res.dimension);
+    this.openModify(e.x, e.y, res.dimension, res.value, spec.type === "angle", this.setDimension(res.dimension), res.dimension);
   }
 
   parallel(a, b) {
@@ -514,16 +514,26 @@ export class Sketcher {
     document.addEventListener("pointermove", mv); document.addEventListener("pointerup", up);
   }
 
+  // what the Modify box of a dimension does with a value or an equation; the reply says what that took away
+  setDimension(dimension) {
+    return async (value, configurations, doc) => {
+      const r = await this.app.run("set_dimension", { dimension, value, configurations }, { document: doc });
+      if (r.result?.notes) this.app.toast(r.result.notes.join(" "));
+    };
+  }
+
   // lengths shown/entered in document units, returned in mm. As in SOLIDWORKS the box takes arithmetic, a unit
   // ("1in", "25.4mm"), or "=" and an equation ("=\"width\"/2"), which links the dimension (target) to it.
-  openModify(x, y, title, value, isAngle, onOK, target = null) {
+  // equation: the one that drives it now, shown instead of the value.
+  openModify(x, y, title, value, isAngle, onOK, target = null, equation = null) {
     if (this.app.editBlocked?.()) return; // (view only: a dimension shown on the model is not changed)
     if (typeof isAngle === "function") { onOK = isAngle; isAngle = false; }
-    if (!isAngle && UNITS.f !== 1) { const cb = onOK, f = UNITS.f; onOK = (v, ...rest) => cb(v * f, ...rest); value = UNITS.len(+value); title = `${title} (${UNITS.name})`; }
+    const unit = isAngle ? 1 : UNITS.f;
+    if (unit !== 1) title = `${title} (${UNITS.name})`;
     this.closeModify();
     const box = el("div", ""); box.id = "modify";
     box.style.left = `${Math.min(x + 12, this.vp.w - 190)}px`; box.style.top = `${Math.min(y + 12, this.vp.h - 80)}px`;
-    const inp = el("input"); inp.value = (+value).toFixed(3).replace(/\.?0+$/, "");
+    const inp = el("input"); inp.value = equation || (value / unit).toFixed(3).replace(/\.?0+$/, "");
     const ok = el("button", "", icon("ok")), cancel = el("button", "", icon("cancel")), rebuild = el("button", "", icon("rebuild"));
     ok.title = "OK"; cancel.title = "Cancel"; rebuild.title = "Rebuild with this value";
     const row = el("div", "mrow"); row.append(ok, cancel, rebuild);
@@ -540,12 +550,18 @@ export class Sketcher {
     }
     this.app.graphics.append(box); inp.focus(); inp.select();
     const doc = this.app.docId();
+    let shown = inp.value.trim(), exact = equation || value; // (the box rounds: what was not typed over is not written back rounded)
     const apply = async (close) => {
-      if (target && inp.value.trim().startsWith("=")) { // an equation
-        await this.app.run("set_equation", { target, expression: inp.value.trim() }, { document: doc }).catch(() => {}); if (close) this.closeModify(); return;
-      }
-      const v = typedValue(inp.value, isAngle, UNITS.f); if (v === null) { inp.style.outlineColor = "red"; return; }
-      await onOK(v, scope ? scope() : undefined, doc); if (close) this.closeModify();
+      const text = inp.value.trim(), configs = scope ? scope() : undefined;
+      let v = exact;
+      if (text !== shown) {
+        if (target && text.startsWith("=")) v = text; // an equation
+        else if ((v = typedValue(text, isAngle, unit)) !== null) v *= unit;
+      } else if (target && (!scope || configs === "this")) { if (close) this.closeModify(); return; } // (as it is already)
+      if (v === null) { inp.style.outlineColor = "red"; return; }
+      try { await onOK(v, configs, doc); } catch { inp.style.outlineColor = "red"; return; } // (a message says why)
+      inp.style.outlineColor = ""; shown = text; exact = v;
+      if (close) this.closeModify();
     };
     ok.onclick = () => apply(true); cancel.onclick = () => this.closeModify(); rebuild.onclick = () => apply(false);
     inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") apply(true); if (e.key === "Escape") this.closeModify(); };
@@ -689,7 +705,7 @@ export class Sketcher {
       if (d.preview) { host.append(label); continue; }
       label.title = `${d.label || d.id}@${skName}`;
       if (this.app.selDims?.has(d.id)) label.classList.add("sel");
-      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.label || d.id}@${skName}`, value, d.type === "angle", (v, sc, doc) => this.app.run("set_dimension", { dimension: `${d.label || d.id}@${skName}`, value: v, configurations: sc }, { document: doc }), `${d.label || d.id}@${skName}`); };
+      const edit = () => { if (!d.driven) this.openModify(x, y, `${d.label || d.id}@${skName}`, value, d.type === "angle", this.setDimension(`${d.label || d.id}@${skName}`), `${d.label || d.id}@${skName}`, d.expr); };
       if (this.displayOnly) { label.onclick = (e) => { e.stopPropagation(); edit(); }; host.append(label); continue; }
       label.onpointerdown = (e) => this.dragDimLabel(e, d);
       label.onclick = (e) => { e.stopPropagation(); if (this.labelDragged) return; if (this.tool === "smart_dim") edit(); else this.app.selectDim(d.id, e.ctrlKey); };

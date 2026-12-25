@@ -68,7 +68,7 @@ def tool(page, name):
 
 def enter(page, text):
     """Types in the Modify box, as shown with its content selected, and presses Enter."""
-    page.locator("#modify input").wait_for()
+    page.locator("#modify > input").wait_for()
     page.keyboard.type(text)
     page.keyboard.press("Enter")
     page.locator("#modify").wait_for(state="detached")
@@ -95,6 +95,18 @@ def length(line):
     return math.dist(line["p1"], line["p2"])
 
 
+def enter_nothing(page):
+    """Presses Enter in the Modify box as it opened."""
+    page.locator("#modify > input").wait_for()
+    page.keyboard.press("Enter")
+    page.locator("#modify").wait_for(state="detached")
+    page.wait_for_function("!app.refreshing")
+
+
+def equations(page):
+    return [e["expression"] for e in page.evaluate("async () => (await T.run('get_equations')).result.equations")]
+
+
 RECTANGLE = ["sketch_rectangle", {"corner1": [0, 0], "corner2": [50, 30]}]
 
 
@@ -115,11 +127,11 @@ def test_a_dimension_is_typed_when_made_and_later(page):
     page.locator(".dim-label", has_text="60").wait_for()
     # what is no value stays in the box, marked, and nothing changes
     page.locator(".dim-label", has_text="60").dblclick()
-    page.locator("#modify input").wait_for()
+    page.locator("#modify > input").wait_for()
     for wrong in ("80+", "1/0", "alert(1)", "2 3", ""):
-        page.locator("#modify input").fill(wrong)
+        page.locator("#modify > input").fill(wrong)
         page.keyboard.press("Enter")
-        assert "red" in page.locator("#modify input").get_attribute("style")
+        assert "red" in page.locator("#modify > input").get_attribute("style")
     page.keyboard.press("Escape")
     assert page.locator("#modify").count() == 0 and lines(page) == pytest.approx((60, 30))
 
@@ -131,9 +143,100 @@ def test_a_dimension_shows_the_value_its_equation_gives(page):
     page.locator(".dim-label", has_text="80").wait_for()
     assert drawn(page)[1] == ["80"]
     page.locator(".dim-label").dblclick()
-    page.locator("#modify input").wait_for()
-    assert page.locator("#modify input").input_value() == "80"
+    page.locator("#modify > input").wait_for()
+    assert page.locator("#modify > input").input_value() == "=80"  # (the box shows what drives it)
+    enter_nothing(page)
+    assert equations(page) == ["=80"] and lines(page) == pytest.approx((80, 30))
+
+
+def test_a_number_typed_over_an_equation_wins(page):
+    """=80 and later 60 stayed 80, without a word."""
+    sketch(page, RECTANGLE)
+    dimension(page, (20, 0), (20, 8), text="=80")
+    page.locator(".dim-label", has_text="80").dblclick()
+    enter(page, "60")
+    assert lines(page) == pytest.approx((60, 30)) and equations(page) == []
+    page.locator("#toasts, .toast").filter(has_text="equation").first.wait_for()
+    page.locator(".dim-label", has_text="60").wait_for()
+    page.evaluate("async () => { await T.run('undo'); await app.refresh(); }")
+    assert lines(page) == pytest.approx((80, 30)) and equations(page) == ["=80"]
+    # a formula that cannot be worked out stays in the box, marked
+    page.locator(".dim-label", has_text="80").dblclick()
+    page.locator("#modify > input").wait_for()
+    page.keyboard.type('="nothing"*2')
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#modify input').style.outlineColor === 'red'")
     page.keyboard.press("Escape")
+    assert equations(page) == ["=80"]
+    assert len(page.said) == 1 and "400" in page.said.pop()  # (the browser notes the refused request)
+
+
+def test_a_value_typed_for_one_configuration(page):
+    sketch(page, RECTANGLE)
+    dimension(page, (20, 0), (20, 8), text="=80")
+    page.evaluate("async () => { await T.run('add_configuration', {name: 'Long'}); await app.refresh(); }")
+    page.locator(".dim-label", has_text="80").dblclick()
+    enter(page, "100")  # (the box offers this configuration first)
+    page.locator(".dim-label", has_text="100").wait_for()
+    assert equations(page) == ["=80"]
+    page.locator(".dim-label", has_text="100").dblclick()
+    assert page.locator("#modify > input").input_value() == "100"  # (no equation drives it here)
+    enter(page, "=50+60")
+    page.locator(".dim-label", has_text="110").dblclick()
+    assert page.locator("#modify > input").input_value() == "=50+60"
+    page.locator("#modify select").select_option("all")  # as it is, but for all of them
+    page.locator("#modify button[title=OK]").click()
+    page.locator("#modify").wait_for(state="detached")
+    page.evaluate("async () => { await T.run('activate_configuration', {name: 'Default'}); await app.refresh(); }")
+    page.locator(".dim-label", has_text="110").wait_for()
+    assert equations(page) == ["=50+60"]
+
+
+def test_enter_without_typing_changes_no_size(page):
+    """The boxes round: 40 mm showed as 1.575 in, and Enter made that the size (40.005 mm)."""
+    page.evaluate("async () => { await T.run('set_units', {units: 'in'}); await app.refresh(); }")
+    sketch(page, ["sketch_rectangle", {"corner1": [0, 0], "corner2": [40, 30]}])
+    page.evaluate("""async () => { await T.run('sketch_dimension', {sketch: 'Sketch1', kind: 'length', refs: ['Line5'], value: 40}); await app.refresh(); }""")
+    undo = page.evaluate("async () => { await T.run('sketch_move_dimension', {sketch: 'Sketch1', dimension: 'D1', position: [20, 8]}); await app.refresh(); return app.version; }")
+    page.locator(".dim-label").dblclick()
+    assert page.locator("#modify > input").input_value() == "1.575"
+    enter_nothing(page)
+    assert lines(page)[0] == pytest.approx(40, abs=1e-9)
+    assert page.evaluate("app.version") == undo  # (no step to undo either)
+    # the other lengths typed in the same box: the size is the exact one, whatever the box shows
+    page.evaluate("() => { app.skFilletR = 5; app.skChamferD = 4; }")
+    tool(page, "Sketch Fillet")
+    assert page.locator("#modify > input").input_value() == "0.197"
+    enter_nothing(page)
+    tool(page, "Sketch Chamfer")
+    assert page.locator("#modify > input").input_value() == "0.157"
+    enter_nothing(page)
+    assert page.evaluate("[app.skFilletR, app.skChamferD]") == [5, 4]
+
+
+def test_enter_without_typing_keeps_an_angle(page):
+    sketch(page, ["sketch_line", {"start": "ORIGIN", "end": [50, 0]}], ["sketch_line", {"start": "ORIGIN", "end": [40, 25]}])
+    dimension(page, (30, 0), (24, 15), (35, 9), text="100/3")
+    page.locator(".dim-label").dblclick()
+    assert page.locator("#modify > input").input_value() == "33.333"
+    enter_nothing(page)
+    stored = page.evaluate("async () => (await T.run('get_feature', {name: 'Sketch1'})).result.params.sketch.dimensions[0].value")
+    assert stored == pytest.approx(100 / 3, abs=1e-12)
+
+
+def test_enter_in_a_feature_panel_keeps_the_size(page):
+    page.evaluate("""async (made) => { await T.run('set_units', {units: 'in'}); await T.run('create_sketch', {plane: 'Front'});
+        await T.run(made[0], {sketch: 'Sketch1', ...made[1]}); await T.run('extrude', {sketch: 'Sketch1', depth: 40});
+        await T.run('fillet', {edges: [(await T.run('get_topology')).result.edges[0].id], radius: 5}); await app.refresh(); }""", RECTANGLE)
+    for name, key, mm in (("Boss-Extrude1", "depth", 40), ("Fillet1", "radius", 5)):
+        page.evaluate("(name) => { setTimeout(() => app.editFeature(name)); }", name)
+        box = page.locator(f"input[data-number={key}]")
+        box.wait_for()
+        assert float(box.input_value()) == pytest.approx(mm / 25.4, abs=1e-6)
+        box.press("Enter")
+        box.wait_for(state="detached")
+        page.wait_for_function("!app.refreshing")
+        assert page.evaluate("async ([name, key]) => (await T.run('get_feature', {name})).result.params[key]", [name, key]) == mm
 
 
 def test_an_inch_document_takes_inches_and_other_units(page):
