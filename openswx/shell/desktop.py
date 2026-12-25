@@ -178,8 +178,18 @@ class DesktopApi:
         except S.CommandError as exc:
             return {"ok": False, "error": str(exc)}
 
-    def save_as(self):
-        d = S.APP.active_doc
+    def _writes(self, document=None):
+        """The document a save or an export is for: the one the page means (its open_id), else the active one. Settled
+        before the dialog opens: another client can activate another document while the user picks the file."""
+        if document is None:
+            return S.APP.active_doc
+        d = S.APP.find(document)
+        if d is None:
+            raise S.CommandError(S.NOT_OPEN)
+        return d
+
+    def save_as(self, document=None):
+        d = self._writes(document)
         ext = ".oswasm" if getattr(d, "kind", "part") == "assembly" else ".oswprt"
         from openswx.exchange import formats
         path = self._dialog("save", f"{d.name}{ext}", (f"openswx document (*{ext})", *formats.dialog_filters(export=True)))
@@ -188,13 +198,13 @@ class DesktopApi:
         fmt = formats.by_extension(Path(path).suffix)
         try:
             if fmt is not None and fmt.export:  # Save As a STEP, STL, a plugin's format...: an export
-                return {"ok": True, "result": S.call("export_file", {"path": path, "format": fmt.id}, "ui")}
-            return {"ok": True, "result": S.call("save_part", {"path": path}, "ui")}
+                return {"ok": True, "result": S.call("export_file", {"path": path, "format": fmt.id}, "ui", S.open_id(d))}
+            return {"ok": True, "result": S.call("save_part", {"path": path}, "ui", S.open_id(d))}
         except (S.CommandError, OSError) as exc:  # (OSError: a folder that cannot be written, say)
             return {"ok": False, "error": str(exc)}
 
-    def export(self, fmt):
-        d = S.APP.active_doc
+    def export(self, fmt, document=None):
+        d = self._writes(document)
         from openswx.exchange import formats
         spec = formats.by_id(fmt)
         ext = "igs" if fmt == "iges" else (spec.extensions[0].lstrip(".") if spec is not None else fmt)
@@ -203,32 +213,32 @@ class DesktopApi:
         if not path:
             return {"cancelled": True}
         try:
-            return {"ok": True, "result": S.call("export_file", {"path": path, "format": fmt}, "ui")}
+            return {"ok": True, "result": S.call("export_file", {"path": path, "format": fmt}, "ui", S.open_id(d))}
         except S.CommandError as exc:
             return {"ok": False, "error": str(exc)}
 
-    def save_drawing(self):
-        d = S.APP.active_doc
+    def save_drawing(self, document=None):
+        d = self._writes(document)
         path = self._dialog("save", f"{d.name}.svg", ("SVG drawing (*.svg)",))
         if not path:
             return {"cancelled": True}
         try:
-            return {"ok": True, "result": S.call("create_drawing", {"path": path}, "ui")}
+            return {"ok": True, "result": S.call("create_drawing", {"path": path}, "ui", S.open_id(d))}
         except S.CommandError as exc:
             return {"ok": False, "error": str(exc)}
 
-    def export_drawing(self, fmt: str = "pdf"):
-        d = S.APP.active_doc
+    def export_drawing(self, fmt: str = "pdf", document=None):
+        d = self._writes(document)
         types = {"pdf": "PDF (*.pdf)", "dxf": "DXF (*.dxf)", "dwg": "DWG (*.dwg)", "svg": "SVG drawing (*.svg)"}
         path = self._dialog("save", f"{d.name}.{fmt}", (types.get(fmt, types["pdf"]),))
         if not path:
             return {"cancelled": True}
         try:
-            return {"ok": True, "result": S.call("export_drawing", {"path": path, "format": fmt}, "ui")}
+            return {"ok": True, "result": S.call("export_drawing", {"path": path, "format": fmt}, "ui", S.open_id(d))}
         except S.CommandError as exc:
             return {"ok": False, "error": str(exc)}
 
-    def save_render(self, url: str):
+    def save_render(self, url: str, document=None):
         """Save the PNG from Render Tools through the native dialog. The window has no downloads."""
         import base64
         from openswx.system import safefile
@@ -240,7 +250,7 @@ class DesktopApi:
             png = b""
         if header != "data:image/png;base64" or not png.startswith(b"\x89PNG\r\n\x1a\n"):
             return {"ok": False, "error": "Render Tools did not produce a PNG image."}
-        path = self._dialog("save", f"{S.APP.active_doc.name}-render.png", ("PNG image (*.png)",))
+        path = self._dialog("save", f"{self._writes(document).name}-render.png", ("PNG image (*.png)",))
         if not path:
             return {"cancelled": True}
         try:
@@ -249,13 +259,13 @@ class DesktopApi:
             return {"ok": False, "error": safefile.why(exc)}
         return {"ok": True, "result": {"saved": path}}
 
-    def save_image(self):
+    def save_image(self, document=None):
         import base64
-        d = S.APP.active_doc
+        d = self._writes(document)
         path = self._dialog("save", f"{d.name}.png", ("PNG image (*.png)",))
         if not path:
             return {"cancelled": True}
-        png = S.get_view_image("isometric", 1600, 1200)["png_base64"]
+        png = S.call("get_view_image", {"view": "isometric", "width": 1600, "height": 1200}, "ui", S.open_id(d))["png_base64"]
         with open(path, "wb") as fh:
             fh.write(base64.b64decode(png))
         return {"ok": True, "result": {"saved": path}}

@@ -111,8 +111,10 @@ def drop_test_run(height: float, impact_faces: list[str], direction: Vec3 = (0, 
 def fatigue_run(cycles: float = 1e6, loading: Literal["reversed", "zero_based"] = "reversed", scale: float = 1.0) -> dict:
     """Fatigue study on the last static result (simulation_run): the stress cycles `cycles` times, fully
     reversed or zero-to-peak, scaled by `scale`. S-N curve from the material's tensile strength; returns the
-    shortest life, Miner damage, fatigue factor of safety; fatigue_results plots life per vertex."""
-    from openswx.analysis.fea_more import fatigue_life
+    shortest life, Miner damage, fatigue factor of safety; fatigue_results plots life per vertex. In an assembly
+    each component's stress is held against its own material, and the numbers are those of the component with the
+    shortest life, named in `governing`; components_without_tensile_strength lists those that could not be judged."""
+    from openswx.analysis.fea_more import fatigue_by_material, fatigue_life
     from openswx.commands.support import _sim_doc
     cached = getattr(APP, "sim_result", None)
     doc = _sim_doc()
@@ -120,7 +122,10 @@ def fatigue_run(cycles: float = 1e6, loading: Literal["reversed", "zero_based"] 
         raise DocumentError("run the static study first (the model changed since the last run)")
     key = _study_key(doc)
     try:
-        r = fatigue_life(cached[1]["_grid"]["vm"], doc.material or {}, cycles, loading, scale)
+        if cached[1].get("_materials"):
+            r = fatigue_by_material(cached[1], cached[1]["_materials"], cycles, loading, scale)
+        else:
+            r = fatigue_life(cached[1]["_grid"]["vm"], doc.material or {}, cycles, loading, scale)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
     APP.fatigue_result = (key, cached[1], r)

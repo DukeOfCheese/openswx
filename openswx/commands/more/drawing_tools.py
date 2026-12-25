@@ -5,7 +5,7 @@ import json
 from typing import Literal
 
 from openswx.core.document import DocumentError
-from openswx.session import Vec2, command
+from openswx.session import AnnotationUnit, Vec2, command
 
 
 @command(category="drawing")
@@ -29,15 +29,20 @@ def drawing_add_weld_symbol(x: float, y: float, leader: Vec2,
                             type: Literal["fillet", "v_groove", "square", "bevel", "plug", "spot", "u_groove", "j_groove"] = "fillet",
                             side: Literal["arrow", "other", "both"] = "arrow", size: str | float | None = None,
                             length: str | float | None = None, all_around: bool = False, field: bool = False,
-                            process: str | None = None, layer: str | None = None) -> dict:
+                            process: str | None = None, layer: str | None = None, unit: AnnotationUnit | None = None) -> dict:
     """Weld symbol: reference line from (x, y) sheet mm with an arrow to the joint at `leader`; the weld's
     symbol on the arrow side, the other side or both; size and length; all-around and field-weld marks;
-    process (e.g. 'MIG') in the tail."""
-    from openswx.commands.support import _drawing_edit, _next_ann
+    process (e.g. 'MIG') in the tail. A size or length given as a number is in `unit`, by default the document's
+    unit, and is shown converted when the document's unit is another one; one given as text ('1/4', '50-100') is
+    shown as it is."""
+    from openswx.commands.support import _drawing_edit, _drawing_unit, _next_ann
+    unit = _drawing_unit(unit)
 
     def f(st):
         it = {"id": _next_ann(st, "Weld"), "x": x, "y": y, "leader": leader, "type": type, "side": side, "size": size,
               "length": length, "all_around": all_around, "field": field, "process": process, "layer": layer}
+        if any(isinstance(v, (int, float)) for v in (size, length)):
+            it["unit"] = unit
         st.setdefault("welds", []).append(it)
         return it
     return {"weld": _drawing_edit(f, annotations=True)}

@@ -1,0 +1,1056 @@
+"""What the shop makes from the numbers openswx gives: toolpaths, cut lists, bend lengths, fits, safety factors
+and tolerances. Every expected value is worked out by hand from the geometry or the standard."""
+import json
+import math
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from build123d import Align, Box, Cylinder, Pos
+
+from openswx import session as S
+from openswx.manufacturing import cam
+
+call = S.call
+LOW = (Align.CENTER, Align.CENTER, Align.MIN)
+
+
+def block(name, w, d, h):
+    """A w x d x h block with one corner at the origin."""
+    call("new_part", {"name": name})
+    call("create_sketch", {"plane": "Front"})
+    call("sketch_rectangle", {"sketch": "Sketch1", "corner1": [0, 0], "corner2": [w, d]})
+    call("extrude", {"sketch": "Sketch1", "depth": h})
+
+
+# --- CAM: the stock around the part is cut away
+
+def removed(r):
+    """Volume the simulated tools took out of the stock box (the raster holds the height left per cell)."""
+    grid, _part, stock = r["_raster"]
+    return float(-stock[np.isfinite(stock)].sum()) * grid.cell ** 2
+
+
+@pytest.mark.parametrize("args", [
+    {}, {"tool_diameter": 10}, {"tool_diameter": 16, "tolerance": 0.25}, {"stock_margin": 0.5, "tolerance": 0.25},
+    {"stock_margin": 2.0}, {"leave": 1.0}, {"leave": 0.0}, {"setup": "-Z"}, {"setup": "+X"}, {"setup": "-X"},
+    {"setup": "+Y"}, {"setup": "-Y"}])
+def test_the_stock_around_a_block_is_cut_away(args, tmp_path):
+    """Stock less block is what has to go: 62 x 42 x 21 - 60 x 40 x 20 = 6684 mm3 with the defaults."""
+    block("Block", 60, 40, 20)
+    out = call("cam_generate", args)
+    r, m = S.APP.cam_result[2], args.get("stock_margin", 1.0)
+    w, d, h = {"X": (20, 40, 60), "Y": (60, 20, 40), "Z": (60, 40, 20)}[args.get("setup", "+Z")[1]]
+    want = (w + 2 * m) * (d + 2 * m) * (h + 1) - w * d * h
+    assert removed(r) == pytest.approx(want, abs=2 * (w + d) * (h + 1) * r["cell"])  # a cell along the outline
+    assert out["verification"]["material_left_mm3"] <= 2 * (w + d) * h * r["cell"]
+    assert out["verification"]["gouge_mm"] == 0 and out["warnings"] == []
+
+    # the program itself: the tool's edge stays off the block, and rapid moves across are above the stock
+    call("cam_gcode", {"path": str(tmp_path / "block.nc")})
+    pos, rad = {"X": 0.0, "Y": 0.0, "Z": 99.0}, r["tool_diameter"] / 2
+    for line in (tmp_path / "block.nc").read_text().splitlines():
+        words = dict(re.findall(r"([XYZ])(-?[\d.]+)", line)) if re.match(r"G(0|1|43) ", line) else {}
+        if not words:
+            continue
+        new = {**pos, **{k: float(v) for k, v in words.items()}}
+        if line.startswith("G0 ") and (new["X"], new["Y"]) != (pos["X"], pos["Y"]):
+            assert min(pos["Z"], new["Z"]) > 0  # (z = 0 is the top of the stock)
+        if line.startswith("G1 ") and new["Z"] < -1 - 1e-6:
+            for t in np.linspace(0, 1, 9):
+                x, y = (pos[a] + (new[a] - pos[a]) * t for a in "XY")
+                gap = math.hypot(max(m - x, 0, x - m - w), max(m - y, 0, y - m - d))
+                assert gap >= rad - 1e-3, line  # (the program has three decimals)
+        pos = new
+
+
+def test_cam_says_how_much_the_tool_cannot_reach():
+    """A 6 mm tool leaves (1 - pi/4) r2 = 1.931 mm2 in each corner of a pocket, and cannot enter a 4 mm slot."""
+    base = Box(60, 40, 10, align=LOW)
+    r = cam.generate(base - Pos(0, 0, 4) * Box(30, 20, 6, align=LOW))
+    corners = 4 * (1 - math.pi / 4) * 9 * 6
+    assert len(r["warnings"]) == 1 and "does not fit" in r["warnings"][0]
+    assert float(r["warnings"][0].split()[0]) == pytest.approx(corners, abs=4 * 6 * 6 * r["cell"] / 2)
+    r = cam.generate(base - Pos(0, 0, 4) * Box(30, 4, 6, align=LOW))
+    assert float(r["warnings"][0].split()[0]) == pytest.approx(30 * 4 * 6, rel=0.02)
+    # a boss: nothing the tool cannot reach, whatever the tool
+    boss = base + Pos(0, 0, 10) * Cylinder(8, 8, align=LOW)
+    for d in (3, 6, 20):
+        r = cam.generate(boss, tool_diameter=d, tolerance=0.2)
+        want = 62 * 42 * 19 - 60 * 40 * 10 - math.pi * 64 * 8
+        assert r["warnings"] == [] and removed(r) == pytest.approx(want, abs=(200 * 11 + 2 * math.pi * 8 * 8) * 0.2)
+
+
+def test_cam_warns_of_overhangs_and_of_steps_on_slopes():
+    base = Box(60, 40, 10, align=LOW)
+    from build123d import Rot
+    r = cam.generate(base - Pos(0, 0, 5) * Rot(90, 0, 0) * Cylinder(2, 60))  # a cross hole, seen from above
+    assert len(r["warnings"]) == 1 and "another setup" in r["warnings"][0]
+    assert float(r["warnings"][0].split()[0]) == pytest.approx(math.pi * 4 * 40, rel=0.02)
+
+    # a 5 to 20 mm high wedge: the 3 mm levels leave steps of 1.5 mm on average, less what the bottom 0 to 1 do
+    from build123d import Polyline, extrude, make_face, Location
+    side = make_face(Polyline((0, 0), (60, 0), (60, 5), (0, 20), (0, 0))).moved(Location((0, 0, 0), (90, 0, 0)))
+    r = cam.generate(extrude(side, amount=40, dir=(0, 1, 0)))
+    # levels -3, -6 ... -15 over a surface from -1 to -16: one 2 mm step, four of 3 mm, one of 1 mm, slope 1 in 4
+    steps = ((3 ** 2 - 1 ** 2) + 4 * 3 ** 2 + 1 ** 2) / 2 * 4 * 40
+    assert len(r["warnings"]) == 1 and "sloped" in r["warnings"][0]
+    assert float(r["warnings"][0].split()[0]) == pytest.approx(steps, rel=0.03)
+    cam.finish_3d(r, 6, "ball", stepover=0.6)
+    # nothing is left to say about the slope; the ball goes over the edge of the upright end, which is warned
+    # of whether or not the wall's place on the raster makes it cut in (here it does not)
+    assert len(r["warnings"]) == 1 and "can cut up to" in r["warnings"][0] and "is left" not in r["warnings"][0]
+    assert r["verification"]["material_left_mm3"] < 0.02 * steps
+
+
+def test_cam_cuts_a_floor_just_above_a_level():
+    """A floor 0.02 mm above a 3 mm level was skipped by the finishing, which left the roughing allowance on it."""
+    part = Box(60, 40, 10, align=LOW) + Pos(-15, 0, 10) * Box(30, 40, 1.98, align=LOW)
+    r = cam.generate(part)
+    assert -2.98 in r["levels"] and r["verification"]["max_left_mm"] == 0
+
+
+def test_cam_drills_only_what_it_can_reach():
+    """A counterbore on the far side is not drilled through the part, and the web between two holes stays."""
+    base = Box(60, 40, 10, align=LOW)
+    cbore = base - Pos(0, 0, -1) * Cylinder(1.5, 40, align=LOW) - Pos(0, 0, 5) * Cylinder(2.5, 40, align=LOW)
+    r = cam.generate(cbore, setup="-Z")
+    assert [h["diameter"] for h in r["holes"]] == [3.0] and r["verification"]["gouge_mm"] == 0
+    web = base - Pos(0, 0, 7) * Cylinder(2.5, 10, align=LOW) - Pos(0, 0, -1) * Cylinder(2.5, 4, align=LOW)
+    r = cam.generate(web)
+    assert r["holes"][0]["depth"] == pytest.approx(3) and r["verification"]["gouge_mm"] == 0
+
+
+def test_the_drill_comes_down_at_rapid_above_what_the_mill_left():
+    """The 3 mm hole starts at the floor of a 5 mm square pocket the 6 mm tool cannot enter: R is above the part."""
+    part = Box(60, 40, 10, align=LOW) - Pos(0, 0, 5) * Box(5, 5, 9, align=LOW) - Cylinder(1.5, 40)
+    r = cam.generate(part)
+    assert r["operations"][-1]["cycles"][0]["r"] == pytest.approx(-1 + 1)
+
+
+def cuts(r, kind=None):
+    """(from, to) of every cutting move in the mill's operations, or in those of one kind: stock coordinates."""
+    out = []
+    for op in r["operations"]:
+        last = None
+        for how, p in op.get("moves", []) if kind in (None, op["kind"]) else []:
+            p = np.array(p, float)
+            if how != "rapid" and last is not None:
+                out.append((last, p))
+            last = p
+    return out
+
+
+def along(moves, step=0.05):
+    """Points no further apart than step on those moves."""
+    return np.vstack([a + (b - a) * np.linspace(0, 1, max(2, math.ceil(np.linalg.norm(b - a) / step) + 1))[:, None]
+                      for a, b in moves])
+
+
+@pytest.mark.parametrize("diameter, tolerance", [(3, 0.2), (6, 0.25), (10, 0.3)])
+def test_the_finishing_pass_does_not_nick_a_round_boss(diameter, tolerance):
+    """The raster's outline ran inside the true circle in places: a 3 mm tool cut 0.03 mm into an 8 mm radius."""
+    boss = Box(60, 40, 10, align=LOW) + Pos(0, 0, 10) * Cylinder(8, 8, align=LOW)
+    r = cam.generate(boss, tool_diameter=diameter, tolerance=tolerance)
+    q = along(cuts(r))
+    q = q[(q[:, 2] < -1.01) & (q[:, 2] > -8.99)]  # beside the boss: its top is at -1, the plate's at -9
+    assert len(q) and np.hypot(q[:, 0] - 31, q[:, 1] - 21).min() >= 8 + diameter / 2 - 1e-3
+    assert r["warnings"] == []
+
+
+@pytest.mark.parametrize("diameter", [4, 6])
+def test_the_levels_on_a_dome_stay_outside_it(diameter):
+    """At a depth h under the top of a 16 mm sphere it is sqrt(2 16 h - h^2) wide: the tool's edge stays outside that.
+    The mesh of a curved face lies inside the face, by up to 0.07 mm here."""
+    from build123d import Sphere
+    r = cam.generate(Box(60, 40, 6, align=LOW) + (Sphere(16) & Box(60, 40, 40, align=LOW)), tool_diameter=diameter)
+    q = along(cuts(r))
+    q = q[(q[:, 2] < -1.01) & (q[:, 2] > -10.99)]  # (the plate's top is 10 mm under the dome's)
+    h = -1 - q[:, 2]
+    assert len(q) and (np.hypot(q[:, 0] - 31, q[:, 1] - 21) - np.sqrt(32 * h - h ** 2)).min() >= diameter / 2 - 1e-3
+
+
+@pytest.mark.parametrize("at", [0.0, 0.05, 0.1, 0.13])  # against the raster: on a cell's centre, or between two
+def test_a_wall_thinner_than_the_raster_stays(at):
+    """A 0.15 mm wall between two 8 mm deep pockets (cells of 0.2 mm) was milled away when no cell centre fell on it."""
+    part = (Box(60, 40, 12, align=LOW) - Pos((at - 28) / 2, 0, 4) * Box(28 + at, 30, 8, align=LOW)
+            - Pos((at + 28.15) / 2, 0, 4) * Box(27.85 - at, 30, 8, align=LOW))
+    assert part.volume == pytest.approx(60 * 40 * 12 - (56 - 0.15) * 30 * 8)
+
+    def beside(moves):  # (how far the tool's axis is from the wall, z), below the wall's top at z = -1
+        q = along(moves)
+        q = q[(q[:, 2] < -1.001) & (np.abs(q[:, 1] - 21) < 11.9)]
+        return np.maximum(np.maximum(at + 31 - q[:, 0], q[:, 0] - at - 31.15), 0), q[:, 2]
+    r = cam.generate(part)
+    assert r["cell"] > 0.15 and beside(cuts(r))[0].min() >= 3 - 1e-3
+    for tool in ("flat", "ball"):
+        cam.finish_3d(r, 6, tool)
+        away, z = beside(cuts(r, "finish3d"))
+        over = away < 1.5
+        top = -1.0 if tool == "flat" else -1 - 3 + np.sqrt(9 - away[over] ** 2)
+        assert np.all(z[over] >= top - 1.0)  # (a raster surface: steep faces are followed to about a cell across)
+
+
+def test_the_warning_after_a_3d_finish_names_what_is_left_to_do():
+    """It recommended the finish that had just been done, and gave the roughing tool's diameter."""
+    from build123d import Sphere
+    dome = Box(60, 40, 6, align=LOW) + (Sphere(16) & Box(60, 40, 40, align=LOW))
+    r = cam.generate(dome)
+    assert len(r["warnings"]) == 1 and "cam_finish_3d" in r["warnings"][0]
+    cam.finish_3d(r, 6, "flat", stepover=3)  # steps on the slope
+    assert len(r["warnings"]) == 1 and "after the 3D finish" in r["warnings"][0]
+    assert "cam_finish_3d" not in r["warnings"][0] and "smaller stepover" in r["warnings"][0]
+
+    pocket = Box(60, 40, 10, align=LOW) - Pos(0, 0, 4) * Box(30, 20, 6, align=LOW)
+    r = cam.generate(pocket)
+    assert "the 6 mm flat end mill does not fit" in r["warnings"][0]
+    cam.finish_3d(r, 3, "flat")
+    assert "the 3 mm flat end mill does not fit" in r["warnings"][0]
+
+
+@pytest.mark.parametrize("tool, direction, tolerance", [("ball", "x", 0.2), ("ball", "y", 0.2), ("flat", "x", 0.2), ("flat", "x", 0.1)])
+def test_the_3d_finish_says_how_far_it_can_cut_into_a_wall(tool, direction, tolerance):
+    """The path crosses a wall on the raster and cut 0.31 mm into this one, under a text that said it could not. How deep
+    the tool's side is in the wall follows from the block's own flat sides, along the path."""
+    x0, x1, y0, y1 = 21.137, 41.137, 12.579, 29.879  # the block on the plate; its top is at -1, the plate's at -13
+    part = Box(50, 50, 8, align=LOW) + Pos((x0 + x1) / 2 - 26, (y0 + y1) / 2 - 26, 8) * Box(x1 - x0, y1 - y0, 12, align=LOW)
+    r = cam.generate(part, tolerance=tolerance)
+    assert not [w for w in r["warnings"] if "can cut up to" in w]
+    cam.finish_3d(r, 6, tool, direction=direction)
+    q = along(cuts(r, "finish3d"))
+    away = np.hypot(np.maximum(np.maximum(x0 - q[:, 0], q[:, 0] - x1), 0), np.maximum(np.maximum(y0 - q[:, 1], q[:, 1] - y1), 0))
+    under = -1 - q[:, 2]  # the block's top over the tool's tip: a ball is its full width from 3 mm up
+    wide = np.full(len(q), 3.0) if tool == "flat" else np.sqrt(9 - (3 - np.clip(under, 0, 3)) ** 2)
+    into = np.where((under > 1e-6) & (away > 0), wide - away, 0.0).max()
+    (said,) = [float(re.search(r"up to ([\d.]+) mm", w).group(1)) for w in r["warnings"] if "can cut up to" in w]
+    assert 0.5 * tolerance < into <= said == pytest.approx(2 * tolerance)
+
+
+def test_the_3d_finish_of_a_gentle_slope_has_no_warning_about_walls():
+    """A cone at 45 degrees on a plate: nothing steep."""
+    from build123d import Cone
+    r = cam.generate(Box(50, 50, 8, align=LOW) + Pos(0, 0, 8) * Cone(14, 4, 10, align=LOW))
+    cam.finish_3d(r, 6, "ball")
+    assert not [w for w in r["warnings"] if "can cut up to" in w]
+
+
+def test_roughing_reaches_round_the_part_with_the_stock_it_leaves():
+    """3 mm of stock around the block and 2 to leave: the 6 mm tool's centre goes 5 mm from the block, 2 mm outside
+    the stock, all the way round and down to the last level."""
+    r = cam.generate(Box(60, 40, 10, align=LOW), leave=2.0, stock_margin=3.0)
+    q = along(cuts(r, "rough"))
+    q = q[q[:, 2] <= min(r["levels"]) + 1e-6]
+    assert q[:, :2].min(axis=0) == pytest.approx([-2, -2], abs=1.1) and (q[:, :2].min(axis=0) <= -2).all()
+    assert q[:, :2].max(axis=0) == pytest.approx([68, 48], abs=1.1) and (q[:, :2].max(axis=0) >= 48).all()
+    gap = np.hypot(np.maximum(np.maximum(3 - q[:, 0], q[:, 0] - 63), 0), np.maximum(np.maximum(3 - q[:, 1], q[:, 1] - 43), 0))
+    assert gap.min() >= 5 - 1e-3
+
+
+def test_a_ring_around_a_pin_as_high_as_the_part_is_not_drilled():
+    """The pin fills the hole's axis right up to its top: a drill there would go through the pin."""
+    ring = Box(60, 40, 12, align=LOW) - Pos(0, 0, 6) * Cylinder(8, 20, align=LOW) + Cylinder(3, 12, align=LOW)
+    r = cam.generate(ring)
+    assert r["holes"] == [] and r["verification"]["gouge_mm"] == 0
+
+
+def test_the_wall_is_finished_in_one_pass_a_level():
+    """Round a 60 x 40 block the 6 mm tool's centre goes 2 (60 + 40) + 2 pi 3 = 218.8 mm; it went round twice."""
+    r = cam.generate(Box(60, 40, 20, align=LOW))
+    for z in (-6.0, -12.0, -21.0):
+        way = sum(np.linalg.norm(b[:2] - a[:2]) for a, b in cuts(r, "finish") if a[2] == b[2] == z)
+        assert way == pytest.approx(200 + 6 * math.pi, abs=1)
+    assert r["verification"]["material_left_mm3"] == 0
+
+
+# --- weldment cut list: the bar to order, not the sketch line
+
+def frame(points, closed=True, **member):
+    """A structural member (20 mm square tube unless told otherwise) along a run of lines."""
+    call("new_part", {"name": "Frame"})
+    sk = call("create_sketch", {"plane": "Front"})["sketch"]
+    for a, b in zip(points, points[1:] + points[:1] if closed else points[1:]):
+        call("sketch_line", {"sketch": sk, "start": a, "end": b})
+    return call("structural_member", {"sketch": sk, "width": 20, "thickness": 2, **member})["feature"]
+
+
+def cut_list():
+    return [(i["length"], i["qty"], i["end_angles"]) for i in call("weldment_cut_list", {})["items"]]
+
+
+def test_the_cut_list_gives_the_length_to_order(tmp_path):
+    rect = [[0, 0], [200, 0], [200, 100], [0, 100]]
+    for profile in ("square_tube", "pipe", "solid_bar", "angle"):  # 10 mm more at each end, out to the corner
+        frame(rect, profile=profile, height=20)
+        assert cut_list() == [(pytest.approx(120, abs=1e-3), 2, [45, 45]), (pytest.approx(220, abs=1e-3), 2, [45, 45])]
+    path = str(tmp_path / "frame.oswprt")
+    call("save_part", {"path": path})
+    call("close_document", {"name": "Frame"})
+    call("open_part", {"path": path})
+    assert [i[0] for i in cut_list()] == pytest.approx([120, 220], abs=1e-3)  # worked out again when a file opens
+
+    frame(rect, corner="none")  # butted at the sketch points
+    assert cut_list() == [(100, 2, [0, 0]), (200, 2, [0, 0])]
+    frame(rect[:3], closed=False)  # two sides: one mitered corner, two square ends
+    assert cut_list() == [(110, 1, [0, 45]), (210, 1, [0, 45])]
+    # an equilateral triangle: half of 20 mm over tan 30 more at each end, cut 60 degrees from square
+    h = 150 * math.sqrt(3)
+    frame([[0, 0], [300, 0], [150, h]])
+    (length, n, ends), = cut_list()
+    assert n == 3 and ends == [60, 60] and length == pytest.approx(300 + 2 * 10 / math.tan(math.radians(30)), abs=1e-3)
+
+
+def test_the_cut_list_of_trimmed_and_copied_members():
+    """A bar cut in two by the bar it crosses is two pieces: (100 - 10) / 2 = 45 mm each, cut square."""
+    def bar(a, b, width, profile="solid_bar", thickness=1):
+        sk = call("create_sketch", {"plane": "Front"})["sketch"]
+        call("sketch_line", {"sketch": sk, "start": a, "end": b})
+        return call("structural_member", {"sketch": sk, "profile": profile, "width": width, "thickness": thickness,
+                                          "merge": False})["feature"]
+    call("new_part", {"name": "Cross"})
+    bar([-50, 0], [50, 0], 10)
+    S.APP.doc.edit_feature(bar([0, -50], [0, 50], 10), {"trim": True})
+    assert cut_list() == [(45, 2, [0, 0]), (100, 1, [0, 0])]
+    # a 10 mm pipe shaped to sit on a 40 mm round bar: its sides reach down to sqrt(20^2 - 5^2) from the axis
+    call("new_part", {"name": "Cope"})
+    bar([-50, 0], [50, 0], 40, "pipe", 0)
+    S.APP.doc.edit_feature(bar([0, 0], [0, 80], 10, "pipe"), {"trim": True})
+    assert cut_list() == [(pytest.approx(80 - math.sqrt(375), abs=1e-3), 1, [0, None]), (100, 1, [0, 0])]
+
+
+def bar(a, b, trim=False, **kw):
+    """A structural member along one line in the open part, not merged with what is there."""
+    sk = call("create_sketch", {"plane": "Front"})["sketch"]
+    call("sketch_line", {"sketch": sk, "start": a, "end": b})
+    f = call("structural_member", {"sketch": sk, "merge": False, **{"width": 10, "thickness": 1, **kw}})["feature"]
+    if trim:
+        S.APP.doc.edit_feature(f, {"trim": True})
+    return f
+
+
+def bodies():
+    return sorted(round(b.volume, 1) for b in S.APP.doc.body.solids())
+
+
+HOLLOW = 40 ** 2 - 36 ** 2  # mm2 of the 40 x 40 x 2 tube the others run into; a 10 x 10 x 1 tube has 36
+
+
+def test_the_stub_inside_a_hollow_member_is_cut_off_too():
+    """A tube from the axis of a 40 mm tube outwards: 100 - 20 = 80 mm. The 18 mm left between the walls inside was
+    a second piece in the model and in the list."""
+    call("new_part", {"name": "Butt"})
+    bar([-100, 0], [100, 0], profile="square_tube", width=40, thickness=2)
+    bar([0, 0], [0, 100], trim=True)
+    assert cut_list() == [(80, 1, [0, 0]), (200, 1, [0, 0])]
+    assert bodies() == pytest.approx([36 * 80, HOLLOW * 200])
+
+    call("new_part", {"name": "Through"})  # crossing it: one piece on each side
+    bar([-100, 0], [100, 0], profile="square_tube", width=40, thickness=2)
+    bar([0, -100], [0, 100], trim=True)
+    assert cut_list() == [(80, 2, [0, 0]), (200, 1, [0, 0])]
+    assert bodies() == pytest.approx([36 * 80, 36 * 80, HOLLOW * 200])
+
+    call("new_part", {"name": "Pipes"})  # equal pipes: the saddle reaches back to the axis, so 100 mm
+    bar([-100, 0], [100, 0], profile="pipe", width=40, thickness=2)
+    bar([0, 0], [0, 100], profile="pipe", width=40, thickness=1, trim=True)
+    assert cut_list() == [(100, 1, [0, None]), (200, 1, [0, 0])] and len(bodies()) == 2
+
+
+def test_members_that_belong_inside_or_between_others_stay():
+    call("new_part", {"name": "Posts"})  # a rail through two posts: outside, between and outside
+    for x in (0, 200):
+        bar([x, -100], [x, 100], profile="square_tube", width=40, thickness=2)
+    bar([-100, 0], [300, 0], trim=True)
+    assert cut_list() == [(80, 2, [0, 0]), (160, 1, [0, 0]), (200, 2, [0, 0])]
+
+    call("new_part", {"name": "Telescope"})  # a tube along inside a wider one touches nothing: whole
+    bar([0, 0], [200, 0], profile="square_tube", width=40, thickness=2)
+    bar([50, 0], [300, 0], trim=True)
+    assert cut_list() == [(250, 1, [0, 0]), (200, 1, [0, 0])]
+
+    call("new_part", {"name": "Pinned"})  # the same with a 10 mm bar through both at x = 100: 45 mm inside stays
+    bar([0, 0], [200, 0], profile="square_tube", width=40, thickness=2)
+    bar([100, -30], [100, 30], profile="solid_bar", height=10)
+    bar([50, 0], [300, 0], trim=True)
+    assert cut_list() == [(60, 1, [0, 0]), (45, 1, [0, 0]), (195, 1, [0, 0]), (200, 1, [0, 0])]
+
+    call("new_part", {"name": "Spreader"})  # a brace put across inside the tube, wall to wall: 36 mm
+    bar([-100, 0], [100, 0], profile="square_tube", width=40, thickness=2)
+    bar([0, -19], [0, 19], trim=True)
+    assert cut_list() == [(36, 1, [0, 0]), (200, 1, [0, 0])]
+
+
+@pytest.mark.parametrize("angle", [8, 20, 25, 40, 90, 150])
+def test_a_sharp_corner_is_mitred_to_its_point(angle):
+    """20 mm tubes meeting at an angle reach 10 / tan(angle / 2) past the sketch point, cut 90 - angle / 2 degrees from
+    square. Below about 28 degrees they stopped at 40 mm. The miter takes off what it adds: A L each, A = 144 mm2."""
+    t = math.radians(angle)
+    frame([[400, 0], [0, 0], [400 * math.cos(t), 400 * math.sin(t)]], closed=False, merge=False)
+    assert cut_list() == [(pytest.approx(400 + 10 / math.tan(t / 2), abs=1e-3), 2, [0, pytest.approx(90 - angle / 2, abs=0.01)])]
+    assert S.APP.doc.body.volume == pytest.approx(2 * 144 * 400, rel=1e-6)
+
+
+def test_a_corner_too_sharp_to_mitre_is_refused():
+    t = math.radians(4)
+    with pytest.raises(S.CommandError, match="meet at 4 degrees: too sharp for a miter"):
+        frame([[400, 0], [0, 0], [400 * math.cos(t), 400 * math.sin(t)]], closed=False)
+
+
+Z, C = ([[0, 0], [0, 100], [200, 100], [200, 200]], [[500, 0], [500, 100], [700, 100], [700, 0]])
+
+
+def middles(**member):
+    """[(quantity, turn)] of the 200 mm middle members of a Z-frame and a C-frame, which are cut 45 degrees at both
+    ends: parallel cuts in the Z, long points on one side in the C."""
+    call("new_part", {"name": "ZC"})
+    for points in (Z, C):
+        sk = call("create_sketch", {"plane": "Front"})["sketch"]
+        for a, b in zip(points, points[1:]):
+            call("sketch_line", {"sketch": sk, "start": a, "end": b})
+        call("structural_member", {"sketch": sk, "merge": False, "width": 20, "thickness": 2, **member})
+    return sorted((i["qty"], i["turn"]) for i in call("weldment_cut_list", {})["items"] if i["length"] == 220)
+
+
+@pytest.mark.parametrize("member", [{}, {"profile": "pipe"}, {"profile": "solid_bar", "height": 20}])
+def test_a_z_and_a_c_are_not_the_same_piece(member):
+    """No way of turning a bar makes parallel cuts into opposed ones, whatever the profile."""
+    assert middles(**member) == [(1, 0), (1, 180)]
+
+
+def test_pieces_share_a_row_when_one_can_be_turned_into_the_other():
+    """The two uprights of a Z-frame, and the four sides of a square frame, are the same piece turned over or about."""
+    frame(Z, closed=False, merge=False)
+    assert cut_list() == [(110, 2, [0, 45]), (220, 1, [45, 45])]
+    frame([[0, 0], [200, 0], [200, 200], [0, 200]])
+    assert cut_list() == [(220, 4, [45, 45])]
+
+
+@pytest.mark.parametrize("profile, width, height, legs, rows", [
+    ("square_tube", 20, 20, (200, 200), [(210, 4)]), ("pipe", 20, 20, (200, 200), [(210, 4)]),
+    ("rect_tube", 40, 20, (210, 200), [(220, 2), (220, 2)])])
+def test_a_miter_across_the_other_side_of_a_flat_profile_is_another_piece(profile, width, height, legs, rows):
+    """Two right-angled corners, one lying flat and one standing. A square tube or a pipe turns a quarter from one to
+    the other. A 40 x 20 tube is cut across its 20 mm side in one (10 mm more than the 210 mm line) and across its 40
+    in the other (20 more than 200): the same length and angles, but not the same piece."""
+    call("new_part", {"name": "Ls"})
+    for y, L, (dy, dz) in ((0, legs[0], (1, 0)), (600, legs[1], (0, 1))):
+        sk = call("create_3d_sketch", {"points": [[0, y, 0], [L, y, 0], [L, y + L * dy, L * dz]]})["sketch"]
+        call("structural_member", {"sketch": sk, "merge": False, "profile": profile, "width": width, "height": height,
+                                   "thickness": 2})
+    assert cut_list() == [(length, n, [0, 45]) for length, n in rows]
+
+
+# --- sheet metal: an edge flange's bend
+
+def test_the_cut_list_dialog_shows_the_end_cuts():
+    """A Z (parallel cuts) and a picture frame's side have the same length and angles: only the turn tells them apart."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    web = Path(S.__file__).parent / "web" / "js"
+    items = [{"end_angles": [45, 45], "turn": 180}, {"end_angles": [45, 45], "turn": 0}, {"end_angles": [0, 22.5], "turn": None},
+             {"end_angles": [0, None], "turn": None}]
+    code = f"import {{ cutEnds }} from {json.dumps((web / 'lib' / 'helpers.js').as_uri())}; console.log(JSON.stringify({json.dumps(items)}.map(cutEnds)))"
+    r = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == ["Ends: 45° and 45°, turned 180°", "Ends: 45° and 45°, turned 0°", "Ends: square and 22.5°",
+                                    "Ends: square and shaped to fit"]
+    dialog = (web / "mixins" / "tree.js").read_text(encoding="utf-8").split("async cutList()")[1].split("rotateComponentDialog")[0]
+    assert "cutEnds(i)" in dialog
+
+
+@pytest.mark.parametrize("angle, radius, length, flip", [(90, 2, 30, False), (60, 3, 12.5, True)])
+def test_the_bend_of_a_flange_on_a_short_edge(angle, radius, length, flip, tmp_path):
+    """An L-shaped sheet, 2 mm thick, K 0.5: the flange stands on its 40 mm step, not on the full 60 mm side."""
+    call("new_part", {"name": "Bracket"})
+    sk = call("create_sketch", {"plane": "Front"})["sketch"]
+    pts = [[0, 0], [100, 0], [100, 40], [80, 40], [80, 60], [0, 60]]
+    for a, b in zip(pts, pts[1:] + pts[:1]):
+        call("sketch_line", {"sketch": sk, "start": a, "end": b})
+    call("base_flange", {"sketch": sk, "thickness": 2, "bend_radius": 2, "k_factor": 0.5})
+    sheet = (100 * 60 - 20 * 20) * 2
+    edge = next(e["id"] for e in call("get_topology", {})["edges"] if abs(e["length"] - 40) < 1e-6
+                and e["point"][0] == pytest.approx(100) and e["point"][2] == pytest.approx(2))
+    call("edge_flange", {"edge": edge, "length": length, "angle": angle, "bend_radius": radius, "flip": flip})
+    phi = math.radians(angle)
+    assert call("get_mass_properties", {})["volume"] == pytest.approx(
+        sheet + 40 * 2 * (phi * (radius + 1) + length), rel=1e-6)
+    (bend,) = call("sheet_metal_info", {})["bends"]
+    allowance = phi * (radius + 0.5 * 2)
+    assert (bend["length"], bend["angle"], bend["allowance"]) == (length, pytest.approx(angle), pytest.approx(allowance))
+    flat = call("flatten", {})
+    (bend,) = flat["bends"]
+    assert math.dist(*bend["flat_line"]) == pytest.approx(40)
+    assert [p[0] for p in bend["flat_line"]] == pytest.approx([100 + allowance / 2] * 2)
+    assert flat["bounding_box"]["max"][0] == pytest.approx(100 + allowance + length, abs=1e-5)
+    assert call("get_mass_properties", {})["volume"] == pytest.approx(sheet + 40 * 2 * (allowance + length), rel=1e-6)
+
+
+# --- ISO 286 fits
+
+def test_m6_holes_over_250_mm_follow_the_standards_special_case():
+    """ISO 286-1 table 3: ES of M is -ei(m) + delta, but note 4 sets M6 over 250 up to 315 mm to -9, not -11.
+    The neighbouring sizes and classes follow the rule (values from the table and its delta columns)."""
+    def hole(size, cls):
+        h = call("fit_calculator", {"size": size, "hole": cls, "shaft": "h6"})["hole"]
+        return round(h["upper"] * 1000), round(h["lower"] * 1000)
+    assert hole(250.1, "M6") == hole(300, "M6") == hole(315, "M6") == (-9, -9 - 32)
+    assert hole(250, "M6") == (-17 + 9, -17 + 9 - 29)
+    assert hole(315.1, "M6") == (-21 + 11, -21 + 11 - 36)
+    assert hole(300, "M7") == (-20 + 20, -52) and hole(300, "M8") == (-20 + 29, 9 - 81)
+    assert hole(300, "K6") == (-4 + 9, 5 - 32) and hole(300, "N6") == (-34 + 9, -25 - 32)
+    assert hole(300, "P6") == (-56 + 9, -47 - 32)
+
+
+# --- a study of several materials: each against its own yield strength
+
+def pulled_bars(*bars):
+    """Bars along x, side by side and apart: (name, material, width, force in N), 50 long and 10 deep, each held at
+    one end and pulled at the other, so the stress in each is force / (10 x width)."""
+    for name, material, width, _force in bars:
+        call("new_part", {"name": name})
+        sk = call("create_sketch", {"plane": "Right"})["sketch"]
+        call("sketch_rectangle", {"sketch": sk, "corner1": [0, 0], "corner2": [width, 10]})
+        call("extrude", {"sketch": sk, "depth": 50})
+        call("set_material", {"name": material})
+    call("new_assembly", {"name": "Rig"})
+    for k, (name, *_rest) in enumerate(bars):
+        call("insert_component", {"source": name, "position": [0, 40 * k, 0]})
+    faces = [f for f in call("get_topology", {})["faces"] if f["type"] == "plane"]
+    for name, _material, _width, force in bars:
+        mine = [f for f in faces if f["id"].startswith(name)]
+        call("simulation_add_fixture", {"face": next(f["id"] for f in mine if f["normal"][0] < -0.99)})
+        call("simulation_add_force", {"face": next(f["id"] for f in mine if f["normal"][0] > 0.99), "force": [force, 0, 0]})
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_the_safety_factor_pairs_each_material_with_its_own_stress(mesh, tmp_path):
+    """Steel at 40 MPa and aluminium at 10 MPa: the steel governs with its own yield strength over 40, not the
+    aluminium's. (The clamped ends raise the peak a little over force / area, hence the tolerance.)"""
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    pulled_bars(("Steel", "AISI 1020", 5, 2000), ("Alu", "6061-T6 (SS)", 10, 1000))
+    steel, alu = (S.APP.documents[n].material["yield_strength"] for n in ("Steel", "Alu"))
+    assert steel / 40 < alu / 10 and alu < steel
+    r = call("simulation_run", {"element_size": 2.5, "mesh": mesh})
+    assert r["governing"]["component"].startswith("Steel") and r["yield_strength"] == steel
+    assert r["governing"]["max_von_mises"] == pytest.approx(r["max_von_mises"])
+    assert r["factor_of_safety"] == pytest.approx(steel / r["max_von_mises"])
+    assert r["factor_of_safety"] == pytest.approx(steel / 40, rel=0.25)
+    probes = call("simulation_probe", {"points": [[25, 2.5, 5], [25, 45, 5]]})["probes"]
+    assert [p["component"].split("-")[0] for p in probes] == ["Steel", "Alu"]
+    assert [p["factor_of_safety"] for p in probes] == pytest.approx([steel / 40, alu / 10], rel=0.03)
+    path = tmp_path / "study.html"
+    assert call("simulation_report", {"path": str(path)})["factor_of_safety"] == r["factor_of_safety"]
+    text = path.read_text(encoding="utf-8")
+    assert "set by Steel" in text and f"yield strength {alu:.4g} MPa" in text
+
+
+def test_the_weaker_material_can_govern_below_the_highest_stress():
+    """Steel at 40 MPa, aluminium at 35: the highest stress is in the steel, the lowest margin in the aluminium."""
+    pulled_bars(("Steel", "AISI 1020", 5, 2000), ("Alu", "6061-T6 (SS)", 10, 3500))
+    alu = S.APP.documents["Alu"].material["yield_strength"]
+    r = call("simulation_run", {"element_size": 2.5, "mesh": "voxel"})
+    assert r["governing"]["component"].startswith("Alu") and r["yield_strength"] == alu
+    assert r["governing"]["max_von_mises"] < r["max_von_mises"]
+    assert r["factor_of_safety"] == pytest.approx(alu / 35, rel=0.25)
+
+
+def test_one_material_in_every_component_gives_the_plain_factor():
+    pulled_bars(("One", "AISI 1020", 5, 2000), ("Two", "AISI 1020", 10, 1000))
+    r = call("simulation_run", {"element_size": 2.5, "mesh": "voxel"})
+    assert r["factor_of_safety"] == S.APP.documents["One"].material["yield_strength"] / r["max_von_mises"]
+
+
+def two_bars(mesh, how, poisson=(0.0, 0.0), h=5.0, soft_first=True, force=6000.0):
+    """Two 10 x 10 x 40 bars, 69 and 207 GPa, bonded end to end (pulled by `force`) or side by side (each pulled in
+    proportion to its stiffness, so both stretch the same): the static result."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    soft = Box(10, 10, 40, align=LOW)
+    stiff = (Pos(0, 0, 40) if how == "end" else Pos(10, 0, 0)) * Box(10, 10, 40, align=LOW)
+    regions, yields = [(soft, 1.0, 1.0, poisson[0]), (stiff, 3.0, 1.0, poisson[1])], [("Soft", 30.0), ("Stiff", 350.0)]
+    if not soft_first:
+        regions, yields = regions[::-1], yields[::-1]
+    body = Compound([soft, stiff]) if mesh == "tetrahedral" else soft.fuse(stiff)
+
+    def ends(z):
+        return [f for f in body.faces() if abs(f.center().Z - z) < 1e-6 and abs(f.normal_at().Z) > 0.99]
+    top = ends(80 if how == "end" else 40)
+    share = [1.0] if len(top) == 1 else [0.25 if f.center().X < 5 else 0.75 for f in top]
+    loads = [(f, (0, 0, force * k)) for f, k in zip(top, share)]
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    return solve(body, {"elastic_modulus": 69000.0, "poisson": poisson[0], "yield_strength": 30.0}, ends(0), loads, h,
+                 regions=regions, yields=yields)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("soft_first", [True, False])
+def test_two_materials_bonded_end_to_end(mesh, soft_first):
+    """F / A = 60 MPa in both, and F L / A (1 / E1 + 1 / E2) long: exact in one dimension (no lateral strain)."""
+    r = two_bars(mesh, "end", soft_first=soft_first)
+    assert r["max_displacement"] == pytest.approx(60 * 40 * (1 / 69000 + 1 / 207000), rel=1e-6)
+    assert r["max_von_mises"] == pytest.approx(60, rel=1e-6)
+    assert r["factor_of_safety"] == pytest.approx(30 / 60, rel=1e-6) and r["governing"]["component"] == "Soft"
+
+
+def test_the_stress_beside_a_joint_is_not_averaged_over_it():
+    """Side by side the stresses are 6000 / 100 / 4 = 15 and 45 MPa. The mean of the two at the joint, 30, would put
+    the soft bar's factor at 30 / 30 = 1 and not at 30 / 15 = 2."""
+    r = two_bars("tetrahedral", "side")
+    assert r["max_von_mises"] == pytest.approx(45, rel=1e-6)
+    assert r["governing"]["component"] == "Soft" and r["governing"]["max_von_mises"] == pytest.approx(15, rel=1e-6)
+    assert r["factor_of_safety"] == pytest.approx(2, rel=1e-6)
+
+
+@pytest.mark.parametrize("first", [69000.0, 200000.0])
+def test_a_round_bar_of_two_materials_in_the_voxel_mesh(first):
+    """The cells cut by the round surface belong to the bar they are part of, also where their centre is outside it:
+    they were all given the first material. F / A (L1 / E1 + L2 / E2), 3000 N on 5 mm radius, over the middle 60 mm."""
+    from openswx.analysis import fea
+    low = Cylinder(5, 40, align=LOW)
+    high = Pos(0, 0, 40) * low
+    second = 269000.0 - first
+    body = low.fuse(high)
+    ends = [next(f for f in body.faces() if abs(f.center().Z - z) < 1e-6 and abs(f.normal_at().Z) > 0.99) for z in (0, 80)]
+    r = fea.solve_static(body, {"elastic_modulus": first, "poisson": 0.3, "yield_strength": 200.0}, [ends[0]],
+                         [(ends[1], (0, 0, 3000))], 2.0, regions=[(low, 1.0), (high, second / first)])
+    g = r["_grid"]
+    P = g["sys"]["coords"]
+    low_end, high_end = (np.average(g["U"][(abs(P[:, 2] - z) < 1e-6) & (np.hypot(P[:, 0], P[:, 1]) < 5), 2]) for z in (10, 70))
+    assert high_end - low_end == pytest.approx(3000 / (math.pi * 25) * (30 / first + 30 / second), rel=0.015)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_each_component_has_its_own_poisson_ratio(mesh):
+    """Two bars apart under 60 MPa narrow by nu sigma / E over 10 mm: 0.1 and 0.4 were both taken as 0.1."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    a = Box(10, 10, 60, align=LOW)
+    b = Pos(30, 0, 0) * a
+    body = Compound([a, b])
+
+    def ends(z):
+        return [f for f in body.faces() if abs(f.center().Z - z) < 1e-6 and abs(f.normal_at().Z) > 0.99]
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    r = solve(body, {"elastic_modulus": 70000.0, "poisson": 0.1, "yield_strength": 200.0}, ends(0),
+              [(f, (0, 0, 6000)) for f in ends(60)], 5.0, regions=[(a, 1.0, 1.0, 0.1), (b, 2.0, 1.0, 0.4)],
+              yields=[("A", 200.0), ("B", 200.0)])
+    g = r["_grid"]
+    P = g["coords"] if mesh == "tetrahedral" else g["sys"]["coords"]
+    for x, nu, E in ((0, 0.1, 70000), (30, 0.4, 140000)):
+        half = [np.average(g["U"][(abs(P[:, 0] - x - side) < 1e-6) & (abs(P[:, 2] - 30) < 6), 0]) for side in (-5, 5)]
+        assert half[0] - half[1] == pytest.approx(nu * 60 / E * 10, rel=0.01)
+
+
+def test_fatigue_uses_each_components_own_material():
+    """Steel and aluminium at 300 and 150 MPa, fully reversed. S = a N^b through 0.9 Su at 1000 cycles and the endurance
+    limit: 0.5 Su at 1e6 for steel, 0.35 Su at 5e8 for aluminium. It took the assembly's material, which has none."""
+    pulled_bars(("Steel", "AISI 1020", 5, 15000), ("Alu", "6061-T6 (SS)", 10, 15000))
+    r = call("simulation_run", {"element_size": 2.5, "mesh": "voxel"})
+    peaks = {name.split("-")[0]: float(vm.max()) for name, _at, vm in S.APP.sim_result[1]["_materials_at"]}
+    assert max(peaks.values()) == pytest.approx(r["max_von_mises"])
+    assert [peaks["Steel"], peaks["Alu"]] == pytest.approx([300, 150], rel=0.25)  # (raised at the clamped ends)
+
+    def life(su, limit, end, stress):
+        b = -math.log10(0.9 * su / (limit * su)) / math.log10(end / 1e3)
+        return min((stress / (0.9 * su / 1e3 ** b)) ** (1 / b), math.inf) if stress > limit * su else math.inf
+    su = {n: S.APP.documents[n].material["tensile_strength"] for n in ("Steel", "Alu")}
+    want = {"Steel": life(su["Steel"], 0.5, 1e6, peaks["Steel"]), "Alu": life(su["Alu"], 0.35, 5e8, peaks["Alu"])}
+    worst = min(want, key=want.get)
+    f = call("fatigue_run", {"cycles": 1e5})
+    assert f["governing"].startswith(worst) and f["min_life_cycles"] == pytest.approx(want[worst], rel=1e-9)
+    assert f["damage"] == pytest.approx(1e5 / want[worst], rel=1e-9)
+    assert min(min(v) for v in call("fatigue_results", {})["log_life"].values()) == pytest.approx(math.log10(want[worst]), abs=0.01)
+
+    S.APP.documents["Steel"].material["tensile_strength"] = None  # not known: said, and the other is judged
+    call("simulation_run", {"element_size": 2.5, "mesh": "voxel"})
+    f = call("fatigue_run", {"cycles": 1e5})
+    assert f["governing"].startswith("Alu") and f["min_life_cycles"] == pytest.approx(want["Alu"], rel=1e-9)
+    assert [n.split("-")[0] for n in f["components_without_tensile_strength"]] == ["Steel"]
+
+
+def stacked(mesh, force, connector="contact", kn=1e5, h=5.0, top_held=False):
+    """A 10 mm wide block 20 high standing on a 20 mm cube that is held below, pushed at its top (top_held: at its
+    side, and its top is held)."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    low, high = Box(20, 20, 20, align=LOW), Pos(0, 0, 20) * Box(10, 10, 20, align=LOW)
+
+    def end(sol, sgn):
+        return max(sol.faces(), key=lambda f: sgn * f.center().Z)
+    con = {"a": end(low, 1), "b": end(high, -1), "axis": [0, 0, 1]}
+    con |= {"contact": True} if connector == "contact" else {"kn": kn, "kt": kn}
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    return solve(Compound([low, high]), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0},
+                 [end(low, -1), *([end(high, 1)] if top_held else [])],
+                 [(max(high.faces(), key=lambda f: f.center().X) if top_held else end(high, 1), force)], h, connectors=[con])
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_a_block_only_pushed_on_by_contact_is_held_when_the_load_presses_it_down(mesh):
+    """The voxel mesh joined the lower block to itself where the two touch, and gave 1e10 mm for the upper one."""
+    r = stacked(mesh, (0, 0, -1000))
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3) and r["contact_pairs_closed"] > 0
+    column, cube = 1000 / 100 * 20 / 200000, 1000 / 400 * 20 / 200000  # F L / (A E) of each
+    assert column + cube < r["max_displacement"] < 2 * (column + cube)  # (and the dent the column makes in the cube)
+    # a spring holds it sideways too: 100 N / 1e4 N/mm, and it leans by 100 x 20 / (1e4 x 10^2 / 12) over 20 mm
+    r = stacked(mesh, (100, 0, 0), "spring", kn=1e4)
+    assert r["reaction"] == pytest.approx([-100, 0, 0], abs=1e-3) and 0.01 < r["max_displacement"] < 0.01 + 0.48
+
+
+def sunk(r, middle, half, low, high):
+    """(mean height, mean downward movement) of the mesh nodes inside a block, between two heights. (The corner nodes of
+    cells the surface cuts are outside it, and move more where a load is put on them, contact or not.)"""
+    g = r["_grid"]
+    P = g["coords"] if "coords" in g else g["sys"]["coords"]
+    x = np.abs(P[:, :2] - middle).max(axis=1)
+    on = (x < half - 0.01) & (P[:, 2] > low) & (P[:, 2] < high)
+    return P[on, 2].mean(), -g["U"][on, 2].mean()
+
+
+def dent(force, side, E, nu):
+    """Mean movement of a square under an even pressure on a half-space (Timoshenko & Goodier, art. 139): 0.95 F (1 -
+    nu^2) / (E side). The body under it is no half-space and its own squash is counted as well: an upper limit."""
+    return 0.95 * force * (1 - nu ** 2) / (E * side)
+
+
+@pytest.mark.parametrize("h", [5.0, 4.5, 3.5, 3.0, 2.7])  # (only 5 divides the height)
+def test_voxel_contact_measures_the_gap_between_the_faces(h):
+    """The grids' nodes lie up to a cell off the faces, by another amount in each body: two touching blocks were a
+    millimetre apart or inside each other, and 1 N gave 15,000 MPa. Pushed at its side the upper block is a beam held at
+    its top, F L^3 / (3 E I) with all the load at the far end being the most it can give; its bending stress is
+    F L / 2 over I / c = 10^3 / 6, and the clamped edge raises that a few times."""
+    r = stacked("voxel", (-1, 0, 0), h=h, top_held=True)
+    assert r["max_displacement"] < 1 * 20 ** 3 / (3 * 200000 * 10 ** 4 / 12)
+    assert r["max_von_mises"] < 5 * 1 * 10 / (10 ** 3 / 6)
+    r = stacked("voxel", (0, 0, -1000), h=h)
+    z, down = sunk(r, (0, 0), 5, 24, 36)
+    columns = 1000 / 200000 * (20 / 20 ** 2 + (z - 20) / 10 ** 2)  # F L / (A E) of the cube and of the block up to z
+    assert columns < down < columns + dent(1000, 10, 200000, 0.29)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+
+
+def test_the_height_of_a_face_over_a_point():
+    """A flat face 1 mm up is 1 mm away also past its edge, a tilted one follows its slope, and the underside of a
+    ball of radius 5 that rests at height 2 is 2 + 5 - sqrt(25 - d^2) up at a distance d from the middle."""
+    from build123d import Rot, Sphere
+    from openswx.analysis.fea import face_heights
+    up = np.array([0.0, 0.0, 1.0])
+    at = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, -4.0, 0.5]])
+    flat = min((Pos(0, 0, 1) * Box(6, 6, 2, align=LOW)).faces(), key=lambda f: f.center().Z)
+    assert face_heights(flat, up, at) == pytest.approx([1, 1, 0.5], abs=1e-9)
+    tilted = min((Rot(0, 30, 0) * Box(6, 6, 2, align=LOW)).faces(), key=lambda f: f.normal_at().Z)
+    assert face_heights(tilted, up, at) == pytest.approx([0, -3 * math.tan(math.radians(30)), -0.5], abs=1e-9)
+    ball = (Pos(0, 0, 7) * Sphere(5)).faces()[0]
+    assert face_heights(ball, up, at) == pytest.approx([2, 7 - 4, 7 - 3 - 0.5], abs=1e-6)
+
+
+@pytest.mark.parametrize("mesh, h", [("voxel", 2.0), ("voxel", 3.5), ("tetrahedral", 4.0)])
+@pytest.mark.parametrize("width", [20, 13])
+def test_contact_between_components_of_an_assembly(mesh, h, width):
+    """The faces of a component as it is placed are other copies than those of the body that is solved, and the blocks'
+    touching faces lie in one place (at the same width they differ in nothing but their side): the voxel mesh joined a
+    block to itself and called the upper one not held. F / E (L / A + L / A), and at 13 mm the dent in the wider one."""
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    for name, w in (("Low", 20), ("High", width)):
+        block(name, w, w, 17)
+        call("set_material", {"name": "AISI 1020"})
+    call("new_assembly", {"name": "Stack"})
+    call("insert_component", {"source": "Low", "position": [0.1, 0.2, 0.3]})
+    call("insert_component", {"source": "High", "position": [0.1 + (20 - width) / 2, 0.2 + (20 - width) / 2, 17.3]})
+    faces = call("get_topology", {})["faces"]
+
+    def face(name, up):
+        return next(f["id"] for f in faces if f["id"].startswith(name) and f["normal"][2] * up > 0.99)
+    call("simulation_add_fixture", {"face": face("Low", -1)})
+    call("simulation_add_contact", {"face1": face("Low", 1), "face2": face("High", -1)})
+    call("simulation_add_force", {"face": face("High", 1), "force": [0, 0, -1000]})
+    r = call("simulation_run", {"mesh": mesh, "element_size": h})
+    steel = S.APP.documents["Low"].material
+    E, nu = steel["elastic_modulus"], steel["poisson"]
+    z, down = sunk(S.APP.sim_result[1], (10.1, 10.2), width / 2, 20, 31)
+    columns = 1000 / E * (17 / 20 ** 2 + (z - 17.3) / width ** 2)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3) and r["contact_pairs_closed"] > 0
+    if width == 20:  # (one bar of an even section; in 3.5 mm voxels one solid bar of this size comes out 16% off too)
+        assert down == pytest.approx(columns, rel=0.2 if h == 3.5 else 0.15)
+    else:
+        assert columns < down < columns + dent(1000, 13, E, nu)
+
+
+def round_contact(kind):
+    """(solids, the two faces, way the contact pushes, face held, face loaded) of bodies that touch on round faces."""
+    from build123d import Cone, Rot, Sphere
+
+    def curved(sol, name):
+        return next(f for f in sol.faces() if f.geom_type.name == name)
+
+    def end(sol, sgn):
+        return max(sol.faces(), key=lambda f: sgn * f.center().Z)
+    if kind in ("loose pin", "fitted pin"):
+        plate = (Box(40, 40, 12, align=LOW) - Cylinder(6, 12, align=LOW)).solids()[0]
+        pin = Pos(0, 0, -4) * Cylinder(5.95 if kind == "loose pin" else 6, 20, align=LOW)
+        return (plate, pin), (curved(pin, "CYLINDER"), curved(plate, "CYLINDER")), (1, 0, 0), min(plate.faces(), key=lambda f: f.center().X), end(pin, 1)
+    if kind == "ball in a socket":
+        base = (Box(40, 40, 20, align=LOW) - Pos(0, 0, 20) * Sphere(8)).solids()[0]
+        ball = (Pos(0, 0, 20) * Sphere(8) + Pos(0, 0, 20) * Cylinder(3, 20, align=LOW)).solids()[0]
+        return (base, ball), (curved(base, "SPHERE"), curved(ball, "SPHERE")), (0, 0, 1), end(base, -1), end(ball, 1)
+    if kind == "cone in a cone":
+        base = (Box(40, 40, 20, align=LOW) - Cone(4, 12, 20, align=LOW)).solids()[0]
+        plug = Cone(4, 12, 20, align=LOW)
+        return (base, plug), (curved(base, "CONE"), curved(plug, "CONE")), (1, 0, 0), min(base.faces(), key=lambda f: f.center().X), end(plug, 1)
+    plate = Box(40, 40, 10, align=LOW)
+    if kind == "ball on a plate":  # (its foot is cut off, so that there is a face to load; the touching end is whole)
+        top = (Pos(0, 0, 18) * Sphere(8) & Pos(0, 0, 10) * Box(40, 40, 12, align=LOW)).solids()[0]
+        return (plate, top), (end(plate, 1), curved(top, "SPHERE")), (0, 0, 1), end(plate, -1), end(top, 1)
+    if kind == "roller on a plate":
+        top = (Pos(0, 0, 18) * Rot(90, 0, 0) * Cylinder(8, 20) & Pos(0, 0, 10) * Box(40, 40, 12, align=LOW)).solids()[0]
+        return (plate, top), (end(plate, 1), curved(top, "CYLINDER")), (0, 0, 1), end(plate, -1), end(top, 1)
+    # two shallow cylinders, 100 mm radius over 20 mm: at most asin(10 / 100) = 5.7 degrees off
+    drum = Pos(0, 0, 105) * Rot(90, 0, 0) * Cylinder(100, 40)
+    low = (Box(20, 20, 10, align=LOW) - drum).solids()[0]
+    top = (Pos(0, 0, 5) * Box(20, 20, 15, align=LOW) & drum).solids()[0]
+    return (low, top), (curved(low, "CYLINDER"), curved(top, "CYLINDER")), (0, 0, 1), end(low, -1), end(top, 1)
+
+
+def solve_round(kind, mesh, force, swap=False, name=None):
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    solids, (a, b), axis, held, loaded = round_contact(kind)
+    con = {"a": b, "b": a, "axis": [-c for c in axis]} if swap else {"a": a, "b": b, "axis": list(axis)}
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    return solve(Compound(solids), {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}, [held], [(loaded, force)], 3.0,
+                 connectors=[{**con, "contact": True, **({"name": name} if name else {})}])
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("kind", ["loose pin", "fitted pin", "ball in a socket", "cone in a cone"])
+def test_contact_on_faces_that_wrap_round_is_refused(kind, swap, mesh):
+    """A contact pushes along one direction. In a hole the push turns with the wall, and a pin was moved 1.8 mm against
+    the load."""
+    axis = round_contact(kind)[2]
+    with pytest.raises(ValueError, match="contact 1 .*wrap round.*simulation_add_bolt"):
+        solve_round(kind, mesh, tuple(1000 * c for c in axis), swap)
+
+
+@pytest.mark.parametrize("kind, mesh", [("ball on a plate", "voxel"), ("roller on a plate", "voxel"), ("shallow cylinders", "voxel"),
+                                        ("shallow cylinders", "tetrahedral")])
+@pytest.mark.parametrize("swap", [False, True])
+def test_contact_that_pushes_one_way_is_still_solved(kind, swap, mesh):
+    """Where one of the faces is flat, or both nearly are, the push is along its normal however round the other is."""
+    r = solve_round(kind, mesh, (0, 0, -1000), swap)
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3) and r["contact_pairs_closed"] > 0
+    assert 0 < r["max_displacement"] < 0.1
+
+
+@pytest.mark.parametrize("plate_first", [False, True])
+def test_a_round_face_pushes_along_the_flat_one_it_is_on(plate_first):
+    """Through the commands: whichever is picked first, the push is across the plate, not along the normal at the
+    middle of the round face, which is anywhere."""
+    from openswx.commands.support import _resolve_study
+    block("Plate", 40, 40, 10)
+    call("new_part", {"name": "Roller"})
+    call("create_sketch", {"plane": "Right"})
+    call("sketch_circle", {"sketch": "Sketch1", "center": [0, 0], "radius": 8})
+    call("extrude", {"sketch": "Sketch1", "depth": 20})
+    call("new_assembly", {"name": "Rolling"})
+    call("insert_component", {"source": "Plate", "position": [0, 0, 0]})
+    call("insert_component", {"source": "Roller", "position": [10, 20, 18]})
+    call("rotate_component", {"name": "Roller-1", "axis": [1, 0, 0], "angle_deg": 70})  # (so that its middle does not look down)
+    faces = call("get_topology", {})["faces"]
+    top = next(f["id"] for f in faces if f["id"].startswith("Plate") and f["normal"][2] > 0.99)
+    skin = next(f["id"] for f in faces if f["id"].startswith("Roller") and f["type"] == "cylinder")
+    call("simulation_add_contact", {"face1": top if plate_first else skin, "face2": skin if plate_first else top})
+    (contact,) = _resolve_study(S.APP.active_doc)[2]
+    assert contact["axis"] == pytest.approx([0, 0, 1 if plate_first else -1], abs=1e-9)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+def test_a_pin_in_a_hole_is_refused_by_name_and_runs_with_a_bolt(mesh):
+    """The way round that the message gives has to work: 1000 N on the pin comes out at the plate's held edge."""
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    block("Plate", 40, 40, 12)
+    for name, r, depth in (("Plate", 6, 12), ("Pin", 5.95, 20)):
+        if name == "Pin":
+            call("new_part", {"name": name})
+        else:
+            call("activate_document", {"name": name})
+        sk = call("create_sketch", {"plane": "Front"})["sketch"]
+        call("sketch_circle", {"sketch": sk, "center": [20, 20], "radius": r})
+        call("extrude" if name == "Pin" else "cut_extrude", {"sketch": sk, "depth": depth, **({} if name == "Pin" else {"reverse": True})})
+        call("set_material", {"name": "AISI 1020"})
+    call("new_assembly", {"name": "Joint"})
+    call("insert_component", {"source": "Plate", "position": [0, 0, 0]})
+    call("insert_component", {"source": "Pin", "position": [0, 0, -4]})
+    faces = call("get_topology", {})["faces"]
+    hole, pin = (next(f["id"] for f in faces if f["id"].startswith(name) and f["type"] == "cylinder") for name in ("Plate", "Pin"))
+    call("simulation_add_fixture", {"face": next(f["id"] for f in faces if f["id"].startswith("Plate") and f["normal"][0] < -0.99)})
+    call("simulation_add_force", {"face": next(f["id"] for f in faces if f["id"].startswith("Pin") and f["normal"][2] > 0.99), "force": [1000, 0, 0]})
+    call("simulation_add_contact", {"face1": pin, "face2": hole})
+    with pytest.raises(Exception, match=r"contact 1 \(Pin-1 to Plate-1\)"):
+        call("simulation_run", {"mesh": mesh, "element_size": 6 if mesh == "tetrahedral" else 3})
+    S.APP.active_doc.study["connectors"].clear()
+    call("simulation_add_bolt", {"hole1": pin, "hole2": hole})
+    r = call("simulation_run", {"mesh": mesh, "element_size": 6 if mesh == "tetrahedral" else 3})
+    assert r["reaction"] == pytest.approx([-1000, 0, 0], abs=1e-2) and r["max_displacement"] < 0.05
+
+
+def standing(overlap, block_first, force):
+    """A 20 mm cube on a 40 x 40 x 20 block that is held below, let into it by `overlap`, in contact and loaded on top."""
+    for name, w in (("Low", 40), ("High", 20)):
+        block(name, w, w, 20)
+        call("set_material", {"name": "AISI 1020"})
+    call("new_assembly", {"name": "Let in"})
+    call("insert_component", {"source": "Low", "position": [0, 0, 0]})
+    call("insert_component", {"source": "High", "position": [10, 10, 20 - overlap]})
+    faces = call("get_topology", {})["faces"]
+
+    def face(name, way):
+        up = 1 if way == "up" else -1
+        return next(f["id"] for f in faces if f["id"].startswith(name) and f["normal"][2] * up > 0.99)
+    call("simulation_add_fixture", {"face": face("Low", "down")})
+    picked = [face("Low", "up"), face("High", "down")]
+    call("simulation_add_contact", dict(zip(("face1", "face2"), picked[::-1] if block_first else picked)))
+    call("simulation_add_force", {"face": face("High", "up"), "force": [0, 0, force]})
+
+
+@pytest.mark.parametrize("mesh, h", [("voxel", 4.0), ("tetrahedral", 7.0)])
+@pytest.mark.parametrize("overlap", [1e-5, 0.01])
+@pytest.mark.parametrize("block_first", [False, True])
+def test_contact_between_blocks_that_overlap_a_little(mesh, h, overlap, block_first):
+    """The overlap turned the contact round: it pulled, and let go of a block pressed on. The contact takes the overlap
+    out by lifting the block that far; then it is F L / (A E) of both blocks, and at most a dent more."""
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    standing(overlap, block_first, -1000)
+    r = call("simulation_run", {"mesh": mesh, "element_size": h})
+    steel = S.APP.documents["Low"].material
+    z, down = sunk(S.APP.sim_result[1], (20, 20), 10, 22, 38)
+    columns = 1000 / steel["elastic_modulus"] * (20 / 40 ** 2 + (z - 20 + overlap) / 20 ** 2)
+    assert columns < down + overlap < columns + dent(1000, 20, steel["elastic_modulus"], steel["poisson"])
+    assert r["reaction"] == pytest.approx([0, 0, 1000], abs=1e-3)
+
+
+@pytest.mark.parametrize("mesh, h", [("voxel", 4.0), ("tetrahedral", 7.0)])
+@pytest.mark.parametrize("overlap", [1e-5, 0.01])
+@pytest.mark.parametrize("block_first", [False, True])
+def test_contact_between_overlapping_blocks_does_not_pull(mesh, h, overlap, block_first):
+    from openswx.analysis import fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    standing(overlap, block_first, 1000)
+    with pytest.raises(Exception, match=r"High-1 is not held: the loads make it slide along \[0, 0, 1\]"):
+        call("simulation_run", {"mesh": mesh, "element_size": h})
+
+
+def test_contact_pushes_out_of_the_first_face_at_any_angle():
+    """Two blocks touch, so the way from one face to the other is a round-off of either sign: in a tilted assembly the
+    contact pulled in half of the positions. The first block's top looks up its own z."""
+    from openswx.commands.support import _resolve_study
+    for name, w in (("Low", 20), ("High", 13)):
+        block(name, w, w, 17.1)
+    call("new_assembly", {"name": "Tilted"})
+    call("insert_component", {"source": "Low", "position": [0, 0, 0]})
+    call("insert_component", {"source": "High", "position": [1, 1, 17.1]})
+    faces = call("get_topology", {})["faces"]
+    top, foot = (next(f["id"] for f in faces if f["id"].startswith(name) and f["normal"][2] * up > 0.99)
+                 for name, up in (("Low", 1), ("High", -1)))
+    call("simulation_add_contact", {"face1": top, "face2": foot})
+    asm = S.APP.active_doc
+    for k in range(20):
+        turn = [0.02 * k, 0.31, -0.013 * k]
+        R = asm.component("Low-1").matrix(np.array([*turn, 0, 0, 0]))[0]
+        for name, at in (("Low-1", [0, 0, 0.7 * k]), ("High-1", [1, 1, 0.7 * k + 17.1])):
+            asm.component(name).x = np.array([*turn, *(R @ at)])
+        (contact,) = _resolve_study(asm)[2]
+        assert contact["axis"] == pytest.approx(R[:, 2], abs=1e-9)
+
+
+@pytest.mark.parametrize("mesh, h", [("tetrahedral", 6.0), ("tetrahedral", 5.0), ("tetrahedral", 3.5), ("voxel", 5.0), ("voxel", 2.5)])
+def test_a_block_pressed_straight_down_does_not_slide(mesh, h):
+    """Nothing holds the upper block sideways and nothing pushes it there, so where it ends up was left to round-off:
+    0.0011 mm at 6 mm elements, 0.017 mm on another machine. The model is symmetric: its middle stays on the axis."""
+    r = stacked(mesh, (0, 0, -1000), h=h)
+    g = r["_grid"]
+    P = g["coords"] if mesh == "tetrahedral" else g["sys"]["coords"]
+    sideways = g["U"][P[:, 2] > 20.01][:, :2].mean(axis=0)
+    assert np.abs(sideways).max() < 0.01 * 1000 / 100 * 20 / 200000  # 1% of what the load squashes it by
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("force, how", [((100, 0, -1000), r"slide along \[1, 0, 0\]"), ((0, 0, 100), r"slide along \[0, 0, 1\]")])
+def test_a_block_the_load_can_push_away_is_refused(mesh, force, how):
+    """Contact without friction holds nothing sideways and does not pull: the answer was about 1e11 mm, unsaid."""
+    with pytest.raises(ValueError, match=f"body 2 is not held: the loads make it {how}"):
+        stacked(mesh, force)
+
+
+@pytest.mark.parametrize("mesh", ["tetrahedral", "voxel"])
+@pytest.mark.parametrize("stiff, soft", [(1e7, 0.5), (1e10, 0.01)])
+def test_a_soft_spring_holds_beside_a_stiff_one(mesh, stiff, soft):
+    """Springs in a row under 10 N: 10 / stiff + 10 / soft (the blocks give 1e-4 mm). The soft one was lost beside the
+    stiff one, and its block refused as not held."""
+    from build123d import Compound
+    from openswx.analysis import fea, fea_tet
+    if mesh == "tetrahedral" and not fea_tet.available():
+        pytest.skip("needs the tetrahedral mesher")
+    row = [Pos(0, 0, 20 * k) * Box(10, 10, 10, align=LOW) for k in range(3)]
+
+    def end(sol, sgn):
+        return max(sol.faces(), key=lambda f: sgn * f.center().Z)
+    springs = [{"a": end(row[k], 1), "b": end(row[k + 1], -1), "axis": [0, 0, 1], "kn": kn, "kt": kn} for k, kn in enumerate((stiff, soft))]
+    solve = fea_tet.solve_static if mesh == "tetrahedral" else fea.solve_static
+    material = {"elastic_modulus": 200000.0, "poisson": 0.29, "yield_strength": 350.0}
+    r = solve(Compound(row), material, [end(row[0], -1)], [(end(row[2], 1), (0, 0, -10))], 5.0, connectors=springs)
+    assert r["max_displacement"] == pytest.approx(10 / stiff + 10 / soft, rel=1e-4)
+    assert r["reaction"] == pytest.approx([0, 0, 10], abs=1e-4)
+    springs[1]["kt"] = 0  # nothing across: a push that way is refused, and one along it is not
+    r = solve(Compound(row), material, [end(row[0], -1)], [(end(row[2], 1), (0, 0, -10))], 5.0, connectors=springs)
+    assert r["max_displacement"] == pytest.approx(10 / stiff + 10 / soft, rel=1e-4)
+    with pytest.raises(ValueError, match=r"body 3 is not held: the loads make it slide along \[1, 0, 0\]"):
+        solve(Compound(row), material, [end(row[0], -1)], [(end(row[2], 1), (10, 0, 0))], 5.0, connectors=springs)
+
+
+@pytest.mark.parametrize("command", ["simulation_run", "frequency_run"])
+def test_a_component_whose_material_has_no_poisson_ratio_is_named(command):
+    pulled_bars(("Steel", "AISI 1020", 5, 2000), ("Odd", "6061-T6 (SS)", 10, 1000))
+    S.APP.documents["Odd"].material["poisson"] = None
+    with pytest.raises(Exception, match="Poisson ratio.* to Odd-1's part first"):
+        call(command, {"mesh": "voxel", "element_size": 5})
+
+
+# --- tolerances on drawings
+
+@pytest.mark.parametrize("units", ["mm", "in"])
+def test_a_drawing_shows_geometric_tolerances_finish_and_welds_as_typed(units):
+    """Two decimal places turned a flatness of 0.005 into 0.01 and one of 0.0004 into 0. A roughness is in its own
+    unit and a weld's size is text: neither changes with the drawing's units."""
+    block("Plate", 60, 40, 5)
+    call("set_units", {"units": units})
+    call("drawing_new", {})
+    for k, (tolerance, shown) in enumerate([(0.005, "0.005"), (0.0004, "0.0004"), (0.125, "0.125"), (0.1, "0.1"), (2, "2")]):
+        gid = call("drawing_add_gdt", {"characteristic": "flatness", "tolerance": tolerance, "x": 200, "y": 40 + 10 * k})["gdt"]["id"]
+        svg = call("create_drawing", {})["svg"]
+        cells = re.findall(rf'<rect data-ann="{gid}"[^>]*/><text[^>]*>([^<]*)<', svg.replace("\n", ""))
+        assert cells[1] == shown
+    call("drawing_add_surface_finish", {"x": 200, "y": 100, "ra": 1.6})
+    call("drawing_add_weld_symbol", {"x": 150, "y": 60, "leader": [140, 80], "size": "1/4", "length": "2-6"})
+    svg = call("create_drawing", {})["svg"]
+    assert ">Ra 1.6<" in svg and ">1/4<" in svg and ">2-6<" in svg

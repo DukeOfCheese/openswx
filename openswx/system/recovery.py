@@ -79,6 +79,17 @@ def _slug(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80] or "document"
 
 
+def _stem(name: str, taken) -> str:
+    """The file name (without extension) for the recovery copy of a document called `name`: one that none of `taken`
+    is, whatever the file system makes of case. Different names can come out alike ("A B" and "A_B")."""
+    slug, used, n = _slug(name), {t.lower() for t in taken}, 1
+    stem = slug
+    while stem.lower() in used:
+        n += 1
+        stem = f"{slug}-{n}"
+    return stem
+
+
 def session_dir() -> Path:
     with _MU:
         if _state["dir"] is None:
@@ -100,6 +111,7 @@ def save_now(app, stop: threading.Event | None = None) -> list[str]:
     """Write every document with unsaved changes that differs from its last recovery copy; drop the copies of
     documents that were saved or closed since. Returns the names written. stop: the recovery thread's own signal;
     once it is set nothing is written any more (the session has ended)."""
+    from openswx.session import open_id
     with app.lock:
         taken = _state["taken"] = _state["taken"] + 1
         docs = [(n, doc) for n, doc in app.documents.items() if getattr(doc, "dirty", False)]
@@ -114,28 +126,32 @@ def save_now(app, stop: threading.Event | None = None) -> list[str]:
                             c.part = c.doc(doc.live_docs).to_dict()
                         except Exception:  # noqa: BLE001 - a component that cannot be read keeps its last state
                             pass
-            snaps.append((name, kind, getattr(doc, "path", None), json.dumps(doc.to_dict())))
-    written, seen = [], set()
+            snaps.append((open_id(doc), name, kind, getattr(doc, "path", None), json.dumps(doc.to_dict())))
+    written, live = [], {s[0] for s in snaps}
     with _MU:
         if (stop is not None and stop.is_set()) or taken < _state["kept"]:
             return []  # (the session ended, or a later state than this one is written already)
         _state["kept"] = taken
         d = session_dir()
         (d / HEARTBEAT).write_text(str(os.getpid()), encoding="ascii")
-        for name, kind, path, text in snaps:
-            slug = _slug(name)
-            seen.add(slug)
-            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            if _state["written"].get(slug) == digest:
+        copies = _state["written"]  # {open_id: (file name without extension, digest)}: a copy of its own per document
+        for i in [i for i in copies if i not in live]:  # saved or closed: nothing to recover
+            try:
+                for ext in (".json", ".oswprt", ".oswasm"):
+                    (d / (copies[i][0] + ext)).unlink(missing_ok=True)
+            except OSError:  # (held open by another program, on Windows: tried again with the next copies)
                 continue
-            _write(d / f"{slug}.{'oswasm' if kind == 'assembly' else 'oswprt'}", text)
-            _write(d / f"{slug}.json", json.dumps({"name": name, "kind": kind, "path": path, "saved": time.time()}))
-            _state["written"][slug] = digest
+            del copies[i]
+        for i, name, kind, path, text in snaps:
+            digest = hashlib.sha256(json.dumps([name, path, text]).encode("utf-8")).hexdigest()
+            stem, was = copies.get(i) or (_stem(name, [s for s, _ in copies.values()]), None)
+            if was == digest:
+                continue
+            copies[i] = (stem, was)  # (its files are its own from now on, also when writing them fails half way)
+            _write(d / f"{stem}.{'oswasm' if kind == 'assembly' else 'oswprt'}", text)
+            _write(d / f"{stem}.json", json.dumps({"name": name, "kind": kind, "path": path, "saved": time.time()}))
+            copies[i] = (stem, digest)
             written.append(name)
-        for slug in [s for s in _state["written"] if s not in seen]:  # saved or closed: nothing to recover
-            for f in d.glob(slug + ".*"):
-                f.unlink(missing_ok=True)
-            del _state["written"][slug]
     return written
 
 

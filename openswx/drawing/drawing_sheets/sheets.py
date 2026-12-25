@@ -37,6 +37,7 @@ from openswx.drawing.drawing_sheets.views import (
 
 
 def render_sheet(doc, st: dict, sheet: dict, cache: dict | None = None) -> str:
+    D.use_units(doc)  # (an export draws the sheets without make_drawing, maybe after another document's drawing)
     cache = {} if cache is None else cache
     W, H = D.SHEETS.get(sheet.get("size", "A3"), D.SHEETS["A3"])
     margin, title_h = 12, 44

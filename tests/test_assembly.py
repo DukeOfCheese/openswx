@@ -321,13 +321,13 @@ def test_assembly_mates(tmp_path):
     pin = [c for c in S.get_model()["components"] if c["name"].startswith("Pin")][0]
     assert pin["position"][1] == pytest.approx(5, abs=1e-6)
     path = S.save_part(str(tmp_path / "asm.oswasm"))["saved"]
-    S.open_part(path)
+    opened = S.open_part(path)["name"]
     assert S.get_model()["kind"] == "assembly" and len(S.get_model()["mates"]) == 2
     assert S.get_mass_properties()["volume"] == pytest.approx(120000 - PI * 25 * 20 + PI * 25 * 40)
     # editing the open part updates the assembly (linked component)
     S.activate_document("Pin")
     S.edit_feature("Boss-Extrude1", {"depth": 50})
-    S.activate_document("Assem")
+    S.activate_document(opened)
     assert S.get_mass_properties()["volume"] == pytest.approx(120000 - PI * 25 * 20 + PI * 25 * 50)
 
 
@@ -516,7 +516,7 @@ def test_weldment_and_gear_mate():
     assert S.get_mass_properties()["bodies"] == 1 and vol() > 0
     cl = S.weldment_cut_list()
     assert cl["total_members"] == 4
-    assert {(i["length"], i["qty"]) for i in cl["items"]} == {(200, 2), (100, 2)}
+    assert {(i["length"], i["qty"]) for i in cl["items"]} == {(220, 2), (120, 2)}  # to the outer corners
     assert cl["items"][0]["description"] == "SQ TUBE 20 x 20 x 2"
     # gears: two discs on fixed-position axes, ratio 2 (B has twice the teeth)
     S.new_part("GearA")

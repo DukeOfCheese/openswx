@@ -113,7 +113,7 @@ const MIXIN = {
     }
     if (!$("#tp-build").classList.contains("hidden")) await this.renderBuild();
     if (!$("#tp-props").classList.contains("hidden")) {
-      const r = await this.api("/api/command", { name: "get_mass_properties", args: {} });
+      const r = await this.api("/api/command", { document: this.docId(), name: "get_mass_properties", args: {} });
       $("#tp-props").innerHTML = `<div class="tp-h">${icon("mass")} Mass Properties</div>` + (r.ok ? massHtml(r.result) : "");
     }
   },
@@ -121,7 +121,8 @@ const MIXIN = {
   async simFixture() {
     const faces = this.selection.filter((s) => s.kind === "face");
     if (!faces.length) return this.toast("Select the face(s) to fix, then Fixed Geometry.");
-    for (const f of faces) await this.run("simulation_add_fixture", { face: f.id });
+    const doc = this.docId();
+    for (const f of faces) await this.run("simulation_add_fixture", { face: f.id }, { document: doc });
     this.toast(`Fixed geometry on ${faces.length} face(s). Study: ${this.model.study?.fixtures?.length || 0} fixture(s), ${this.model.study?.loads?.length || 0} load(s).`);
   },
 
@@ -271,7 +272,7 @@ const MIXIN = {
       min: lo, max: hi, color: (t) => `rgb(${rgb(t).map((c) => Math.round(c * 255)).join(",")})` });
   },
 
-  async evalCall(name, args = {}) { const r = await this.commandOrJob(name, args); if (!r.ok) { this.toast(r.error, "err"); return null; } return r.result; },
+  async evalCall(name, args = {}, opts = {}) { const r = await this.commandOrJob(name, args, opts); if (!r.ok) { this.toast(r.error, "err"); return null; } return r.result; },
 
   sectionDialog() {
     const upd = async () => {
@@ -327,7 +328,7 @@ const MIXIN = {
 
   async clearanceDialog() {
     this.modal("Clearance Verification", `<div class="field"><label>Minimum acceptable clearance (mm)</label><input id="cvm" type="number" value="1" step="0.5"></div>`, async () => {
-      const r = await this.api("/api/command", { name: "clearance_verification", args: { min_clearance: parseFloat($("#cvm").value) || 0 } });
+      const r = await this.api("/api/command", { document: this.docId(), name: "clearance_verification", args: { min_clearance: parseFloat($("#cvm").value) || 0 } });
       if (!r.ok) return this.toast(r.error, "err");
       const v = r.result.violations;
       setTimeout(() => this.modal("Clearance Verification", v.length ? `<div class="kv">${v.map((p) => `<div>${escapeHtml(p.components.join(" ↔ "))}</div><div>${p.distance.toFixed(3)} mm</div>`).join("")}</div>`
@@ -362,7 +363,7 @@ const MIXIN = {
   },
 
   massProps() {
-    this.api("/api/command", { name: "get_mass_properties", args: {} }).then((r) => {
+    this.api("/api/command", { document: this.docId(), name: "get_mass_properties", args: {} }).then((r) => {
       if (r.ok) this.modal(`Mass Properties - ${this.model.name}`, massHtml(r.result, true), null, "mass");
     });
   },
@@ -385,7 +386,7 @@ const MIXIN = {
     const sel = this.selection.filter((x) => ["face", "edge", "vertex"].includes(x.kind)).slice(-2);
     const n = this.measureSeq = (this.measureSeq || 0) + 1;
     if (!sel.length) { body.innerHTML = `<div class="pm-msg">Select one or two faces, edges or vertices (Ctrl+click). Use the selection filter (V) for vertices.</div>`; return; }
-    const r = await this.api("/api/command", { name: "measure_items", args: { items: sel.map((x) => x.kind === "vertex" ? x.point : x.id) } });
+    const r = await this.api("/api/command", { document: this.docId(), name: "measure_items", args: { items: sel.map((x) => x.kind === "vertex" ? x.point : x.id) } });
     if (this.measureSeq !== n) return; // (something else was selected meanwhile: its answer is the one to show)
     if (!r.ok) { body.innerHTML = `<div class="pm-msg err">${escapeHtml(r.error)}</div>`; return; }
     const L = (v) => UNITS.fmt(v, 3), rows = [];
@@ -410,7 +411,7 @@ const MIXIN = {
     const planes = ["Front", "Top", "Right", ...(this.model.features || []).filter((f) => f.type === "plane").map((f) => f.name)];
     this.modal("Section Properties", `<div class="field"><label>Plane</label><select id="spp">${planes.map((n) => `<option>${escapeHtml(n)}</option>`).join("")}</select></div>
       <div class="field"><label>Offset (mm)</label><input id="spo" type="number" value="0"></div><div id="spr"></div>`, async () => {
-      const r = await this.api("/api/command", { name: "section_properties", args: { plane: $("#spp").value, offset: parseFloat($("#spo").value) || 0 } });
+      const r = await this.api("/api/command", { document: this.docId(), name: "section_properties", args: { plane: $("#spp").value, offset: parseFloat($("#spo").value) || 0 } });
       if (!r.ok) { this.toast(r.error, "err"); throw new Error(r.error); }
       const kv = Object.entries(r.result).map(([k, v]) => `<div>${escapeHtml(cap(k))}</div><div>${Array.isArray(v) ? v.map((x) => (+x).toFixed(4)).join(", ") : typeof v === "number" ? v.toFixed(4) : escapeHtml(JSON.stringify(v))}</div>`).join("");
       setTimeout(() => this.modal("Section Properties", `<div class="kv">${kv}</div>`, null, "section"));

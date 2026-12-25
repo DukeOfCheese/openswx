@@ -329,7 +329,7 @@ function pbrFor(hex, mat) {
 
 const MIXIN = {
   /** fields: [key, label, type ("number"|"text"|"vec"|"list"|"points"|"select"|"check"), default, options] */
-  cmdForm(title, cmd, fields, { ic = "properties", fixed = {}, note = "", xf = (x) => x } = {}) {
+  cmdForm(title, cmd, fields, { ic = "properties", fixed = {}, note = "", xf = (x) => x, document: of } = {}) {
     const id = (k) => `cf_${k}`;
     const html = (note ? `<p class="muted">${escapeHtml(note)}</p>` : "") + fields.map(([k, label, type, def, opts]) => {
       if (type === "check") return `<label class="pm-check"><input id="${id(k)}" type="checkbox" ${def ? "checked" : ""}> ${escapeHtml(label)}</label>`;
@@ -353,7 +353,7 @@ const MIXIN = {
     let done;
     const p = new Promise((resolve) => { done = resolve; });
     // resolve after the modal has closed, so a follow-up (results) modal is not closed with it
-    this.modal(title, html, async () => { const res = await this.run(cmd, xf(read())); setTimeout(() => done(res.result)); }, ic);
+    this.modal(title, html, async () => { const res = await this.run(cmd, xf(read())); setTimeout(() => done(res.result)); }, ic, { document: of });
     const cancel = document.querySelector("#modal-box .mb-foot .btn:not(.primary)");
     if (cancel) cancel.addEventListener("click", () => done(null));
     return p;
@@ -556,7 +556,7 @@ const MIXIN = {
   },
 
   renderDialog() {
-    const r = this.model?.render || {};
+    const r = this.model?.render || {}, doc = this.docId();
     this.modal("Render Tools", `<div class="field"><label>Scene</label><select id="rsc">${Object.keys(SCENES).map((k) => `<option value="${k}" ${k === (r.scene || "studio") ? "selected" : ""}>${k.replace("_", " ")}</option>`).join("")}</select></div>
       <label class="pm-check"><input id="rfl" type="checkbox" ${r.floor !== false ? "checked" : ""}> Floor</label>
       <label class="pm-check"><input id="rsh" type="checkbox" ${r.shadows !== false ? "checked" : ""}> Shadows</label>
@@ -568,8 +568,8 @@ const MIXIN = {
       const s = this.renderSettings(), samples = parseInt($("#rq").value) || 0, scale = parseInt($("#rres").value);
       const url = samples ? await this.renderPathTracedWithProgress(s, scale, samples) : this.renderPhoto(s, scale);
       if (!url) return; // cancelled
-      await this.run("set_render_scene", s);
-      if (this.desk) return this.deskCall("save_render", url);
+      await this.run("set_render_scene", s, { document: doc });
+      if (this.desk) return this.deskCallFor(doc, "save_render", url);
       const a = document.createElement("a");
       a.href = url;
       a.download = `${this.model.name}-render.png`;
@@ -729,7 +729,8 @@ const MIXIN = {
     if (!comps.length) return this.toast(`Select a component for ${label}.`, "err");
     const cur = (this.model.components || []).find((c) => c.name === comps[0]);
     const on = !(cur && cur[key]);
-    for (const c of comps) await this.run(cmd, { component: c, [key]: on }).catch(() => {});
+    const doc = this.docId();
+    for (const c of comps) await this.run(cmd, { component: c, [key]: on }, { document: doc }).catch(() => {});
     this.toast(`${label} ${on ? "on" : "off"}: ${comps.join(", ")}`);
   },
 
@@ -751,6 +752,7 @@ const MIXIN = {
 
   /** Routing > Pipe from the piping library: standard sizes, elbows at the corners, end flanges. */
   async pipeRouteDialog() {
+    const doc = this.docId();
     const sizes = await this.pipeSizes();
     const r = await this.cmdForm("Routing - Pipe", "route_pipe_standard",
       [["points", "Route points x, y, z (one per line or ; between)", "points", "0, 0, 0; 500, 0, 0; 500, 400, 0"],
@@ -758,20 +760,20 @@ const MIXIN = {
         ["elbows", "Elbows", "select", "long", [["long", "Long radius (1.5 D)"], ["short", "Short radius (1.0 D)"]]],
         ["bend_radius", "Custom bend radius (mm, blank: standard elbow)", "number", ""],
         ["flanges", "Weld-neck flanges", "select", "both", [["both", "Both ends"], ["start", "Start"], ["end", "End"], ["none", "None"]]]],
-      { ic: "sweep", note: "ASME B36.10 pipe, B16.9 elbows, B16.5 class 150 flanges (nominal sizes). Each part becomes a virtual component listed in the BOM." });
+      { ic: "sweep", document: doc, note: "ASME B36.10 pipe, B16.9 elbows, B16.5 class 150 flanges (nominal sizes). Each part becomes a virtual component listed in the BOM." });
     if (r) this.showResult("Route - Cut List", { pipes: r.cut_list.length, total_pipe_length_mm: r.pipe_length, elbows: r.elbows, flanges: r.flanges },
       `<table class="kv">${r.parts.map((p) => `<tr><td>${escapeHtml(p.component)}</td><td>${escapeHtml(p.description)}</td></tr>`).join("")}</table>`, "sweep");
   },
 
   async fittingDialog() {
-    const sizes = await this.pipeSizes();
+    const doc = this.docId(), sizes = await this.pipeSizes();
     await this.cmdForm("Insert Fitting", "insert_fitting",
       [["kind", "Fitting", "select", "elbow", [["elbow", "Elbow (B16.9)"], ["tee", "Tee, equal (B16.9)"], ["reducer", "Reducer, concentric (B16.9)"], ["cap", "Cap (B16.9)"], ["flange", "Weld-neck flange, class 150 (B16.5)"]]],
         ["size", "Nominal pipe size", "select", "2", sizes], ["small_size", "Reducer small end", "select", "1", sizes],
         ["schedule", "Schedule", "select", "40", ["40", "80"]], ["angle", "Elbow angle (deg)", "number", 90],
         ["elbow_radius", "Elbow radius", "select", "long", [["long", "Long"], ["short", "Short"]]],
         ["position", "Connection point x, y, z (tee: centre)", "vec", "0, 0, 0"], ["direction", "Pipe axis direction", "vec", "0, 0, 1"],
-        ["turn_direction", "Turn / branch direction", "vec", "1, 0, 0"]], { ic: "sweep" });
+        ["turn_direction", "Turn / branch direction", "vec", "1, 0, 0"]], { ic: "sweep", document: doc });
   },
 
   routeDialog(kind) {
@@ -795,18 +797,18 @@ const MIXIN = {
   },
 
   async designLibraryDialog() {
+    const doc = this.docId(), asm = this.model?.kind === "assembly";
+    const picked = (this.selection || []).filter((s) => s.kind === "feature").map((s) => s.id);
     const lib = await this.evalCall("list_design_library"); if (!lib) return;
-    const asm = this.model?.kind === "assembly";
     const feats = (lib.features || []).map((f) => `<tr><td>${escapeHtml(f.name)}</td><td class="muted">${escapeHtml(f.description || "feature")}</td>
       <td>${asm ? "" : `<button class="btn" data-lf="${escapeHtml(f.name)}">Insert</button>`} <button class="btn" data-ld="${escapeHtml(f.path)}" title="Delete">✕</button></td></tr>`).join("");
     const parts = (lib.parts || []).map((p) => `<tr><td>${escapeHtml(p.name)}</td><td class="muted">part</td><td>${asm ? `<button class="btn" data-lp="${escapeHtml(p.path)}">Insert</button>` : ""}
       <button class="btn" data-ld="${escapeHtml(p.path)}" title="Delete">✕</button></td></tr>`).join("");
-    const picked = (this.selection || []).filter((s) => s.kind === "feature").map((s) => s.id);
     this.modal("Design Library", `<p class="muted">${escapeHtml(lib.folder)}</p><table class="dw-bom">${feats}${parts}${!feats && !parts ? "<tr><td>The library is empty.</td></tr>" : ""}</table>
       ${asm ? "" : `<h4>Add Library Feature</h4><div class="field"><label>Name</label><input id="dln" value=""></div><div class="field"><label>Description</label><input id="dld" value=""></div>
       <p class="muted">Features: ${picked.length ? escapeHtml(picked.join(", ")) : "select features in the FeatureManager tree first"}</p>`}
       <button class="btn" id="dlpart">Add the active ${asm ? "assembly" : "part"} to the library</button>`,
-    !asm && picked.length ? () => this.run("save_library_feature", { name: $("#dln").value || picked[0], features: picked, description: $("#dld").value }) : null, "folder");
+    !asm && picked.length ? () => this.run("save_library_feature", { name: $("#dln").value || picked[0], features: picked, description: $("#dld").value }) : null, "folder", { document: doc });
     document.querySelectorAll("[data-lf]").forEach((b) => b.onclick = async () => {
       const plane = this.selection.find((s) => s.kind === "face" || s.kind === "plane")?.id || "Top";
       await this.run("insert_library_feature", { name: b.dataset.lf, plane }).catch(() => {}); $("#modal").classList.add("hidden");
@@ -816,9 +818,9 @@ const MIXIN = {
     const ap = $("#dlpart"); if (ap) ap.onclick = async () => { await this.run("add_part_to_design_library", {}).catch(() => {}); this.designLibraryDialog(); };
   },
 
-  async pdmDialog(filter = "") {
-    const all = await this.evalCall("pdm_list"); if (!all) return;
-    const files = filter ? ((await this.evalCall("pdm_search", { text: filter }))?.files || []) : all.files;
+  async pdmDialog(filter = "", doc = this.docId()) {
+    const all = await this.evalCall("pdm_list", {}, { document: doc }); if (!all) return;
+    const files = filter ? ((await this.evalCall("pdm_search", { text: filter }, { document: doc }))?.files || []) : all.files;
     const when = (t) => (t ? new Date(t * 1000).toLocaleString() : "");
     const rows = files.map((f) => `<tr><td>${escapeHtml(f.name)}</td><td>${f.version ?? ""}</td><td>${escapeHtml(f.revision || "-")}</td><td>${escapeHtml(f.state)}</td>
       <td>${f.checked_out ? `🔒 ${escapeHtml(f.checked_out.user)}` : ""}</td><td class="muted">${when(f.modified)}</td>
@@ -828,12 +830,15 @@ const MIXIN = {
     this.modal("PDM Vault", `<div class="field"><label>Vault folder</label><div style="display:flex;gap:6px"><input id="pdv" value="${escapeHtml(all.vault)}" style="flex:1"><button class="btn" id="pdvs">Set</button></div></div>
       <div style="display:flex;gap:6px;margin:6px 0"><input id="pdq" placeholder="Search name, comments, properties" value="${escapeHtml(filter)}" style="flex:1"><button class="btn" id="pdqs">Search</button></div>
       <div style="overflow-x:auto"><table class="dw-bom"><tr><th>File</th><th>Ver</th><th>Rev</th><th>State</th><th>Checked out</th><th>Modified</th><th></th></tr>${rows || "<tr><td colspan=7>No files.</td></tr>"}</table></div>
-      <h4>Check In the active document</h4><div style="display:flex;gap:6px;flex-wrap:wrap"><input id="pdc" placeholder="Comment" style="flex:1"><label class="pm-check"><input id="pdk" type="checkbox"> Keep checked out</label><button class="btn primary" id="pdci">Check In</button></div>`, null, "folder");
-    const again = () => this.pdmDialog(filter);
-    $("#pdvs").onclick = async () => { await this.run("pdm_set_vault", { path: $("#pdv").value }).catch(() => {}); this.pdmDialog(); };
-    $("#pdqs").onclick = () => this.pdmDialog($("#pdq").value.trim());
+      <h4>Check In the active document</h4><div style="display:flex;gap:6px;flex-wrap:wrap"><input id="pdc" placeholder="Comment" style="flex:1"><label class="pm-check"><input id="pdk" type="checkbox"> Keep checked out</label><button class="btn primary" id="pdci">Check In</button></div>`, null, "folder", { document: doc });
+    const again = () => this.pdmDialog(filter, doc);
+    $("#pdvs").onclick = async () => { await this.run("pdm_set_vault", { path: $("#pdv").value }).catch(() => {}); this.pdmDialog("", doc); };
+    $("#pdqs").onclick = () => this.pdmDialog($("#pdq").value.trim(), doc);
     $("#pdci").onclick = async () => { const r = await this.run("pdm_check_in", { comment: $("#pdc").value, keep_checked_out: $("#pdk").checked }).catch(() => null); if (r) { this.toast(`Checked in ${escapeHtml(r.result.name)} version ${r.result.version}`); again(); } };
-    document.querySelectorAll("[data-po]").forEach((b) => b.onclick = async () => { await this.run("pdm_check_out", { name: b.dataset.po }).catch(() => null); again(); });
+    document.querySelectorAll("[data-po]").forEach((b) => b.onclick = async () => { // (it opens the file: the list is for that document from then on)
+      const r = await this.run("pdm_check_out", { name: b.dataset.po }).catch(() => null);
+      this.pdmDialog(filter, r?.result.open_id || doc);
+    });
     document.querySelectorAll("[data-pu]").forEach((b) => b.onclick = async () => { await this.run("pdm_undo_check_out", { name: b.dataset.pu }).catch(() => null); again(); });
     document.querySelectorAll("[data-pg]").forEach((b) => b.onclick = async () => { const r = await this.run("pdm_get_version", { name: b.dataset.pg }).catch(() => null); if (r) this.toast(`Copied to ${escapeHtml(r.result.path)}`); });
     document.querySelectorAll("[data-ps]").forEach((s) => s.onchange = async () => { if (s.value) await this.run("pdm_change_state", { name: s.dataset.ps, state: s.value }).catch(() => null); again(); });
@@ -849,9 +854,9 @@ const MIXIN = {
   },
 
   async publishEDrawing() {
-    const path = await this.askPath("save", `${this.model.name}.html`, ["eDrawings-style viewer (*.html)"], "Publish eDrawings File");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}.html`, ["eDrawings-style viewer (*.html)"], "Publish eDrawings File");
     if (!path) return;
-    const r = await this.run("export_edrawing", { path }).catch(() => null);
+    const r = await this.run("export_edrawing", { path }, { document: doc }).catch(() => null);
     if (r) this.toast(`Published ${escapeHtml(r.result.path)}: open it in any browser to view and mark up.`);
   },
 
@@ -873,7 +878,7 @@ const MIXIN = {
   // lengths are shown and typed in the document's units, angles in degrees (the command takes mm and degrees)
   async toleranceDialog() {
     if ((this.model.kind || "part") !== "part") return this.toast("Dimension tolerances belong to a part.", "err");
-    const r = await this.evalCall("get_dimension_tolerances", { all_dimensions: true });
+    const doc = this.docId(), r = await this.evalCall("get_dimension_tolerances", { all_dimensions: true });
     if (!r) return;
     if (!r.dimensions.length) return this.toast("This part has no dimensions yet.");
     const types = ["none", "symmetric", "bilateral", "limit", "fit"];
@@ -901,7 +906,7 @@ const MIXIN = {
         if (same || (was.type === "none" && now.type === "none")) continue;
         await this.run("set_dimension_tolerance", { dimension: d.dimension, ...now });
       }
-    }, "smart_dim");
+    }, "smart_dim", { document: doc });
   },
 
   // Tools > Design Review: findings with what to do about each
@@ -916,8 +921,8 @@ const MIXIN = {
   },
 
   // Tools > Requirements: limits the design must keep meeting (checked here, in the review and by `openswx check`)
-  async requirementsDialog() {
-    const r = await this.evalCall("check_requirements", {});
+  async requirementsDialog(doc = this.docId()) {
+    const r = await this.evalCall("check_requirements", {}, { document: doc });
     if (!r) return;
     const rows = r.requirements.map((q) => `<tr><td>${q.passes ? "✔" : "✘"}</td><td>${escapeHtml(q.name)}</td><td>${q.quantity}${q.target ? " " + escapeHtml(q.target) : ""} ${q.op} ${q.value}</td><td>${q.current ?? escapeHtml(q.error || "")}</td><td><button class="btn rq-del" data-n="${escapeHtml(q.name)}">Delete</button></td></tr>`).join("");
     const quantities = ["mass", "volume", "surface_area", "size_x", "size_y", "size_z", "longest_side", "min_thickness", "dimension", "bodies", "errors", "components", "interferences"];
@@ -931,22 +936,22 @@ const MIXIN = {
       const name = $("#rqn").value.trim();
       if (!name) return;
       await this.run("add_requirement", { name, quantity: $("#rqq").value, op: $("#rqo").value, value: parseFloat($("#rqv").value) || 0, target: $("#rqt").value.trim() || null });
-      setTimeout(() => this.requirementsDialog(), 0);
-    }, "check");
-    for (const b of document.querySelectorAll(".rq-del")) b.onclick = async () => { await this.run("delete_requirement", { name: b.dataset.n }).catch(() => null); this.requirementsDialog(); };
+      setTimeout(() => this.requirementsDialog(doc), 0);
+    }, "check", { document: doc });
+    for (const b of document.querySelectorAll(".rq-del")) b.onclick = async () => { await this.run("delete_requirement", { name: b.dataset.n }).catch(() => null); this.requirementsDialog(doc); };
   },
 
   async exportScript() {
-    const path = await this.askPath("save", `${this.model.name}.py`, ["Python script (*.py)"], "Export Script");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}.py`, ["Python script (*.py)"], "Export Script");
     if (!path) return;
-    const r = await this.api("/api/command", { name: "export_script", args: { path } });
+    const r = await this.api("/api/command", { name: "export_script", args: { path }, document: doc });
     if (r.ok) this.toast(`Saved ${r.result.commands} commands to ${escapeHtml(r.result.path)}`); else this.toast(r.error, "err");
   },
 
   async handoffPack() {
-    const path = await this.askPath("save", `${this.model.name}-pack`, ["Folder"], "Hand-off Pack (a folder and a .zip beside it)");
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-pack`, ["Folder"], "Hand-off Pack (a folder and a .zip beside it)");
     if (!path) return;
-    const r = await this.api("/api/command", { name: "export_handoff_pack", args: { folder: path.replace(/\.zip$/i, "") } });
+    const r = await this.api("/api/command", { name: "export_handoff_pack", args: { folder: path.replace(/\.zip$/i, "") }, document: doc });
     if (r.ok) this.toast(`${r.result.files.length} files in ${escapeHtml(r.result.folder)}${r.result.not_included.length ? ` (${r.result.not_included.length} not included: see manifest.json)` : ""}`); else this.toast(r.error, "err");
   },
 
@@ -1074,9 +1079,9 @@ const MIXIN = {
   },
 
   async macroRun() {
-    const path = await this.askPath("open", "", ["Python macro (*.py)"], "Run Macro");
+    const doc = this.docId(), path = await this.askPath("open", "", ["Python macro (*.py)"], "Run Macro");
     if (!path) return;
-    const r = await this.run("run_macro", { path }).catch(() => null);
+    const r = await this.run("run_macro", { path }, { document: doc }).catch(() => null);
     if (r) { this.toast(`Macro ran ${r.result.commands} commands.`); this.vp.zoomFit(); }
   },
 };

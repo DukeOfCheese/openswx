@@ -114,7 +114,7 @@ def _text_unit(doc, shown: float, model: float) -> float:
 def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
     """Every inspectable item, before numbering: drawing dimensions, GD&T frames, surface finishes, PMI."""
     from openswx.drawing import drawing_sheets as DS
-    from openswx.drawing.drawing import SHEETS
+    from openswx.drawing.drawing import SHEETS, UNIT_FACTORS, unit_text
     cls = state(st)["general"]
     items = []
     for sh in st.get("sheets") or []:
@@ -152,10 +152,13 @@ def collect(doc, st: dict, include_pmi: bool = True) -> list[dict]:
         for g in sh.get("gdt", []):
             name = _GDT_NAMES.get(g["characteristic"], g["characteristic"])
             ref = " | ".join(g.get("datums") or [])
-            req = (f"{name} {'⌀' if g.get('diameter') else ''}{_fmt(g['tolerance'])}"
-                   f"{(' ' + g['modifier']) if g.get('modifier') else ''}{(' | ' + ref) if ref else ''}")
+            # (this report is in mm; a frame saved before units were stored, or with one not known, is read as mm)
+            unit = g.get("unit") if g.get("unit") in UNIT_FACTORS else None
+            req = (f"{name} {'⌀' if g.get('diameter') else ''}{unit_text(g['tolerance'], unit, 'mm')}"
+                   f"{(' ' + g['modifier']) if g.get('modifier') else ''}{(' | ' + ref) if ref else ''}"
+                   f"{'' if unit else ' (no stored unit: read as mm)'}")
             items.append({"source": g["id"], "sheet": sh["name"], "view": None, "zone": zone(g["x"], g["y"], W, H),
-                          "type": "gdt", "designator": name, "nominal": 0.0, "upper": float(g["tolerance"]), "lower": 0.0,
+                          "type": "gdt", "designator": name, "nominal": 0.0, "upper": round(float(g["tolerance"]) * UNIT_FACTORS.get(unit, 1.0), 9), "lower": 0.0,
                           "unit": "", "count": 1, "general": False, "text": req})
         for f in sh.get("finishes", []):
             ra = f.get("ra")

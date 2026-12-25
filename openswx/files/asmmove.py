@@ -435,9 +435,10 @@ def _put_in_place(local_name: str, cloud_name: str, make_active: bool, before: s
     """The local tab `local_name` closed and the cloud tab `cloud_name` put where it was (command lock held), with
     the local tab's name when it only took a " (2)" because the local tab had it; active when the local tab was. The
     documents' dict stays the same object (an open assembly shows its parts from it)."""
-    from openswx.session import APP
+    from openswx.session import APP, takes_place
     docs = APP.documents
     cloud = docs[cloud_name]
+    takes_place(cloud, docs[local_name])
     name = local_name if cloud_name.startswith(local_name + " (") else cloud_name
     items = [((name, cloud) if n == local_name else (n, d)) for n, d in docs.items() if n != cloud_name]
     docs.clear()

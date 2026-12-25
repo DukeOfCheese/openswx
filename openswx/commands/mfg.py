@@ -43,8 +43,11 @@ def cam_generate(setup: Literal["+Z", "-Z", "+X", "-X", "+Y", "-Y"] = "+Z", tool
     tool comes from). Stock = the part's box + stock_margin on the sides and stock_top on top. Z-level
     roughing with a flat end mill (stepdown default D/2, stepover 0.45 D) leaving `leave` mm, finishing of
     the walls and flat floors, and drilling of the holes along the tool axis (canned cycles; peck when deeper
-    than 3 D). Feeds and speeds from the material (carbide, a starting point). A stock-removal check on the
-    toolpath raster reports gouges and the material left (inside corners keep the tool radius).
+    than 3 D). The stock around the outside of the part is cut away down to the part's bottom. Feeds and
+    speeds from the material (carbide, a starting point). A stock-removal check on the toolpath raster reports
+    gouges and the material left; `warnings` gives the amount (mm3) and the reason where it is more than the
+    raster's precision: the tool does not fit (inside corners, narrow gaps, small holes), steps on sloped
+    faces, or material under an overhang that needs another setup. Clamps and fixtures are not modelled.
     `tolerance` is the raster cell (precision, default D/30 within 0.05-0.25 mm). Then cam_gcode."""
     from openswx.manufacturing.cam import generate
     doc = _part()
@@ -118,9 +121,13 @@ def cam_finish_3d(tool_diameter: float = 6.0, tool: Literal["ball", "bull", "fla
     """CAM: add a 3D parallel finishing operation to the last cam_generate - straight passes `stepover` apart
     (default 0.15 D for a ball mill, 0.4 D otherwise) along x or y, the tool following the part's surface:
     curved and sloped faces are finished smoothly instead of in Z-level steps. tool: ball, bull (bull nose,
-    with corner_radius, default D/8) or flat. The path lies on the tool's drop-cutter surface, so it cannot cut
-    into the part (to within the raster); for a ball mill the result gives the scallop height the stepover
-    leaves. The operation joins the others in cam_gcode and cam_toolpaths."""
+    with corner_radius, default D/8) or flat. The path follows the part on the raster of cam_generate:
+    on flat and sloped faces it stays on the surface to within a fraction of a raster cell (`precision_mm`), but
+    where it crosses a wall or another steep face it can cut up to two cells into it. A warning then gives the
+    amount, also as `wall_error_mm` of the operation; a smaller `tolerance` in cam_generate makes it smaller.
+    `leave` (mm) lifts the path straight up, so it leaves nothing on a wall. For a ball mill the result gives the
+    scallop height the stepover leaves. The operation joins the others in cam_gcode and cam_toolpaths, and the
+    stock-removal check and warnings are worked out again with it."""
     from openswx.manufacturing.cam import finish_3d
     _doc, r = _cam()
     try:

@@ -52,7 +52,7 @@ const MIXIN = {
   buildQuickAccess() {
     const qa = $("#quickaccess");
     const items = [["new", "New (Ctrl+N)", () => this.newPart()], ["open", "Open (Ctrl+O)", () => this.openFile()], ["save", "Save (Ctrl+S)", () => this.save()],
-      ["print", "Print / export image", () => window.open("/api/image?view=isometric&width=1600&height=1200")], null,
+      ["print", "Print / export image", () => window.open(this.forDoc("/api/image?view=isometric&width=1600&height=1200"))], null,
       ["undo", "Undo (Ctrl+Z)", () => this.undoRedo("undo")], ["redo", "Redo (Ctrl+Y)", () => this.undoRedo("redo")], null,
       ["select", "Select", () => this.cancelAll()], ["rebuild", "Rebuild (Ctrl+B)", () => this.run("rebuild")], ["options", "Options", () => this.optionsDialog()]];
     for (const it of items) {
@@ -74,9 +74,9 @@ const MIXIN = {
   // Why the active part can only be looked at ({reason, message}: session.view_only), or null: the cloud part's live
   // status when it is one, else what the model says (a local file of a newer format, or one you cannot write). The
   // one flag every edit tool is gated on.
-  viewOnly() {
-    const d = this.collabDoc?.();
-    return (d ? d.view_only : this.model?.view_only) || null;
+  viewOnly(m = this.model) {
+    const d = this.collabDoc?.(m);
+    return (d ? d.view_only : m?.view_only) || null;
   },
 
   // The banner at the top of the part saying why, and the edit tools hidden (the CommandManager shows the View tools
@@ -197,12 +197,12 @@ const MIXIN = {
       File: () => [["Home", "Ctrl+Shift+H", () => this.homeShow()], "-", ["New Part...", "Ctrl+N", () => this.newPart()], ["New Assembly...", "", () => this.newAssembly()], ["Open...", "Ctrl+O", () => this.openFile()],
         ["Import STEP...", "", () => this.openFile("import")], ["Make Drawing from Part/Assembly", "", () => this.makeDrawing()], "-",
         ...(this.viewOnly() ? [["Save a Copy...", "Ctrl+S", () => this.save(true)]] : [["Save", "Ctrl+S", () => this.save()], ["Save As...", "", () => this.save(true)]]),
-        ["Download .oswprt", "", () => window.open("/api/download?format=oswprt")],
+        ["Download .oswprt", "", () => window.open(this.forDoc("/api/download?format=oswprt"))],
         ...(asm() ? [["Pack and Go...", "", () => this.packAndGoDialog()]] : []), "-",
         ["Export > STEP", "", () => this.exportAs("step")], ["Export > Parasolid (x_t)", "", () => this.exportAs("x_t")], ["Export > STL", "", () => this.exportAs("stl")],
         ["Export > IGES", "", () => this.exportAs("iges")], ["Export > 3MF (3D printing)", "", () => this.exportAs("3mf")], ["Export > glTF (GLB)", "", () => this.exportAs("glb")],
         ...this.pluginExports().map((f) => [`Export > ${f.name.replace(/>/g, "›")}`, "", () => this.exportAs(f.id)]),
-        ["Export > Image (PNG)", "", () => (this.desk ? this.deskCall("save_image") : window.open("/api/image?view=isometric&width=1600&height=1200"))],
+        ["Export > Image (PNG)", "", () => (this.desk ? this.deskCall("save_image") : window.open(this.forDoc("/api/image?view=isometric&width=1600&height=1200")))],
         ["Export > Flat Pattern DXF...", "", () => this.exportFlatDxf()], ["Export > Sketch as DXF...", "", () => this.exportSketchDxf()],
         ...(this.viewOnly() ? [] : [["Import DXF into Sketch...", "", () => this.importDxf()]]), ["Publish eDrawings File...", "", () => this.publishEDrawing()], "-",
         ["PDM > Vault...", "", () => this.pdmDialog()], ["PDM > Check In...", "", () => this.pdmDialog()], "-",
@@ -578,8 +578,10 @@ const MIXIN = {
     $("#lp-filter").classList.toggle("hidden", p !== "tree");
   },
 
-  modal(title, body, onOK, ic = "help") {
-    const box = $("#modal-box");
+  // (what it does is done to the document it was opened for, also when the page shows another one by then: docId)
+  // `document`: that one, when the dialog waited for something before it opened (taken at the start of the action)
+  modal(title, body, onOK, ic = "help", { document: doc = this.docId() } = {}) {
+    const box = $("#modal-box"), dialog = this.dialog = { doc, page: this.model?.open_id, busy: false };
     box.innerHTML = `<div class="mb-title">${icon(ic)}<span>${escapeHtml(title)}</span></div><div class="mb-body">${body}</div><div class="mb-foot"></div>`;
     const foot = box.querySelector(".mb-foot");
     const back = document.activeElement;
@@ -588,11 +590,11 @@ const MIXIN = {
       const ok = el("button", "btn primary", "OK"); foot.append(ok);
       ok.onclick = async () => {
         if (ok.disabled) return; // (a double-click, or Enter again while it works: once is enough)
-        ok.disabled = true;
+        ok.disabled = dialog.busy = true;
         try {
           await onOK();
           if (foot.isConnected) close(); // (not a dialog that onOK, or the user meanwhile, opened in its place)
-        } catch (err) { if (this.unseen(err)) { console.error(err); this.toast(this.unseen(err), "err"); } } finally { ok.disabled = false; }
+        } catch (err) { if (this.unseen(err)) { console.error(err); this.toast(this.unseen(err), "err"); } } finally { ok.disabled = dialog.busy = false; }
       };
     }
     const c = el("button", "btn", onOK ? "Cancel" : "Close"); c.onclick = close; foot.append(c);

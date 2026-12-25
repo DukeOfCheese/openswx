@@ -12,6 +12,8 @@ from openswx.commands.support import (
     _beside,
     _drawing_edit,
     _drawing_state,
+    _drawing_unit,
+    _tolerance_value,
     _hole_callout,
     _line_dimension,
     _new_balloon,
@@ -20,6 +22,7 @@ from openswx.commands.support import (
 )
 from openswx.session import (
     APP,
+    AnnotationUnit,
     DocumentError,
     Path,
     SheetSize,
@@ -141,22 +144,37 @@ def drawing_add_gdt(characteristic: Literal["straightness", "flatness", "circula
                                             "profile_surface", "perpendicularity", "angularity", "parallelism",
                                             "position", "concentricity", "symmetry", "circular_runout", "total_runout"],
                     tolerance: float, x: float, y: float, datums: list[str] | None = None, diameter: bool = False,
-                    modifier: Literal["MMC", "LMC"] | None = None, leader: Vec2 | None = None) -> dict:
+                    modifier: Literal["MMC", "LMC"] | None = None, leader: Vec2 | None = None,
+                    unit: AnnotationUnit | None = None) -> dict:
     """Geometric Tolerance (feature control frame): characteristic symbol, tolerance (diameter zone if
-    `diameter`), material modifier and up to three datum references, placed at (x, y) with an optional leader."""
+    `diameter`), material modifier and up to three datum references, placed at (x, y) with an optional leader.
+    unit: what the tolerance is in, by default the document's unit (so 0.005 in an inch document is 0.005 in). It is
+    stored with the frame: when the document's unit is another one, the frame shows the converted value."""
+    _tolerance_value(tolerance)
+    unit = _drawing_unit(unit)
+
     def f(st):
         g = {"id": _next_ann(st, "GTol"), "characteristic": characteristic, "tolerance": tolerance,
              "datums": [d.upper() for d in (datums or [])][:3], "diameter": diameter, "modifier": modifier,
-             "x": x, "y": y, "leader": leader}
+             "x": x, "y": y, "leader": leader, "unit": unit}
         st.setdefault("gdt", []).append(g)
         return g
     return {"gdt": _drawing_edit(f, annotations=True)}
 
 
 @command(category="drawing")
-def drawing_edit_annotation(id: str, x: float | None = None, y: float | None = None, text: str | None = None) -> dict:
-    """Move an annotation (note, datum, GD&T frame, surface finish or weld symbol, balloon) or change a note's /
-    balloon's text."""
+def drawing_edit_annotation(id: str, x: float | None = None, y: float | None = None, text: str | None = None,
+                            tolerance: float | None = None, unit: AnnotationUnit | None = None) -> dict:
+    """Move an annotation (note, datum, GD&T frame, surface finish or weld symbol, balloon), change a note's /
+    balloon's text, or change a GD&T frame's tolerance and the unit it is in. A tolerance without a unit is in the
+    frame's stored unit, or the document's when it has none; a unit without a tolerance says what the frame's number
+    is in and does not convert it."""
+    if tolerance is not None:
+        _tolerance_value(tolerance)
+    if unit is not None:
+        _drawing_unit(unit)
+    from openswx.drawing.drawing import UNIT_FACTORS
+
     def f(st):
         for k in ("notes", "datums", "gdt", "finishes", "welds", "balloons"):
             for a in st.get(k, []):
@@ -167,6 +185,11 @@ def drawing_edit_annotation(id: str, x: float | None = None, y: float | None = N
                         a["y"] = y
                     if text is not None and k in ("notes", "balloons"):
                         a["text"] = text
+                    if tolerance is not None or unit is not None:
+                        if k != "gdt":
+                            raise DocumentError(f"{id} is not a GD&T frame: it has no tolerance or unit to change")
+                        a["tolerance"] = a["tolerance"] if tolerance is None else tolerance
+                        a["unit"] = unit or (a.get("unit") if a.get("unit") in UNIT_FACTORS else _drawing_unit())
                     return a
         raise DocumentError(f"no annotation {id!r}")
     return {"annotation": _drawing_edit(f, annotations=True)}

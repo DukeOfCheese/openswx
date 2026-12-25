@@ -62,6 +62,37 @@ formats or commands; files are migrated automatically and the change is listed h
 - A mate that cannot be met leaves the assembly exactly as it was: no part moves or turns, and Undo and Redo are kept.
 - Mates that contradict each other no longer move, turn or mark as failing components that have nothing to do with them.
 - A motion study no longer changes how far screws and gears count as turned.
+- Save, features, previews, sketch tools, dialogs, marks, component drags, cloud commands, undo and delete act on the
+  document you are looking at, also when an agent switches to another one, and change nothing if it was closed.
+- Check In after Check Out in the PDM dialog checks in the part that was checked out.
+- The drawing pane keeps working when its file is opened again, or when its assembly is shared to the cloud.
+- A dimension typed in inches is no longer read as millimetres when another document comes up.
+- An open sketch closes when its document is replaced by another of the same name.
+- Closing a tab shows the last one used, and closing another tab no longer switches.
+- Opening a file that is already open with unsaved changes shows its tab and says so.
+- Undo and redo no longer bring back a document name from before saving, and undo after opening a second drawing no
+  longer lets Save write one drawing over the other's file.
+- Documents named "A B" and "A_B" keep their own recovery copies, and a locked old copy no longer stops new ones.
+- CAM cuts away the stock around the part whatever the tool and margin, and warns with the amount and reason when
+  material is left. It no longer drills through the part to a hole on the far side or moves at rapid into uncut stock,
+  and it keeps outside round shapes and leaves thin walls standing.
+- The 3D finish warns that it can cut into steep walls, and by how much.
+- The weldment cut list gives the length to order after mitres and trims, keeps opposite-handed pieces apart, and shows
+  the end angles and how they are turned.
+- The ISO 286 deviation for M6 over 250 to 315 mm is -9 µm.
+- Studies compare each component with its own yield, Poisson ratio and fatigue strength, and name the one that governs.
+- Contact between parts that touch, or overlap a little, works in both meshes and in assemblies at any angle, when one of
+  the two faces is flat or both are nearly so. It no longer gives huge false stresses when the element size does not
+  divide the height, and a part on frictionless contact no longer drifts sideways.
+- Contact between faces that wrap round, such as a pin in a hole, is refused with a message that names the contact and
+  the bolt connector to use. It could move the pin against its load.
+- A contact study with a component that nothing holds is refused, and a soft spring beside a stiff one no longer is.
+  A part that would tip over an edge can still be shown as held when its own face is picked first: pick the supporting
+  face first.
+- Geometric tolerances show all their decimals, keep the unit they were written in and convert. Older frames keep their
+  number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
+- Unknown units and negative tolerances are refused.
+- Exported drawings always use the document's own unit, for dimensions and tolerances.
 
 ## 0.7.3 (2026-12-24)
 

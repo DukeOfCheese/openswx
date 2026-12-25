@@ -54,7 +54,7 @@ const MIXIN = {
     if (!this.homeOpen || !this.model) return;
     const now = this.homeSnapshot(), at = this.homeAt;
     if (!at) { this.homeAt = now; return; }
-    if (now.name !== at.name || now.features !== at.features || now.path !== at.path) {
+    if (now.id !== at.id || now.features !== at.features || now.path !== at.path) {
       this.vp.zoomFit(false);
       this.homeHide();
     }
@@ -62,7 +62,7 @@ const MIXIN = {
 
   homeSnapshot() {
     const m = this.model;
-    return { name: m.name, features: (m.features || []).length, path: m.path || null };
+    return { id: m.open_id, features: (m.features || []).length, path: m.path || null };
   },
 
   // start-up: Home unless switched off, or openswx opened with a file (the active document is then not the

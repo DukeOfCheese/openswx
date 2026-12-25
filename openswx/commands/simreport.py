@@ -26,7 +26,8 @@ def _result():
 @command(mutates=False, category="simulation")
 def simulation_probe(points: list[Vec3]) -> dict:
     """Probe the last static study at points in the model (mm): the von Mises stress (MPa), the displacement
-    vector and its size (mm) at each, and the factor of safety against the material's yield strength there.
+    vector and its size (mm) at each, and the factor of safety against the yield strength of the material there
+    (in an assembly that of the component at the point, which is named).
     Values are read from the solution's mesh at the point (inside the part; a point outside takes the nearest
     material)."""
     from openswx.analysis.fea import map_to_mesh
@@ -37,12 +38,18 @@ def simulation_probe(points: list[Vec3]) -> dict:
     if len(flat) != 3 * len(points):
         raise DocumentError("each point is [x, y, z]")
     out = map_to_mesh(r, {"faces": [{"id": "probe", "v": flat, "t": []}]})
-    ys = r.get("yield_strength")
     rows = []
     for p, s, u in zip(points, out["stress"]["probe"], out["displacement"]["probe"]):
+        ys, at = r.get("yield_strength"), {}
+        if r.get("_yields"):  # the component there; where two touch, the weaker one
+            from build123d import Vector
+            near = [(sol.distance_to(Vector(*map(float, p))), name, y) for sol, name, y in r["_yields"]]
+            close = [n for n in near if n[0] <= min(near, key=lambda n: n[0])[0] + 1e-6]
+            _, name, ys = min(close, key=lambda n: n[2] or math.inf)
+            at = {"component": name}
         rows.append({"point": [float(c) for c in p], "von_mises": s, "displacement": u,
                      "displacement_size": round(math.sqrt(sum(c * c for c in u)), 7),
-                     "factor_of_safety": round(ys / s, 4) if ys and s > 1e-12 else None})
+                     "factor_of_safety": round(ys / s, 4) if ys and s > 1e-12 else None, **at})
     return {"probes": rows, "units": {"stress": "MPa", "displacement": "mm"}}
 
 
@@ -67,7 +74,10 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
     if getattr(doc, "kind", "part") == "assembly":  # (each component has its own part's material)
         parts_ = [(c.name, getattr(c.doc(doc.live_docs), "material", None) or {}) for c, _ in doc.assembled_shapes(shown=False)]
         material = [(f"Material of {n}", f"{m.get('name') or '(none)'}, E = {_num(m.get('elastic_modulus'))} MPa, "
-                                         f"Poisson ratio {_num(m.get('poisson'))}") for n, m in parts_]
+                                         f"Poisson ratio {_num(m.get('poisson'))}, yield strength "
+                                         f"{_num(m.get('yield_strength') or m.get('tensile_strength') or 'not known')}"
+                                         f"{' MPa' if m.get('yield_strength') or m.get('tensile_strength') else ''}")
+                    for n, m in parts_]
         grams = doc.mass_properties()["mass"]
     else:
         from openswx.core.features import mass_properties
@@ -103,12 +113,17 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
     fos = r.get("factor_of_safety")
     verdict = ("no yield strength for this material" if fos is None else
                f"factor of safety {fos:.3g}: " + ("below 1 - the part yields" if fos < 1 else "the part does not yield under this load"))
+    gov = r.get("governing")
+    if gov:
+        verdict += f" (set by {gov['component']}: {_num(gov['max_von_mises'])} MPa in it, yield strength {_num(gov['yield_strength'])} MPa)"
+    if r.get("components_without_yield"):
+        verdict += "; not checked, no yield strength: " + ", ".join(r["components_without_yield"])
+    strength = [] if r.get("_yields") else [("Yield strength", f"{_num(r.get('yield_strength'))} MPa")]
     parts = [f"<h1>{html.escape(title or doc.name + ' - static study')}</h1>",
              f"<p class='muted'>openswx {html.escape(__import__('openswx').__version__)}, {datetime.date.today().isoformat()}</p>"]
     if png:
         parts.append(f"<img alt='model' src='data:image/png;base64,{png}'>")
-    parts += ["<h2>Model</h2>", _table([("Document", doc.name), *material,
-                                        ("Yield strength", f"{_num(r.get('yield_strength'))} MPa"),
+    parts += ["<h2>Model</h2>", _table([("Document", doc.name), *material, *strength,
                                         ("Mass", f"{_num(grams, 6)} g"),
                                         ("Volume", f"{_num(r.get('mesh_volume'), 6)} mm3 (as meshed)")]),
               "<h2>Study</h2>", _table(fixtures + loads or [("", "no fixtures or loads recorded")]),

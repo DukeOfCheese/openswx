@@ -25,11 +25,11 @@ const MIXIN = {
     const fi = $("#fileinput");
     this.loadFileFormats();
     fi.onchange = async () => {
-      const f = fi.files[0]; if (!f) return;
+      const f = fi.files[0], doc = this.fileDoc ?? this.docId(); this.fileDoc = null; if (!f) return; // (the box can stay open for long)
       const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
       // Open: the file is staged on the server, then opened as a job (a SOLIDWORKS history rebuild shows its progress)
       const open = this.fileMode !== "import";
-      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode });
+      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode, document: doc });
       fi.value = "";
       if (!res.ok) return this.toast(res.error, "err");
       if (open) return this.openPath(res.result.path);
@@ -46,9 +46,19 @@ const MIXIN = {
     await this.refresh();
     if (!res.ok) { this.toast(res.error, "err"); return false; }
     if (res.result?.warning) this.toast(res.result.warning, "warn");
+    if (res.result?.already_open) this.saidOpen(res.result);
     this.vp.zoomFit(false);
     return true;
   },
+
+  // a file that is open already, with unsaved changes: its tab was shown, not the file read again
+  saidOpen(r) {
+    this.toast(r.note, "warn");
+    if (r.open_drawing && !this.dwg.isOpen()) this.dwg.open();
+  },
+
+  // an address of the server that gives something of the active document, for the one the page means
+  forDoc(url) { return `${url}${url.includes("?") ? "&" : "?"}document=${encodeURIComponent(this.docId() || "")}`; },
 
   // The formats the server opens and exports (list_file_formats: the built-in ones and those plugins added). The
   // Open dialog's filter, the Export menu and Save As follow it; until it arrives the page's own list stands.
@@ -69,7 +79,7 @@ const MIXIN = {
 
   openFile(mode = "open") {
     if (this.desk && mode === "open") return this.openFromDesktop();
-    this.fileMode = mode; $("#fileinput").click();
+    this.fileMode = mode; this.fileDoc = this.docId(); $("#fileinput").click();
   },
 
   // The desktop shell's own Open dialog picks the file; it opens as a job, like an upload in a browser
@@ -81,26 +91,39 @@ const MIXIN = {
   },
 
   // Save: to the document's file; a document never saved to a file (no path yet) gets Save As instead, as in
-  // any desktop program. Cancelling the dialog leaves it unsaved, without a message.
-  async save(as = false) {
-    if (this.collabDoc?.()) return this.collabSave(as); // (a cloud part: kept by the server; Save As writes a local copy)
-    const copy = !!this.viewOnly(); // (a view-only file is never saved over: Save is Save a Copy)
-    if (this.model?.path && !as && !copy) {
-      const res = await this.commandOrJob("save_part", {});
+  // any desktop program. Cancelling the dialog leaves it unsaved, without a message. `doc`: the document's open_id,
+  // which is not always the page's (a tab being closed, or a drawing's part while the page shows another one).
+  async save(as = false, doc = this.docId()) {
+    let m = await this.modelOf(doc);
+    if (!m) return;
+    if (this.collabDoc?.(m)) return this.collabSave(as, m); // (a cloud part: kept by the server; Save As writes a local copy)
+    const copy = !!this.viewOnly(m); // (a view-only file is never saved over: Save is Save a Copy)
+    if (m.path && !as && !copy) {
+      const res = await this.commandOrJob("save_part", {}, { document: doc });
       if (res.ok) { await this.refresh(); return this.toast(`Saved ${escapeHtml(res.result.saved)}`); }
       await this.refresh();
-      if (this.model?.path) return this.toast(res.error, "err"); // (a real failure: a read-only file, say)
+      m = await this.modelOf(doc, { quiet: true });
+      if (!m || m.path) return this.toast(res.error, "err"); // (a real failure: a read-only file, say)
       // (the page's model was behind: the document has no file after all, so this is a Save As)
     }
-    if (this.desk) return this.deskCall("save_as");
-    const def = copy ? this.copyPathFor(this.model.path || `${this.model.name}.oswprt`) : this.model.path || `${this.model.name}.oswprt`;
+    if (this.desk) return this.deskCallFor(doc, "save_as");
+    const def = copy ? this.copyPathFor(m.path || `${m.name}.oswprt`) : m.path || `${m.name}.oswprt`;
     const exts = (this.fileFormats?.export || [".step", ".stl"]).join(" ");
     this.modal(copy ? "Save a Copy" : "Save As", `<div class="field"><label>File path on this computer</label><input id="savepath" value="${escapeHtml(def)}"></div><div class="pm-msg">Saved as an openswx document (.oswprt / .oswasm), or exported when the name ends in ${escapeHtml(exts)}.</div>`,
       async () => {
         const path = $("#savepath").value, fmt = this.exportFormatFor(path);
         const r = fmt ? await this.run("export_file", { path, format: fmt.id }) : await this.run("save_part", { path });
         if (r?.ok) this.toast(`Saved ${escapeHtml(r.result.saved || r.result.exported)}`);
-      }, "save");
+      }, "save", { document: doc });
+  },
+
+  // the open document `doc` as get_model gives it: the page's own, or asked for when the page shows another one
+  // (null, after a message, when it cannot be had: it is closed, say)
+  async modelOf(doc, { quiet = false } = {}) {
+    if (this.model && this.model.open_id === doc) return this.model;
+    const r = await this.api("/api/command", { name: "get_model", args: { include_volume: false }, document: doc });
+    if (!r.ok && !quiet) this.toast(r.error, "err");
+    return r.ok ? r.result : null;
   },
 
   // "Bracket.oswprt" -> "Bracket copy.oswprt": where Save a Copy of a view-only file suggests writing
@@ -117,10 +140,11 @@ const MIXIN = {
   },
 
   async importDxf() {
+    const doc = this.docId(), into = this.sk.active ? this.sk.name : null;
     const path = await this.askPath("open", "", ["DXF/DWG drawing (*.dxf;*.dwg)"], "Import DXF/DWG");
     if (!path) return;
     const plane = this.selection.find((s) => s.kind === "plane")?.id || "Front";
-    const r = await this.run("import_dxf", { path, plane, sketch: this.sk.active ? this.sk.name : null });
+    const r = await this.run("import_dxf", { path, plane, sketch: into }, { document: doc });
     this.toast(`Imported ${r?.result?.result?.entities?.length ?? 0} entities into ${r?.result?.result?.sketch}`);
     this.vp.zoomFit();
   },
@@ -128,18 +152,20 @@ const MIXIN = {
   async exportSketchDxf() {
     const sk = this.sk.active ? this.sk.name : this.selectedSketch();
     if (!sk) return this.toast("Select a sketch (or edit one) to export.");
-    const path = await this.askPath("save", `${sk}.dxf`, ["DXF drawing (*.dxf)", "DWG drawing (*.dwg)"], "Export Sketch as DXF/DWG");
-    if (path) { const r = await this.run("export_sketch_dxf", { sketch: sk, path }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
+    const doc = this.docId(), path = await this.askPath("save", `${sk}.dxf`, ["DXF drawing (*.dxf)", "DWG drawing (*.dwg)"], "Export Sketch as DXF/DWG");
+    if (path) { const r = await this.run("export_sketch_dxf", { sketch: sk, path }, { document: doc }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
   },
 
   async exportFlatDxf() {
-    const path = await this.askPath("save", `${this.model.name}-flat.dxf`, ["DXF drawing (*.dxf)"], "Export Flat Pattern");
-    if (path) { const r = await this.run("export_flat_pattern_dxf", { path }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
+    const doc = this.docId(), path = await this.askPath("save", `${this.model.name}-flat.dxf`, ["DXF drawing (*.dxf)"], "Export Flat Pattern");
+    if (path) { const r = await this.run("export_flat_pattern_dxf", { path }, { document: doc }); this.toast(`Saved ${escapeHtml(r.result.path)}`); }
   },
 
-  async deskCall(fn, ...args) {
-    let r;
-    try { r = await this.desk[fn](...args); } catch (err) { // (the shell raised: say so, never fail silently)
+  deskCall(fn, ...args) { return this.deskCallFor(this.docId(), fn, ...args); },
+
+  async deskCallFor(doc, fn, ...args) {
+    let r; // (every one of these takes the document last: the native dialog can stay up for long)
+    try { r = await this.desk[fn](...args, doc ?? null); } catch (err) { // (the shell raised: say so, never fail silently)
       return this.toast(String(err?.message || err), "err");
     }
     if (r?.cancelled) return;
@@ -148,7 +174,7 @@ const MIXIN = {
     if (r?.result?.saved || r?.result?.exported || r?.result?.path) this.toast(`Saved ${escapeHtml(r.result.saved || r.result.exported || r.result.path)}`);
   },
 
-  exportAs(fmt) { if (this.desk) return this.deskCall("export", fmt); window.open(`/api/download?format=${fmt}`); },
+  exportAs(fmt) { if (this.desk) return this.deskCall("export", fmt); window.open(this.forDoc(`/api/download?format=${fmt}`)); },
 
   makeDrawing() { this.dwg.open(); },
 
@@ -157,10 +183,11 @@ const MIXIN = {
   // a material can be saved to Custom Materials for other parts
   async materialDialog() {
     if (this.editBlocked()) return; // (view only: ui.js)
+    const doc = this.docId(), was = this.model;
     const lib = (await this.run("list_materials", {}, { quiet: true }).catch(() => null))?.result || {};
     const cats = {}; for (const [n, m] of Object.entries(lib)) (cats[m.category] ||= []).push(n);
     const order = Object.keys(cats).sort((a, b) => (a === "Custom Materials") - (b === "Custom Materials") || a.localeCompare(b));
-    const curM = this.model.material || {}, cur = curM.name;
+    const curM = was.material || {}, cur = curM.name;
     const F = [["density", "Mass density", "kg/m³"], ["elastic_modulus", "Elastic modulus", "N/mm²"], ["poisson", "Poisson's ratio", "N/A"],
       ["yield_strength", "Yield strength", "N/mm²"], ["tensile_strength", "Tensile strength", "N/mm²"], ["thermal_conductivity", "Thermal conductivity", "W/(m·K)"],
       ["specific_heat", "Specific heat", "J/(kg·K)"]];
@@ -174,7 +201,7 @@ const MIXIN = {
       const name = $("#matname").value.trim() || "Custom", base = lib[name];
       const edited = base ? Object.fromEntries(Object.entries(props).filter(([k, v]) => +base[k] !== v)) : props;
       await this.run("set_material", { name, density_kg_m3: null, properties: Object.keys(edited).length ? edited : null });
-    }, "material");
+    }, "material", { document: doc });
     const show = (name) => {
       sel = name; const m = name ? lib[name] : curM;
       $("#matname").value = name || cur || "Custom"; $("#matcat").value = m?.category || "(custom, this part only)";
