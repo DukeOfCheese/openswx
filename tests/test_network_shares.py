@@ -236,9 +236,13 @@ def test_an_open_assembly_replaces_a_component(kit, tmp_path, share):  # noqa: F
     assert S.APP.asm.components[0].is_subassembly and _component_volume() == pytest.approx(10 ** 3)
 
 
+ON_WINDOWS = pytest.mark.skipif(os.name != "nt", reason="only Windows has paths on a share: elsewhere \\host\\x is a file's name")
+
+
 @pytest.mark.parametrize("stored,share_name", [
-    (r"\\Nowhere.INVALID/Parts\Block.oswprt", PARTS), (r"\\nowhere.invalid.\parts. \Block.oswprt", PARTS),
-    (r"\\nowhere.invalid@SSL\parts\Block.oswprt", r"\\nowhere.invalid@ssl\parts"),
+    pytest.param(r"\\Nowhere.INVALID/Parts\Block.oswprt", PARTS, marks=ON_WINDOWS),
+    pytest.param(r"\\nowhere.invalid.\parts. \Block.oswprt", PARTS, marks=ON_WINDOWS),
+    pytest.param(r"\\nowhere.invalid@SSL\parts\Block.oswprt", r"\\nowhere.invalid@ssl\parts", marks=ON_WINDOWS),
     (r"\\?\UNC\nowhere.invalid\parts\Block.oswprt", None), (r"\\.\UNC\nowhere.invalid\parts\Block.oswprt", None),
     ("\\\\files\u202elocal\\parts\\Block.oswprt", None), ("\\\\n\u043ewhere.invalid\\parts\\Block.oswprt", None),
     ("\\\\good.example \\\\x\\parts\\Block.oswprt", None), ("\\\\a@b\\parts\\Block.oswprt", None)])

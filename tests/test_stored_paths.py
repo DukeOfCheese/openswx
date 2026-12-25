@@ -352,7 +352,9 @@ def _agent_calls(path):
             ("batch", {"commands": [{"name": "open_part", "args": {"path": path}}]})]
 
 
-@pytest.mark.parametrize("path", [HOST + "/x.oswprt", HOST.replace("/", "\\") + "\\x.oswprt", "//nowhere.invalid",
+@pytest.mark.parametrize("path", [HOST + "/x.oswprt", "//nowhere.invalid",
+                                  pytest.param(HOST.replace("/", "\\") + "\\x.oswprt", marks=pytest.mark.skipif(
+                                      os.name != "nt", reason="elsewhere this is a file's name in the workspace")),
                                   "//?/UNC/nowhere.invalid/parts/x.oswprt", "\\\\.\\pipe\\x", "\\??\\UNC\\nowhere.invalid\\parts\\x"])
 def test_an_agent_in_a_workspace_does_not_look_on_a_share(tmp_path, share, monkeypatch, path):
     ws = tmp_path / "ws"
