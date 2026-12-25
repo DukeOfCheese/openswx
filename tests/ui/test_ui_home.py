@@ -17,6 +17,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOKEN = "ui-home-token-0123456789abcdefghijklmnopqrstuvwx"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 
 
 @pytest.fixture(scope="module")
@@ -109,7 +110,7 @@ WATCH_HIDE = """() => {
 
 def test_home_is_the_first_thing_painted(server, page):
     page.add_init_script(FIRST_PAINT)
-    load(page, f"{server}/?token={TOKEN}")
+    load(page, f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function("window.__paint.length >= 30")
     paint = page.evaluate("window.__paint")
     assert "graphics" not in paint, paint  # (no frame showed the empty planes and triad first)
@@ -117,7 +118,7 @@ def test_home_is_the_first_thing_painted(server, page):
 
 
 def test_home_shows_at_start(server, page):
-    load(page, f"{server}/?token={TOKEN}")
+    load(page, f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function(SHOWN)
     page.wait_for_function("document.querySelector('#home .hm-recent').innerText.includes('No recent files yet')")
     assert page.evaluate("[...document.querySelectorAll('#home .hm-action b')].map(e => e.textContent)") == \
@@ -224,7 +225,7 @@ def test_home_hides_when_the_recovered_part_is_in_view(page, tmp_path):
     (copies / "Plate.oswprt").write_text(json.dumps(part.to_dict()))
 
     with running_server(home, tmp_path / "trash") as base:
-        page.goto(f"{base}/?token={TOKEN}")
+        page.goto(f"{base}/?token={TOKEN}&page={PAGE_KEY}")
         page.locator("#modal .rcv").wait_for()
         assert page.evaluate(SHOWN)
         page.evaluate(WATCH_HIDE)

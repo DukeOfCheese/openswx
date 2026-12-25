@@ -16,6 +16,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOKEN = "ui-overlap-token-0123456789abcdefghijklmnopqrstu"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 
 HELPERS = """
 window.T = {
@@ -86,7 +87,7 @@ def browser():
 def tab(server, browser):
     page = browser.new_page(viewport={"width": 1400, "height": 800})
     page.set_default_timeout(15000)
-    page.goto(f"{server}/?token={TOKEN}")
+    page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function("window.app && window.app.version >= 0")
     page.evaluate(HELPERS)
     return page
@@ -301,7 +302,7 @@ def test_home_opened_while_the_page_starts(server, browser, page):
         else:
             r.continue_()
     p.route("**/api/command", hold)
-    p.goto(f"{server}/?token={TOKEN}")
+    p.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     p.wait_for_function("window.app && window.app.version >= 0")
     p.click("#brand")
     assert held and p.evaluate("app.homeOpen")

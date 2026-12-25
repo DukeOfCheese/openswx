@@ -11,7 +11,7 @@ const dialogOffsets = new Map();
 
 // Let a dialog box be dragged by its title bar, staying inside the window. The box is moved with a
 // transform, so its default (centred) position is unchanged until the user drags it.
-function dragDialog(box, handle, key) {
+export function dragDialog(box, handle, key) {
   const place = (dx, dy) => {
     box.style.transform = "";
     const r = box.getBoundingClientRect(), m = 4;
@@ -619,6 +619,7 @@ const MIXIN = {
   // msg is HTML, except error messages, which are escaped (they may carry text from files or the server) unless
   // the caller built and escaped the HTML itself ({ html: true })
   toast(msg, kind = "", { html = false } = {}) {
+    if (!msg) return; // (nothing to say: the user closed a question, and knows)
     // err and warn: text from the server (escaped), shown long enough to read; warn is something that went only
     // partly right (a file opened without part of it)
     const loud = kind === "err" || kind === "warn";

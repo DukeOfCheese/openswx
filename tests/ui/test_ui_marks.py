@@ -3,14 +3,14 @@
 import base64
 import struct
 
-from test_ui_smoke import HELPERS, TOKEN, page, server  # noqa: F401 - the server and the browser page
+from test_ui_smoke import HELPERS, PAGE_KEY, TOKEN, page, server  # noqa: F401 - the server and the browser page
 
 SHOTS = None  # (set to a folder by hand to look at the pages)
 
 
 def test_draw_a_loop_and_the_agent_sees_the_edge(server, page):  # noqa: F811
     page.set_viewport_size({"width": 1400, "height": 850})
-    page.goto(f"{server}/?token={TOKEN}")
+    page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function("window.app && window.app.version >= 0")
     page.evaluate(HELPERS)
     page.evaluate("""async () => {

@@ -18,6 +18,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+          check-latest: true  # (the app ships this Python: its newest fixes, not the version the runner has)
+      - name: Python has Expat 2.8.1 or later
+        run: |
+          python -c "import sys, pyexpat; v = pyexpat.version_info; sys.exit(0 if v >= (2, 8, 1) else 'This Python has Expat %d.%d.%d; the app needs 2.8.1 or later: use a newer Python 3.13 release.' % v)"
       - name: System libraries
         run: |
           sudo apt-get update

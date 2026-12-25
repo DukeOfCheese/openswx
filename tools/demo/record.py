@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 OUT = Path(sys.argv[1])
 OUT.mkdir(parents=True, exist_ok=True)
 TOKEN = "demo-recording-token-0123456789abcdefghijklmnop"
+PAGE_KEY = "demo-recording-page-0123456789abcdefghijklmnopq"
 PROMPT = ("Make a 120×60×10 mm mounting plate with four Ø8 holes 12 mm from the edges and a Ø36 boss "
           "with a counterbored hole. Fillet the corners R6. Material 6061. Share it with the team in Brackets.")
 W, H = 1920, 1080  # CSS pixels; captured at 2x = 3840x2160
@@ -70,7 +71,8 @@ def wait_up(url: str, tries: int = 240) -> None:
 
 def post(url: str, body: dict, token: str | None = None) -> dict:
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json",
-                                                                  **({"Authorization": f"Bearer {token}"} if token else {})})
+                                                                  **({"Authorization": f"Bearer {token}",
+                                                                      "Cookie": f"openswx_page={PAGE_KEY}"} if token else {})})
     with urllib.request.urlopen(req, timeout=120) as r:
         return json.loads(r.read() or b"null")
 
@@ -85,7 +87,8 @@ def command(base: str, token: str, name: str, /, **args):
 
 def openswx(home_prefix: str, token: str) -> tuple[subprocess.Popen, str]:
     port = free_port()
-    env = dict(os.environ, OPENSWX_HOME=tempfile.mkdtemp(prefix=home_prefix), OPENSWX_TOKEN=token, OPENSWX_AUTOSAVE="off",
+    env = dict(os.environ, OPENSWX_HOME=tempfile.mkdtemp(prefix=home_prefix), OPENSWX_TOKEN=token, OPENSWX_PAGE_KEY=PAGE_KEY,
+               OPENSWX_AUTOSAVE="off",
                OPENSWX_LOG="off", OPENSWX_PLUGINS="off", OPENSWX_TOOLSETS="all", OPENSWX_SHOW_HOME="0")
     proc = subprocess.Popen([sys.executable, "-m", "openswx", "serve", "--port", str(port)], env=env, cwd=ROOT,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -201,7 +204,7 @@ async def main():
                 frames.append((ev["metadata"]["timestamp"], f))
                 asyncio.ensure_future(cdp.send("Page.screencastFrameAck", {"sessionId": ev["sessionId"]}))
             cdp.on("Page.screencastFrame", on_frame)
-            await page.goto(f"{base}/?token={TOKEN}")
+            await page.goto(f"{base}/?token={TOKEN}&page={PAGE_KEY}")
             await page.wait_for_function("window.app && window.app.version >= 0")
             here = Path(__file__).parent
             await page.add_script_tag(content=(here / "overlays.js").read_text(encoding="utf-8"))

@@ -95,18 +95,26 @@ class Part:
         self.name = _existing or _S.new_part(name)["name"]
 
     @classmethod
-    def open(cls, path: str, history: bool = True) -> "Part":
-        _S.open_part(str(path), history=history)
+    def open(cls, path: str, history: bool = True, network_shares: dict | None = None) -> "Part":
+        """network_shares: what to do with files this one uses on network shares that are not allowed yet, for each
+        share ({r"\\\\server\\share": "once" | "always" | "skip"}); without it such a file is not opened."""
+        asked = _S.call("open_part", {"path": str(path), "history": history, "network_shares": network_shares}, "ui")
+        if asked.get("needs"):
+            raise Error(f"{path} uses files on {', '.join(s['share'] for s in asked['shares'])}: say what to do with each "
+                        f"in network_shares")
         doc = _S.APP.active_doc
         if getattr(doc, "kind", "part") != "part":
             raise Error(f"{path} is an assembly; openswx.api.Part is for parts (use openswx.session for assemblies)")
         return cls(_existing=doc.name)
 
     def run(self, command: str, **args):
-        """Run any openswx command on this part."""
+        """Run any openswx command on this part. A script is the user's own: nothing is kept from it."""
         if _S.APP.active != self.name:
             _S.activate_document(self.name)
-        result = _S.call(command, args)
+        result = _S.call(command, args, "ui")
+        if command != "pdm_check_out" and isinstance(result, dict) and result.get("needs"):
+            raise Error(f"{command} did nothing: {result.get('path')} uses files on {', '.join(s['share'] for s in result['shares'])}: "
+                        f"say what to do with each in network_shares")
         self.name = _S.APP.active if command == "save_part" else self.name  # (Save As renames the document)
         return result
 

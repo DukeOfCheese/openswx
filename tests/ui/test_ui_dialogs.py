@@ -2,6 +2,7 @@
 part being sectioned). The dialog stays inside the window, a drag never starts from its inputs, it reopens where
 it was left, and a double-click on the title puts it back in the middle. Needs Playwright, like test_ui_smoke.py."""
 
+import json
 import os
 import socket
 import subprocess
@@ -16,6 +17,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOKEN = "ui-dialogs-token-0123456789abcdefghijklmnopqrstuv"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 W, H = 1400, 800
 
 
@@ -54,7 +56,7 @@ def page(server):
         page = browser.new_page(viewport={"width": W, "height": H})
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
-        page.goto(f"{server}/?token={TOKEN}")
+        page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
         page.wait_for_function("window.app && window.app.version >= 0")
         page.evaluate("""async () => {
             const run = (n, a) => window.app.api('/api/command', {name: n, args: a || {}});
@@ -140,6 +142,35 @@ def test_dialog_reopens_where_it_was_left_and_double_click_recentres(page):
     page.locator("#modal-box .mb-foot .btn", has_text="Cancel").click()
 
 
+def test_recovery_shows_what_did_not_come_back(page):
+    page.route("**/api/command", lambda route: route.fulfill(json={"ok": True, "result": {"warning": "Gear <b> was not found"}})
+               if route.request.post_data_json["name"] == "recover_document" else route.continue_())
+    page.evaluate("app.applyRecovery([{id: 'x', name: 'Kit'}], new Map([['x', true]]))")
+    page.locator("#toasts .toast.warn", has_text="Gear <b> was not found").wait_for()
+    page.unroute("**/api/command")
+
+
+@pytest.mark.parametrize("how", ["open", "insert", "upload"])
+def test_a_part_read_without_some_of_its_files_says_so(page, how):
+    said = f"main.stp ({how}) was opened without <b>one</b>"  # (its own text: the page is shared, and a message stays a while)
+    page.route("**/api/upload", lambda route: route.fulfill(json={"ok": True, "result": {"warning": said}}))
+    page.route("**/api/command", lambda route: route.fulfill(json={"ok": True, "result": {"warning": said}})
+               if route.request.post_data_json["name"] in ("open_part", "insert_part") else
+               route.fulfill(json={"ok": True, "result": {"id": "j1"}}) if route.request.post_data_json["name"] == "start_job" else
+               route.fulfill(json={"ok": True, "result": {"id": "j1", "state": "done", "result": {"warning": said}}})
+               if route.request.post_data_json["name"] == "job_status" else route.continue_())
+    if how == "open":
+        page.evaluate("() => { app.openPath('main.stp'); }")
+    elif how == "insert":
+        page.evaluate("() => { app.run('insert_part', {path: 'main.stp'}, {quiet: true}); }")
+    else:
+        page.evaluate("app.fileMode = 'import'")
+        page.locator("#fileinput").set_input_files({"name": "main.stp", "mimeType": "", "buffer": b"x"})
+    page.locator("#toasts .toast.warn", has_text=said).first.wait_for()
+    page.unroute("**/api/command")
+    page.unroute("**/api/upload")
+
+
 def test_recovery_closes_while_busy_and_keeps_unchecked_copies_on_failure(page, server):
     # Hold a restore request open so a slow disk or a large document is not needed.
     calls, pending = [], []
@@ -161,7 +192,7 @@ def test_recovery_closes_while_busy_and_keeps_unchecked_copies_on_failure(page, 
     tab = page.context.browser.new_page()
     try:
         tab.route("**/api/command", command)
-        tab.goto(f"{server}/?token={TOKEN}")
+        tab.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
         dialog = tab.locator("#modal")
         dialog.locator(".rcv").first.uncheck()
         dialog.get_by_role("button", name="OK").click()
@@ -179,3 +210,49 @@ def test_recovery_closes_while_busy_and_keeps_unchecked_copies_on_failure(page, 
         assert dialog.is_hidden() and calls == ["Plate"]
     finally:
         tab.close()
+
+
+# ------------------------------------------------------------------------------- values from a document are text
+
+NOT_A_NUMBER = '7"><i class="from-doc">x</i>'
+
+
+def _made_elements(page, show: str) -> int:
+    """How many elements a dialog, panel or message made out of a document's values: `show` opens it."""
+    page.evaluate("""async (show) => {
+        document.querySelectorAll('.toast').forEach((t) => t.remove());
+        await new Function('app', 'x', `return (async () => { ${show} })()`)(window.app, %s);
+    }""" % json.dumps(NOT_A_NUMBER), show)
+    page.wait_for_timeout(100)
+    return page.evaluate("document.querySelectorAll('.from-doc').length")
+
+
+@pytest.mark.parametrize("show", [
+    "const was = app.run; app.run = async () => ({result: {}}); app.model.material = {name: 'Theirs', density: x, poisson: x};"
+    " try { await app.materialDialog(); } finally { app.run = was; }",
+    "app.selection = []; app.model.appearance = {part: x}; app.appearanceDialog();",
+    "app.model.render = {exposure: x, background: x}; app.renderDialog();",
+    "app.editMateValue({name: 'Distance1', type: 'distance', value: x});",
+    "app.model.mates = [{name: 'Distance1', type: 'distance', value: x}]; app.motionDialog();",
+    "app.editSketchPlane(x);",
+    "const was = app.evalCall; app.evalCall = async () => ({requirements: [{name: 'r', quantity: x, op: x, value: x, current: x}]});"
+    " try { await app.requirementsDialog(); } finally { app.evalCall = was; }",
+    "const was = app.sk; app.sk = {active: true, name: 's', pts: () => ({}), detail: {sketch: {entities: {},"
+    " relations: [{id: 'R1', type: x, refs: ['Line1']}]}}}; try { app.deleteRelationsPM(); } finally { app.sk = was; }"
+    " if (!document.querySelector('#pm .pm-list .pm-sel-item')) throw new Error('no relation shown');",
+    "const was = app.sk, sel = app.selection; app.sk = {active: true, name: 's', pts: () => ({}), detail: {sketch: {entities:"
+    " {Line1: {type: x}}, relations: []}}}; app.selection = [{kind: 'sketch', id: 'Line1'}];"
+    " try { app.renderSketchPM(); } finally { app.sk = was; app.selection = sel; }"
+    " if (!document.querySelector('#pm .pm-sel-item')) throw new Error('nothing shown');",
+], ids=["material", "appearance", "render", "mate", "motion", "sketch plane", "requirements", "relations", "sketch selection"])
+def test_a_document_s_values_are_shown_as_text(page, show):
+    try:
+        assert _made_elements(page, show) == 0
+    finally:
+        page.evaluate("async () => { document.querySelector('#modal').classList.add('hidden'); app.closePM?.(); await app.refresh(); }")
+
+
+def test_the_material_dialog_still_shows_its_numbers(page):
+    page.evaluate("""async () => { await app.run('set_material', {name: '6061-T6 (SS)'}); await app.materialDialog(); }""")
+    assert page.input_value("#mp_density") == "2700" and page.input_value("#matname") == "6061-T6 (SS)"
+    page.evaluate("document.querySelector('#modal').classList.add('hidden')")

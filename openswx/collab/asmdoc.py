@@ -43,7 +43,7 @@ from openswx.core.assembly import FORMAT as ASM_FORMAT
 from openswx.core.assembly import AssemblyDocument
 from openswx.core.document import DocumentError
 from openswx.exchange import migrate
-from openswx.system import jobs
+from openswx.system import jobs, shares
 
 log = logging.getLogger("openswx.collab")
 
@@ -620,6 +620,7 @@ class AsmClient(D.DocClient):
         """`doc.load_dict(filled, solve=False)`, giving each component pinned to a state shown before the document
         made for it then (a part: its state never changes; a subassembly: when its filled content is the same), so
         a load builds only the states it did not show yet (load_dict's `docs`: updates.reusable_docs)."""
+        shares.note_parts(filled)
         doc.load_dict(filled, solve=False, docs=updates.reusable_docs(doc, filled), cloud=True)
 
     def _patch(self, ops: list[dict]) -> bool:

@@ -16,6 +16,7 @@ import struct
 from pathlib import Path
 
 from openswx.exchange.sldprt import read_streams
+from openswx.system import shares
 
 ORIENT = {"*Front": "front", "*Back": "back", "*Top": "top", "*Bottom": "bottom", "*Left": "left", "*Right": "right",
           "*Isometric": "isometric", "*Dimetric": "dimetric", "*Trimetric": "trimetric"}
@@ -245,18 +246,19 @@ def read_drawing(path: str) -> dict:
     return {"models": models, "sheets": sheets, "views": views, "sheet_size": size, "notes": notes, "gdt": gdt}
 
 
-def find_model(path: str, models: list[str]) -> Path | None:
-    """The referenced model on this computer (the one the views show first): the stored path, else a file of
-    that name beside the drawing (or in a folder below it)."""
+def find_model(path: str, models: list[str], within: Path | None = None) -> Path | None:
+    """The referenced model on this computer (the one the views show first): the stored path (not one on a
+    network share the drawing is not on), else a file of that name beside the drawing (or in a folder below it).
+    `within`: only a file in that folder (an agent's workspace)."""
     here = Path(path).parent
-    for m in models:
+    for m in map(shares.ordinary, models):
         p = Path(m)
-        if p.exists():
+        if shares.may_read(m, path, known=False) and shares.inside(p, within) and p.exists():
             return p
         cand = here / p.name
-        if cand.exists():
+        if shares.inside(cand, within) and cand.exists():
             return cand
-        hits = [q for q in here.rglob(p.name)] if len(list(here.iterdir())) < 2000 else []
+        hits = [q for q in here.rglob(p.name) if shares.inside(q, within)] if len(list(here.iterdir())) < 2000 else []
         if hits:
             return hits[0]
     return None

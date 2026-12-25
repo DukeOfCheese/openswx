@@ -16,7 +16,7 @@ from openswx.core.geom import edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
 from openswx.core.sketch import Sketch, SketchError, dim_name
 
-from openswx.system import snapshots  # noqa: E402
+from openswx.system import shares, snapshots  # noqa: E402
 
 FORMAT = "openswx-part"
 VERSION = 2  # (the shipped part format; migrate.CURRENT[FORMAT] is the one in use: see migrate.py before changing it)
@@ -216,6 +216,7 @@ class PartDocument:
     def __init__(self, name: str = "Part1"):
         self.name = name
         self.path: str | None = None
+        self.shares_once = shares.allowed_now()  # network shares the user allowed for this document (never saved)
         self.units = "mm"
         self.material = {"name": None, "density": 1000.0}
         self.appearance: dict = {"part": None, "features": {}, "faces": []}  # colours "#rrggbb"
@@ -953,6 +954,7 @@ class PartDocument:
                     cols[i] = item["color"]
         return cols
 
+    @shares.of_document
     def rebuild(self) -> dict:
         t0 = time.perf_counter()
         ctx = Ctx(flat=getattr(self, "flattened", False))
@@ -980,7 +982,8 @@ class PartDocument:
             for k in list(cache)[:300]:
                 cache.pop(k, None)
         chain = hashlib.sha256(repr((ctx.flat, sorted(ctx.unfold.items()))).encode())
-        reuse = True
+        from openswx.core.advanced import still_holds
+        reuse, known = True, {}
         bodies: list[tuple[str, object]] = []  # (feature, body after it): which feature made each face
         for f in self.features:
             if f not in active:
@@ -997,6 +1000,8 @@ class PartDocument:
                 chain.update(json.dumps([f["name"], f["type"], _input_only(f["type"], params)], sort_keys=True, default=str).encode())
                 key = chain.hexdigest()
                 hit = cache.get(key) if reuse else None
+                if hit is not None and not still_holds(hit[0].files, hit[0].lacks, known):
+                    hit = None  # (from files this request may not read, or one can be read that could not then)
                 if hit is not None:
                     ctx, ev.values = _ctx_copy(hit[0]), dict(hit[2])
                     state[f["name"]] = dict(hit[1])

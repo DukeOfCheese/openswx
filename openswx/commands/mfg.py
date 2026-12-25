@@ -323,6 +323,8 @@ def inspection_report(path: str, format: Literal["html", "csv"] = "html", includ
     """Inspection report: a first-article inspection report (forms 1-3 in the AS9102 layout: part, materials,
     characteristic accountability with results) as HTML, or the characteristic table as CSV."""
     from openswx.analysis import inspection as I
+    if format not in ("html", "csv"):
+        raise DocumentError(f"unsupported report format {format!r}; formats: html, csv")
     doc, st = _insp_doc()
     chars = I.characteristics(doc, st, include_pmi)
     p = Path(path)

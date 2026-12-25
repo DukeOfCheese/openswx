@@ -195,7 +195,7 @@ const MIXIN = {
   },
 
   editMateValue(mt) {
-    this.modal(`Edit ${mt.name}`, `<div class="field"><label>${mt.type === "angle" ? "Angle (°)" : "Distance (mm)"}</label><input id="mv" type="number" value="${mt.value}"></div>`,
+    this.modal(`Edit ${mt.name}`, `<div class="field"><label>${mt.type === "angle" ? "Angle (°)" : "Distance (mm)"}</label><input id="mv" type="number" value="${escapeHtml(mt.value)}"></div>`,
       async () => { await this.run("edit_mate", { name: mt.name, value: parseFloat($("#mv").value) }); }, "mate");
   },
 
@@ -264,9 +264,9 @@ const MIXIN = {
   motionDialog() {
     const mates = (this.model.mates || []).filter((m) => !m.malformed && ["distance", "angle"].includes(m.type));
     if (!mates.length) return this.toast("Add a distance or angle mate to drive (the motor).");
-    this.modal("Motion Study", `<div class="field"><label>Driven mate (motor)</label><select id="mom">${mates.map((m) => `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} (${m.value})</option>`).join("")}</select></div>
-      <div class="field"><label>From</label><input id="mo0" type="number" value="${mates[0].value}"></div>
-      <div class="field"><label>To</label><input id="mo1" type="number" value="${mates[0].value + (mates[0].type === "angle" ? 90 : 50)}"></div>
+    this.modal("Motion Study", `<div class="field"><label>Driven mate (motor)</label><select id="mom">${mates.map((m) => `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} (${escapeHtml(m.value)})</option>`).join("")}</select></div>
+      <div class="field"><label>From</label><input id="mo0" type="number" value="${escapeHtml(mates[0].value)}"></div>
+      <div class="field"><label>To</label><input id="mo1" type="number" value="${escapeHtml(mates[0].value + (mates[0].type === "angle" ? 90 : 50))}"></div>
       <div class="field"><label>Frames</label><input id="mof" type="number" value="48"></div>
       <label class="pm-check"><input id="mosave" type="checkbox"> Save as animation (AVI video or GIF)</label>`, async () => {
       if ($("#mosave").checked) {

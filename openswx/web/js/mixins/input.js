@@ -89,7 +89,7 @@ const MIXIN = {
         if (this.hiddenComps.size) items.push(["eye", "Show All Components", () => this.showAllComponents()]);
       }
       if (pick?.kind === "face") items.unshift(["sketch", "Sketch", () => this.createSketch(pick.id)], ["normal_to", "Normal To", () => this.normalToFace(pick)], "-");
-      if (pick?.kind === "sketch") items.unshift(["sketch", `Edit ${pick.sketch}`, () => this.enterSketch(pick.sketch)], "-");
+      if (pick?.kind === "sketch") items.unshift(["sketch", `Edit ${escapeHtml(pick.sketch)}`, () => this.enterSketch(pick.sketch)], "-");
       this.ctxMenu(e.event, items);
     });
   },
@@ -259,7 +259,7 @@ const MIXIN = {
     const d = this.compDrag;
     if (d.doc !== this.model.open_id) return;
     if (!d.moved && Math.hypot(e.x - d.x0, e.y - d.y0) < 4) return;
-    if (d.fixed) { if (!d.warned) { d.warned = true; this.toast(`${d.name} is fixed: Float it to drag it.`); } return; }
+    if (d.fixed) { if (!d.warned) { d.warned = true; this.toast(`${escapeHtml(d.name)} is fixed: Float it to drag it.`); } return; }
     d.moved = true;
     if (!d.lock && this.asmIsCloud()) d.lock = this.asmCloudLock(d.name, d.cloud).then((ok) => { // (a cloud assembly: the component is locked while it is dragged)
       if (!ok) { d.denied = true; if (d.doc === this.model.open_id) this.vp.setComponentPoses(null, d.cur); } // (stop drawing the move: the toast says who holds it)

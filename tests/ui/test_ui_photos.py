@@ -1,7 +1,7 @@
 """Insert > Reference Photos in a real browser: shown on its plane, and scaled by clicking two points."""
 
 import pytest
-from test_ui_smoke import HELPERS, TOKEN, page, server  # noqa: F401 - the server and the browser page
+from test_ui_smoke import HELPERS, PAGE_KEY, TOKEN, page, server  # noqa: F401 - the server and the browser page
 
 SHOTS = None  # (set to a folder by hand to look at the pages)
 
@@ -15,7 +15,7 @@ def test_scale_a_photo_by_two_points(server, page, tmp_path):  # noqa: F811
     d.ellipse((250, 170, 310, 230), fill="#dfe7d5")
     im.save(tmp_path / "plate.png")
     page.set_viewport_size({"width": 1400, "height": 850})
-    page.goto(f"{server}/?token={TOKEN}")
+    page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
     page.wait_for_function("window.app && window.app.version >= 0")
     page.evaluate(HELPERS)
     page.evaluate("async () => { await T.run('new_part', {name: 'Plate'}); await app.refresh(); app.photosDialog(); }")

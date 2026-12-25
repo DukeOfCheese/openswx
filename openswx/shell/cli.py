@@ -97,8 +97,17 @@ def run(a) -> int:
     def open_(path: str, history: bool = True):
         if not Path(path).exists():
             raise S.CommandError(f"no such file: {path}")
-        return S.call("open_part", {"path": str(Path(path).resolve()), **({} if history else {"history": False})},
-                      "ui")
+        args = {"path": str(Path(path).resolve()), **({} if history else {"history": False})}
+        skipped: dict[str, str] = {}
+        while True:  # (nobody to ask here: the file is opened without what is on a share that is not allowed)
+            r = S.call("open_part", {**args, "network_shares": skipped}, "ui")
+            if r.get("needs") != "network_shares":
+                break
+            skipped.update({s["share"]: "skip" for s in r["shares"]})
+        if skipped:
+            print(f"openswx: warning: files on {', '.join(skipped)} were left out: open the file in the openswx window "
+                  f"to allow them", file=sys.stderr)
+        return r
 
     try:
         if a.cmd == "convert":

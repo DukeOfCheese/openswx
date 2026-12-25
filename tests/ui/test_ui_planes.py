@@ -16,6 +16,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright is not 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOKEN = "ui-planes-token-0123456789abcdefghijklmnopqrstuv"
+PAGE_KEY = os.environ["OPENSWX_PAGE_KEY"]  # (set in conftest)
 
 
 @pytest.fixture(scope="module")
@@ -53,7 +54,7 @@ def page(server):
         page = browser.new_page(viewport={"width": 1400, "height": 800})
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
-        page.goto(f"{server}/?token={TOKEN}")
+        page.goto(f"{server}/?token={TOKEN}&page={PAGE_KEY}")
         page.wait_for_function("window.app && window.app.version >= 0")
         page.evaluate(HELPERS)
         page.evaluate("""async () => {

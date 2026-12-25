@@ -33,6 +33,7 @@ const MIXIN = {
       fi.value = "";
       if (!res.ok) return this.toast(res.error, "err");
       if (open) return this.openPath(res.result.path);
+      if (res.result?.warning) this.toast(res.result.warning, "warn");
       await this.refresh(); this.vp.zoomFit();
     };
   },
@@ -41,8 +42,9 @@ const MIXIN = {
   // progress), and its outcome is always said: an error when nothing opened, a warning when it opened only in
   // part (a SOLIDWORKS part's stored body instead of its history, an assembly with components left out).
   // Resolves to true when a document opened.
-  async openPath(path) {
-    const res = await this.commandOrJob("open_part", { path });
+  // shares: what the user has answered already about the network shares it uses (see shares.js).
+  async openPath(path, shares = null) {
+    const res = await this.commandOrJob("open_part", { path, ...(shares ? { network_shares: shares } : {}) });
     await this.refresh();
     if (!res.ok) { this.toast(res.error, "err"); return false; }
     if (res.result?.warning) this.toast(res.result.warning, "warn");
@@ -145,7 +147,7 @@ const MIXIN = {
     if (!path) return;
     const plane = this.selection.find((s) => s.kind === "plane")?.id || "Front";
     const r = await this.run("import_dxf", { path, plane, sketch: into }, { document: doc });
-    this.toast(`Imported ${r?.result?.result?.entities?.length ?? 0} entities into ${r?.result?.result?.sketch}`);
+    this.toast(`Imported ${r?.result?.result?.entities?.length ?? 0} entities into ${escapeHtml(r?.result?.result?.sketch)}`);
     this.vp.zoomFit();
   },
 
@@ -206,7 +208,7 @@ const MIXIN = {
       sel = name; const m = name ? lib[name] : curM;
       $("#matname").value = name || cur || "Custom"; $("#matcat").value = m?.category || "(custom, this part only)";
       $("#matprops").innerHTML = `<tr><th>Property</th><th>Value</th><th>Units</th></tr>` + F.map(([k, l, u]) =>
-        `<tr><td>${l}</td><td><input id="mp_${k}" value="${m?.[k] ?? (name === cur ? curM[k] ?? "" : "")}"></td><td>${u}</td></tr>`).join("");
+        `<tr><td>${l}</td><td><input id="mp_${k}" value="${escapeHtml(m?.[k] ?? (name === cur ? curM[k] : ""))}"></td><td>${u}</td></tr>`).join("");
       $("#matdel").style.display = m?.category === "Custom Materials" ? "" : "none";
       document.querySelectorAll("#mattree .mt-mat").forEach((r) => r.classList.toggle("selected", r.dataset.n === name));
     };
@@ -234,7 +236,7 @@ const MIXIN = {
     const ap = this.model.appearance || {}, cur = (target === "feature" ? ap.features?.[feat.id] : target === "part" ? ap.part : null) || this.model.material?.color || "#c4cad3";
     const swatches = ["#c4cad3", "#8e9399", "#b4b8bd", "#c9a94a", "#c17a4a", "#2b2b2b", "#f4f4f0", "#d0312d", "#e8792f", "#e3c31d", "#2f9e44", "#1d6fd6", "#6a3fb5", "#e05aa0"];
     this.modal("Appearance", `<p>Applies to: <b>${target === "face" ? `Face ${escapeHtml(face.id)}` : target === "feature" ? escapeHtml(feat.id) : escapeHtml(this.model.name)}</b></p>
-      <div class="field"><label>Colour</label><input id="apcol" type="color" value="${cur}"></div>
+      <div class="field"><label>Colour</label><input id="apcol" type="color" value="${escapeHtml(cur)}"></div>
       <div style="display:flex;flex-wrap:wrap;gap:4px;margin:6px 0">${swatches.map((c) => `<span class="swatch" data-c="${c}" style="width:20px;height:20px;border:1px solid #888;background:${c};cursor:pointer"></span>`).join("")}</div>
       <label class="pm-check"><input id="apclr" type="checkbox"> Remove appearance</label>`, async () => {
       await this.run("set_appearance", { color: $("#apclr").checked ? null : $("#apcol").value, target, feature: feat?.id ?? null, face: face?.id ?? null });

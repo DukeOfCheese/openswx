@@ -262,7 +262,7 @@ const MIXIN = {
     pm.append(el("div", "pm-head", `${icon("sketch_item")}<span>Properties</span>`));
     const close = el("div", "pm-actions"); const ok = el("button", "pm-btn", icon("ok")); ok.onclick = () => this.setSelection([]); close.append(ok); pm.append(close);
     const g1 = el("div", "pm-group"); g1.append(el("div", "pm-gh", "Selected Entities"));
-    const b1 = el("div", "pm-gb"); sel.forEach((s, i) => b1.append(el("div", "pm-sel-item", `<span>${escapeHtml(s.id)} (${kinds[i]})</span>`))); g1.append(b1); pm.append(g1);
+    const b1 = el("div", "pm-gb"); sel.forEach((s, i) => b1.append(el("div", "pm-sel-item", `<span>${escapeHtml(s.id)} (${escapeHtml(kinds[i])})</span>`))); g1.append(b1); pm.append(g1);
     const rels = applicableRelations(kinds);
     const g2 = el("div", "pm-group"); g2.append(el("div", "pm-gh", "Add Relations"));
     const b2 = el("div", "pm-gb pm-list");
@@ -326,7 +326,7 @@ const MIXIN = {
     const frow = el("div", "pm-row"); frow.append(filt); b.append(frow);
     const pts = this.sk.pts(), E = sk.entities;
     for (const r of shown) {
-      const row = el("div", "pm-sel-item" + (failing.has(r.id) ? " err" : "") + (isDangling(r) ? " dangling" : ""), `<span>${cap(r.type)} - ${escapeHtml(r.refs.join(", "))}${isDangling(r) ? " (dangling)" : ""}</span>`); const x = el("span", "x", "&#10005;");
+      const row = el("div", "pm-sel-item" + (failing.has(r.id) ? " err" : "") + (isDangling(r) ? " dangling" : ""), `<span>${escapeHtml(cap(r.type))} - ${escapeHtml(r.refs.join(", "))}${isDangling(r) ? " (dangling)" : ""}</span>`); const x = el("span", "x", "&#10005;");
       x.onclick = async () => { await this.run("sketch_delete", { sketch: this.sk.name, item: r.id }); if (this.sk.active) this.deleteRelationsPM(); };
       row.onmouseenter = () => { // show what the relation is on
         this.vp.setSelection(r.refs.filter((id) => E[id]).map((id) => ({ kind: "sketch", id, sketch: this.sk.name })));
