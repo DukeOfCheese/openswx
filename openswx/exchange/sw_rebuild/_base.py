@@ -550,6 +550,10 @@ def _tagged_faces(path: str, config, fid: int, oracle: "_Oracle", cache: dict, a
         out.append(best)
     return out
 
+def _boxes_meet(a, b, tol: float) -> bool:
+    return all(getattr(a.min, k) <= getattr(b.max, k) + tol and getattr(b.min, k) <= getattr(a.max, k) + tol for k in "XYZ")
+
+
 def _differences(stored, cur) -> tuple[list, list]:
     """(solids the stored body has and `cur` lacks, solids `cur` has and the stored body lacks), worked
     out on copies (see _own_copy)."""
@@ -575,8 +579,14 @@ def _import_delta(doc: PartDocument, oracle: "_Oracle", path: str, config, name:
         except Exception:
             return None
 
+    boxes = [(fc, fc.bounding_box(optimal=False)) for fc in tagged]
+
     def touches(sol):
-        return any(sol.distance_to(Vertex(*fc.center())) < 1e-3 or sol.distance_to(fc) < 1e-3 for fc in tagged)
+        # (a face whose box is clear of the piece's is too: measuring the distance of every pair took minutes on a
+        # part with many rounds)
+        box = sol.bounding_box(optimal=False)
+        return any(sol.distance_to(Vertex(*fc.center())) < 1e-3 or sol.distance_to(fc) < 1e-3
+                   for fc, b in boxes if _boxes_meet(box, b, 1e-3))
     from build123d import Compound
     real = {op: [s for s in pieces[op] if s.volume > 1e-9] for op in pieces}
     kept = {op: [s for s in real[op] if whole or touches(s)] for op in real}

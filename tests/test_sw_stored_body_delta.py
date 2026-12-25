@@ -107,3 +107,15 @@ def test_the_copy_a_trial_builds_on_keeps_the_face_names():
     assert not {hash(f) for f in twin.faces()} & {hash(f) for f in doc.body.faces()}
     for label, centre in named.items():
         assert (naming.find_face(twin, label).center() - centre).length < 1e-9
+
+
+def test_only_pieces_that_reach_a_tagged_face_are_imported(monkeypatch):
+    """Two blocks are missing. The tagged face belongs to one of them; the other is close to it but clear of it."""
+    near = Solid.make_box(10, 12, 14, Plane((150, 0, 0)))
+    other = Solid.make_box(3, 3, 3, Plane((160.5, 0, 0)))  # 0.5 mm from the face at x = 160
+    doc = _ring_part()
+    stored = Compound([_pipe(OUTER, 360), near, other])
+    face = max(near.faces(), key=lambda f: f.center().X)
+    monkeypatch.setattr(_base, "_tagged_faces", lambda *a, **k: [face])
+    assert _base._import_delta(doc, _base._Oracle(stored), "", None, "Block", 1, {}) == "imported"
+    assert doc.body.volume == pytest.approx(RING + BLOCK, rel=1e-6)

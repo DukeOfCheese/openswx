@@ -872,10 +872,9 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
                     if last_sketch is not None:
                         consumed.add(last_sketch)
                         last_sketch = None
-                    out_of_time = time.monotonic() > _DEADLINE[0] and first_solid is not None
-                    got = None if out_of_time else _import_delta(doc, oracle, path, config, name, f["id"], face_cache)
+                    got = _import_delta(doc, oracle, path, config, name, f["id"], face_cache)
                     if got is None and time.monotonic() > _DEADLINE[0] and first_solid is not None:
-                        # out of time (nothing after it will be tried): the rest of the part comes in at once
+                        # out of time and nothing of its own to import: the rest of the part comes in at once
                         lumped = went_late = True
                         got = _lump(doc, oracle_full, name)
                     if got is None:
