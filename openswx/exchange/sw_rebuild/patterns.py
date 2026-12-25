@@ -20,8 +20,8 @@ def _try_pattern(doc: PartDocument, oracle: "_Oracle", ftype: str, name: str, va
             setattr(ctx, fld, dict(getattr(ctx, fld)))
         ctx.info["_tools_only"] = True
         try:
-            from openswx.core.features import BUILDERS
-            BUILDERS[ftype](ctx, params, name)
+            from openswx.core.features import build
+            build(ctx, ftype, params, name)
         except Exception:
             continue
         seeds = len(doc.ctx.tools.get(params["features"][0], [])) if params.get("features") else 0

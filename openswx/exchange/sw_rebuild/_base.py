@@ -302,7 +302,13 @@ class _Oracle:
 
     def _common(self, body, vol: float) -> float:
         from nanocct.BRepAlgoAPI import BRepAlgoAPI_Common
+        from nanocct.NCollection import NCollection_List__TopoDS_Shape
         from build123d import Shape
+
+        def one(x):
+            out = NCollection_List__TopoDS_Shape()
+            out.Append(x.wrapped)
+            return out
         analytic = ("PLANE", "CYLINDER", "CONE", "SPHERE", "TORUS")
         freeform = any(f.geom_type.name not in analytic for f in body.faces()) or self.freeform
         # booleans against some stored bodies fail every time (seconds each, then sampled anyway): after a few
@@ -314,7 +320,10 @@ class _Oracle:
             cap = min(vol, self.volume)
             t0 = time.monotonic()
             for fuzzy in (0.0, 1e-5):  # plain first (faster); fuzzy copes with faces the two bodies share
-                op = BRepAlgoAPI_Common(body.wrapped, self.shape.wrapped)
+                op = BRepAlgoAPI_Common()
+                op.SetArguments(one(body))
+                op.SetTools(one(self.shape))
+                op.SetNonDestructive(True)  # (both are used again: a boolean widens their tolerances otherwise)
                 if fuzzy:
                     op.SetFuzzyValue(fuzzy)
                 op.Build()
@@ -423,38 +432,25 @@ def _tagged_ok(oracle: "_Oracle", body, s0: float, v0: float, s: float, v: float
     return (faces_ok or (lambda: _faces_on_body(body, _TAGGED[0])))()
 
 
-def _own_copy(body):
-    """A copy of a body with its face names. A boolean widens the tolerances of the shapes it is given, by hundreds
-    of millimetres where two surfaces nearly coincide: given the document's own body, the features after it would
-    build on one that regenerating the document does not give."""
-    if body is None:
-        return None
-    from openswx.core import naming
-    out, labels = copy.deepcopy(body), naming.labels_of(body)
-    if labels:
-        naming.register(out, {hash(b): labels[hash(a)] for a, b in zip(body.faces(), out.faces()) if hash(a) in labels})
-    return out
-
-
 def _drop(doc: PartDocument, names) -> None:
-    """Remove features (those of `names` the document has), last first. What is left is built afresh: building
-    the removed ones changed the body before them (see _own_copy)."""
-    doc.__dict__.get("_rb_cache", {}).clear()
-    for n in reversed(list(names)):
-        if any(f["name"] == n for f in doc.features):
-            doc.delete_feature(n, with_children=False)
+    """Remove features (those of `names` the document has) and rebuild once: one at a time, those still to go would
+    be built again."""
+    gone = [f for f in doc.features if f["name"] in set(names)]
+    for f in gone[:-1]:
+        doc.features.remove(f)
+    if gone:
+        doc.delete_feature(gone[-1]["name"], with_children=False)
 
 
 def _trial(doc: PartDocument, ftype: str, params: dict, name: str):
     """The build state after adding one feature to the end of the part, without touching the document."""
-    from openswx.core.features import BUILDERS
+    from openswx.core.features import build
     ctx = copy.copy(doc.ctx)
     for fld in ("surfaces", "planes", "sketches", "tools", "info", "axes", "points", "csys", "curves"):
         setattr(ctx, fld, dict(getattr(ctx, fld)))
-    ctx.body = _own_copy(ctx.body)
     if ctx.sheet is not None:
         ctx.sheet = dict(ctx.sheet)
-    BUILDERS[ftype](ctx, copy.deepcopy(params), name)
+    build(ctx, ftype, copy.deepcopy(params), name)
     return ctx
 
 
@@ -555,10 +551,47 @@ def _boxes_meet(a, b, tol: float) -> bool:
 
 
 def _differences(stored, cur) -> tuple[list, list]:
-    """(solids the stored body has and `cur` lacks, solids `cur` has and the stored body lacks), worked
-    out on copies (see _own_copy)."""
-    from openswx.core.features import _valid
-    return tuple(_valid(copy.deepcopy(a) - copy.deepcopy(b)).solids() for a, b in ((stored, cur), (cur, stored)))
+    """(solids the stored body has and `cur` lacks, solids `cur` has and the stored body lacks), worked out on
+    copies: a boolean changes the shapes it is given (features/_lend.py)."""
+    from openswx.core.features import _valid, own_copy
+    return tuple(_valid(own_copy(a) - own_copy(b)).solids() for a, b in ((stored, cur), (cur, stored)))
+
+
+def _missing(doc: PartDocument, oracle: "_Oracle") -> tuple[list, list]:
+    """_differences of the stored body and the part so far, kept for the next question about the same body."""
+    was = oracle.__dict__.get("_missing")
+    if was is None or was[0] is not doc.body:
+        was = oracle.__dict__["_missing"] = (doc.body, _differences(oracle.shape, doc.body))
+    return was[1]
+
+
+def _add_stored(doc: PartDocument, oracle: "_Oracle", params: dict, name: str) -> bool:
+    """Add an import that carries the stored body as its result; False when it cannot be added."""
+    try:
+        doc.add_feature("import", params, name=name)
+    except DocumentError:
+        return False
+    a, b = _body_key(doc.body)[1:], _body_key(oracle.shape)[1:]  # (faces, edges, extents)
+    if a[:2] == b[:2] and all(abs(x - y) <= 1e-4 for x, y in zip(a[2:], b[2:])):
+        oracle.__dict__["_carried"] = doc.body
+    return True
+
+
+def _is_stored(doc: PartDocument, oracle: "_Oracle") -> bool:
+    """Whether the part's body is the stored body itself, brought in as the result of its last import."""
+    return doc.body is not None and oracle.__dict__.get("_carried") is doc.body
+
+
+def _size(doc: PartDocument, oracle: "_Oracle") -> tuple[float, float]:
+    """Volume and area of the part's body. The stored body itself is not measured a second time: written and read
+    again, some damaged ones give another volume, and large ones take a minute."""
+    if _is_stored(doc, oracle):
+        return oracle.volume, oracle.area
+    return _mesh_volume(doc.body), sum(f.area for f in doc.body.faces())
+
+
+def _deviation(doc: PartDocument, oracle: "_Oracle") -> float:
+    return 0.0 if _is_stored(doc, oracle) else oracle.deviation(doc.body)
 
 
 def _import_delta(doc: PartDocument, oracle: "_Oracle", path: str, config, name: str, fid: int, cache: dict,
@@ -575,7 +608,7 @@ def _import_delta(doc: PartDocument, oracle: "_Oracle", path: str, config, name:
     pieces = {"add": oracle.shape.solids() if cur is None else [], "cut": []}
     if cur is not None:
         try:
-            pieces["add"], pieces["cut"] = _differences(oracle.shape, cur)
+            pieces["add"], pieces["cut"] = _missing(doc, oracle)
         except Exception:
             return None
 
@@ -583,10 +616,10 @@ def _import_delta(doc: PartDocument, oracle: "_Oracle", path: str, config, name:
 
     def touches(sol):
         # (a face whose box is clear of the piece's is too: measuring the distance of every pair took minutes on a
-        # part with many rounds)
+        # part with many rounds. The quick box can stop short of a tilted round face, hence the margin)
         box = sol.bounding_box(optimal=False)
         return any(sol.distance_to(Vertex(*fc.center())) < 1e-3 or sol.distance_to(fc) < 1e-3
-                   for fc, b in boxes if _boxes_meet(box, b, 1e-3))
+                   for fc, b in boxes if _boxes_meet(box, b, 1e-3 + 0.01 * (b.diagonal + box.diagonal)))
     from build123d import Compound
     real = {op: [s for s in pieces[op] if s.volume > 1e-9] for op in pieces}
     kept = {op: [s for s in real[op] if whole or touches(s)] for op in real}
@@ -600,11 +633,7 @@ def _import_delta(doc: PartDocument, oracle: "_Oracle", path: str, config, name:
                   "result": encode_shape(oracle.shape), "base": _body_key(cur)}
         if first == "add" and "cut" in tools:
             params["cut_brep"] = encode_shape(tools["cut"])
-        try:
-            doc.add_feature("import", params, name=name)
-        except DocumentError:
-            return None
-        return "imported"
+        return "imported" if _add_stored(doc, oracle, params, name) else None
     done = False
     for op in ("add", "cut"):
         keep = [s for s in pieces[op] if s.volume > 1e-9 and (whole or touches(s))]
@@ -632,7 +661,7 @@ def _lump(doc: PartDocument, oracle: "_Oracle", name: str) -> str | None:
     from openswx.core.features import encode_shape
     cur = doc.body
     try:
-        add, cut = (oracle.shape.solids(), []) if cur is None else _differences(oracle.shape, cur)
+        add, cut = (oracle.shape.solids(), []) if cur is None else _missing(doc, oracle)
         pieces = {"add": add, "cut": cut}
     except Exception:
         pieces = {"add": [], "cut": []}
@@ -646,11 +675,7 @@ def _lump(doc: PartDocument, oracle: "_Oracle", name: str) -> str | None:
         params["base"] = _body_key(cur)
     if first == "add" and "cut" in tools:
         params["cut_brep"] = encode_shape(tools["cut"])
-    try:
-        doc.add_feature("import", params, name=name)
-    except DocumentError:
-        return None
-    return "imported"
+    return "imported" if _add_stored(doc, oracle, params, name) else None
 
 def _plane(R, t) -> dict:
     """openswx plane spec of a sketch frame (model = R * sketch + t; columns: sketch x, y, normal)."""

@@ -11,7 +11,7 @@ from openswx.core.document import DocumentError, PartDocument, consumed_sketches
 
 from ._base import (FIXED_BASE, MATCH, NEUTRAL, SKIP, STD_PLANES, TOL, RebuildError, _AVOID, _BASE_TRIALS,
                     _DEADLINE, _LATER_SCALE, _LUMP, _MOVED_LATER, _PROGRESS, _REVOLVE_AXES, _TAGGED, _TRUST,
-                    _Oracle, _check_time, _drop, _faces_on_body, _import_delta, _log, _lump, _mesh_volume, _plane,
+                    _Oracle, _check_time, _deviation, _drop, _faces_on_body, _import_delta, _log, _lump, _plane, _size,
                     _tagged_faces, _try, _try_kinds, _volume)
 from .features import (_draft_variants, _fillet_radii, _helix, _hole_variants, _off_boundary_edges, _scale_bytes,
                        _scale_factor)
@@ -253,10 +253,9 @@ def _open_partial(doc: PartDocument, fb: dict, exc: RebuildError) -> dict:
         raise exc
     if got == "imported":
         imported.append(REST)
-    body = doc.body
-    vol, area = _mesh_volume(body), sum(fc.area for fc in body.faces())
+    vol, area = _size(doc, oracle)
     if (abs(vol - oracle.volume) > MATCH * oracle.volume or abs(area - oracle.area) > MATCH * oracle.area) \
-            and oracle.deviation(body) > 10 * TOL:
+            and _deviation(doc, oracle) > 10 * TOL:
         raise exc
     built = [x for x in fb["built"] if x in kept] + ([REST] if got == "imported" else [])
     notes = {k: v for k, v in fb["notes"].items() if k in kept}
@@ -267,7 +266,7 @@ def _open_partial(doc: PartDocument, fb: dict, exc: RebuildError) -> dict:
     rest = [x for x in fb["built"] + fb["skipped"] if x not in kept]
     return {"features": built, "skipped": [x for x in fb["skipped"] if x in names], "imported": imported,
             "volume": vol, "stored_volume": oracle.volume, "area": area, "stored_area": oracle.area,
-            "deviation": oracle.deviation(body), "neutral": [x for x in fb["neutral_names"] if x in kept or x == at],
+            "deviation": _deviation(doc, oracle), "neutral": [x for x in fb["neutral_names"] if x in kept or x == at],
             "notes": notes, "partial": {"feature": at, "class": cls, "reason": reason, "rest": rest}}
 
 
@@ -946,17 +945,15 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
         raise RebuildError("the rebuilt body is inside out")
     if went_late and not lumped and first_solid is not None and stop is None:
         # features imported for lack of time are read off one by one; whatever they missed comes in at the end
-        vol, area = _mesh_volume(body), sum(fc.area for fc in body.faces())
+        vol, area = _size(doc, oracle)
         if abs(vol - oracle.volume) > MATCH * oracle.volume or abs(area - oracle.area) > MATCH * oracle.area:
             if _lump(doc, oracle, "Stored body (rest)") == "imported":
                 imported.append("Stored body (rest)")
                 built.append("Stored body (rest)")
-                body = doc.body
-    vol = _mesh_volume(body)
-    area = sum(fc.area for fc in body.faces())
+    vol, area = _size(doc, oracle)
     dv = abs(vol - oracle.volume) / max(oracle.volume, 1e-9)
     da = abs(area - oracle.area) / max(oracle.area, 1e-9)
-    dev = oracle.deviation(body) if dv <= 10 * MATCH and da <= 10 * MATCH else math.inf
+    dev = _deviation(doc, oracle) if dv <= 10 * MATCH and da <= 10 * MATCH else math.inf
     if not (dv <= MATCH and da <= MATCH) and dev > 10 * TOL:
         if first_solid is not None and stop is None and _FALLBACK[0] is None:
             # (rebuild_part may open the part up to the first feature that could not be checked)

@@ -250,3 +250,5 @@ from openswx.core import sheet_more as _sheet_more  # noqa: E402
 
 BUILDERS.update(_sheet_more.BUILDERS)
 NAME_PREFIX.update(_sheet_more.NAME_PREFIX)
+
+from ._lend import build, own_copy  # noqa: E402,F401
