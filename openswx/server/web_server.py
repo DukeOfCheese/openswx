@@ -358,8 +358,10 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             with _at_rest(document):
                 doc = S.APP.doc
                 name, content = doc.name, json.dumps(doc.to_dict(), indent=1)
+            named = f"{name}.oswprt"  # (a header is Latin-1: any other name goes the encoded way, as FileResponse does)
+            named = f'filename="{named}"' if quote(named) == named else f"filename*=utf-8''{quote(named)}"
             return Response(content, media_type="application/json",
-                            headers={"Content-Disposition": f'attachment; filename="{name}.oswprt"'})
+                            headers={"Content-Disposition": f"attachment; {named}"})
         from openswx.exchange import formats
         spec = formats.by_id(format)
         if spec is None or not spec.export:

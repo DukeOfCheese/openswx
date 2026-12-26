@@ -688,7 +688,7 @@ def export_file(path: str, format: str | None = None) -> dict:
     says that a .step has no solid or that its volume reads back different}.
     A .step that would not hold the model's solid when it is read back is not written, nor is a .3mf whose mesh is not
     closed: the command fails."""
-    from build123d import export_brep, export_gltf, export_stl
+    from build123d import export_brep, export_gltf
     from openswx.exchange import formats
     body = APP.active_doc.body
     if body is None:
@@ -732,7 +732,8 @@ def export_file(path: str, format: str | None = None) -> dict:
     elif fmt in ("gltf", "glb"):
         ok = export_gltf(body, str(path), binary=fmt == "glb", linear_deflection=0.01, angular_deflection=0.1)
     elif fmt == "stl":
-        ok = export_stl(body, path, tolerance=0.01, angular_tolerance=0.1)
+        from openswx.exchange.file_check import write_stl
+        write_stl(body, path)
     elif fmt == "brep":
         ok = export_brep(body, path)
     elif fmt == "x_t":

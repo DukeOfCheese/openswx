@@ -36,3 +36,24 @@ def test_save_build_files_says_what_failed(server, page, tmp_path):  # noqa: F81
     text = page.inner_text(".toast.err")
     assert "Plate.step" in text and "is a folder" in text
     assert not page.errors
+
+
+def test_a_browser_export_says_it_is_running_and_why_it_failed(server, page):  # noqa: F811
+    start(server, page, "Slow")  # (the server keeps the other tests' documents)
+    held = []
+    page.route("**/api/download?**", lambda route: held.append(route))  # (answered below, when we are ready)
+
+    def export(**answer):
+        page.evaluate("() => { document.querySelector('#toasts').replaceChildren(); app.exportAs('step'); }")
+        page.wait_for_selector(".toast >> text=Exporting STEP")
+        while not held:
+            page.wait_for_timeout(20)
+        held.pop().fulfill(**answer)
+        page.wait_for_selector(".toast.err")
+        assert page.locator(".toast >> text=Exporting STEP").count() == 0
+        return page.inner_text(".toast.err")
+
+    listed = '{"detail": [{"loc": ["query", "format"], "msg": "that format is not one"}, {"msg": "nor that"}]}'
+    assert export(status=422, content_type="application/json", body=listed) == "that format is not one; nor that"
+    said = export(status=500, content_type="text/plain", body="Internal Server Error")
+    assert "error 500" in said and "running" not in said

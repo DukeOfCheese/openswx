@@ -18,6 +18,7 @@ Part displays as a picture.
 from __future__ import annotations
 
 import base64
+import warnings
 
 from openswx import session as _S
 
@@ -216,7 +217,11 @@ class Part:
         return self.run("save_part", **({"path": str(path)} if path else {}))["saved"]
 
     def export(self, path: str, format: str | None = None) -> str:
-        self.run("export_file", path=str(path), **({"format": format} if format else {}))
+        """Write the part to `path`. What the export has to say about the file (left-out surfaces, a volume that
+        reads back different) is given with warnings.warn."""
+        said = self.run("export_file", path=str(path), **({"format": format} if format else {})).get("warning")
+        if said:
+            warnings.warn(said, stacklevel=2)
         return str(path)
 
     def script(self) -> str:
