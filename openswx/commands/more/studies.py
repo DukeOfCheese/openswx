@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Literal
 
 from openswx.core.document import DocumentError
-from openswx.commands.support import _face, _study_body, _study_key, _where_solved
+from openswx.commands.support import NO_MEMORY, _face, _study_body, _study_key, _where_solved
 from openswx.session import APP, Vec3, command, unlocked
 
 
@@ -42,6 +42,8 @@ def nonlinear_run(steps: int = 10, hardening: float = 0.05, element_size: float 
             r = solver(body, doc.material, fixtures, loads, steps, hardening, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.sim_result = (key, r)
     return {"study": "nonlinear", **_public(r)}
 
@@ -62,6 +64,8 @@ def harmonic_run(f_min: float, f_max: float, points: int = 200, damping: float =
                                                       modes, element_size or doc.study.get("element_size"), mesh=_mesh_kind(mesh))}
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
 
 
 @command(mutates=False, category="simulation")
@@ -80,6 +84,8 @@ def step_response_run(duration: float, points: int = 400, damping: float = 0.02,
                                                             modes, element_size or doc.study.get("element_size"), mesh=_mesh_kind(mesh))}
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
 
 
 @command(mutates=False, category="simulation")
@@ -103,6 +109,8 @@ def drop_test_run(height: float, impact_faces: list[str], direction: Vec3 = (0, 
             r = solver(body, doc.material, faces, height, direction, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.sim_result = (key, r)
     return {"study": "drop_test", **_public(r)}
 

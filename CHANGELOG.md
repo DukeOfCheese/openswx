@@ -6,6 +6,36 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- A study without connectors is refused too when nothing holds one of its components.
+- Contact holds a part only where the two faces lie over each other. A beam that hangs too far over an edge is refused
+  as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
+  away is refused too. The order in which the faces are picked no longer changes the answer.
+- Two loose parts joined by a spring or bolt that would tip over together are refused. The joint held them up as if it
+  was tied to the ground. When one does keep the other from tipping, how far they move no longer depends on the length of
+  the gap between them.
+- Studies with contact, springs or bolts first work out by statics whether the contacts, joints and fixtures can balance
+  the loads on every part, and are refused, naming the part, when they cannot. A side load beside a spring or bolt that
+  only holds along its axis disappeared before, and a large load on a neighbour, or squeezing a part, could excuse a
+  load that tips or rolls it. A wide dome that rocks a little and then stands is no longer refused.
+- The forces of every such study are added up when it is done. When they do not balance the loads it gives an error, for
+  example for a bolt in a hole smaller than the elements, which could report a reaction of 95 N for a load of 10 N.
+- Contact presses evenly on the area that the two faces share, as finely as the mesh is there. It pressed node on node,
+  which gave peaks in the stress: 450 MPa for a block that carries about 125.
+- Loads typed with few decimals, such as 1 N at an angle with three, count as straight when they are as near to
+  it as their decimals allow.
+- Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
+  such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
+- In voxel studies with springs, bolts or contact a load is spread over its face, and acts at the middle of it. It was put
+  on the mesh nodes near the face, so a block on springs with its load to one side leaned up to 25% too little or 5% too
+  much. On a sloping face some of it went to cells that the part barely fills, and a few newtons could move them by many
+  millimetres; where that still happens, the study gives an error.
+- Contact on shallow curves settles, and a contact study that does not settle gives an error instead of a result.
+- A contact study has a warning only when a part balances just because a small rest of its loads is taken for rounding. It
+  names the part and what is left, such as 0.1 N of 100.5 N against 100.4. It replaces the warning on every contact study.
+- A study that runs out of memory says so, and what to change.
+
 ## 0.8.0 (2026-12-26)
 
 Typed sketch dimensions work again, open documents and the parts of assemblies are kept when names, tabs or files clash,

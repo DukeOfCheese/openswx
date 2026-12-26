@@ -291,6 +291,8 @@ class Model:
         self.P, self.T, self.tris, self.h, self.dom = m["points"], m["tets"], m["tris"], m["h"], m["domains"]
         self.nn, self.ne = len(self.P), len(self.T)
         self.X = self.P[self.T]
+        self.node_dom = np.zeros(self.nn, int)
+        self.node_dom[self.T] = self.dom[:, None]
         self.boundary = np.unique(self.tris)
         self.tol = max(1e-3 * self.h, 1e-5)
         self.scale = np.ones(self.ne)  # elastic modulus factor per element (bonded multi-material)
@@ -340,10 +342,7 @@ class Model:
         if self.solids:  # bodies meshed apart: only the nodes of the body the face belongs to (touching faces
             # of two bodies lie in one place, and each has its own nodes there)
             from openswx.analysis.fea import body_of
-            if not hasattr(self, "_node_dom"):
-                self._node_dom = np.zeros(self.nn, int)
-                self._node_dom[self.T.ravel()] = np.repeat(self.dom, self.T.shape[1])
-            out = out[self._node_dom[out] == body_of(face, self.solids) + 1]
+            out = out[self.node_dom[out] == body_of(face, self.solids) + 1]
         if len(out) == 0:
             raise ValueError("no mesh nodes found on a boundary face; reduce element_size")
         return out
@@ -463,90 +462,87 @@ def _across(model: Model, face_b, ax: np.ndarray):
     return at
 
 
-def _connector_matrix(model: Model, connectors: list, F: np.ndarray):
-    """Spring / bolt connectors between faces: each mid-side node of face a, with its area share of the stiffness
-    (kn along the axis, kt across it - the consistent split for quadratic elements, as for loads), is tied to the
-    point of face b straight across it (interpolated over face b's elements), or to the nearest node of face b
-    when nothing lies straight across (a hole face seen along its axis). Bolt preloads: equal and opposite
-    clamping forces."""
-    from scipy.sparse import coo_matrix
-    rows, cols, vals = [], [], []
-    for con in connectors:
-        (na, wa), (nb, wb) = model.face_shares(con["a"]), model.face_shares(con["b"])
-        ax = np.asarray(con.get("axis") if con.get("axis") is not None else [1.0, 0.0, 0.0], float)
-        ax = ax / np.linalg.norm(ax)
-        Pp = np.eye(3) - np.outer(ax, ax)
-        cb = model.P[nb]
-        k_axis = con["kn"] * np.outer(ax, ax) + con["kt"] * Pp
-        across = _across(model, con["b"], ax)
-        for i, share in zip(na, wa):
-            kc = k_axis * share
-            hit = across(model.P[i]) if across else None
-            if hit is None:
-                dvec = cb - model.P[i]
-                j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
-                hit = (np.array([j]), np.array([1.0]))
-            nodes = np.concatenate([[i], hit[0]])
-            coef = np.concatenate([[-1.0], hit[1]])  # relative displacement = sum(N u_b) - u_a
-            for r_, cr in zip(nodes, coef):
-                for c_, cc in zip(nodes, coef):
-                    blk = cr * cc * kc
-                    for d1 in range(3):
-                        for d2 in range(3):
-                            rows.append(3 * r_ + d1)
-                            cols.append(3 * c_ + d2)
-                            vals.append(blk[d1, d2])
-        if con.get("preload"):
-            sgn = np.sign(np.dot(model.P[nb].mean(0) - model.P[na].mean(0), ax)) or 1.0
-            for c, share in zip(na, wa):
-                F[3 * c: 3 * c + 3] += ax * sgn * con["preload"] * share
-            for c, share in zip(nb, wb):
-                F[3 * c: 3 * c + 3] -= ax * sgn * con["preload"] * share
-    n = 3 * model.nn
-    return coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsc()
-
-
-def _solve_contact(model: Model, K, F, free, contacts: list, E: float, held, fdofs, max_iter: int = 30):
-    """Frictionless no-penetration contact by node pairs (each node of face a with its nearest node of face b
-    across the contact normal): penalty springs active only while the pair is closed, weak springs otherwise so
-    a separated body does not drift. Returns the stiffness with the final springs, the forces with
-    what closes their gaps, and the displacements."""
-    from openswx.analysis.fea import _pair_matrix, at_rest, settled
-    pairs = []
-    for con in contacts:
-        ax = np.asarray(con["axis"], float)
-        ax = ax / np.linalg.norm(ax)
-        Pp = np.eye(3) - np.outer(ax, ax)
-        na, nb = model.nodes_on(con["a"]), model.nodes_on(con["b"])
-        cb = model.P[nb]
-        for i in na:
+def _springs(model: Model, con: dict) -> dict:
+    """A spring or bolt connector as fea.connector_rows(): each mid-side node of face a, with its area share of the
+    stiffness (kn along the axis, kt across it - the consistent split for quadratic elements, as for loads), is tied to the
+    point of face b straight across it (interpolated over face b's elements), or to the nearest node of face b when
+    nothing lies straight across (a hole face seen along its axis)."""
+    from openswx.analysis.fea import connector_axis, connector_rows
+    (na, wa), nb = model.face_shares(con["a"]), model.face_shares(con["b"])[0]
+    ax = connector_axis(con)
+    Pp = np.eye(3) - np.outer(ax, ax)
+    cb = model.P[nb]
+    across = _across(model, con["b"], ax)
+    nodes, weights = np.empty((len(na), 6), int), np.zeros((len(na), 6))
+    for row, i in enumerate(na):
+        hit = across(model.P[i]) if across else None
+        if hit is None:
             dvec = cb - model.P[i]
-            j = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
-            pairs.append((int(i), int(j), ax, float(np.dot(model.P[j] - model.P[i], ax))))
-    loose = held(pairs)  # (with every contact closed, the most that can hold it)
-    free = settled(free, loose)
-    nn, h = model.nn, model.h
-    k_pen = 10 * E * h / max(1, len(pairs) ** 0.5)
-    k_soft = 1e-7 * E * h
-    active = np.zeros(len(pairs), bool)
-    U = np.zeros(3 * nn)
-    for _ in range(max_iter):
-        Kt = (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc()
-        Fc = F.copy()
-        for (i, j, ax, g), act in zip(pairs, active):
-            if act:  # the spring closes at the actual gap, not at zero
-                Fc[3 * i: 3 * i + 3] += k_pen * g * ax
-                Fc[3 * j: 3 * j + 3] -= k_pen * g * ax
-        U = np.zeros(3 * nn)
-        U[free] = _sym_lu(Kt[free][:, free]).solve(Fc[free])
-        Uv = U.reshape(-1, 3)
-        new = np.array([g + np.dot(Uv[j] - Uv[i], ax) for (i, j, ax, g) in pairs]) <= 1e-9
-        if np.array_equal(new, active):
-            break
-        active = new
-    held([p for p, on in zip(pairs, active) if on])
-    model.contact_closed = int(active.sum())
-    return (K + _pair_matrix(pairs, np.where(active, k_pen, k_soft), nn)).tocsc(), Fc, at_rest(U, loose, fdofs)
+            nodes[row] = nb[int(np.argmin(np.linalg.norm(dvec @ Pp, axis=1) + 1e-6 * np.linalg.norm(dvec, axis=1)))]
+            weights[row, 0] = 1.0
+        else:
+            nodes[row], weights[row] = hit
+    return connector_rows(con, model.P, na, wa, nodes, weights)
+
+
+def _preload(model: Model, con: dict, F: np.ndarray) -> None:
+    """Add a bolt's preload to the nodal loads F: equal and opposite clamping forces along its axis."""
+    from openswx.analysis.fea import connector_axis
+    (na, wa), (nb, wb) = model.face_shares(con["a"]), model.face_shares(con["b"])
+    ax = connector_axis(con)
+    pull = ax * (np.sign(np.dot(model.P[nb].mean(0) - model.P[na].mean(0), ax)) or 1.0) * con["preload"]
+    F.reshape(-1, 3)[na] += np.outer(wa, pull)
+    F.reshape(-1, 3)[nb] -= np.outer(wb, pull)
+
+
+def _contact_triangles(model: Model, face) -> tuple[np.ndarray, np.ndarray]:
+    """The mesh on a face as flat triangles (n, 3, 3) and the size of the element each is of. One with a curved side is cut into
+    four, through the nodes in the middle of its sides, which lie on the curve."""
+    tr = model.face_tris(face)
+    X = model.P[tr]
+    size = np.sqrt(np.linalg.norm(np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]), axis=1))
+    bent = np.linalg.norm(X[:, 3:] - 0.5 * (X[:, [1, 0, 0]] + X[:, [2, 2, 1]]), axis=2).max(axis=1) > 1e-6 * model.h
+    four = X[bent][:, [[0, 5, 4], [5, 1, 3], [4, 3, 2], [3, 4, 5]]].reshape(-1, 3, 3)
+    return np.concatenate([X[~bent][:, :3], four]), np.concatenate([size[~bent], np.repeat(size[bent], 4)])
+
+
+def _shapes(model: Model, face, points: np.ndarray, ax: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(nodes, weights) of points on the face: the 6-node triangle over each, seen along ax, the nearest in height where
+    the face folds over itself. The triangle is looked for with straight sides, so a point by a curved edge can lie just
+    outside all of them: it takes the one it is least outside of. Its place in the curved triangle is then found by
+    Newton's method: a contact pushes through the point itself, and the push of a round face through its middle."""
+    tr = model.face_tris(face)
+    e1 = np.cross(ax, np.eye(3)[int(np.argmin(np.abs(ax)))])
+    e1 /= np.linalg.norm(e1)
+    P2, high = model.P[tr[:, :3]] @ np.stack([e1, np.cross(ax, e1)], 1), model.P[tr[:, :3]] @ ax
+    a, u, v = P2[:, 0], P2[:, 1] - P2[:, 0], P2[:, 2] - P2[:, 0]
+    den = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+    ok = np.abs(den) > 1e-9 * (np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1))
+    tr, high, a, u, v, den = tr[ok], high[ok], a[ok], u[ok], v[ok], den[ok]
+    if not len(tr):
+        raise ValueError("no mesh found on a contact face; reduce element_size")
+    nodes, L = np.empty((len(points), 6), int), np.empty((len(points), 2))
+    flat = np.stack([e1, np.cross(ax, e1)], 1)
+    for k in range(0, len(points), 200):
+        p = points[k:k + 200]
+        x = (p @ flat)[:, None] - a
+        l2, l3 = (x[..., 0] * v[:, 1] - x[..., 1] * v[:, 0]) / den, (u[:, 0] * x[..., 1] - u[:, 1] * x[..., 0]) / den
+        l1 = 1 - l2 - l3
+        out = np.maximum(0, -np.minimum(np.minimum(l1, l2), l3) - 1e-6)
+        off = np.abs(l1 * high[:, 0] + l2 * high[:, 1] + l3 * high[:, 2] - (p @ ax)[:, None]) / model.h
+        near = (out <= 0.5).any(axis=1)[:, None]
+        t = np.argmin(np.where(near, out + np.where(out > 0.5, np.inf, off), out), axis=1)
+        row = np.arange(len(p))
+        nodes[k:k + 200], L[k:k + 200] = tr[t], np.column_stack([l2[row, t], l3[row, t]])
+    at, to = model.P[nodes] @ flat, points @ flat
+    step = 1e-4
+    for _ in range(4):
+        N = tri_shape_values(L)
+        miss = to - np.einsum("pn,pnd->pd", N, at)
+        J = np.stack([np.einsum("pn,pnd->pd", (tri_shape_values(L + d) - tri_shape_values(L - d)) / (2 * step), at)
+                      for d in step * np.eye(2)], 2)
+        L = L + np.einsum("pdk,pk->pd", np.linalg.pinv(J), miss)
+    return nodes, tri_shape_values(L)
 
 
 def solve_static(body, material: dict, fixtures: list, loads: list, element_size: float | None = None,
@@ -564,41 +560,33 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
         raise ValueError("add at least one fixture (fixed face)")
     if not loads:
         raise ValueError("add at least one load")
-    from openswx.analysis.fea import at_rest, body_names, check_held, check_one_way, settled, strength, unit_ties
+    from openswx.analysis.fea import body_names, check_one_way, connector_stiffness, contacts_of, pieces, solve_loads, strength
+    from openswx.analysis.statics import Study
     contacts = [c for c in connectors or [] if c.get("contact")]
     check_one_way(contacts)
-    springs = [c for c in connectors or [] if not c.get("contact")]
     model = Model(body, element_size, target_elements, regions, separate=bool(connectors))
     K = model.stiffness(E, nu)
-    F = np.zeros(3 * model.nn)
+    F, typed = np.zeros(3 * model.nn), []
+    of = model.node_dom - 1 if model.solids else pieces(model.T, model.nn)
     for face, force in loads:
         nodes, w = model.face_shares(face)
         F.reshape(-1, 3)[nodes] += np.outer(w, np.asarray(force, float))
-    if springs:
-        K = K + _connector_matrix(model, springs, F)
-    ties = unit_ties(springs, lambda c: _connector_matrix(model, [c], F)) if model.solids else []
+        typed.append((of[nodes[0]], w @ model.P[nodes], np.asarray(force, float)))
+    joints = [c for c in connectors or [] if not c.get("contact")]
+    springs = [_springs(model, c) for c in joints]
+    for c in joints:
+        if c.get("preload"):
+            _preload(model, c, F)
     fdofs = model.fixed_dofs(fixtures)
     free = np.setdiff1d(np.arange(3 * model.nn), fdofs)
-
-    def held(pairs):
-        if not model.solids:
-            return np.zeros((3 * model.nn, 0))
-        body, at = np.zeros(model.nn, int), np.full(model.nn, -1)
-        body[model.T] = model.dom[:, None] - 1
-        at[model.T] = model.region[:, None]
-        return check_held(model.P, body, body_names(body, at, yields), np.unique(fdofs // 3), ties, pairs, F)
-    held_against = F
-    if contacts:
-        K, held_against, U = _solve_contact(model, K, F, free, contacts, E, held, fdofs)
-    else:
-        loose = held([])
-        solve = settled(free, loose)
-        U = np.zeros(3 * model.nn)
-        U[solve] = _sym_lu(K[solve][:, solve]).solve(F[solve])
-        U = at_rest(U, loose, fdofs)
-    if not np.all(np.isfinite(U)):
-        raise ValueError("the model is not fully restrained (rigid-body motion): add fixtures")
-    reaction = (K @ U - held_against)[fdofs].reshape(-1, 3).sum(axis=0)
+    at = np.full(model.nn, -1)
+    at[model.T] = model.region[:, None]
+    contact = contacts_of(contacts, list(body.solids()), model.h, E, model.nn, lambda *a: _shapes(model, *a),
+                          lambda face: _contact_triangles(model, face)) if contacts else None
+    study = Study(model.P, of, body_names(of, at, yields), np.unique(fdofs // 3), springs, F, typed, model.h, contact)
+    if springs:
+        K = K + connector_stiffness(study.springs, model.nn)
+    U, reaction, info = solve_loads(K, None, study, free, fdofs, E, _sym_lu)
     sig, vm = model.stresses(U, E, nu)
     own, parts = model.element_stress(U, E, nu, yields) if yields else (vm, [])
     disp = np.linalg.norm(U.reshape(-1, 3), axis=1)
@@ -606,9 +594,7 @@ def solve_static(body, material: dict, fixtures: list, loads: list, element_size
            "mesh": "tetrahedral (quadratic, curvature-based)", "mesh_volume": model.volume,
            "max_displacement": float(disp.max()), "max_von_mises": float(own.max()),
            **strength(material, own, model.region, yields), "reaction": reaction.tolist(), "applied": F.reshape(-1, 3).sum(axis=0).tolist(),
-           "_materials_at": parts, "_grid": model.grid(vm=vm, U=U.reshape(-1, 3), sig=sig)}
-    if contacts:
-        out["contact_pairs_closed"] = getattr(model, "contact_closed", 0)
+           **info, "_materials_at": parts, "_grid": model.grid(vm=vm, U=U.reshape(-1, 3), sig=sig)}
     if _keep:
         out["_model"] = (model, K, free, U)
     return out
