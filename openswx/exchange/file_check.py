@@ -1,4 +1,4 @@
-"""Writing STEP and 3MF files that are checked before they are handed over.
+"""Writing STEP and 3MF files that are checked before they are handed over, and STL meshes.
 
 A STEP reader in this kernel (and in others built on it) does not make an offset surface whose basis has a knot
 repeated as often as its degree: the face is left out without a message and the solid opens as loose surfaces, with no
@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from openswx.core.document import DocumentError
 
-__all__ = ["readable", "write_step", "write_3mf"]
+__all__ = ["readable", "write_step", "write_3mf", "write_stl"]
 
 READ_BACK_LIMIT = 10_000_000  # bytes of a STEP file (about two seconds to read)
 FIT = 1e-4  # mm: how close a surface made for the file stays to the one it stands for
@@ -169,6 +169,47 @@ def _written(given, shape, new: Path) -> tuple[str | None, str | None]:
     alone = new.with_name("check.step")
     export_step(Compound(faces), str(alone))
     return _compare(Compound(faces), _read(alone))
+
+
+def write_stl(shape, path) -> None:
+    """Write the mesh of `shape` to the binary STL file `path`. Not OpenCASCADE's writer: on Windows it cannot open
+    a path with characters outside the ANSI code page, which a part's or a folder's name may well have."""
+    import numpy as np
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepMesh import BRepMesh_IncrementalMesh
+    from nanocct.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from nanocct.TopExp import TopExp_Explorer
+    from nanocct.TopLoc import TopLoc_Location
+    from nanocct import TopoDS
+    from openswx.system import safefile
+    BRepMesh_IncrementalMesh(shape.wrapped, 0.01, True, 0.1, True)
+    triangles = []
+    # every use of a face, not every face once (shape.faces()): two bodies of a split part share the cut face, and
+    # each needs it, turned its own way
+    walk = TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+    while walk.More():
+        face = TopoDS.Face(walk.Current())
+        walk.Next()
+        loc = TopLoc_Location()
+        mesh = BRep_Tool.Triangulation_s(face, loc)
+        if mesh is None:
+            continue
+        trsf = loc.Transformation()
+        nodes = [mesh.Node(i).Transformed(trsf) for i in range(1, mesh.NbNodes() + 1)]
+        nodes = np.array([(p.X(), p.Y(), p.Z()) for p in nodes])
+        corners = np.array([(t.Value(1), t.Value(2), t.Value(3)) for t in mesh.Triangles()], int).reshape(-1, 3) - 1
+        if face.Orientation() == TopAbs_REVERSED:
+            corners = corners[:, [0, 2, 1]]
+        triangles.append(nodes[corners])
+    v = np.concatenate(triangles) if triangles else np.zeros((0, 3, 3))
+    if not len(v):
+        raise DocumentError(f"the STL mesh file could not be written: the model gave no triangles ('{Path(path)}')")
+    records = np.zeros(len(v), dtype=[("normal", "<f4", 3), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
+    normal = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    records["normal"] = normal / np.maximum(np.linalg.norm(normal, axis=1), 1e-300)[:, None]
+    records["corners"] = v
+    safefile.write_bytes(path, b"STL exported by openswx".ljust(80, b" ") + len(v).to_bytes(4, "little")
+                         + records.tobytes())
 
 
 @contextlib.contextmanager

@@ -3635,7 +3635,7 @@ The active document as a Python script: the commands that built it, in order, th
 export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] | None = None)
 ```
 
-Everything a workshop or supplier needs, in one folder (and a .zip): the model as STEP (formats: e.g. ['step', 'x_t', 'stl']), the drawing as PDF when the document has one, a picture, mass properties, the custom properties, for assemblies the BOM (CSV), for sheet metal the flat pattern (DXF), the requirements check - and manifest.json listing what is there. Files are named after the document.
+Everything a workshop or supplier needs, in one folder (and a .zip): the model as STEP (formats: e.g. ['step', 'x_t', 'stl']), the drawing as PDF when the document has one, a picture, mass properties, the custom properties, for assemblies the BOM (CSV), for sheet metal the flat pattern (DXF), the requirements check - and manifest.json listing what is there (a file's "warning" says what is wrong or left out of it). The .zip holds what this run wrote, not other files already in the folder. Files are named after the document.
 
 
 ## Macros

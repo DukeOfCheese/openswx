@@ -28,6 +28,12 @@ formats or commands; files are migrated automatically and the change is listed h
   words, and Build files names a part made of surfaces only instead of trying to print it. What was not written is
   listed in BUILD.md and parts.csv, and the reasons and warnings are shown by Build files, by a downloaded export in the
   browser and by `openswx convert`. An export to a folder that takes no new files says so at once.
+- A part with a name in Chinese, Japanese or another script outside Latin-1 exports to .x_t and .stl (also into such a
+  folder) and can be saved from the browser. Inside an .x_t file such characters of the name are written as `_`.
+- The hand-off pack's .zip holds only what that run wrote (with the .bin file of a glTF), not older files lying in the
+  folder, and export warnings are in its manifest.json. `Part.export` in a script gives them with `warnings.warn`.
+- A browser export shows that it is running, and shows the server's reason when it fails.
+- An .stl of a split part has the cut face on both bodies.
 - A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
   the drawing's title block showed that one (Part1, say) after it was closed and opened again. A file saved that way is
   put right by saving it once more. A component inserted from such a file is named after the file too.
