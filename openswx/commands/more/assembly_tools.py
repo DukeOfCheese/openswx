@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from openswx.core.assembly import _file_name
-from openswx.core import sources
+from openswx.core import partnames, sources
 from openswx.core.document import DocumentError
 from openswx.commands.assembly import UNCHANGED, changing_parts
 from openswx.commands.support import _ext_params, _face
@@ -343,6 +343,7 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
                 cd.pop("file", None)
             if "bom_for" in cd:
                 cd["bom_for"] = sources.mark_of(cd["part"], cd.get("file"))
+        data["drawing"] = partnames.packed(data.get("drawing"), data["components"])
     files = [(name, what if isinstance(what, Path) else text(name, what)) for name, what in [(own, data), *files]]
     ready = {name for name, what in files if (out / name).is_file() and there(out / name, what)}
     taken = [name for name, _ in files if {sources.path_key(out / name), sources.path_key(shares.real(out / name, doc))} & its_own

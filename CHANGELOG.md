@@ -32,7 +32,7 @@ formats or commands; files are migrated automatically and the change is listed h
   In a SOLIDWORKS assembly, the configurations of one part are one row, also when some of them are in a subassembly, and
   a part stored inside the assembly is told from a file of the same name.
 - A part number or description typed in a drawing that has its own file stays when the part's file is renamed in Home. It
-  no longer goes to another part of the same name that is put in the assembly later.
+  no longer goes to another part that is put in the assembly later, also when that was made from the first with Save As.
 - A part number in the bill of materials keeps what follows a dot in the part's name: Bracket v1.5 was shown as Bracket v1.
 - When openswx does not answer, the drawing editor says so instead of staying on "Loading the drawing...".
 - The drawing editor no longer shows the drawing you had open before while the next one is read, and a slow answer no

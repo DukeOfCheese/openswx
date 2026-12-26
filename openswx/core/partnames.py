@@ -6,14 +6,19 @@ that only the assembly has, what that part holds. Two parts of one name in diffe
 `plate (2)`, numbered as tabs are. A name once given stays with its part (`Source.called`, saved with the assembly), so the
 part number and description a drawing gives a row stay with the part they were made for. Only a new name of the part
 itself (its first save, a rename of its file) changes it, and the drawing's rows follow. A row says which part it is of
-(`for`: the part's `Source.tag`), so it is found under a name the part had, and never given to another part of that name. A
-row without that (openswx 0.8.0 and older) goes by its name.
+(`for`: the part's `Source.tag`, one for each part put in), so it is found under a name the part had. When that part is gone,
+only the same part put in again gets the row: `of` says what it was (`Source.place`, with a relative path), and both the id
+and the file must agree, as a part made with Save As has the ids of the one it was made from. A row without `for` (openswx
+0.8.0 and older) goes by its name.
 """
 
 from __future__ import annotations
 
+import copy
 import re
+from pathlib import Path
 
+from openswx.collab.ids import new_id
 from openswx.core import sources
 from openswx.core.document import DocumentError
 
@@ -110,14 +115,8 @@ def groups(asm) -> list[Group]:
             g.was |= spelled
         g.was -= taken
     tags = set()
-    for g in sorted(out, key=lambda g: not any(c.source.tag for c in g.components if c.ref is None)):  # (those that have one first)
-        c = g.components[0]
-        had = next((x.source.tag for x in g.components if x.ref is None and x.source.tag), None)
-        g.tag = wanted = had or (sources.first_id(c.part) if c.ref is None else "")  # (rows go by name in a cloud assembly)
-        n = 1
-        while g.tag and g.tag in tags:  # (a copy of a part has the same ids)
-            n += 1
-            g.tag = f"{wanted} ({n})"
+    for g in out:
+        g.tag = next((c.source.tag for c in g.components if c.ref is None and c.source.tag and c.source.tag not in tags), "")
         tags.add(g.tag)
     return out
 
@@ -131,15 +130,71 @@ def settle(asm) -> None:
     """Give each part of a local assembly its name to keep. Call it after a change of what the components are of."""
     if asm.cloud:
         return  # (its components are written by several people: the names are worked out from their order)
-    new = {}
-    for g in groups(asm):
+    new, found = {}, groups(asm)
+    for g in found:
+        g.tag = g.tag or (new_id() if any(c.ref is None for c in g.components) else "")
         for s in {id(c.source): c.source for c in g.components if c.ref is None}.values():
             if s.holder is not None and s.holder() is not asm:
                 continue  # (a preview's copy of the assembly)
             if s.called and s.called != g.name and s.renamed(asm.live_docs):
                 new[s.called] = g.name
             s.tag, s.called, s.called_for = g.tag or None, g.name, s.own_name(asm.live_docs) or s.called_for
+    _own_rows(asm, found)
     rename_rows(asm.drawing, new)
+
+
+def _tag(row) -> str | None:
+    got = row.get("for") if isinstance(row, dict) else None
+    return got if isinstance(got, str) else None
+
+
+def _place(asm, row: dict) -> str:
+    """The `Source.place` of the part that a row is of."""
+    if _tag(row) in asm.row_places:  # (as it was last seen here: "of" can be from before a rename)
+        return asm.row_places[_tag(row)]
+    of, folder = row.get("of"), Path(asm.path).parent if asm.path else asm.folder
+    return sources.place_from(of, folder, back=True) if isinstance(of, str) else ""
+
+
+def _place_of(asm, g: Group) -> str:
+    c = g.components[0]
+    return c.source.place(asm.live_docs) if c.ref is None and c.part else ""
+
+
+def _own_rows(asm, found: list[Group]) -> None:
+    """Note in the drawing which rows are of which part, and where the parts of the rows are."""
+    here = {g.tag for g in found}
+    for tb in _tables(asm.drawing):
+        rows = tb.get("rows") or {}
+        for g in found if any(map(_tag, rows.values())) else ():
+            k = _key_in(asm, rows, g, here)
+            if k is not None and _tag(rows[k]) and any(c.source.tag == g.tag for c in g.components):  # (not in a preview's copy)
+                rows[k]["for"] = g.tag
+                asm.row_places[g.tag] = _place_of(asm, g)
+        for row in rows.values():
+            if (t := _tag(row)) and t not in asm.row_places:
+                asm.row_places[t] = _place(asm, row)
+
+
+def _write_places(drawing, places: dict[str, str]) -> None:
+    for tb in _tables(drawing):
+        for row in (tb.get("rows") or {}).values():
+            if _tag(row):
+                row.pop("of", None)
+                if places.get(_tag(row)):
+                    row["of"] = places[_tag(row)]
+
+
+def keep_places(asm, folder) -> None:
+    """Write into the rows what their parts are, for a file in `folder`."""
+    _write_places(asm.drawing, {t: sources.place_from(p, folder) for t, p in asm.row_places.items() if p})
+
+
+def packed(drawing, components: list[dict]):
+    """The drawing for a packed copy, where every part has another path: those of parts that are gone are left out."""
+    drawing = copy.deepcopy(drawing)
+    _write_places(drawing, {c["bom_id"]: c["bom_for"] for c in components if c.get("bom_id") and c.get("file")})
+    return drawing
 
 
 def restored(asm, had: list) -> None:
@@ -162,6 +217,7 @@ def by_name(drawing) -> None:
         for row in (tb.get("rows") or {}).values():
             if isinstance(row, dict):
                 row.pop("for", None)
+                row.pop("of", None)
 
 
 def rename_rows(drawing, new: dict[str, str]) -> None:
@@ -176,21 +232,23 @@ def rename_rows(drawing, new: dict[str, str]) -> None:
             tb["order"] = [new.get(k, k) for k in order]
 
 
-def _key_in(rows: dict, g: Group) -> str | None:
-    """The key in a table's `rows` of what it says about the part `g`."""
-    def tag(k):
-        return rows[k].get("for") if isinstance(rows[k], dict) else None
-    return next((k for k in rows if g.tag and tag(k) == g.tag), None) \
-        or next((k for k in (g.name, *sorted(g.was)) if k in rows and not tag(k)), None)
+def _key_in(asm, rows: dict, g: Group, here: set[str]) -> str | None:
+    """The key in a table's `rows` of what it says about the part `g`. here: the tags of the parts in the assembly."""
+    got = next((k for k in rows if g.tag and _tag(rows[k]) == g.tag), None)
+    gone = [k for k in rows if _tag(rows[k]) and _tag(rows[k]) not in here] if got is None else []
+    if gone and (now := _place_of(asm, g)):
+        got = next((k for k in gone if sources.same_part_place(_place(asm, rows[k]), now)), None)
+    return got if got is not None else next((k for k in (g.name, *sorted(g.was)) if k in rows and not _tag(rows[k])), None)
 
 
 def table_of(asm, tb: dict) -> tuple[list[Group], dict[str, dict]]:
     """(the parts to list in the BOM `tb`, in its order, {name: what the user changed in its row})."""
     shown = {c for c in asm.components if c.in_bom}
-    listed = [g for g in groups(asm) if not shown.isdisjoint(g.components)]
+    found = groups(asm)
+    listed, here = [g for g in found if not shown.isdisjoint(g.components)], {g.tag for g in found}
     order, rows = tb.get("order") or [], tb.get("rows") or {}
     place = {name: i for i, name in reversed(list(enumerate(order)))}
-    keys = {g.name: _key_in(rows, g) for g in listed}
+    keys = {g.name: _key_in(asm, rows, g, here) for g in listed}
 
     def at(g):
         return min((place[n] for n in (keys[g.name], g.name, *g.was) if n in place), default=len(order))
@@ -199,9 +257,13 @@ def table_of(asm, tb: dict) -> tuple[list[Group], dict[str, dict]]:
 
 def row_to_edit(asm, tb: dict, part: str) -> dict:
     """What the BOM `tb` says about the part, to be changed: under the name it has now, and said to be of it."""
-    g = next(g for g in table_of(asm, tb)[0] if g.name == part)
-    rows = tb.setdefault("rows", {})
-    key = _key_in(rows, g)
-    row = {**(rows.pop(key) if key is not None else {}), **({"for": g.tag} if g.tag else {})}
+    settle(asm)
+    found, rows = groups(asm), tb.setdefault("rows", {})
+    g = next(g for g in found if g.name == part)
+    key = _key_in(asm, rows, g, {g.tag for g in found})
+    row = {**(rows.pop(key) if key is not None else {}), **({"for": g.tag} if g.tag and not asm.cloud else {})}
     rows[part] = row
+    if "for" in row:
+        row.pop("of", None)
+        asm.row_places[g.tag] = _place_of(asm, g)
     return row

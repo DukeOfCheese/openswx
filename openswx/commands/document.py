@@ -10,7 +10,7 @@ import re
 from typing import Literal
 
 from openswx import session as _S
-from openswx.core import sources
+from openswx.core import partnames, sources
 from openswx.core.features import END_CONDITIONS, mass_properties
 from openswx.commands.support import (
     _context_meshes,
@@ -230,6 +230,8 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             if doc.dirty and doc.drawing and doc.drawing != data.get("drawing"):
                 doc._checkpoint()  # (a drawing that may have unsaved changes gives way to this one: Undo brings it back)
         doc.drawing = data.get("drawing") or {}
+        if getattr(doc, "kind", "part") == "assembly":
+            partnames.settle(doc)  # (which of its rows are of which part)
         _drawing_file(doc, str(p.resolve()))
         return {**doc.summary(), "open_drawing": True, "open_id": _S.open_id(doc)}
     if ext == ".oswasm":
@@ -604,6 +606,9 @@ def save_drawing_document(path: str | None = None) -> dict:
     except ValueError:  # another drive: keep the full path
         ref = str(model)
     from openswx.system import safefile
+    if getattr(d, "kind", "part") == "assembly" and not d.cloud:
+        partnames.settle(d)
+        partnames.keep_places(d, model.parent)
     safefile.write_text(dp, json.dumps({"format": "openswx-drawing", "version": 1, "model": ref, "drawing": d.drawing or {}}, indent=1))
     d.drawing_path = str(dp)
     return {"saved": str(dp), "model": str(model)}

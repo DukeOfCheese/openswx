@@ -673,6 +673,7 @@ class AssemblyDocument(sources.HasPath):
         self.features: list[dict] = []  # component patterns / mirror components
         self.explode: dict = {"steps": [], "active": False}
         self.drawing: dict = {}
+        self.row_places: dict[str, str] = {}  # of the parts that the drawing has rows for, gone ones too (core/partnames.py)
         self.study: dict = {"fixtures": [], "loads": [], "element_size": None}
         # the alternate position this user is looking at (a per-user key): its poses are shown, no `x` changes
         self.active_alternate_position: str | None = None
@@ -1098,6 +1099,7 @@ class AssemblyDocument(sources.HasPath):
         data = {**self.to_dict(), "name": p.stem}  # (the name it has from now on, not the one it had)
         # Component paths are resolved. Use the same base even when the save folder is a symlink.
         base = p.parent.resolve()
+        partnames.keep_places(self, base)
         for cd, c in zip(data["components"], self._all_components()):
             if cd.get("file"):
                 cd["file"] = _relative(cd["file"], base)
@@ -1715,6 +1717,7 @@ class AssemblyDocument(sources.HasPath):
         """Replace Components: swap a component's part (keeping where it is); mates are re-resolved on the new
         part and any that no longer find their faces are reported failing. Returns the replaced names."""
         c = self.component(name)
+        partnames.settle(self)  # (where its file is now, for its row in the drawing)
         self._checkpoint()
         targets = [x for x in self.components if x.part is c.part] if all_instances else [c]
         source = self._source_for(part, copy.deepcopy(part.to_dict()) if hasattr(part, "to_dict") else part, link)
@@ -1732,6 +1735,7 @@ class AssemblyDocument(sources.HasPath):
     @_all_or_nothing
     def delete_component(self, name: str) -> None:
         self.component(name)
+        partnames.settle(self)  # (where its file is now, for its row in the drawing)
         self._checkpoint()
         gone = {name} | {c.name for c in self.components if c.derived and c.derived.get("seed") == name}
         self.components = [c for c in self.components if c.name not in gone]

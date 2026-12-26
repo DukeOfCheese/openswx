@@ -704,6 +704,21 @@ def test_a_solidworks_part_changed_since_is_known_by_its_place(tmp_path):
     assert _bom() == [("block", 2), ("block (2)", 1)]
 
 
+def test_a_solidworks_part_put_in_again_has_its_number_again(tmp_path):
+    _part(tmp_path, "block", {0: "cut_thru"})
+    _part(tmp_path, "tool", {0: "cut_thru"})
+    S.call("new_assembly", {"name": "rig"})
+    for name in ("tool", "block"):
+        _insert(tmp_path / f"{name}.SLDPRT")
+    S.call("drawing_new", {})
+    S.call("drawing_edit_bom", {"part": "block", "part_number": "B-1"})
+    S.call("delete_component", {"name": "block-1"})
+    _kept(tmp_path)
+    _insert(tmp_path / "block.SLDPRT")
+    assert [(r["part"], r["part_number"]) for r in S.call("drawing_info", {})["sheets"][0]["tables"][0]["rows"]] == [
+        ("tool", "tool"), ("block", "B-1")]
+
+
 def test_an_assembly_file_does_not_say_where_a_part_outside_its_folder_was(tmp_path):
     """Nor lets a guess be checked: the digest is of what the part file holds."""
     import hashlib

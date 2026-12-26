@@ -300,6 +300,188 @@ def test_the_order_of_a_drawing_with_its_own_file_follows_a_renamed_part(plates,
     assert [r for r, _ in rows()] == ["lid", "plate"]
 
 
+def save_as(source, target, width):
+    """A variant made the ordinary way: the part opened, changed and saved under another name. It keeps the ids."""
+    S.open_part(str(source))
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [width, 12])
+    S.extrude(sk, depth=5)
+    S.save_part(str(target))
+    close_all()
+    return str(target)
+
+
+@pytest.fixture
+def variants(tmp_path):
+    """plate, and the parts made from it with Save As: plate-long, cover, and sub/plate of the same name."""
+    part("plate")
+    plate = S.save_part(str(tmp_path / "plate.oswprt"))["saved"]
+    close_all()
+    (tmp_path / "sub").mkdir()
+    out = {"plate": plate, **{n: save_as(plate, tmp_path / f"{n}.oswprt", w) for n, w in (("plate-long", 30), ("cover", 40), ("sub/plate", 50))}}
+    ids = {sources.first_id(json.loads(open(p, encoding="utf-8").read())) for p in out.values()}
+    assert len(ids) == 1 and all(ids)
+    S.new_assembly("Asm")
+    return out
+
+
+def reopen(path):
+    S.save_part(str(path))
+    close_all()
+    S.open_part(str(path))
+
+
+@pytest.mark.parametrize("saved", ["never", "between", "after"])
+@pytest.mark.parametrize("how", ["replace", "delete"])
+@pytest.mark.parametrize("other", ["plate-long", "cover", "sub/plate"])
+def test_a_part_made_with_save_as_does_not_get_the_number_of_the_one_it_was_made_from(variants, tmp_path, how, other, saved):
+    S.insert_component(variants["plate"])
+    S.drawing_new()
+    S.drawing_edit_bom("plate", part_number="P-100")
+    if how == "delete":
+        S.delete_component("plate-1")
+    if saved == "between":
+        reopen(tmp_path / "rig.oswasm")
+    if how == "delete":
+        S.insert_component(variants[other])
+    else:
+        S.replace_component("plate-1", variants[other])
+    name = other.rsplit("/", 1)[-1]
+    assert rows() == [(name, name)]
+    if saved == "after":
+        reopen(tmp_path / "rig.oswasm")
+        assert rows() == [(name, name)]
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_of_two_variants_with_numbers_neither_goes_to_a_third(variants, tmp_path, saved):
+    for n in ("plate", "plate-long"):
+        S.insert_component(variants[n])
+    S.drawing_new()
+    S.drawing_edit_bom("plate", part_number="P-1")
+    S.drawing_edit_bom("plate-long", part_number="P-2")
+    both = [("plate", "P-1"), ("plate-long", "P-2")]
+    if saved:
+        reopen(tmp_path / "rig.oswasm")
+    assert rows() == both
+    S.delete_component(S.APP.asm.components[1].name)
+    assert rows() == both[:1]
+    S.insert_component(variants["cover"])
+    assert rows() == [("plate", "P-1"), ("cover", "cover")]
+    S.undo()
+    S.undo()
+    assert rows() == both
+    S.redo()
+    S.redo()
+    assert rows() == [("plate", "P-1"), ("cover", "cover")]
+    if saved:
+        reopen(tmp_path / "rig.oswasm")
+        assert rows() == [("plate", "P-1"), ("cover", "cover")]
+
+
+@pytest.mark.parametrize("between", ["nothing", "reopened", "moved", "saved elsewhere", "own drawing file"])
+def test_the_same_file_put_in_again_has_its_number_again(variants, tmp_path, between):
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    plate = shutil.copy(variants["plate"], folder / "plate.oswprt")
+    S.insert_component(variants["cover"])
+    S.insert_component(str(plate))
+    S.drawing_new()
+    S.drawing_edit_bom("plate", part_number="P-100")
+    path = folder / "rig.oswasm"
+    if between == "own drawing file":
+        S.save_part(str(path))
+        path = S.save_drawing_document(str(folder / "rig.oswdrw"))["saved"]
+        close_all()
+        S.open_part(path)
+    S.delete_component("plate-1")
+    if between == "reopened":
+        reopen(path)
+    elif between == "moved":
+        S.save_part(str(path))
+        close_all()
+        folder = folder.rename(tmp_path / "proj_moved")
+        plate = folder / "plate.oswprt"
+        S.open_part(str(folder / "rig.oswasm"))
+    elif between == "saved elsewhere":
+        (tmp_path / "deep" / "er").mkdir(parents=True)
+        S.save_part(str(path))
+        reopen(tmp_path / "deep" / "er" / "rig.oswasm")
+    S.insert_component(str(plate))
+    assert rows() == [("cover", "cover"), ("plate", "P-100")]
+    S.undo()
+    S.redo()
+    assert rows() == [("cover", "cover"), ("plate", "P-100")]
+
+
+@pytest.mark.parametrize("own_file", [False, True])
+def test_the_number_follows_a_rename_and_not_the_variant_that_takes_the_name(variants, tmp_path, own_file):
+    from openswx.commands.document import _shown_again
+    S.insert_component(variants["plate"])
+    S.drawing_new()
+    S.drawing_edit_bom("plate", part_number="P-100")
+    S.save_part(str(tmp_path / "rig.oswasm"))
+    drawing = str(tmp_path / "rig.oswasm")
+    if own_file:
+        drawing = S.save_drawing_document(str(tmp_path / "rig.oswdrw"))["saved"]
+        S.APP.asm.drawing, S.APP.asm.drawing_path = {}, None
+    old, new = tmp_path / "plate.oswprt", tmp_path / "lid.oswprt"
+    old.rename(new)
+    sources.moved(old, new)
+    _shown_again()
+    S.save_part()
+    close_all()
+    shutil.copy(tmp_path / "cover.oswprt", old)
+    S.open_part(drawing)
+    S.insert_component(str(old))
+    assert rows() == [("lid", "P-100"), ("plate", "plate")]
+    S.delete_component(S.APP.asm.components[0].name)
+    assert rows() == [("plate", "plate")]
+    S.insert_component(str(new))
+    assert rows() == [("plate", "plate"), ("lid", "P-100")]
+
+
+def test_a_part_without_a_file_put_in_again_has_its_number_again(tmp_path):
+    export_step(Box(10, 10, 5), str(tmp_path / "rail.step"))
+    S.new_assembly("Asm")
+    S.insert_fastener("hex_nut", "M5")
+    S.insert_component(str(tmp_path / "rail.step"))
+    S.drawing_new()
+    S.drawing_edit_bom("rail", part_number="R-1")
+    S.delete_component("rail-1")
+    reopen(tmp_path / "rig.oswasm")
+    S.insert_component(str(tmp_path / "rail.step"))
+    assert rows()[1] == ("rail", "R-1")
+    S.delete_component(S.APP.asm.components[-1].name)
+    export_step(Box(20, 10, 5), str(tmp_path / "rail.step"))
+    S.insert_component(str(tmp_path / "rail.step"))
+    assert rows()[1] == ("rail", "rail")
+
+
+def test_a_packed_drawing_and_the_files_do_not_say_where_things_are(variants, tmp_path):
+    """Every path in what the rows keep is relative, also of a part that is gone, and Pack and Go leaves those out."""
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    for n in ("plate", "cover"):
+        S.insert_component(variants[n])
+        if n == "plate":
+            S.drawing_new()
+        S.drawing_edit_bom(n, part_number=n.upper())
+    S.save_part(str(folder / "rig.oswasm"))
+    S.delete_component("plate-1")
+
+    def saved(path):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {k: r.get("of", "").partition(" ")[2] for k, r in data["drawing"]["sheets"][0]["tables"][0]["rows"].items()}
+    assert tmp_path.name.lower() not in json.dumps(S.APP.asm.summary()["drawing"]).lower()
+    S.save_part()
+    assert saved(folder / "rig.oswasm") == {"plate": "../plate.oswprt", "cover": "../cover.oswprt"}
+    S.save_drawing_document(str(tmp_path / "rig.oswdrw"))
+    assert saved(tmp_path / "rig.oswdrw") == {"plate": "../plate.oswprt", "cover": "../cover.oswprt"}
+    S.pack_and_go(str(tmp_path / "out"))
+    assert saved(tmp_path / "out" / "rig.oswasm") == {"plate": "", "cover": "cover.oswprt"}
+
+
 def test_the_cloud_form_has_rows_by_name_and_a_recovered_copy_all_of_it(plates, tmp_path):
     from openswx.collab import asmform
     from openswx.core.assembly import AssemblyDocument

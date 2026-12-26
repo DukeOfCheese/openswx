@@ -222,6 +222,28 @@ def first_id(part: dict) -> str:
     return got if isinstance(got, str) else ""
 
 
+def same_part_place(a: str, b: str) -> bool:
+    """Whether two `Source.place` are of one part: the id and the file both say so."""
+    (who, _, one), (other, _, two) = a.partition(" "), b.partition(" ")
+    if not who or who != other or not one or not two:
+        return False
+    return one == two if "|" in (one[0], two[0]) else not set(_keys(one, None)).isdisjoint(_keys(two, None))
+
+
+def place_from(place: str, folder, back: bool = False) -> str:
+    """A `Source.place` with its file relative to `folder`, to save it (back: read again); "" when it cannot be."""
+    who, _, where = place.partition(" ")
+    if where.startswith("|"):
+        return place
+    if back:
+        p = whole(where, folder)
+        return f"{who} {path_key(p)}" if p is not None else ""
+    try:
+        return f"{who} {os.path.relpath(where, path_key(folder))}".replace("\\", "/")
+    except ValueError:  # (another drive)
+        return ""
+
+
 def mark_of(part: dict, file: str | None) -> str:
     """What the keys an assembly saves about a part are about (`Source.saved`): its first id, and its file as the assembly
     writes it, or its name when it has none."""
@@ -314,6 +336,21 @@ class Source:
         if self.origin and not self.changed_copy(docs):
             return "held", name if isinstance(name, str) else "", "", self.origin, self.at
         return "held", name if isinstance(name, str) else "", self.print_now(docs)
+
+    def place(self, docs) -> str:
+        """What tells that a part put in later is this one: "<id> <file's key>", or "<id> |<name>" without a file (what it holds
+        is the id then). "" when nothing does: a copy that was changed, or a part without ids. Never saved as it is (the path
+        is a whole one: see partnames.keep_places)."""
+        if self.unsaved or self.changed_copy(docs):
+            return ""
+        name = f"|{self.part.get('name', '')}"
+        if isinstance(self.file, str) and self.file:
+            who, where = first_id(self.part), (self.keys() or ("",))[-1]
+        elif self.open_in(docs) is not None:
+            who, where = first_id(self.part), name
+        else:
+            who, where = self.origin or self.print_now(docs), name
+        return f"{who} {where}" if who and where else ""
 
     def saved(self) -> dict:
         """What an assembly's file says of it besides the part and its file. Another version keeps these keys when it gives the
