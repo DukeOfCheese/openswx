@@ -1,4 +1,4 @@
-"""Writing STEP and 3MF files that are checked before they are handed over.
+"""Writing STEP and 3MF files that are checked before they are handed over, and STL meshes.
 
 A STEP reader in this kernel (and in others built on it) does not make an offset surface whose basis has a knot
 repeated as often as its degree: the face is left out without a message and the solid opens as loose surfaces, with no
@@ -15,15 +15,18 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import shutil
+import stat
 import tempfile
+import time
 from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
 from openswx.core.document import DocumentError
 
-__all__ = ["readable", "write_step", "write_3mf"]
+__all__ = ["readable", "write_step", "write_3mf", "write_stl", "remove_left_overs"]
 
 READ_BACK_LIMIT = 10_000_000  # bytes of a STEP file (about two seconds to read)
 FIT = 1e-4  # mm: how close a surface made for the file stays to the one it stands for
@@ -171,6 +174,63 @@ def _written(given, shape, new: Path) -> tuple[str | None, str | None]:
     return _compare(Compound(faces), _read(alone))
 
 
+def write_stl(shape, path) -> None:
+    """Write the mesh of `shape` to the binary STL file `path`. Not OpenCASCADE's writer: on Windows it cannot open
+    a path with characters outside the ANSI code page, which a part's or a folder's name may well have."""
+    import numpy as np
+    from nanocct.BRep import BRep_Tool
+    from nanocct.BRepMesh import BRepMesh_IncrementalMesh
+    from nanocct.TopAbs import TopAbs_REVERSED
+    from nanocct.TopLoc import TopLoc_Location
+    from openswx.system import safefile
+    BRepMesh_IncrementalMesh(shape.wrapped, 0.01, True, 0.1, True)
+    triangles = []
+    for face in shape.faces():
+        loc = TopLoc_Location()
+        mesh = BRep_Tool.Triangulation_s(face.wrapped, loc)
+        if mesh is None:
+            continue
+        trsf = loc.Transformation()
+        nodes = [mesh.Node(i).Transformed(trsf) for i in range(1, mesh.NbNodes() + 1)]
+        nodes = np.array([(p.X(), p.Y(), p.Z()) for p in nodes])
+        corners = np.array([(t.Value(1), t.Value(2), t.Value(3)) for t in mesh.Triangles()], int).reshape(-1, 3) - 1
+        if face.wrapped.Orientation() == TopAbs_REVERSED:
+            corners = corners[:, [0, 2, 1]]
+        triangles.append(nodes[corners])
+    v = np.concatenate(triangles) if triangles else np.zeros((0, 3, 3))
+    if not len(v):
+        raise DocumentError(f"the STL mesh file could not be written: the model gave no triangles ('{Path(path)}')")
+    records = np.zeros(len(v), dtype=[("normal", "<f4", 3), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
+    normal = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    records["normal"] = normal / np.maximum(np.linalg.norm(normal, axis=1), 1e-300)[:, None]
+    records["corners"] = v
+    safefile.write_bytes(path, b"STL exported by openswx".ljust(80, b" ") + len(v).to_bytes(4, "little")
+                         + records.tobytes())
+
+
+def remove_left_overs(folder) -> None:
+    """Remove the side folders (see _beside) a killed program left in `folder` more than a day ago. Only a folder
+    with our exact name holding nothing but files of the kinds written through one; links are not followed, and only
+    those files and the then empty folder are removed."""
+    def plain(st) -> bool:  # (not a link, nor a junction or other Windows reparse point)
+        return not (stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400)
+
+    with contextlib.suppress(OSError):
+        for side in Path(folder).iterdir():
+            if not re.fullmatch(r"\.openswx-[0-9a-f]{12}", side.name):
+                continue
+            with contextlib.suppress(OSError):
+                st = os.lstat(side)
+                if not (stat.S_ISDIR(st.st_mode) and plain(st)) or time.time() - st.st_mtime < 86400:
+                    continue
+                files = list(side.iterdir())
+                if all(f.suffix.lower() in (".step", ".stp", ".3mf") and stat.S_ISREG((s := os.lstat(f)).st_mode)
+                       and plain(s) for f in files):
+                    for f in files:
+                        f.unlink()
+                    side.rmdir()
+
+
 @contextlib.contextmanager
 def _beside(path):
     """A file to write in place of `path`: it takes `path`'s place when the block ends without an error, else `path`
@@ -178,6 +238,7 @@ def _beside(path):
     from openswx.system import safefile
     safefile.check_writable(path)
     target = Path(os.path.realpath(path))  # (through a link: the file it points to is written)
+    remove_left_overs(target.parent)
     folder = target.parent / f".openswx-{uuid4().hex[:12]}"
     try:
         os.mkdir(folder)  # (not tempfile: on Windows it takes a refusal for a name in use, and tries for ever)

@@ -382,7 +382,8 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     """Everything a workshop or supplier needs, in one folder (and a .zip): the model as STEP (formats: e.g.
     ['step', 'x_t', 'stl']), the drawing as PDF when the document has one, a picture, mass properties, the
     custom properties, for assemblies the BOM (CSV), for sheet metal the flat pattern (DXF), the requirements
-    check - and manifest.json listing what is there. Files are named after the document."""
+    check - and manifest.json listing what is there (a file's "warning" says what is wrong or left out of it).
+    The .zip holds what this run wrote, not other files already in the folder. Files are named after the document."""
     import zipfile
 
     from openswx import session as S
@@ -395,14 +396,18 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     def attempt(label, fn):
         try:
             p = fn()
+            p, said = p if isinstance(p, tuple) else (p, None)
             if p:
-                files.append({"file": Path(p).name, "what": label})
+                files.append({"file": Path(p).name, "what": label, **({"warning": said} if said else {})})
         except Exception as exc:  # noqa: BLE001 - one export failing must not lose the rest
             skipped.append({"what": label, "reason": str(exc)})
 
+    def model(fmt):
+        p = out / f"{name}.{'igs' if fmt == 'iges' else fmt}"
+        return p, S.export_file.__wrapped__(str(p), fmt).get("warning")
+
     for fmt in formats or ["step"]:
-        ext = "igs" if fmt == "iges" else fmt
-        attempt(f"model ({fmt})", lambda fmt=fmt, ext=ext: S.export_file.__wrapped__(str(out / f"{name}.{ext}"), fmt) and out / f"{name}.{ext}")
+        attempt(f"model ({fmt})", lambda fmt=fmt: model(fmt))
     if getattr(doc, "drawing", None) and doc.drawing.get("sheets"):
         attempt("drawing (pdf)", lambda: S.export_drawing.__wrapped__(str(out / f"{name}.pdf"), "pdf") and out / f"{name}.pdf")
     else:
@@ -439,9 +444,8 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     if zip_file:
         zp = out.parent / f"{out.name}.zip"
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
-            for f in sorted(out.iterdir()):
-                if f.is_file():
-                    z.write(f, f.name)
+            for written in sorted({f["file"] for f in files} | {"manifest.json"}):
+                z.write(out / written, written)
         result["zip"] = str(zp.resolve())
     return result
 
