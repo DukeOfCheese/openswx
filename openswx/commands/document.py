@@ -10,7 +10,7 @@ import re
 from typing import Literal
 
 from openswx import session as _S
-from openswx.core import sources
+from openswx.core import partnames, sources
 from openswx.core.features import END_CONDITIONS, mass_properties
 from openswx.commands.support import (
     _context_meshes,
@@ -226,12 +226,14 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         else:
             APP.active = APP.name_of(doc)
             if doc.dirty and doc.drawing and _same_file(p, getattr(doc, "drawing_path", None)):
-                return {**_already_open(doc), "open_drawing": True}  # (the drawing may be what has the changes)
+                return {**_already_open(doc), "open_drawing": True, "open_id": _S.open_id(doc)}  # (the drawing may be what has the changes)
             if doc.dirty and doc.drawing and doc.drawing != data.get("drawing"):
                 doc._checkpoint()  # (a drawing that may have unsaved changes gives way to this one: Undo brings it back)
         doc.drawing = data.get("drawing") or {}
+        if getattr(doc, "kind", "part") == "assembly":
+            partnames.settle(doc)  # (which of its rows are of which part)
         _drawing_file(doc, str(p.resolve()))
-        return {**doc.summary(), "open_drawing": True}
+        return {**doc.summary(), "open_drawing": True, "open_id": _S.open_id(doc)}
     if ext == ".oswasm":
         from openswx.core.assembly import AssemblyDocument, read_json
         from openswx.exchange import migrate
@@ -245,6 +247,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         shares.note_parts(data)
         asm.path = str(p)
         asm.load_dict(data)
+        asm.name = sources.name_of_file(p, asm.name)
         missing = asm.refresh_from_files(_S.agent_workspace())  # (each part from its own file, as saved since)
         asm.dirty = False
         asm.view_only = _local_view_only(p, asm)
@@ -267,7 +270,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                                 "is not beside the drawing; put the part / assembly file next to it")
         res = _S.open_part(str(model), history)
         APP.active_doc.show_drawing = True  # the UI opens the drawing editor on the next refresh
-        return {**_recreate_drawing(drw), "model_file": str(model), "open_drawing": True, "model": APP.active_doc.summary(),
+        return {**_recreate_drawing(drw), "model_file": str(model), "open_drawing": True, "open_id": _S.open_id(APP.active_doc), "model": APP.active_doc.summary(),
                 "note": "sheets and views recreated from the SOLIDWORKS drawing (sheet size, view orientations, positions and scales), "
                         "dimensions placed by value on what measures them; notes and other annotations are not imported yet", "model_open": {k: v for k, v in res.items() if k != "model"}}
     if ext in (".sldprt", ".sldasm"):
@@ -603,6 +606,9 @@ def save_drawing_document(path: str | None = None) -> dict:
     except ValueError:  # another drive: keep the full path
         ref = str(model)
     from openswx.system import safefile
+    if getattr(d, "kind", "part") == "assembly" and not d.cloud:
+        partnames.settle(d)
+        partnames.keep_places(d, model.parent)
     safefile.write_text(dp, json.dumps({"format": "openswx-drawing", "version": 1, "model": ref, "drawing": d.drawing or {}}, indent=1))
     d.drawing_path = str(dp)
     return {"saved": str(dp), "model": str(model)}

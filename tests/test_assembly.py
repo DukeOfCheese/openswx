@@ -94,14 +94,14 @@ def test_assembly_cuts_bom_and_edit_in_context(tmp_path):
     sk = S.create_sketch("Top")["sketch"]
     S.sketch_rectangle(sk, [0, 0], [100, 60])
     S.extrude(sk, depth=10)
-    S.save_part(str(tmp_path / "plate.oswprt"))
+    S.save_part(str(tmp_path / "Plate.oswprt"))
     S.new_part("Block")
     sk = S.create_sketch("Top")["sketch"]
     S.sketch_rectangle(sk, [0, 0], [40, 40])
     S.extrude(sk, depth=20)
     S.set_custom_property("Description", "Spacer block")
     S.new_assembly("Fixture")
-    S.insert_component(str(tmp_path / "plate.oswprt"))
+    S.insert_component(str(tmp_path / "Plate.oswprt"))
     S.insert_component("Block", position=[10, 10, 0])  # stacked on the plate: x 10..50, y 10..30, z -40..0
     v0 = S.APP.asm.body.volume
     S.assembly_hole([30, 40, -20], [0, -1, 0], 8)  # down through the block (20) and the plate (10)

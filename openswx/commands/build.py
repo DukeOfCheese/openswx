@@ -7,6 +7,8 @@ import csv
 import re
 from pathlib import Path
 
+from openswx.commands.support import OTHER_SHOWN
+from openswx.core import partnames
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
@@ -14,6 +16,7 @@ from openswx.session import APP, command
 __all__ = ["build_guide", "build_files"]
 
 BED = [220.0, 220.0, 250.0]  # (a common desktop printer)
+LONGEST = 150  # bytes of a file's name, without its ending: Windows and Linux allow 255
 
 
 def _parts(doc) -> list[dict]:
@@ -21,12 +24,11 @@ def _parts(doc) -> list[dict]:
     if getattr(doc, "kind", "part") != "assembly":
         return [{"part": doc.name, "doc": doc, "components": []}]
     out: dict[str, dict] = {}
+    names = partnames.names(doc)  # (grouped as the BOM groups them)
     for c in doc.components:
         if not c.in_bom or c.placeholder:
             continue
-        key = c.source_name  # (grouped as the BOM groups them)
-        row = out.setdefault(key, {"part": Path(key.replace("\\", "/")).stem if c.link and re.search(r"[\\/]", key) else key,
-                                   "doc": c.doc(doc.live_docs), "components": []})
+        row = out.setdefault(names[c], {"part": names[c], "doc": c.doc(doc.live_docs), "components": []})
         row["components"].append(c.name)
     return list(out.values())
 
@@ -152,6 +154,9 @@ def _guide(doc, bed: list[float] | None) -> tuple[dict, list[dict]]:
             warn.append(f"{r['part']} does not fit the printer ({bed[0]:g} x {bed[1]:g} x {bed[2]:g} mm) in any of the six "
                         "ways up")
     if getattr(doc, "kind", "part") == "assembly":
+        for p in parts:
+            if any(OTHER_SHOWN in str(doc.component(n).raw.get("import_issue")) for n in p["components"]):
+                warn.append(f"{p['part']}: another configuration is shown and written, because the file does not hold the body of this one")
         out["steps"], out["steps_from"], loose = _steps(doc, parts)
         if loose:
             warn.append(f"no mates say where these go: {', '.join(loose)}")
@@ -175,6 +180,8 @@ def build_guide(bed: list[float] | None = None) -> dict:
 
 def _safe(name: str, used: set) -> str:
     base = _file_name(re.sub(r'[^\w .()+-]', "_", name).strip(" .") or "part")
+    while len(base.encode("utf-8")) > LONGEST:  # (the end stays: the size is there)
+        base = base[:len(base) // 2 - 1] + "_" + base[len(base) // 2 + 1:]
     out, n = base, 2
     while out.lower() in used:
         out, n = f"{base} ({n})", n + 1

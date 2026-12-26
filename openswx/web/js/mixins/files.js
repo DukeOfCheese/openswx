@@ -49,7 +49,7 @@ const MIXIN = {
     if (!res.ok) { this.toast(res.error, "err"); return false; }
     if (res.result?.warning) this.toast(res.result.warning, "warn");
     if (res.result?.already_open) this.saidOpen(res.result);
-    else if (res.result?.open_drawing) this.dwg.open();
+    else if (res.result?.open_drawing) this.dwg.open(res.result.open_id); // (that one, whatever is active by now)
     this.vp.zoomFit(false);
     return true;
   },
@@ -57,7 +57,7 @@ const MIXIN = {
   // a file that is open already, with unsaved changes: its tab was shown, not the file read again
   saidOpen(r) {
     this.toast(r.note, "warn");
-    if (r.open_drawing && !this.dwg.isOpen()) this.dwg.open();
+    if (r.open_drawing) this.dwg.open(r.open_id);
   },
 
   // an address of the server that gives something of the active document, for the one the page means

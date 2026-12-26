@@ -451,6 +451,13 @@ body.mac-chrome .dw-title {
 .dw-dragging {
   opacity: 0.7;
 }
+.dw-wait {
+  background: var(--panel);
+  padding: 16px;
+  color: var(--muted);
+  font: 12px var(--font);
+  border-radius: var(--r-tray);
+}
 .dw-err {
   background: var(--panel);
   padding: 16px;

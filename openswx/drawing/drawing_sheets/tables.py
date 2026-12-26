@@ -7,6 +7,7 @@ from xml.sax.saxutils import escape
 import numpy as np
 from build123d import Vector
 
+from openswx.core import partnames
 from openswx.drawing import drawing as D
 from openswx.drawing.drawing_sheets.helpers import (
     DrawingError,
@@ -26,7 +27,8 @@ def item_numbers(doc, sheet: dict) -> dict:
         return {}
     tb = next((t for t in sheet.get("tables", []) if t["type"] == "bom"), {})
     item = {r["part"]: r["item"] for r in bom_rows(doc, tb)}
-    return {c.name: item.get(c.source_name) if c.in_bom else None for c in doc.components}
+    names = partnames.names(doc)
+    return {c.name: item.get(names[c]) if c.in_bom else None for c in doc.components}
 
 
 def _sheet_tables(doc, st, sheet, W, H, margin, cache) -> list[str]:
@@ -63,19 +65,14 @@ def _table(x0, y0, heads, widths, rows, rh=5.5, attr="") -> list[str]:
 
 
 def bom_rows(doc, tb: dict) -> list[dict]:
-    """The BOM's rows: {"item", "part", "part_number", "description", "qty"} - parts grouped by source, in the
-    table's own order (tb["order"]) then as they come, with the user's part number / description overrides."""
-    from collections import Counter
-    counts = Counter(c.source_name for c in doc.components if c.in_bom)
-    order = [p for p in tb.get("order", []) if p in counts] + [p for p in counts if p not in tb.get("order", [])]
-    over = tb.get("rows", {})
-    out = []
-    for i, part in enumerate(order, 1):
-        o = over.get(part, {})
-        name = part.replace("\\", "/").rsplit("/", 1)[-1]
-        out.append({"item": i, "part": part, "part_number": o.get("part_number") or name.rsplit(".", 1)[0],
-                    "description": o.get("description", ""), "qty": counts[part]})
-    return out
+    """The BOM's rows: {"item", "part", "part_number", "description", "qty"} - a row for each part
+    (core/partnames.py), in the table's own order (tb["order"]) then as they come, with the user's part number /
+    description overrides."""
+    listed, over = partnames.table_of(doc, tb)
+    shown = {c for c in doc.components if c.in_bom}
+    return [{"item": i, "part": g.name, "part_number": over[g.name].get("part_number") or g.name,
+             "description": over[g.name].get("description", ""), "qty": sum(c in shown for c in g.components)}
+            for i, g in enumerate(listed, 1)]
 
 
 def _bom_table(doc, tb, W, H, margin, title_h=44) -> list[str]:

@@ -12,6 +12,7 @@ from xml.sax.saxutils import escape
 
 from build123d import Vector
 
+from openswx.core import partnames
 from openswx.core.geom import own_copy
 from openswx.core.sketch import dim_name
 
@@ -389,11 +390,11 @@ def _balloons(doc, t_iso, body) -> list[str]:
     r_ = np.cross(up, dv); r_ /= np.linalg.norm(r_)
     u_ = np.cross(dv, r_)
     c0 = body.bounding_box().center()
-    items, out, seen = {}, [], set()
+    items, out, seen, names = {}, [], set(), partnames.names(doc)
     for c in doc.components:
         if not c.in_bom:
             continue
-        key = c.source_name
+        key = names[c]
         items.setdefault(key, len(items) + 1)
         if key in seen:
             continue

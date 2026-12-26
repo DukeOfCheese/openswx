@@ -208,6 +208,27 @@ def component_configuration(streams: dict, wanted: list[tuple[str | None, int | 
     return None, False
 
 
+MAX_SIZE_NAME = 1000  # characters of a configuration's name that tells the sizes of a part apart
+
+
+def size_name(streams: dict, wanted: list[tuple[str | None, int | None]]) -> str | None:
+    """The name of the configuration a component uses, as the part lists it, to tell the sizes of one part apart. `wanted`: as
+    for `component_configuration`. None when the part lists only one, or none of those."""
+    listed = _listed_configurations(streams)
+    for name, cid in wanted if len(listed) > 1 else ():
+        same = [c for c in listed if name and c["name"] == name] or [c for c in listed if name and c["name"].casefold() == name.casefold()] \
+            or [c for c in listed if c["id"] == cid]
+        if same:
+            return same[0]["name"] if same[0]["name"].strip() and len(same[0]["name"]) <= MAX_SIZE_NAME else None
+    return None
+
+
+def shown_size(path: str) -> str | None:
+    """`size_name` of the configuration that `read_sldprt` shows of the part when none is asked for."""
+    streams = read_streams(path)
+    return size_name(streams, [(None, _partition(streams, None)[0])]) if _stored(streams) else None
+
+
 def _active_config(streams: dict) -> int | None:
     """Id of the active configuration (swMostRecentConfiguration in swXmlContents/Features): the one
     SOLIDWORKS opens. Its geometry is Contents/Config-<id>-Partition."""
@@ -841,7 +862,7 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
             size.trees[key] = (assembly_tree(file, within, size, cfg), size.count - before)
         return size.trees[key][0]
 
-    def walk(model, R0, t0, prefix, holders, owner, skip0, hide0):
+    def walk(model, R0, t0, prefix, holders, owner, skip0, hide0, out0):
         references, scope = tree.parts(model)
         for ref in references:
             size.add()
@@ -860,12 +881,13 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
                 found, why = find(stored) if fil is not None else (None, None)
                 file = {"path": found, "named": stored, "not_looked_at": why, "virtual": ()}
             skip, hide = skip0 or ref.get("swSuppressed") == "YES", hide0 or ref.get("swHidden") == "YES"
+            no_row = out0 or ref.get("swExcludeFromBOM") == "YES"
             cfg, cid = ref.get("swConfigurationName"), _number(ref.get("swConfigurationId"))
             linked = (sub.get("swConfigurationName"), _number(sub.get("swConfigurationId"))) if sub is not None else (None, None)
             if (not cfg or cfg.casefold() == (linked[0] or "").casefold()) and linked[1] is not None and linked[1] >= 0:
                 cfg, cid = cfg or linked[0], linked[1]  # (the id in the reference can be out of date)
             entry = {"name": name, "id": _number(ref.get("swID")), "suppressed": skip, "hidden": hide,
-                     "exclude_from_bom": ref.get("swExcludeFromBOM") == "YES",
+                     "exclude_from_bom": no_row,
                      "configuration": cfg, "configuration_id": cid, "linked_configuration": linked,
                      "stored_path": fil.get("swPath") if fil is not None else None, **file,
                      "type": fil.get("swDocType") if fil is not None else None, "error": None,
@@ -878,7 +900,7 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
                 entry["error"] = f"virtual components are nested more than {limits.MAX_EMBEDDED_DEPTH} deep"
                 out.append(entry)
             elif sub is not None and tree.parts(sub)[0]:
-                walk(sub, Rw, tw, name + "/", [*holders, sub], file, skip, hide)  # a subassembly: its own references follow, in world coordinates
+                walk(sub, Rw, tw, name + "/", [*holders, sub], file, skip, hide, no_row)  # a subassembly: its own references follow, in world coordinates
             elif entry["type"] == "ASSEMBLY" and entry["path"] and not file["virtual"] and not skip and len(size.files) <= 8:
                 inner = held(entry["path"], cfg)  # subassembly in its own file
                 entry["configuration_id"], entry["cuts"] = inner["configuration_id"], inner["cuts"]
@@ -886,13 +908,14 @@ def assembly_tree(path: str, within: Path | None = None, _size: _TreeSize | None
                     for c in items:
                         Rc, tc = _placed(Rw, tw, np.array(c["rotation"]), np.array(c["translation"]))
                         to.append({**c, "name": size.full_name(name + "/", c["name"]), "rotation": Rc.tolist(),
-                                   "translation": tc.tolist(), "hidden": hide or c["hidden"]})
+                                   "translation": tc.tolist(), "hidden": hide or c["hidden"],
+                                   "exclude_from_bom": no_row or c["exclude_from_bom"]})
             else:
                 out.append(entry)
 
     size.files.append(here)
     walk(top, np.eye(3), np.zeros(3), "", [top],
-         {"path": str(here), "named": str(here), "not_looked_at": None, "virtual": ()}, False, False)
+         {"path": str(here), "named": str(here), "not_looked_at": None, "virtual": ()}, False, False, False)
     size.files.pop()
     return {"assembly": top.get("swName"), "configuration": config, "configuration_id": config_id,
             "cuts": bool(top.get(_CUT_SCOPE)), "components": out,

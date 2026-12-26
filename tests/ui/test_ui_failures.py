@@ -71,6 +71,20 @@ def test_a_command_the_server_cannot_answer_is_reported(app, answer):
     app.locator("#toasts .err", has_text=words).first.wait_for(timeout=3000)
 
 
+@pytest.mark.parametrize("gone", ["**/api/drawing?*", "**/api/*"])
+def test_a_request_for_the_drawing_that_fails_says_so_in_the_pane(app, gone):
+    app.route(gone, lambda r: r.abort())
+    try:
+        app.evaluate("async () => { await app.dwg.open(); }")
+        assert "openswx is not answering" in app.locator(".dw-host .dw-err").inner_text()
+        assert app.locator(".dw-wait").count() == 0
+    finally:
+        app.unroute(gone)
+    app.evaluate("async () => { await app.dwg.open(); }")
+    assert app.locator(".dw-host svg").count() == 1
+    app.evaluate("app.dwg.close()")
+
+
 def test_a_fault_in_a_dialog_is_reported(app):
     app.evaluate("app.modal('Bad', '<p>x</p>', async () => null.x)")
     app.locator("#modal-box .primary").click()

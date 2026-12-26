@@ -75,6 +75,7 @@ def _load(ref: str):
     else:
         raise DocumentError("compare_documents reads .oswprt and .oswasm files (open other formats first)")
     doc.load_dict(data)
+    doc.name = p.stem
     return doc
 
 

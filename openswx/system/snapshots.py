@@ -33,11 +33,11 @@ class Snapshot:
     state has the drawing of another .oswdrw file than the document has now: that file, or None (never saved).
     `parts` is only there when the step also changed the open documents of an assembly's parts: see
     commands/assembly.py: changing_parts. `sources`: of an assembly,
-    what each component is of (core/sources.py)."""
-    __slots__ = ("text", "refs", "drawing_path", "parts", "sources")
+    what each component is of (core/sources.py); `names`: [(source, what the bill of materials called it)]."""
+    __slots__ = ("text", "refs", "drawing_path", "parts", "sources", "names")
 
     def __init__(self, text: str, refs: dict[str, _Blob]):
-        self.text, self.refs, self.sources = text, refs, None
+        self.text, self.refs, self.sources, self.names = text, refs, None, ()
 
     def __len__(self) -> int:
         return len(self.text)
