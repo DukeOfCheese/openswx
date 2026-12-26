@@ -185,7 +185,37 @@ const MIXIN = {
     if (r?.result?.warning) this.toast(r.result.warning, "warn");
   },
 
-  exportAs(fmt) { if (this.desk) return this.deskCall("export", fmt); window.open(this.forDoc(`/api/download?format=${fmt}`)); },
+  exportAs(fmt) { if (this.desk) return this.deskCall("export", fmt); return this.downloadExport(this.forDoc(`/api/download?format=${fmt}`)); },
+
+  // fetched, not opened in a new tab, so that what the export has to say is shown
+  async downloadExport(url) {
+    const format = new URL(url, location.href).searchParams.get("format") || "";
+    const running = el("div", "toast", `Exporting ${escapeHtml(format.toUpperCase())}…`);
+    $("#toasts").append(running); // (stays until the file or the reason has arrived: a large part takes a while)
+    let r, file;
+    try {
+      r = await fetch(url);
+      // an error's body may be plain text (a crash in the server): that is an answer too
+      file = r.ok ? await r.blob() : await r.json().catch(() => ({}));
+    } catch {
+      return this.toast("openswx did not send the file. Check that it is still running, then try again.", "err");
+    } finally {
+      running.remove();
+    }
+    if (!r.ok) {
+      const detail = Array.isArray(file.detail) ? file.detail.map((d) => d.msg || JSON.stringify(d)).join("; ") : file.detail;
+      return this.toast(detail || file.error || `openswx could not export that (error ${r.status}).`, "err");
+    }
+    const named = r.headers.get("Content-Disposition") || "";
+    const utf = /filename\*=utf-8''([^;]+)/i.exec(named), plain = /filename="([^"]*)"/i.exec(named);
+    const a = el("a"), href = URL.createObjectURL(file);
+    a.href = href;
+    a.download = utf ? decodeURIComponent(utf[1]) : plain?.[1] || "export";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(href), 60000);
+    const said = r.headers.get("X-Openswx-Warning");
+    if (said) this.toast(decodeURIComponent(said), "warn");
+  },
 
   makeDrawing() { this.dwg.open(); },
 

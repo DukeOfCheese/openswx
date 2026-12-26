@@ -684,8 +684,11 @@ def export_file(path: str, format: str | None = None) -> dict:
     (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and
     other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export);
     without format it is inferred from the path's extension. Returns {"exported": path, "format": id, "warning": names an
-    assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids}."""
-    from build123d import export_brep, export_gltf, export_step, export_stl
+    assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids; also
+    says that a .step has no solid or that its volume reads back different}.
+    A .step that would not hold the model's solid when it is read back is not written, nor is a .3mf whose mesh is not
+    closed: the command fails."""
+    from build123d import export_brep, export_gltf
     from openswx.exchange import formats
     body = APP.active_doc.body
     if body is None:
@@ -703,7 +706,7 @@ def export_file(path: str, format: str | None = None) -> dict:
         raise DocumentError(f"nothing to export: the assembly has surfaces and no solid, which {spec.name} cannot hold")
     from openswx.system import safefile
     safefile.check_writable(path)  # (several writers below only return False, or nothing, when they cannot write)
-    ok = True
+    ok, said = True, None
     if spec.plugin:
         try:
             spec.writer(body, str(path))
@@ -712,7 +715,10 @@ def export_file(path: str, format: str | None = None) -> dict:
         except Exception as exc:  # noqa: BLE001 - a plugin's own error, reported with its name
             raise DocumentError(f"{spec.name} writer (plugin {spec.plugin}) failed: {type(exc).__name__}: {exc}") from exc
     elif fmt == "step":
-        ok = export_step(body, path)
+        from openswx.exchange.file_check import write_step
+        said = write_step(body, path)
+        if not body.solids():
+            said = "the part has surfaces and no solid: the file holds surfaces"
     elif fmt == "iges":
         from nanocct.IGESControl import IGESControl_Writer
         w = IGESControl_Writer("MM", 1)  # 1: BRep solids (faces, shells and solids kept)
@@ -721,14 +727,13 @@ def export_file(path: str, format: str | None = None) -> dict:
         if not w.Write(str(path)):
             raise DocumentError("IGES export failed")
     elif fmt == "3mf":
-        from build123d import Mesher
-        m = Mesher()
-        m.add_shape(body, linear_deflection=0.01, angular_deflection=0.1)
-        m.write(str(path))
+        from openswx.exchange.file_check import write_3mf
+        write_3mf(body, path)
     elif fmt in ("gltf", "glb"):
         ok = export_gltf(body, str(path), binary=fmt == "glb", linear_deflection=0.01, angular_deflection=0.1)
     elif fmt == "stl":
-        ok = export_stl(body, path, tolerance=0.01, angular_tolerance=0.1)
+        from openswx.exchange.file_check import write_stl
+        write_stl(body, path)
     elif fmt == "brep":
         ok = export_brep(body, path)
     elif fmt == "x_t":
@@ -741,6 +746,8 @@ def export_file(path: str, format: str | None = None) -> dict:
         raise DocumentError(f"unsupported export format {fmt!r}")
     if ok is False or not Path(path).is_file():
         raise DocumentError(f"the {spec.name} file could not be written: '{Path(path)}'")
+    if said:
+        left_out = {**left_out, "warning": ". ".join(x for x in (left_out.get("warning"), said) if x)}
     return {"exported": str(Path(path).resolve()), "format": fmt, **left_out}
 
 

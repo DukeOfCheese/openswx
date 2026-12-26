@@ -121,7 +121,9 @@ def run(a) -> int:
             ex = exports()
             if ext not in ex:
                 return fail(f"cannot write {ext or 'a file without an extension'}; expected one of {sorted(ex)} or .oswprt")
-            S.call("export_file", {"path": str(out.resolve()), "format": ex[ext]}, "ui")
+            r = S.call("export_file", {"path": str(out.resolve()), "format": ex[ext]}, "ui")
+            if r.get("warning"):
+                print(f"openswx: warning: {r['warning']}", file=sys.stderr)
             print(out.resolve())
             return 0
         if a.cmd == "render":

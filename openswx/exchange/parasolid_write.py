@@ -10,6 +10,7 @@ B-spline curves (other kinds are converted to B-splines first). Lengths are writ
 from __future__ import annotations
 
 import math
+import re
 import time
 
 from openswx.exchange.parasolid import BASE_SCHEMA, SCALE, Model, _Builder, _parse_spec
@@ -75,6 +76,8 @@ def _wrap(stream: str, width: int = 80) -> str:
 
 
 def _header(key: str, filename: str) -> str:
+    # (the names are only labels here: a character outside ASCII is written as "_", not as an escape of our own)
+    key, filename = (re.sub(r"[^ -~]", "_", s) for s in (key, filename))
     stars = lambda s: s + "*" * max(0, 80 - len(s))  # noqa: E731
     part1 = ["MC=unknown;", "MC_MODEL=unknown;", "MC_ID=unknown;", "OS=unknown;", "OS_RELEASE=unknown;",
              "FRU=openswx;", "APPL=openswx;", "SITE=;", "USER=unknown;", "FORMAT=text;", "GUISE=transmit;",
