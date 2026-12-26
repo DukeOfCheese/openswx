@@ -361,3 +361,19 @@ def test_the_rollback_bar_stays_on_the_same_feature():
     assert active() == ["d", "b"]
     patch.apply_ops(doc, [{"op": "set", "path": ["features"], "value": [feature("z")]}])
     assert doc.rollback == 1  # (a whole new list: the bar stays inside it)
+
+
+def test_a_length_from_somebody_else_that_is_no_size_is_a_rebuild_error():
+    """What a peer (an older openswx) sent cannot be refused: the fault is shown, and corrected like any other."""
+    block_part()
+    before = now()
+    after = plain(before)
+    after["features"][0]["params"]["sketch"]["dimensions"][0]["value"] = -5
+    doc = PartDocument()
+    doc.load_dict(before)
+    patch.apply_ops(doc, ops_between(before, after))
+    doc.rebuild()
+    assert "length must be greater than 0" in doc.summary()["errors"]["Sketch1"]
+    assert doc.mesh()["sketches"]
+    doc.set_dimension("D1@Sketch1", 40)
+    assert not doc.summary()["errors"] and doc.body.volume == pytest.approx(40 * 30 * 10, rel=1e-6)

@@ -838,7 +838,7 @@ def test_clearing_an_equation_keeps_the_value():
         assert S.get_mass_properties()["volume"] == pytest.approx(80 * 20 * 30), name
 
 
-@pytest.mark.parametrize("formula", ['=sqrt("w"-30)*10', '=10*0**("w"-30)', '=("w"-30)**0.5*10', '=10/("w"-29)'])
+@pytest.mark.parametrize("formula", ['=sqrt("w"-30)*10', '=10+0**("w"-30)', '=("w"-30)**0.5*10', '=10/("w"-29)'])
 def test_an_equation_that_no_longer_has_a_value_can_be_cleared(formula):
     S.new_part("Broken")
     S.create_sketch("Front")

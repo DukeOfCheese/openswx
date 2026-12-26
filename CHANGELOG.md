@@ -40,6 +40,15 @@ corrected, large assemblies are much faster, and openswx starts with less memory
 
 ### Fixed
 
+- A dimension that cannot be a size is refused with a message, and the part stays as it was. A length, radius or diameter
+  must be above 0, a distance 0 or more, and an angle 0 to 180 degrees. Before, -5 wrecked the part without a word, and 0
+  stopped the view. This also holds for equations, global variables, configuration values and design tables. A batch of
+  commands is judged by its end result.
+- A file saved with such a dimension opens with the error in the tree and can be corrected there. It used to fail to show,
+  with the previous document still on screen.
+- Parts whose sketches hold a line with no length, such as some imported from SOLIDWORKS, show again. Repeated points in
+  a DXF polyline are left out.
+- The Windows portable zip includes the LICENSE and NOTICE files.
 - Typed sketch dimensions work again. A value typed for a dimension, a sketch fillet or chamfer or a conic turned the box
   red and changed nothing, in 0.7.3 too. The box still takes sums and units, such as 25.4*2, (10+2)/3 or 1in.
 - A number typed over a dimension driven by an equation now replaces the equation, as one Undo step. Before, it was
