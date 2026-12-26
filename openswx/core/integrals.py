@@ -549,7 +549,7 @@ def _needed(cuts, ts, uv) -> list[int]:
             x = (2 * ts[some] - cuts[i] - cuts[j]) / (cuts[j] - cuts[i])
             powers = np.polynomial.legendre.legvander(x, ALONG - 1)
             fit = np.linalg.lstsq(powers, uv[some], rcond=None)[0]
-            if np.abs(powers @ fit - uv[some]).max() > TOLERANCE:
+            if np.abs(powers @ fit - uv[some]).max() > TOLERANCE / 10:
                 groups += [((i + j) // 2, j), (i, (i + j) // 2)]
                 continue
         keep.append(j)
