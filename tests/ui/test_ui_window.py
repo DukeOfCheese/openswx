@@ -48,7 +48,7 @@ def drawing(page):  # noqa: F811
     page.evaluate(PART, RECTANGLE)
     open_drawing(page)
     yield page
-    page.evaluate("() => app.dwg.close()")
+    page.evaluate("() => { document.querySelector('#modal').classList.add('hidden'); app.dwg.close(); }")
     page.evaluate(NOT_DESKTOP)
     page.emulate_media(color_scheme=None)
     page.set_viewport_size({"width": 1400, "height": 850})
@@ -195,3 +195,51 @@ def test_a_count_takes_no_unit_and_stays_a_whole_number(page):  # noqa: F811
     count.press("Tab")
     assert count.input_value() == "4" and count.get_attribute("aria-invalid") is None
     page.locator("#pm .pm-btn[title=Cancel]").click()
+
+
+# everything in the main title bar that is off the window, under its buttons or covered; and the room left to drag by
+TITLEBAR = """(mac) => {
+    const buttons = mac ? [{left: 0, top: 0, right: 78, bottom: 30}] : [...document.querySelectorAll('#winctl .wc')].map((b) => b.getBoundingClientRect());
+    const things = [...document.querySelectorAll('#brand, #menubar .menu-root, #quickaccess button, #cmdsearch')].filter((e) => e.getClientRects().length);
+    const bad = things.filter((e) => {
+        const r = e.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return r.left < 0 || r.right > innerWidth || !e.contains(at) || buttons.some((w) => r.left < w.right && r.right > w.left && r.top < w.bottom && r.bottom > w.top);
+    }).map((e) => e.id || e.title || e.innerText.split('\\n')[0]);
+    const title = document.querySelector('#doctitle'), r = title.getBoundingClientRect();
+    return {things: things.length, bad, drag: r.width, draggable: document.elementFromPoint(r.left + r.width / 2, 15) === title,
+            search: document.querySelector('#cmdsearch').getBoundingClientRect().width};
+}"""
+
+
+@pytest.mark.parametrize("kind", ["windows", "mac"])
+def test_the_title_bar_stays_clear_of_the_window_buttons(page, kind):  # noqa: F811
+    page.evaluate("async () => { await T.run('new_part', {name: 'A bracket for the left hand side of the rear gearbox mounting, second revision'}); await app.refresh(); }")
+    page.evaluate(DESKTOP, kind)
+    try:
+        for width in (1000, 1024, 1199, 1200, 1280, 1920):
+            page.set_viewport_size({"width": width, "height": 640})
+            got = page.evaluate(TITLEBAR, kind == "mac")
+            assert got["things"] > 15 and got["bad"] == [] and got["drag"] >= 40 and got["draggable"] and got["search"] >= 100, (width, got)
+    finally:
+        page.evaluate(NOT_DESKTOP)
+        page.set_viewport_size({"width": 1400, "height": 850})
+
+
+@pytest.mark.parametrize("wrong, typed, stored_as", [("12,5", "10+2.5", 12.5), ("", "1cm", 10), ("0", "4", 4)])
+def test_a_drawing_dialog_reads_its_numbers_as_the_panels_do(drawing, wrong, typed, stored_as):
+    drawing.evaluate("async () => { await T.run('drawing_new', {}); await app.dwg.load(); }")
+    loaded(drawing)
+    drawing.locator(".dw-btn", has_text="Note").first.click()
+    spot = drawing.locator(".dw-host svg").bounding_box()
+    drawing.mouse.click(spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2)
+    drawing.locator("#dwn").fill("Deburr")
+    drawing.locator("#dws").fill(wrong)
+    drawing.locator("#modal-box .primary").click()
+    assert drawing.locator("#dws").get_attribute("aria-invalid") == "true" and drawing.locator("#dws").input_value() == wrong
+    drawing.locator("#modal-box .field-err", has_text="Height (mm): enter a number above 0").wait_for()
+    assert drawing.evaluate("async () => (await T.run('get_model')).result.drawing.sheets[0].notes") in ([], None)
+    drawing.locator("#dws").fill(typed)
+    drawing.locator("#modal-box .primary").click()
+    drawing.locator("#modal").wait_for(state="hidden")
+    notes = drawing.evaluate("async () => (await T.run('get_model')).result.drawing.sheets[0].notes")
+    assert [n["size"] for n in notes] == [stored_as]

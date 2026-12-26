@@ -184,7 +184,8 @@ corrected, large assemblies are much faster, and openswx starts with less memory
   file now shows the drawing.
 - Help > About gives the version you are running. It said 0.1.
 - A size typed in a feature panel is read as in a sketch dimension: sums and units work, and anything else turns the box
-  red and changes nothing. 12,5 used to be read as 125.
+  red and changes nothing. 12,5 used to be read as 125. The number boxes of the drawing dialogs are read the same way.
+- In a narrow desktop window the search box no longer lies under the window buttons.
 
 ## 0.7.3 (2026-12-24)
 

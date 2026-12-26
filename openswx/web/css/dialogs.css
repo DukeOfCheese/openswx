@@ -156,6 +156,15 @@
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
+.field input[aria-invalid],
+.dw-bom input[aria-invalid] {
+  border: 1px solid var(--cancel);
+  box-shadow: 0 0 0 1px var(--cancel);
+}
+.field-err {
+  color: var(--cancel);
+  margin: 2px 0 6px;
+}
 .field input[type="checkbox"],
 .field input[type="radio"] {
   height: auto;

@@ -286,7 +286,7 @@ export class DrawingEditor {
       orientation: Math.abs(at[0] - a[0]) >= Math.abs(at[1] - a[1]) ? "vertical" : "horizontal" });
     if (t === "broken") {
       const radius = Math.max(1, Math.hypot(at[0] - a[0], at[1] - a[1]));
-      return this.app.modal("Broken-out Section", `<div class="field"><label>Depth (mm, from the nearest face)</label><input id="dwbd" type="number" step="1" value="5"></div>`,
+      return this.app.modal("Broken-out Section", `<div class="field"><label>Depth (mm, from the nearest face)</label><input id="dwbd" data-read="size" data-label="Depth" inputmode="decimal" value="5"></div>`,
         () => this.cmd("drawing_broken_out_section", { view, center: a, radius, depth: parseFloat(document.getElementById("dwbd").value) || 5 }), "cut_extrude");
     }
   }
@@ -379,7 +379,7 @@ export class DrawingEditor {
   dimDialog(d) {
     const shown = String(+(d.offset ?? 8).toFixed(2));
     this.app.modal(d.id, `<div class="field"><label>Text (blank: the measured value)</label><input id="dwdt" value="${escapeHtml(d.text || "")}"></div>
-      <div class="field"><label>Offset (mm)</label><input id="dwdo" type="number" step="1" value="${shown}"></div>`, () => {
+      <div class="field"><label>Offset (mm)</label><input id="dwdo" data-read="mm" data-label="Offset (mm)" inputmode="decimal" value="${shown}"></div>`, () => {
       const q = (id) => document.getElementById(id).value;
       return this.cmd("drawing_edit_dimension", { id: d.id, text: q("dwdt"), offset: q("dwdo") === shown ? d.offset ?? 8 : parseFloat(q("dwdo")) || 0 }); // (shown rounded: unchanged, it stays exact)
     }, "smart_dim");
@@ -522,7 +522,7 @@ export class DrawingEditor {
     const tb = (info.sheets || []).flatMap((s) => s.tables || []).find((x) => x.type === "bom");
     const rows = (tb && tb.rows) || [];
     this.app.modal("Bill of Materials", `<table class="dw-bom"><tr><th>Item</th><th>Part number</th><th>Description</th><th>Qty</th></tr>${rows.map((r, i) =>
-      `<tr><td><input id="dwbi${i}" type="number" min="1" value="${escapeHtml(r.item)}" style="width:4em"></td><td><input id="dwbp${i}" value="${escapeHtml(r.part_number)}"></td>
+      `<tr><td><input id="dwbi${i}" data-read="count" data-label="Item" inputmode="numeric" value="${escapeHtml(r.item)}" style="width:4em"></td><td><input id="dwbp${i}" value="${escapeHtml(r.part_number)}"></td>
       <td><input id="dwbd${i}" value="${escapeHtml(r.description)}"></td><td>${escapeHtml(r.qty)}</td></tr>`).join("")}</table>`, async () => {
       const q = (id) => document.getElementById(id).value;
       const order = rows.map((r, i) => [parseInt(q(`dwbi${i}`)) || r.item, i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -538,7 +538,7 @@ export class DrawingEditor {
   // A GD&T tolerance with the unit its number is in: the document's unit unless the frame has its own.
   toleranceField(value, unit) {
     const own = unit || this.app.model?.units || "mm";
-    return `<div class="field"><label>Tolerance</label><input id="dwt" type="number" step="any" min="0" value="${escapeHtml(value ?? (own === "in" ? 0.005 : 0.1))}"></div>
+    return `<div class="field"><label>Tolerance</label><input id="dwt" data-read="number" data-label="Tolerance" inputmode="decimal" value="${escapeHtml(value ?? (own === "in" ? 0.005 : 0.1))}"></div>
       <div class="field"><label>Unit</label><select id="dwtu">${["mm", "cm", "m", "in", "ft"].map((u) => `<option${u === own ? " selected" : ""}>${u}</option>`).join("")}</select></div>`;
   }
 
@@ -623,7 +623,7 @@ export class DrawingEditor {
 
   noteDialog(at, note = null, leader = null) {
     this.app.modal(note ? `Edit ${note.id}` : "Note", `<div class="field"><label>Text</label><textarea id="dwn" rows="4" style="width:100%">${escapeHtml(note?.text || "")}</textarea></div>
-      <div class="field"><label>Height (mm)</label><input id="dws" type="number" value="${escapeHtml(note?.size || 3.5)}" step="0.5"></div>`, () => {
+      <div class="field"><label>Height (mm)</label><input id="dws" data-read="size" data-label="Height (mm)" inputmode="decimal" value="${escapeHtml(note?.size || 3.5)}"></div>`, () => {
       const text = document.getElementById("dwn").value;
       if (note) return this.cmd("drawing_edit_annotation", { id: note.id, text });
       return this.cmd("drawing_add_note", { text, x: at[0], y: at[1], size: parseFloat(document.getElementById("dws").value) || 3.5, leader });
