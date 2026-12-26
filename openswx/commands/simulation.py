@@ -8,6 +8,7 @@ from typing import Literal
 
 from openswx import session as _S
 from openswx.commands.support import (
+    NO_MEMORY,
     _direction,
     _eval_body,
     _surfaces_left_out,
@@ -172,9 +173,9 @@ def simulation_add_contact(face1: str, face2: str) -> dict:
     """Simulation > Contact > No Penetration (frictionless) between facing faces of separate bodies or
     components: they may separate but not pass through each other (iterative, compression only). The contact pushes along
     one direction, so one of the faces has to be flat, or both nearly so (within 15 degrees): a block, ball or roller
-    on a plate. The study refuses faces that wrap round, such as a pin in its hole: use simulation_add_bolt there.
-    Give the supporting face as face1: when the face of an overhanging part comes first, the study can show a part
-    as held that would tip over the edge. A flat face inside a hollow round one is not solved correctly."""
+    on a plate. Only the parts of the faces that lie over each other press, and the order of the two does not matter.
+    The study refuses faces that wrap round, such as a pin in its hole (use simulation_add_bolt there), that look away
+    from each other, or that first touch at more than 15 degrees, such as a flat bar in a bore or a block on its edge."""
     r1, r2 = _sim_face(face1), _sim_face(face2)
     return _study_edit(lambda st: st.setdefault("connectors", []).append({"type": "contact", "a": r1, "b": r2}))
 
@@ -219,11 +220,6 @@ def _mesh_kind(mesh: str) -> str:
     return mesh
 
 
-TIPPING = ("This study has contact between parts, and openswx does not reliably notice when a part would tip over, slide or "
-           "roll away: it can give a displacement and a factor of safety for a part that would fall. Check yourself that "
-           "the contacts and fixtures can hold every part against its loads.")
-
-
 @command(mutates=False, category="simulation")
 def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of
@@ -233,10 +229,11 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
     material has no yield or tensile strength, which are not in the factor. mesh: tetrahedral = quadratic tetrahedra graded to the
     faces' curvature, accurate peak stresses at fillets and holes (needs the optional Netgen mesher); voxel =
     hexahedral grid, stair-stepped at curved faces (stresses there approximate). Both handle bonded assemblies,
-    springs, bolts and frictionless contact; a study whose loads can push a component away freely (contact only
-    pushes, along its normal) is refused, naming the component, and so is contact between faces that wrap round, such
-    as a pin in a hole (simulation_add_bolt joins those). With contact the result has a `warning`: a part that would
-    tip over, slide or roll away is not always noticed, so check by statics that every part is held. auto = tetrahedral when it is installed.
+    springs, bolts and frictionless contact; a study whose loads can push a component away, tip it over an edge or
+    roll it (contact only pushes, along its normal) is refused, naming the component, and so is contact between faces
+    that wrap round, such as a pin in a hole (simulation_add_bolt joins those), or that does not settle.
+    When the forces of the solution do not balance the loads it gives an error instead of a result. A `warning` names a part that
+    balances only when a small rest of its loads (N or N mm) is taken for rounding. auto = tetrahedral when it is installed.
     Smaller element_size = more accurate and slower (default: ~12k elements)."""
     from openswx.analysis.fea import solve_static
     doc = _sim_doc()
@@ -271,11 +268,11 @@ def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tet
                 r["mesh"] = "voxel (hexahedral, finite-cell)"
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     if regions:
         r["_materials"] = {c.name: m for c, _, m in mats}
         r["_yields"] = [(reg[0], name, ys) for reg, (name, ys) in zip(regions, yields)]
-    if any(c.get("type") == "contact" for c in doc.study.get("connectors", [])):
-        r["warning"] = TIPPING
     APP.sim_result = (key, r)
     out = {k: v for k, v in r.items() if not k.startswith("_")}
     if regions:
@@ -331,6 +328,8 @@ def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Liter
             r = solver(body, material, fixtures, modes, element_size or doc.study.get("element_size"), regions=regions)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.modal_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
@@ -369,6 +368,8 @@ def buckling_run(modes: int = 3, element_size: float | None = None, mesh: Litera
             r = solver(body, doc.material, fixtures, loads, modes, element_size or doc.study.get("element_size"))
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.buckling_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
@@ -455,6 +456,8 @@ def thermal_run(element_size: float | None = None, transient: bool = False, dura
                 r = solver(body, doc.material.get("thermal_conductivity"), *loads, element_size)
     except ValueError as exc:
         raise DocumentError(str(exc)) from exc
+    except MemoryError as exc:
+        raise DocumentError(NO_MEMORY) from exc
     APP.thermal_result = (key, r)
     return {k: v for k, v in r.items() if not k.startswith("_")}
 

@@ -1873,14 +1873,15 @@ class AssemblyDocument(sources.HasPath):
         hit = cache.get(key)
         if hit is not None and hit[0] is body:
             return hit[1]
-        out = body
+        from openswx.core.features import named_copy
+        out = work = named_copy(body)
         inv = c.location().inverse()
         for f in cuts:
             res = out.cut(_cut_tool(f, self).moved(inv))
             out = out if res is None else Compound(list(res.solids())) if out.solids() else res  # (or a cut of surfaces)
         if len(cache) > max(64, 4 * len(self.components)):
             cache.clear()
-        cache[key] = (body, out)
+        cache[key] = (body, out, work)  # (work: the names of the faces the cuts left alone are kept with it)
         return out
 
     def add_cut(self, kind: str, components: list[str] | None = None, **p) -> dict:

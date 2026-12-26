@@ -884,13 +884,11 @@ def check_interference() -> dict:
     """Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded
     view is ignored: the components are checked where they are assembled. `warning` names the components made of surfaces
     only, which have no volume to check."""
-    from openswx.core.geom import near_pairs
+    from openswx.core.geom import near_pairs, shared_volume
     shapes = APP.asm.assembled_shapes()
     hits = []
     for i, j in near_pairs([s for _, s in shapes]):  # (a boolean for every pair took minutes in a large assembly)
-        common = shapes[i][1].intersect(shapes[j][1])
-        items = common if isinstance(common, (list, tuple)) else [common]
-        v = sum(s.volume for it in items if it is not None for s in it.solids())
+        v = shared_volume(shapes[i][1], shapes[j][1])
         if v > 1e-6:
             hits.append({"a": shapes[i][0].name, "b": shapes[j][0].name, "volume": v})
     return {"interferences": hits, **_surfaces_left_out(APP.asm)}

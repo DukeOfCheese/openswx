@@ -12,6 +12,7 @@ from xml.sax.saxutils import escape
 
 from build123d import Vector
 
+from openswx.core.geom import own_copy
 from openswx.core.sketch import dim_name
 
 SHEETS = {"A4": (297, 210), "A3": (420, 297), "A2": (594, 420), "A1": (841, 594), "A0": (1189, 841),
@@ -441,7 +442,7 @@ def _section_view(body, t_top, top_box, place, size, scale, W, H, margin, title_
     bb = body.bounding_box()
     zc = (bb.min.Z + bb.max.Z) / 2
     try:
-        cut = body.split(Plane(origin=(0, 0, zc), z_dir=(0, 0, 1)), Keep.BOTTOM)
+        cut = own_copy(body).split(Plane(origin=(0, 0, zc), z_dir=(0, 0, 1)), Keep.BOTTOM)
     except Exception:
         return []
     shapes = cut if isinstance(cut, (list, tuple)) else [cut]

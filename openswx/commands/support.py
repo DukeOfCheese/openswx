@@ -18,6 +18,8 @@ from openswx.core.geom import edge_ref, face_ref
 from openswx.system import shareask, shares
 
 _LOG = logging.getLogger("openswx")
+NO_MEMORY = ("not enough memory to solve this mesh: use a larger element_size, or mesh='voxel' when small holes and rounds make the "
+             "tetrahedral mesh fine")
 
 
 def _face(doc: PartDocument, sel) -> dict:

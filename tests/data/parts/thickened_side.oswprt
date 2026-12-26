@@ -1,0 +1,325 @@
+{
+ "format": "openswx-part",
+ "version": 2,
+ "name": "P",
+ "units": "mm",
+ "material": {
+  "name": null,
+  "density": 1000.0
+ },
+ "appearance": {
+  "part": null,
+  "features": {},
+  "faces": []
+ },
+ "properties": {},
+ "drawing": {},
+ "study": {
+  "fixtures": [],
+  "loads": [],
+  "element_size": null
+ },
+ "features": [
+  {
+   "id": "local.F57BCNjBl0ajvV5F.518001",
+   "name": "Sketch1",
+   "type": "sketch",
+   "params": {
+    "plane": "Top",
+    "sketch": {
+     "points": {
+      "local.F57BCNjBl0ajvV5F.518002": {
+       "xy": [
+        0.0,
+        0.0
+       ],
+       "label": "P1"
+      },
+      "local.F57BCNjBl0ajvV5F.518003": {
+       "xy": [
+        40.0,
+        0.0
+       ],
+       "label": "P2"
+      },
+      "local.F57BCNjBl0ajvV5F.518004": {
+       "xy": [
+        40.0,
+        30.0
+       ],
+       "label": "P3"
+      },
+      "local.F57BCNjBl0ajvV5F.518005": {
+       "xy": [
+        0.0,
+        30.0
+       ],
+       "label": "P4"
+      },
+      "local.F57BCNjBl0ajvV5F.518015": {
+       "xy": [
+        20.0,
+        15.0
+       ],
+       "label": "P14"
+      }
+     },
+     "entities": {
+      "local.F57BCNjBl0ajvV5F.518006": {
+       "label": "Line5",
+       "type": "line",
+       "p1": "local.F57BCNjBl0ajvV5F.518002",
+       "p2": "local.F57BCNjBl0ajvV5F.518003",
+       "construction": false
+      },
+      "local.F57BCNjBl0ajvV5F.518007": {
+       "label": "Line6",
+       "type": "line",
+       "p1": "local.F57BCNjBl0ajvV5F.518003",
+       "p2": "local.F57BCNjBl0ajvV5F.518004",
+       "construction": false
+      },
+      "local.F57BCNjBl0ajvV5F.518008": {
+       "label": "Line7",
+       "type": "line",
+       "p1": "local.F57BCNjBl0ajvV5F.518004",
+       "p2": "local.F57BCNjBl0ajvV5F.518005",
+       "construction": false
+      },
+      "local.F57BCNjBl0ajvV5F.518009": {
+       "label": "Line8",
+       "type": "line",
+       "p1": "local.F57BCNjBl0ajvV5F.518005",
+       "p2": "local.F57BCNjBl0ajvV5F.518002",
+       "construction": false
+      },
+      "local.F57BCNjBl0ajvV5F.518014": {
+       "label": "Circle13",
+       "type": "circle",
+       "c": "local.F57BCNjBl0ajvV5F.518015",
+       "r": 6.0,
+       "construction": false
+      }
+     },
+     "relations": [
+      {
+       "label": "R9",
+       "id": "local.F57BCNjBl0ajvV5F.518010",
+       "type": "horizontal",
+       "refs": [
+        "local.F57BCNjBl0ajvV5F.518006"
+       ]
+      },
+      {
+       "label": "R10",
+       "id": "local.F57BCNjBl0ajvV5F.518011",
+       "type": "horizontal",
+       "refs": [
+        "local.F57BCNjBl0ajvV5F.518008"
+       ]
+      },
+      {
+       "label": "R11",
+       "id": "local.F57BCNjBl0ajvV5F.518012",
+       "type": "vertical",
+       "refs": [
+        "local.F57BCNjBl0ajvV5F.518007"
+       ]
+      },
+      {
+       "label": "R12",
+       "id": "local.F57BCNjBl0ajvV5F.518013",
+       "type": "vertical",
+       "refs": [
+        "local.F57BCNjBl0ajvV5F.518009"
+       ]
+      }
+     ],
+     "dimensions": [],
+     "counter": 0,
+     "~solved": {
+      "points": {
+       "local.F57BCNjBl0ajvV5F.518002": [
+        0.0,
+        0.0
+       ],
+       "local.F57BCNjBl0ajvV5F.518003": [
+        40.0,
+        0.0
+       ],
+       "local.F57BCNjBl0ajvV5F.518004": [
+        40.0,
+        30.0
+       ],
+       "local.F57BCNjBl0ajvV5F.518005": [
+        0.0,
+        30.0
+       ],
+       "local.F57BCNjBl0ajvV5F.518015": [
+        20.0,
+        15.0
+       ]
+      },
+      "r": {
+       "local.F57BCNjBl0ajvV5F.518014": 6.0
+      },
+      "values": {},
+      "status": {
+       "state": "under_defined",
+       "dof": 7,
+       "failing": [],
+       "redundant": 0,
+       "entities": {
+        "local.F57BCNjBl0ajvV5F.518006": "under_defined",
+        "local.F57BCNjBl0ajvV5F.518007": "under_defined",
+        "local.F57BCNjBl0ajvV5F.518008": "under_defined",
+        "local.F57BCNjBl0ajvV5F.518009": "under_defined",
+        "local.F57BCNjBl0ajvV5F.518014": "under_defined"
+       }
+      },
+      "key": "a6a933df17a08f1609bd7321ee64fe80b0041d3c148ddae369f759fcbd123d68"
+     }
+    }
+   },
+   "suppressed": false
+  },
+  {
+   "id": "local.F57BCNjBl0ajvV5F.518016",
+   "name": "Boss-Extrude1",
+   "type": "extrude",
+   "params": {
+    "sketch": "Sketch1",
+    "depth": 10,
+    "end_condition": "Blind",
+    "reverse": false,
+    "draft": 0.0,
+    "draft_outward": false,
+    "merge": true,
+    "start_offset": 0.0
+   },
+   "suppressed": false
+  },
+  {
+   "id": "local.F57BCNjBl0ajvV5F.518017",
+   "name": "Surface-Offset1",
+   "type": "offset_surface",
+   "params": {
+    "distance": 0,
+    "surface": null,
+    "faces": [
+     {
+      "kind": "face",
+      "point": [
+       0.0,
+       5.0,
+       -15.0
+      ],
+      "normal": [
+       -1.0,
+       -0.0,
+       0.0
+      ],
+      "type": "plane",
+      "area": 300.0,
+      "label": "Boss-Extrude1:Sketch1.local.F57BCNjBl0ajvV5F.518009"
+     }
+    ]
+   },
+   "suppressed": false
+  },
+  {
+   "id": "local.F57BCNjBl0ajvV5F.518018",
+   "name": "Thicken1",
+   "type": "thicken",
+   "params": {
+    "surface": "Surface-Offset1",
+    "thickness": 2,
+    "flip": false,
+    "merge": true
+   },
+   "suppressed": false
+  }
+ ],
+ "rollback": null,
+ "counters": {
+  "Sketch": 1,
+  "Boss-Extrude": 1,
+  "Surface-Offset": 1,
+  "Thicken": 1
+ },
+ "next_id": 1,
+ "variables": {},
+ "configurations": {
+  "Default": {
+   "suppressed": {},
+   "values": {}
+  }
+ },
+ "active_config": "Default",
+ "folders": [],
+ "design_table": null,
+ "named_views": {},
+ "pmi": [],
+ "render": {},
+ "tolerances": {},
+ "requirements": [],
+ "blocks": {},
+ "display_states": {},
+ "display_state": null,
+ "journal": [
+  {
+   "command": "create_sketch",
+   "args": {
+    "plane": "Top"
+   }
+  },
+  {
+   "command": "sketch_rectangle",
+   "args": {
+    "sketch": "Sketch1",
+    "corner1": [
+     0,
+     0
+    ],
+    "corner2": [
+     40,
+     30
+    ]
+   }
+  },
+  {
+   "command": "sketch_circle",
+   "args": {
+    "sketch": "Sketch1",
+    "center": [
+     20,
+     15
+    ],
+    "radius": 6
+   }
+  },
+  {
+   "command": "extrude",
+   "args": {
+    "sketch": "Sketch1",
+    "depth": 10
+   }
+  },
+  {
+   "command": "offset_surface",
+   "args": {
+    "distance": 0,
+    "faces": [
+     "Face0"
+    ]
+   }
+  },
+  {
+   "command": "thicken",
+   "args": {
+    "surface": "Surface-Offset1",
+    "thickness": 2
+   }
+  }
+ ]
+}
