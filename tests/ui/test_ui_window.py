@@ -31,14 +31,14 @@ PART = """async (made) => { await T.run('create_sketch', {plane: 'Front'}); awai
     await T.run('extrude', {sketch: 'Sketch1', depth: 40}); await app.refresh(); }"""
 
 
-def open_drawing(page):
+def open_drawing(page):  # noqa: F811
     page.locator(".menu-root", has_text="File").first.click()
     page.get_by_text("Make Drawing from Part/Assembly").click()
     page.locator("#drawing-pane .dw-host svg").wait_for()
     loaded(page)
 
 
-def loaded(page):
+def loaded(page):  # noqa: F811
     """Reads the drawing again and waits for it: what is measured next is not replaced under the test."""
     page.evaluate("() => app.dwg.open()")
 
@@ -113,20 +113,20 @@ def test_about_gives_the_version_of_the_program(page):  # noqa: F811
     page.locator("#modal-box .mb-foot button").click()
 
 
-def panel(page, name):
+def panel(page, name):  # noqa: F811
     page.evaluate("(name) => { setTimeout(() => app.editFeature(name)); }", name)
     page.locator("#pm input[data-number]").first.wait_for()
 
 
-def box(page, key):
+def box(page, key):  # noqa: F811
     return page.locator(f"#pm input[data-number={key}]")
 
 
-def stored(page, key, name="Boss-Extrude1"):
+def stored(page, key, name="Boss-Extrude1"):  # noqa: F811
     return page.evaluate("async ([name, key]) => (await T.run('get_feature', {name})).result.params[key]", [name, key])
 
 
-def ok(page):
+def ok(page):  # noqa: F811
     page.locator("#pm .pm-btn[title=OK]").click()
 
 
