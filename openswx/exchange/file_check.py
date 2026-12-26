@@ -12,11 +12,14 @@ are read, from a file of their own: of the large file nothing else is checked.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import shutil
 import tempfile
 from copy import deepcopy
 from pathlib import Path
+from uuid import uuid4
 
 from openswx.core.document import DocumentError
 
@@ -145,8 +148,9 @@ def _compare(shape, back) -> tuple[str | None, str | None]:
         return f"it reads back without its solid ({lost} of {faces} faces are lost)", None
     if lost > 0:
         return f"{lost} of its {faces} faces are lost when it is read back", None
-    want, got = sum(s.volume for s in solids), sum(s.volume for s in back.solids())
-    if abs(got - want) > VOLUME_TOLERANCE * abs(want):
+    # (without the signs: a solid can be inside out in the model, and the reader turns it)
+    want, got = sum(abs(s.volume) for s in solids), sum(abs(s.volume) for s in back.solids())
+    if abs(got - want) > VOLUME_TOLERANCE * want:
         return None, (f"its volume reads back as {got:.6g} mm3 where the model has {want:.6g} mm3: check it in the "
                       "program that will use it before you send it")
     return None, None
@@ -167,42 +171,61 @@ def _written(given, shape, new: Path) -> tuple[str | None, str | None]:
     return _compare(Compound(faces), _read(alone))
 
 
+@contextlib.contextmanager
+def _beside(path):
+    """A file to write in place of `path`: it takes `path`'s place when the block ends without an error, else `path`
+    stays as it was. It has the same name, in a folder of its own next to it, which is gone afterwards."""
+    from openswx.system import safefile
+    safefile.check_writable(path)
+    target = Path(os.path.realpath(path))  # (through a link: the file it points to is written)
+    folder = target.parent / f".openswx-{uuid4().hex[:12]}"
+    try:
+        os.mkdir(folder)  # (not tempfile: on Windows it takes a refusal for a name in use, and tries for ever)
+        own = True
+    except PermissionError:
+        if not target.exists():
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target)) from None
+        folder, own = Path(tempfile.mkdtemp(prefix="openswx-")), False  # (the file there may still be changed)
+    try:
+        new = folder / target.name
+        yield new
+        try:
+            if own:
+                if target.exists():
+                    shutil.copymode(target, new)
+                safefile._replace(new, target)  # (waits for a program that holds the file for a moment)
+            else:
+                shutil.copyfile(new, target)
+        except PermissionError as exc:  # (said of the user's file, not of the one beside it)
+            raise PermissionError(errno.EACCES, "it is read-only, or open in another program", str(target)) from exc
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def write_step(shape, path) -> str | None:
     """Write `shape` to the STEP file `path` and check it. Returns a warning, or None. DocumentError, with `path` left
     as it was, when the file would not hold the shape."""
-    from openswx.system import safefile
-    target = Path(os.path.realpath(path))  # (through a link: the file it points to is written)
-    try:
-        folder = tempfile.TemporaryDirectory(prefix=".openswx-step-", dir=target.parent)
-    except PermissionError:  # (a folder that takes no new files, though this one may be changed)
-        if not target.exists():
-            raise
-        folder = tempfile.TemporaryDirectory(prefix="openswx-step-")
-    with folder as scratch:
-        new = Path(scratch) / target.name
+    with _beside(path) as new:
         problem, warning = _written(shape, shape, new)
         if problem and (other := readable(shape)) is not shape:  # (the geometry is only changed for a file that needs it)
             problem, warning = _written(shape, other, new)
         if problem:
             raise DocumentError(f"the STEP file was not written: {problem}")
-        if new.parent.parent == target.parent:
-            if target.exists():
-                shutil.copymode(target, new)
-            safefile._replace(new, target)  # (waits for a program that holds the file for a moment)
-        else:
-            shutil.copyfile(new, target)
     return warning
 
 
 def write_3mf(shape, path) -> None:
-    """Write the solids of `shape` to the 3MF file `path`. DocumentError when the mesh of one of them is broken: open
-    (a face that got no triangles) or wrongly turned."""
+    """Write the solids of `shape` to the 3MF file `path`. DocumentError, with `path` left as it was, when the mesh of
+    one of them is broken: open (a face that got no triangles), wrongly turned or empty."""
     from build123d import Mesher
     mesher = Mesher()
+    solids = shape.solids()
     try:
-        mesher.add_shape(shape, linear_deflection=0.01, angular_deflection=0.1)
+        mesher.add_shape(solids or shape, linear_deflection=0.01, angular_deflection=0.1)  # (a mesh for each solid)
     except RuntimeError as exc:  # (lib3mf refuses the mesh)
         raise DocumentError(f"the 3MF file was not written: the mesh of this solid is not closed ({exc})") from exc
-    if not mesher.meshes:
-        raise DocumentError("the 3MF file was not written: there is nothing solid to mesh")
-    mesher.write(str(path))
+    if len(mesher.meshes) < max(1, len(solids)):
+        raise DocumentError(f"the 3MF file was not written: {max(1, len(solids)) - len(mesher.meshes)} of its "
+                            f"{max(1, len(solids))} solids could not be meshed")
+    with _beside(path) as new:
+        mesher.write(str(new))

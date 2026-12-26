@@ -201,9 +201,11 @@ def build_files(folder: str, bed: list[float] | None = None) -> dict:
     of those names are replaced. bed: as for build_guide. Returns the files, anything that could not be written and
     warnings. Each .step is read back: one that would not hold the part's solid is not written but listed in failed (a
     file of that name from an earlier run stays as it was), and a volume that reads back different is warned of. A
-    .3mf whose mesh would not be closed is in failed too."""
+    .3mf whose mesh would not be closed is in failed too. BUILD.md lists under "Check first" what was not written and
+    every warning."""
     from openswx.exchange.file_check import write_3mf, write_step
     from openswx.manufacturing.printing import on_bed
+    from openswx.system import safefile
     guide, parts = _guide(APP.active_doc, bed)
     out = Path(folder)
     out.mkdir(parents=True, exist_ok=True)
@@ -227,20 +229,28 @@ def build_files(folder: str, bed: list[float] | None = None) -> dict:
                 row["files"].append(path.name)
                 files.append(path.name)
             except Exception as exc:  # noqa: BLE001 - one part's export failing must not lose the others
-                failed.append({"file": path.name, "reason": str(exc)})
+                why = safefile.why(exc) if isinstance(exc, OSError) else str(exc)
+                older = path.is_file()  # (a file is only replaced by one that is whole)
+                if older:
+                    why += f". The {path.name} in the folder is from an earlier run"
+                failed.append({"file": path.name, "reason": why})
+                row.setdefault("failed", []).append(f"{path.name} (the one in the folder is from an earlier run)" if older else path.name)
     with open(out / "parts.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["Part", "Quantity", "How", "Description", "Material", "X (mm)", "Y (mm)", "Z (mm)", "Files"])
         for r in guide["parts"]:
-            w.writerow([r["part"], r["quantity"], r["how"], r["description"], r["material"] or "", *r.get("size", ["", "", ""]), " ".join(r["files"])])
-    (out / "BUILD.md").write_text(_markdown(guide), encoding="utf-8")
+            said = " ".join(r["files"])
+            if r.get("failed"):
+                said = "; ".join(x for x in (said, "not written: " + ", ".join(r["failed"])) if x)
+            w.writerow([r["part"], r["quantity"], r["how"], r["description"], r["material"] or "", *r.get("size", ["", "", ""]), said])
+    (out / "BUILD.md").write_text(_markdown(guide, failed), encoding="utf-8")
     return {"folder": str(out.resolve()), "files": [*files, "parts.csv", "BUILD.md"], "failed": failed, "warnings": guide["warnings"]}
 
 
 HOW = {"make": "Make", "buy": "Buy", "sheet_metal": "Sheet metal", "subassembly": "Put together first", "nothing": "Nothing to make"}
 
 
-def _markdown(g: dict) -> str:
+def _markdown(g: dict, failed: list[dict]) -> str:
     cell = lambda s: str(s).replace("|", "\\|").replace("\n", " ")  # noqa: E731
     out = [f"# Build {g['document']}", "", "## Parts", "", "| Part | Quantity | How | Printing | Files |", "|---|---|---|---|---|"]
     for r in g["parts"]:
@@ -250,6 +260,7 @@ def _markdown(g: dict) -> str:
         out.append(f"| {cell(r['part'])} | {r['quantity']} | {cell(how)} | {tip} | {cell(', '.join(r['files']))} |")
     if g["steps"]:
         out += ["", "## Steps", "", *(f"{s['step']}. {s['text']}" for s in g["steps"])]
-    if g["warnings"]:
-        out += ["", "## Check first", "", *(f"- {w}" for w in g["warnings"])]
+    check = [*(f"{f['file']}: {f['reason']}" for f in failed), *g["warnings"]]
+    if check:
+        out += ["", "## Check first", "", *(f"- {cell(w)}" for w in check)]
     return "\n".join(out) + "\n"

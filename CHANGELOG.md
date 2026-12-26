@@ -25,7 +25,9 @@ formats or commands; files are migrated automatically and the change is listed h
   read the STEP file back (of one over 10 MB only the offset walls): when a face or the solid is missing, the file is not
   written and the part is listed as failed.
   A volume that reads back more than 1% different is warned of. A .3mf mesh that is not closed is reported in plain
-  words, and Build files names a part made of surfaces only instead of trying to print it.
+  words, and Build files names a part made of surfaces only instead of trying to print it. What was not written is
+  listed in BUILD.md and parts.csv, and the reasons and warnings are shown by Build files, by a downloaded export in the
+  browser and by `openswx convert`. An export to a folder that takes no new files says so at once.
 - A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
   the drawing's title block showed that one (Part1, say) after it was closed and opened again. A file saved that way is
   put right by saving it once more. A component inserted from such a file is named after the file too.

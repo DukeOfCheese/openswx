@@ -151,3 +151,157 @@ def test_a_part_with_surface_features_only_is_named_as_one(tmp_path):
     built = S.build_files(str(tmp_path / "out"))
     assert built["failed"] == [] and built["files"] == ["parts.csv", "BUILD.md"]
     assert any("surfaces only" in w for w in built["warnings"])
+
+
+def block(name="Block"):
+    S.new_part(name)
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [10, 20])
+    S.extrude(sk, 5)
+
+
+def refuse_new_files(monkeypatch, folder):
+    """`folder` takes nothing new, though a file in it may be changed (a folder with such rights on Windows)."""
+    import errno
+    import os
+    import tempfile
+    real = os.mkdir
+
+    def mkdir(path, *args, **kwargs):
+        if os.path.dirname(os.path.abspath(path)) == str(folder):
+            raise PermissionError(errno.EACCES, "Access is denied", str(path))
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    monkeypatch.setattr(tempfile, "TMP_MAX", 20)  # (tempfile tries again on Windows, 2147483647 times as shipped)
+
+
+@pytest.mark.parametrize("name", ["a.step", "a.3mf"])
+def test_a_folder_that_takes_no_new_files(tmp_path, monkeypatch, name):
+    block()
+    folder = tmp_path.resolve() / "ro"
+    folder.mkdir()
+    (folder / name).write_text("an earlier file", encoding="utf-8")
+    refuse_new_files(monkeypatch, folder)
+    with pytest.raises(Exception, match="no permission to write in"):
+        S.export_file(str(folder / f"new{name[1:]}"))
+    S.export_file(str(folder / name))  # (the file there may be changed)
+    assert (folder / name).read_bytes()[:2] in (b"IS", b"PK")
+    assert [p.name for p in folder.iterdir()] == [name]
+
+
+@pytest.mark.parametrize("name", ["a.step", "a.3mf"])
+def test_a_file_held_by_another_program_is_named(tmp_path, monkeypatch, name):
+    import errno
+    import os
+
+    from openswx.system import safefile
+    block()
+    (tmp_path / name).write_text("an earlier file", encoding="utf-8")
+
+    def held(source, target):
+        raise PermissionError(errno.EACCES, "Access is denied", str(source), None, str(target))
+    monkeypatch.setattr(os, "replace", held)
+    monkeypatch.setattr(safefile, "WAIT", 0)
+    with pytest.raises(Exception, match="open in another program") as said:
+        S.export_file(str(tmp_path / name))
+    assert str(tmp_path / name) in str(said.value) and ".openswx-" not in str(said.value)
+    assert (tmp_path / name).read_text(encoding="utf-8") == "an earlier file"
+    assert [p.name for p in tmp_path.iterdir()] == [name]
+
+
+def test_a_3mf_that_fails_halfway_leaves_the_old_one(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from build123d import Mesher
+    block()
+    (tmp_path / "a.3mf").write_text("an earlier file", encoding="utf-8")
+
+    def half(self, path):
+        Path(path).write_bytes(b"PK half")
+        raise OSError("disk full")
+    monkeypatch.setattr(Mesher, "write", half)
+    with pytest.raises(Exception, match="disk full"):
+        S.export_file(str(tmp_path / "a.3mf"))
+    assert (tmp_path / "a.3mf").read_text(encoding="utf-8") == "an earlier file"
+    assert [p.name for p in tmp_path.iterdir()] == ["a.3mf"]
+
+
+def test_a_3mf_with_a_solid_left_out_is_not_written(tmp_path, monkeypatch):
+    from build123d import Compound, Mesher, Solid
+
+    from openswx.exchange import file_check
+    two = Compound([Solid.make_box(10, 10, 10), Solid.make_box(1, 1, 1).translate((20, 0, 0))])
+    file_check.write_3mf(two, tmp_path / "two.3mf")
+    real = Mesher._mesh_shape
+
+    def one_empty(shape, linear, angular):
+        points, triangles, skipped = real(shape, linear, angular)
+        return ([], [], skipped) if shape.volume < 2 else (points, triangles, skipped)
+    monkeypatch.setattr(Mesher, "_mesh_shape", staticmethod(one_empty))
+    with pytest.warns(UserWarning, match="Degenerate"), pytest.raises(Exception, match="1 of its 2 solids"):
+        file_check.write_3mf(two, tmp_path / "again.3mf")
+    assert not (tmp_path / "again.3mf").exists()
+
+
+def test_an_inside_out_solid_whose_file_is_right_is_not_warned_of(tmp_path):
+    from build123d import Shape, Solid, import_step
+
+    from openswx.exchange import file_check
+    turned = Shape.cast(Solid.make_box(10, 20, 5).wrapped.Reversed())
+    assert turned.volume == pytest.approx(-1000)
+    assert file_check.write_step(turned, tmp_path / "box.step") is None
+    assert abs(volume(import_step(str(tmp_path / "box.step")))) == pytest.approx(1000, rel=1e-6)
+
+
+def test_a_failed_file_is_listed_in_the_build_papers(tmp_path, monkeypatch):
+    import csv
+
+    from openswx.exchange import file_check
+    block()
+    out = tmp_path / "out"
+    S.build_files(str(out))
+    monkeypatch.setattr(file_check, "_read", lambda path: None)
+    built = S.build_files(str(out))
+    assert [f["file"] for f in built["failed"]] == ["Block.step"]
+    assert "from an earlier run" in built["failed"][0]["reason"]
+    paper = (out / "BUILD.md").read_text(encoding="utf-8").split("## Check first")[1]
+    assert "Block.step: the STEP file was not written: it cannot be read back" in paper and "from an earlier run" in paper
+    with open(out / "parts.csv", newline="", encoding="utf-8-sig") as f:
+        files = next(csv.DictReader(f))["Files"]
+    assert files.startswith("Block.3mf") and "not written: Block.step" in files and "earlier run" in files
+    (out / "Block.step").unlink()
+    again = S.build_files(str(out))
+    assert "earlier run" not in again["failed"][0]["reason"] + (out / "BUILD.md").read_text(encoding="utf-8")
+
+
+def test_convert_says_the_warning_of_the_export(tmp_path, monkeypatch, capsys):
+    from build123d import Solid
+
+    from openswx.__main__ import main
+    from openswx.exchange import file_check
+    block()
+    S.save_part(str(tmp_path / "block.oswprt"))
+    real = file_check._read
+    monkeypatch.setattr(file_check, "_read", lambda path: Solid.make_box(10, 20, 6) if real(path) else None)
+    out = tmp_path / "block.step"
+    assert main(["convert", str(tmp_path / "block.oswprt"), str(out)]) == 0
+    cap = capsys.readouterr()
+    assert cap.out.strip().splitlines() == [str(out.resolve())]
+    assert cap.err.startswith("openswx: warning: its volume reads back")
+
+
+def test_a_download_carries_the_warning_of_the_export(monkeypatch):
+    from urllib.parse import unquote
+
+    from build123d import Solid
+    from fastapi.testclient import TestClient
+
+    from openswx.exchange import file_check
+    from openswx.server.web_server import create_app
+    block()
+    with TestClient(create_app(mount_mcp=False, token=None), base_url="http://127.0.0.1:8765") as c:
+        assert "x-openswx-warning" not in c.get("/api/download?format=step").headers
+        real = file_check._read
+        monkeypatch.setattr(file_check, "_read", lambda path: Solid.make_box(10, 20, 6) if real(path) else None)
+        said = c.get("/api/download?format=step").headers["x-openswx-warning"]
+    assert unquote(said).startswith("its volume reads back as 1200 mm3")
