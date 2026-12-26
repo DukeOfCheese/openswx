@@ -10,7 +10,7 @@ from typing import Literal
 
 from openswx import session as _S
 from openswx.core import sources
-from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file, _warned
+from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file, _surfaces_left_out, _warned
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
 from openswx.system import safefile, shareask, shares
 
@@ -882,7 +882,8 @@ def smart_fasteners(component: str, kind: Literal["hex_bolt", "socket_cap_screw"
 @command(mutates=False, category="assembly")
 def check_interference() -> dict:
     """Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded
-    view is ignored: the components are checked where they are assembled."""
+    view is ignored: the components are checked where they are assembled. `warning` names the components made of surfaces
+    only, which have no volume to check."""
     from openswx.core.geom import near_pairs, shared_volume
     shapes = APP.asm.assembled_shapes()
     hits = []
@@ -890,4 +891,4 @@ def check_interference() -> dict:
         v = shared_volume(shapes[i][1], shapes[j][1])
         if v > 1e-6:
             hits.append({"a": shapes[i][0].name, "b": shapes[j][0].name, "volume": v})
-    return {"interferences": hits}
+    return {"interferences": hits, **_surfaces_left_out(APP.asm)}

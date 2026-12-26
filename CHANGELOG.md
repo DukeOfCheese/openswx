@@ -6,11 +6,17 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Added
+
+- A SOLIDWORKS part opens with the material, the density and the colours saved in it, also inside an assembly. Its mass
+  is worked out with that density.
+
 ### Changed
 
 - **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
   This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
   way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.
+- A SOLIDWORKS assembly with more than 100,000 mates opens without them.
 
 ### Fixed
 
@@ -47,6 +53,23 @@ formats or commands; files are migrated automatically and the change is listed h
   parts they use. After an interference check of two nearly coinciding parts, the next feature could lose most of a part,
   and a second check could give another answer.
 - More SOLIDWORKS parts keep their editable features when they open, and some open in seconds instead of minutes.
+- A SOLIDWORKS assembly opens in the configuration it was saved in, and each part in the configuration the assembly uses.
+  Parts and subassemblies stored inside the assembly file open too. Hidden and suppressed subassemblies stay that way.
+  (Thanks to @gsibley, also for the material, mates and cuts of SOLIDWORKS files.)
+- A component whose part has no body stored stays in the tree and the bill of materials, with a mark that says so. Parts
+  made of surfaces are shown. A message says which components are not as in SOLIDWORKS.
+- SOLIDWORKS assemblies that stopped with "list index out of range" open.
+- More mates come along from a SOLIDWORKS assembly: those of parts in subassemblies, width mates, mates to a part that was
+  renamed, and mates that were lost because another one's name was not recognised. A mate with a side that cannot be read
+  is left out and counted as such; it used to be tied to the assembly's planes instead.
+- The parts of a SOLIDWORKS assembly stay free to move along what its mates leave free. When they are kept fixed, because
+  solving the mates would move parts, a message names them.
+- Cuts and holes made in a SOLIDWORKS assembly show in the parts they go through, and only there. When the file does not
+  have the cut part, the part is shown whole and a message names it. A cut that could not be matched to a part is said too.
+- Components made of surfaces are in the STEP, IGES, BREP, STL and glTF files of an assembly. They were left out without a
+  word. Where only solids can be used (Parasolid and 3MF files, Interference Detection, Section View, drawings, Defeature),
+  a message names the components that are left out.
+- A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either.
 
 ## 0.8.0 (2026-12-26)
 

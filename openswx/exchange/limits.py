@@ -13,26 +13,45 @@ MAX_TOTAL = 1 << 30  # bytes: everything unpacked from one file (14 MB there)
 MAX_FAILED = 1000  # places in one file that look like a geometry chunk and do not unpack (none there)
 PIECE = 1 << 20  # bytes unpacked at a time
 _FEED = 1 << 16  # compressed bytes read at a time
+MAX_CUT_LIST = 16 << 20  # bytes: an assembly's list of the bodies its own cuts leave (7.5 KB there)
 MAX_COMPONENTS = 100_000  # in one assembly, with the subassemblies and what they hold (94 there)
+MAX_EMBEDDED = 4 << 30  # bytes: everything unpacked from the documents stored inside one assembly (virtual components)
+MAX_EMBEDDED_DEPTH = 8  # documents one inside the other (2 there)
+MAX_EMBEDDED_COUNT = 10_000  # documents stored inside one assembly and inside each other
+MAX_OPENED = 32 << 30  # bytes: what is unpacked again of files of one assembly that were read before
+MAX_TREE_XML = 256 << 20  # bytes: XML of the assembly files of one assembly, parsed (under 1 MB there)
+MAX_COMPONENT_NAME = 4096  # characters of a component's name with those of the subassemblies it is in (under 100 there)
+MAX_ALL_NAMES = 64_000_000  # characters: the names of all components of an assembly
+MAX_STORED_NAME = 1000  # characters of the file name of a virtual component
+MAX_CUT_BODIES = 256 << 20  # bytes: the stored bodies that the cuts of one assembly leave, kept while it opens
+MAX_MATE_LIST = 8 << 20  # bytes: an assembly's list of mates (366 KB there)
+MAX_MATE_STRINGS = 1_000_000  # strings and class names in that list (752 there)
+MAX_MATES = 100_000  # in one assembly (86 there)
 
 
 class Budget:
-    """What may still be unpacked from one file: `take` each piece's size; ValueError past MAX_TOTAL. `read` what
-    was gone through for it (a stream can be long and unpack to nothing); ValueError past MAX_TOTAL as well. `fail` for each
-    chunk that does not unpack; ValueError past MAX_FAILED."""
+    """What may still be unpacked from one file: `take` each piece's size; ValueError past `total` (MAX_TOTAL). `read` what
+    was gone through for it (a stream can be long and unpack to nothing); ValueError past `total` as well. `fail` for each
+    chunk that does not unpack; ValueError past MAX_FAILED. `parent`: another budget that all of it counts in as well."""
 
-    def __init__(self):
-        self.left, self.to_read, self.failed = MAX_TOTAL, MAX_TOTAL, 0
+    def __init__(self, total: int | None = None, parent: Budget | None = None):
+        self.parent = parent
+        self.total = MAX_TOTAL if total is None else total
+        self.left, self.to_read, self.failed = self.total, self.total, 0
 
     def take(self, size: int) -> None:
         self.left -= size
         if self.left < 0:
-            raise ValueError(f"the file unpacks to more than {MAX_TOTAL} bytes, which is over the limit")
+            raise ValueError(f"the file unpacks to more than {self.total} bytes, which is over the limit")
+        if self.parent is not None:
+            self.parent.take(size)
 
     def read(self, size: int) -> None:
         self.to_read -= size
         if self.to_read < 0:
-            raise ValueError(f"unpacking the file means reading more than {MAX_TOTAL} bytes, which is over the limit")
+            raise ValueError(f"unpacking the file means reading more than {self.total} bytes, which is over the limit")
+        if self.parent is not None:
+            self.parent.read(size)
 
     def fail(self) -> None:
         self.failed += 1

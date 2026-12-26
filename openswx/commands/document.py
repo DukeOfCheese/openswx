@@ -24,6 +24,7 @@ from openswx.commands.support import (
     _measure_item,
     _open_sldasm_native,
     _recreate_drawing,
+    _surfaces_left_out,
     _sw_properties,
     _warned,
 )
@@ -270,11 +271,13 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 "note": "sheets and views recreated from the SOLIDWORKS drawing (sheet size, view orientations, positions and scales), "
                         "dimensions placed by value on what measures them; notes and other annotations are not imported yet", "model_open": {k: v for k, v in res.items() if k != "model"}}
     if ext in (".sldprt", ".sldasm"):
-        from openswx.exchange.sldprt import read_info
+        from openswx.exchange.sldprt import read_info, read_streams
         from openswx.system import jobs
-        info = read_info(str(p))
+        streams = read_streams(str(p))
+        info = read_info(str(p), streams)
         native_error = None
         if ext == ".sldasm":
+            streams = {}  # (its files are read one by one: they need not all be in memory)
             try:
                 asm, notes, failed = _open_sldasm_native(p)
             except jobs.Cancelled:
@@ -284,11 +287,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             else:
                 res = {"model": asm.summary(), "geometry": "read natively (component tree + embedded Parasolid data)",
                        "notes": failed + notes, "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
-                if failed:
-                    n = len(failed) + len(asm.summary().get("components") or [])
-                    res["warning"] = (f"{len(failed)} of {n} components could not be opened and are left out: "
-                                      + "; ".join(failed[:5]) + (f"; and {len(failed) - 5} more" if len(failed) > 5 else ""))
-                return res
+                return {**res, **({"warning": res["model"]["import_warning"]} if "import_warning" in res["model"] else {})}
         history_error = None
         if ext == ".sldprt" and history:
             from openswx.system import cache
@@ -331,7 +330,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             else:
                 doc._undo.clear()
                 doc.path, doc.dirty = None, False
-                _sw_properties(doc, info)
+                _sw_properties(doc, info, streams)
                 return {"model": doc.summary(include_volume=include_volume),
                         "geometry": "feature history rebuilt from the file (editable)" + (
                             f" up to {report['partial']['feature']}; the stored body stands in for the rest"
@@ -361,7 +360,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 if history_error:  # (kept on the feature, so the feature tree says so for as long as the part is open
                     # and after it is saved: the warning below is only seen once)
                     feat["params"]["history_not_rebuilt"] = history_error
-                _sw_properties(doc, info)
+                _sw_properties(doc, info, streams)
                 res = {"model": doc.summary(include_volume=include_volume), "geometry": "read natively from the embedded Parasolid data",
                        "notes": feat["params"].get("notes", []) + ([f"feature history not rebuilt: {history_error}"]
                                                                    if history_error else []),
@@ -678,7 +677,8 @@ def export_file(path: str, format: str | None = None) -> dict:
     """Export the active part's (or assembly's) bodies to a file. format: "step", "iges" (solids), "stl", "3mf"
     (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and
     other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export);
-    without format it is inferred from the path's extension. Returns {"exported": path, "format": id}."""
+    without format it is inferred from the path's extension. Returns {"exported": path, "format": id, "warning": names an
+    assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids}."""
     from build123d import export_brep, export_gltf, export_step, export_stl
     from openswx.exchange import formats
     body = APP.active_doc.body
@@ -689,6 +689,12 @@ def export_file(path: str, format: str | None = None) -> dict:
     if spec is None or not spec.export:
         raise DocumentError(f"unsupported export format {key!r}; exports: {', '.join(f.id for f in formats.all_formats() if f.export)}")
     fmt = spec.id
+    left_out = _surfaces_left_out(APP.active_doc)
+    if left_out and not spec.plugin and fmt in ("step", "iges", "brep", "stl", "gltf", "glb"):  # (these hold surfaces too)
+        from build123d import Compound
+        body, left_out = Compound([*body.solids(), *(s for _, s in APP.active_doc.surface_shapes())]), {}
+    elif left_out and not body.solids():
+        raise DocumentError(f"nothing to export: the assembly has surfaces and no solid, which {spec.name} cannot hold")
     from openswx.system import safefile
     safefile.check_writable(path)  # (several writers below only return False, or nothing, when they cannot write)
     ok = True
@@ -729,7 +735,7 @@ def export_file(path: str, format: str | None = None) -> dict:
         raise DocumentError(f"unsupported export format {fmt!r}")
     if ok is False or not Path(path).is_file():
         raise DocumentError(f"the {spec.name} file could not be written: '{Path(path)}'")
-    return {"exported": str(Path(path).resolve()), "format": fmt}
+    return {"exported": str(Path(path).resolve()), "format": fmt, **left_out}
 
 
 @command(mutates=False, category="document")

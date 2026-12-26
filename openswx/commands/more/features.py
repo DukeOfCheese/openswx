@@ -5,7 +5,7 @@ from typing import Literal
 
 from openswx.core.document import DocumentError
 from openswx.core.geom import defeature_shape
-from openswx.commands.support import _edge, _face, _feat, _given_file
+from openswx.commands.support import _edge, _face, _feat, _given_file, _surfaces_left_out
 from openswx.session import APP, Vec3, command
 
 
@@ -100,7 +100,8 @@ def cosmetic_thread(face: str, label: str | None = None, length: float | None = 
 def defeature(max_hole_diameter: float | None = None, max_fillet_radius: float | None = None) -> dict:
     """Defeature: a simplified copy of the active part (or of the whole assembly) as a new part document:
     holes up to max_hole_diameter and fillets up to max_fillet_radius removed (defaults scale with the size),
-    for sharing a model without its details. Returns {document: its name, faces_before, faces_after, model}."""
+    for sharing a model without its details. Returns {document: its name, faces_before, faces_after, model, warning (names an
+    assembly's components made of surfaces only, which are left out)}."""
     from openswx.core.document import PartDocument
     from openswx.core.features import encode_shape
     src = APP.active_doc
@@ -114,7 +115,7 @@ def defeature(max_hole_diameter: float | None = None, max_fillet_radius: float |
     APP.documents[name] = doc
     APP.active = name
     return {"document": name, "faces_before": len(body.faces()), "faces_after": len(simple.faces()),
-            "model": doc.summary()}
+            "model": doc.summary(), **_surfaces_left_out(src)}
 
 
 __all__ = ["flex", "deform", "freeform", "fillet_profile", "fillet_xpert", "insert_part",
