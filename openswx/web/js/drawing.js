@@ -58,6 +58,7 @@ export class DrawingEditor {
 
   build() {
     const p = el("div", "dw-pane hidden"); p.id = "drawing-pane";
+    this.titleBar = el("div", "dw-title"); // (desktop window only: its buttons sit here, and it drags the window)
     const bar = el("div", "dw-bar");
     const B = (ic, label, fn, title = "", parent = bar) => { const b = el("button", "dw-btn", `${icon(ic)}<span>${label}</span>`); b.title = title || label; b.onclick = fn; parent.append(b); return b; };
     this.newBtn = B("drawing", "New Drawing", () => this.newDrawing(), "Start a drawing with sheets and views you place (Front, Top, Right and Isometric to begin)");
@@ -101,13 +102,12 @@ export class DrawingEditor {
     bar.append(this.sheetSel, this.projSel, this.scaleSel, el("span", "dw-sep"));
     B("save", "Save Drawing", () => this.saveDocument(), "Save the drawing as its own document (.oswdrw) next to its part / assembly");
     for (const f of ["pdf", "dxf", "dwg", "svg"]) B("export", f.toUpperCase(), () => this.export(f), `Export the drawing as ${f.toUpperCase()} (PDF: every sheet; DWG needs the free ODA File Converter)`);
-    bar.append(el("span", "dw-grow"));
     this.hint = el("span", "dw-hint", HINT);
     bar.append(this.hint);
     B("exit_sketch", "Close", () => this.close());
     const host = el("div", "dw-host"); this.host = host;
     this.tabs = el("div", "dw-tabs");
-    p.append(bar, host, this.tabs); document.body.append(p); this.pane = p;
+    p.append(this.titleBar, bar, host, this.tabs); document.body.append(p); this.pane = p;
     host.addEventListener("pointerdown", (e) => this.down(e));
     host.addEventListener("pointermove", (e) => this.move(e));
     host.addEventListener("pointerup", (e) => this.up(e));
@@ -136,6 +136,8 @@ export class DrawingEditor {
     const r = await fetch(`/api/drawing?t=${Date.now()}&document=${encodeURIComponent(doc || "")}`), text = await r.text();
     if (this.doc !== doc) return; // (another document's drawing was opened meanwhile)
     this.state = st.result?.drawing || {};
+    this.titleBar.textContent = st.result?.name ? `Drawing of ${st.result.name}` : "Drawing";
+    this.titleBar.classList.toggle("pywebview-drag-region", document.body.classList.contains("mac-chrome"));
     if (!r.ok) { this.host.innerHTML = `<div class="dw-err">${escapeHtml(text)}</div>`; this.svg = null; return; }
     this.host.innerHTML = text;
     this.svg = this.host.querySelector("svg");

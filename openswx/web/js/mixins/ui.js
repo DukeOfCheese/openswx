@@ -311,8 +311,9 @@ const MIXIN = {
       b.title = title; b.setAttribute("aria-label", title); b.onclick = () => api.window_control(act); box.append(b);
     }
     document.body.append(box);
-    // the bare bar: the top 30px of the title bar (or of Home, which covers it), not a menu, button or field on it
-    const bare = (e) => e.button === 0 && e.clientY <= 30 && e.target.closest("#titlebar, #home") && !e.target.closest("button, input, a, .menu-root, #searchresults");
+    // the bare bar: the top 30px of the title bar (or of Home or the drawing editor, which cover it), not a menu,
+    // button or field on it
+    const bare = (e) => e.button === 0 && e.clientY <= 30 && e.target.closest("#titlebar, #home, .dw-title") && !e.target.closest("button, input, a, .menu-root, #searchresults");
     document.addEventListener("mousedown", (e) => { if (bare(e) && e.detail === 1) api.window_control("drag"); });
     document.addEventListener("dblclick", (e) => { if (bare(e)) api.window_control("maximize"); });
   },

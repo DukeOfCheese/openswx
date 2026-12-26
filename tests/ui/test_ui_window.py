@@ -1,0 +1,197 @@
+"""The drawing editor in the desktop window, saving its drawing, About, and the number boxes of the feature panels;
+under the page's Content-Security-Policy, as test_ui_policy.py."""
+
+import pytest
+from test_ui_policy import RECTANGLE, page, tab  # noqa: F401 - the same page, under the same policy
+from test_ui_smoke import server  # noqa: F401
+
+import openswx
+
+# the desktop shell's API, as far as the page's title bar uses it (shell/desktop.py)
+DESKTOP = """(kind) => { window.asked = [];
+    window.pywebview = {api: {window_chrome: async () => kind, window_control: async (a) => { window.asked.push(a); }}};
+    app.chromeDone = false; return app.windowChrome(); }"""
+NOT_DESKTOP = """() => { delete window.pywebview; document.querySelector('#winctl')?.remove();
+    document.body.classList.remove('win-chrome', 'mac-chrome'); document.querySelector('.dw-title')?.classList.remove('pywebview-drag-region'); }"""
+
+# every tool of the drawing editor that is not wholly in the window, is under the window's buttons, or is covered
+UNREACHABLE = """(mac) => {
+    const buttons = mac ? [{left: 0, top: 0, right: 78, bottom: 30}] : [...document.querySelectorAll('#winctl .wc')].map((b) => b.getBoundingClientRect());
+    const tools = [...document.querySelectorAll('#drawing-pane .dw-bar button, #drawing-pane .dw-bar select, #drawing-pane .dw-tabs button')]
+        .filter((b) => b.getClientRects().length);
+    const name = (b) => b.title || b.innerText || b.tagName;
+    return {tools: tools.length, bad: tools.filter((b) => {
+        const r = b.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight || !b.contains(at)
+            || buttons.some((w) => r.left < w.right && r.right > w.left && r.top < w.bottom && r.bottom > w.top);
+    }).map(name)};
+}"""
+
+PART = """async (made) => { await T.run('create_sketch', {plane: 'Front'}); await T.run(made[0], {sketch: 'Sketch1', ...made[1]});
+    await T.run('extrude', {sketch: 'Sketch1', depth: 40}); await app.refresh(); }"""
+
+
+def open_drawing(page):
+    page.locator(".menu-root", has_text="File").first.click()
+    page.get_by_text("Make Drawing from Part/Assembly").click()
+    page.locator("#drawing-pane .dw-host svg").wait_for()
+    loaded(page)
+
+
+def loaded(page):
+    """Reads the drawing again and waits for it: what is measured next is not replaced under the test."""
+    page.evaluate("() => app.dwg.open()")
+
+
+@pytest.fixture
+def drawing(page):  # noqa: F811
+    page.evaluate(PART, RECTANGLE)
+    open_drawing(page)
+    yield page
+    page.evaluate("() => app.dwg.close()")
+    page.evaluate(NOT_DESKTOP)
+    page.emulate_media(color_scheme=None)
+    page.set_viewport_size({"width": 1400, "height": 850})
+
+
+@pytest.mark.parametrize("kind", ["windows", "mac", ""])
+def test_no_drawing_tool_is_under_the_window_buttons_or_out_of_reach(drawing, kind):
+    drawing.evaluate("async () => { await T.run('drawing_new', {}); await app.dwg.load(); }")
+    drawing.evaluate(DESKTOP, kind)
+    drawing.evaluate("() => app.dwg.close()")
+    open_drawing(drawing)
+    for scheme in ("light", "dark"):
+        drawing.emulate_media(color_scheme=scheme)
+        for width, height in ((1024, 600), (1280, 720), (1920, 1080), (2560, 1440)):
+            drawing.set_viewport_size({"width": width, "height": height})
+            got = drawing.evaluate(UNREACHABLE, kind == "mac")
+            assert got["tools"] > 35 and got["bad"] == [], (kind, scheme, width, got)
+            sheet = drawing.locator(".dw-host svg").bounding_box()
+            host = drawing.locator(".dw-host").bounding_box()
+            assert sheet["y"] >= host["y"] and sheet["y"] + sheet["height"] <= host["y"] + host["height"] + 1, (width, sheet, host)
+            assert sheet["height"] > 200, (width, sheet)
+
+
+def test_the_drawing_editor_drags_the_desktop_window_by_its_title(drawing):
+    assert not drawing.locator(".dw-title").is_visible()  # (in a browser there is no window to move)
+    drawing.evaluate(DESKTOP, "windows")
+    title = drawing.locator(".dw-title")
+    assert title.inner_text() == f"Drawing of {drawing.evaluate('app.model.name')}"
+    box = title.bounding_box()
+    assert box["y"] == 0 and box["height"] == 30
+    drawing.mouse.move(box["x"] + 100, 15)
+    drawing.mouse.down()
+    drawing.mouse.up()
+    # (the shared page has been made a desktop window more than once by now, so one press may ask more than once)
+    assert set(drawing.evaluate("window.asked")) == {"drag"}
+    drawing.evaluate("window.asked.length = 0")
+    drawing.locator(".dw-btn", has_text="Note").click()
+    assert drawing.evaluate("window.asked") == []
+    drawing.locator(".wc-minimize").click()
+    assert drawing.evaluate("window.asked")[-1] == "minimize"
+
+
+def test_save_drawing_saves_what_is_on_screen_and_opens_as_it_was(drawing, tmp_path):
+    part, saved = tmp_path / "plate.oswprt", tmp_path / "plate.oswdrw"
+    drawing.evaluate("async (p) => { await T.run('save_part', {path: p}); await app.refresh(); await app.dwg.load(); }", str(part))
+    shown = drawing.locator(".dw-host").inner_html()
+    drawing.locator(".dw-btn", has_text="Save Drawing").click()
+    drawing.locator("#askp").fill(str(saved))
+    drawing.locator("#modal-box .primary").click()
+    drawing.locator("#toasts", has_text="Saved").wait_for()
+    assert saved.exists()
+    drawing.locator(".dw-btn", has_text="Close").click()
+    drawing.evaluate("async (p) => { await T.run('close_document', {}); await app.refresh(); await app.openPath(p); }", str(saved))
+    drawing.locator("#drawing-pane .dw-host svg").wait_for()
+    assert drawing.locator(".dw-host").inner_html() == shown
+
+
+def test_about_gives_the_version_of_the_program(page):  # noqa: F811
+    page.locator(".menu-root", has_text="Help").first.click()
+    page.get_by_text("About openswx").click()
+    assert page.locator("#modal-box p").first.inner_text().startswith(f"openswx {openswx.__version__},")
+    page.locator("#modal-box .mb-foot button").click()
+
+
+def panel(page, name):
+    page.evaluate("(name) => { setTimeout(() => app.editFeature(name)); }", name)
+    page.locator("#pm input[data-number]").first.wait_for()
+
+
+def box(page, key):
+    return page.locator(f"#pm input[data-number={key}]")
+
+
+def stored(page, key, name="Boss-Extrude1"):
+    return page.evaluate("async ([name, key]) => (await T.run('get_feature', {name})).result.params[key]", [name, key])
+
+
+def ok(page):
+    page.locator("#pm .pm-btn[title=OK]").click()
+
+
+@pytest.mark.parametrize("wrong", ["12,5", "10+", "1/0", "2 3", "abc", ""])
+def test_a_size_box_refuses_what_is_no_number(page, wrong):  # noqa: F811
+    page.evaluate(PART, RECTANGLE)
+    panel(page, "Boss-Extrude1")
+    depth = box(page, "depth")
+    depth.click()
+    depth.press("Control+a")
+    depth.press("Delete")
+    page.keyboard.type(wrong)
+    depth.press("Enter")
+    assert depth.input_value() == wrong and depth.get_attribute("aria-invalid") == "true"
+    page.wait_for_timeout(800)  # (the preview asked for on opening has answered: the message stays by the box)
+    assert page.locator("#pm .pm-msg.err").inner_text() == "D1: enter a number."
+    ok(page)
+    page.wait_for_timeout(200)
+    assert page.evaluate("app.pm.active") and stored(page, "depth") == 40
+    depth.fill("25")
+    depth.press("Enter")
+    page.wait_for_function("!app.pm.active && !app.refreshing")
+    assert stored(page, "depth") == 25
+
+
+@pytest.mark.parametrize("typed, shown, mm", [("10+2.5", "12.5", 12.5), ("(1+2)*4", "12", 12), ("1in", "25.4", 25.4), ("2 cm", "20", 20)])
+def test_a_size_box_takes_sums_and_units(page, typed, shown, mm):  # noqa: F811
+    page.evaluate(PART, RECTANGLE)
+    panel(page, "Boss-Extrude1")
+    depth = box(page, "depth")
+    depth.fill(typed)
+    depth.press("Tab")
+    assert depth.input_value() == shown and depth.get_attribute("aria-invalid") is None
+    ok(page)
+    page.wait_for_function("!app.pm.active && !app.refreshing")
+    assert stored(page, "depth") == pytest.approx(mm)
+
+
+def test_a_size_box_in_inches_and_its_arrow_keys(page):  # noqa: F811
+    page.evaluate("async () => { await T.run('set_units', {units: 'in'}); }")
+    page.evaluate(PART, RECTANGLE)
+    panel(page, "Boss-Extrude1")
+    depth = box(page, "depth")
+    depth.fill("25.4mm+1")
+    depth.press("Tab")
+    assert depth.get_attribute("aria-invalid") == "true"  # (a unit goes with the whole of what is typed, as in a dimension's box)
+    depth.fill("50.8mm")
+    depth.press("Tab")
+    assert depth.input_value() == "2"
+    depth.press("ArrowUp")
+    assert float(depth.input_value()) == pytest.approx(2 + 1 / 25.4, abs=1e-6)
+    depth.press("ArrowDown")
+    depth.press("Enter")
+    page.wait_for_function("!app.pm.active && !app.refreshing")
+    assert stored(page, "depth") == pytest.approx(50.8, abs=1e-4)
+
+
+def test_a_count_takes_no_unit_and_stays_a_whole_number(page):  # noqa: F811
+    page.evaluate(PART, RECTANGLE)
+    page.evaluate("() => { setTimeout(() => app.feature('linear_pattern')); }")
+    count = box(page, "count")
+    count.fill("2mm")
+    count.press("Tab")
+    assert count.get_attribute("aria-invalid") == "true"
+    count.fill("7/2")
+    count.press("Tab")
+    assert count.input_value() == "4" and count.get_attribute("aria-invalid") is None
+    page.locator("#pm .pm-btn[title=Cancel]").click()

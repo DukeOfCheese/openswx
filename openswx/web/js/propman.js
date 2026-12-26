@@ -1,6 +1,7 @@
 // PropertyManager: declarative feature forms with selection boxes, group boxes, OK/Cancel and preview.
 
 import { icon } from "./icons.js";
+import { arithmetic, typedValue } from "./lib/arithmetic.js";
 
 const UPTO = [["UpToNext", "Up To Next"], ["UpToVertex", "Up To Vertex"], ["UpToSurface", "Up To Surface"], ["OffsetFromSurface", "Offset From Surface"]];
 const END_BOSS = [["Blind", "Blind"], ["ThroughAll", "Through All"], ["MidPlane", "Mid Plane"], ...UPTO];
@@ -17,7 +18,18 @@ export const UNITS = {
   toMM(v) { return v * this.f; },
   fmt(mm, d = 3) { return `${(mm / this.f).toFixed(d).replace(/\.?0+$/, "")} ${this.name}`; },
 };
-const isLengthField = (f) => ["depth", "fillet"].includes(f.icon) && !/°|\(deg/.test(f.label) && !f.notLength;
+const isAngleField = (f) => /°|\(deg/.test(f.label);
+const isLengthField = (f) => ["depth", "fillet"].includes(f.icon) && !isAngleField(f) && !f.notLength;
+const PLAIN = /^\s*-?(\d+\.?\d*|\.\d+)\s*$/;
+
+// What was typed in a panel's number box, read as the Modify box of a dimension reads it (lib/arithmetic.js): the
+// number in the unit the box shows, or null. A length takes a unit; a count, a ratio and the like take sums only.
+function readNumber(f, text) {
+  if (isAngleField(f)) return typedValue(text, true);
+  if (isLengthField(f)) return typedValue(text, false, UNITS.f);
+  // (these are lengths too, but their boxes are in millimetres whatever the document's unit is)
+  return ["chamfer", "shell", "hole"].includes(f.icon) ? typedValue(text) : arithmetic(text);
+}
 
 const extrudeSpec = (cut) => ({
   title: cut ? "Cut-Extrude" : "Boss-Extrude", icon: cut ? "cut_extrude" : "extrude", command: cut ? "cut_extrude" : "extrude",
@@ -855,7 +867,7 @@ export class PropertyManager {
 
   open(spec, opts = {}) {
     this.spec = spec; this.opts = opts;
-    this.values = {};
+    this.values = {}; this.msg = null; this.err = false;
     for (const g of spec.groups) {
       if (g.check) this.values[g.check] = g.value;
       for (const f of g.fields) {
@@ -896,11 +908,14 @@ export class PropertyManager {
   }
 
   addPoint(uv) { if (this.values.points) { this.values.points.push(uv.map((x) => Math.round(x * 1000) / 1000)); this.render(); this.changed(); } }
-  setMessage(msg, err = false) { this.msg = msg; this.err = err; const el = this.root.querySelector(".pm-msg"); if (el) { el.textContent = msg; el.classList.toggle("err", err); } }
-  // the label of a number box left empty or with something that is not a number (focused), or null: OK would
-  // otherwise use the value from before, which is no longer what the panel shows
+  setMessage(msg, err = false) {
+    if (!err && this.root.querySelector("input[data-number][aria-invalid]")) return; // (said beside the box until it is put right)
+    this.msg = msg; this.err = err; const el = this.root.querySelector(".pm-msg"); if (el) { el.textContent = msg; el.classList.toggle("err", err); }
+  }
+  // the label of a number box marked as holding no number (focused), or null: OK would otherwise use the value
+  // from before, which is no longer what the panel shows
   badNumber() {
-    const inp = [...this.root.querySelectorAll("input[data-number]")].find((i) => i.validity.badInput || (i.value === "" && typeof this.values[i.dataset.number] === "number"));
+    const inp = this.root.querySelector("input[data-number][aria-invalid]");
     if (!inp) return null;
     inp.focus();
     return inp.dataset.label;
@@ -943,11 +958,37 @@ export class PropertyManager {
       if (f.icon) row.append(el("span", "", icon(f.icon)));
       const L = isLengthField(f) && UNITS.f !== 1;
       row.append(el("label", "", L ? `${f.label} (${UNITS.name})` : f.label));
-      const inp = el("input"); inp.type = "number"; inp.dataset.number = f.key; inp.dataset.label = f.label; inp.step = L ? (f.step ?? 1) / UNITS.f : f.step ?? 1; if (f.min !== undefined) inp.min = f.min;
-      inp.value = L ? +UNITS.len(+v[f.key]).toFixed(6) : v[f.key];
+      // a text box, not type="number": that one reads "12,5" as 125 and is empty for "10+2.5"
+      const inp = el("input"); inp.type = "text"; inp.inputMode = "decimal"; inp.autocomplete = "off";
+      inp.dataset.number = f.key; inp.dataset.label = f.label; inp.setAttribute("aria-label", L ? `${f.label} (${UNITS.name})` : f.label);
+      const show = (x) => String(+x.toFixed(6));
+      inp.value = v[f.key] == null ? "" : L ? show(UNITS.len(+v[f.key])) : String(v[f.key]);
       const shown = inp.value, exact = v[f.key]; // (rounded for the box: left as it is, the value stays the exact one)
-      inp.onchange = () => { if (inp.value === shown) { if (v[f.key] !== exact) { v[f.key] = exact; this.changed(); } return; } let x = parseFloat(inp.value); if (!isNaN(x)) { if (L) x = UNITS.toMM(x); v[f.key] = f.min === 1 ? Math.max(1, Math.round(x)) : x; if (v[f.key] !== x) inp.value = v[f.key]; this.changed(); } };
-      inp.onkeydown = (e) => { if (e.key === "Enter") { inp.onchange(); this.opts.onOK?.(this.args()); } };
+      let last = { text: shown, value: exact };
+      const valid = () => { if (inp.hasAttribute("aria-invalid")) { inp.removeAttribute("aria-invalid"); this.setMessage(this.spec.message); } };
+      inp.onchange = () => {
+        let x = inp.value === shown ? exact : inp.value === last.text ? last.value : undefined;
+        if (x === undefined) {
+          let typed = readNumber(f, inp.value);
+          if (typed === null) { inp.setAttribute("aria-invalid", "true"); this.setMessage(`${f.label}: enter a number.`, true); return; }
+          if (f.min === 1) typed = Math.max(1, Math.round(typed));
+          if (!PLAIN.test(inp.value) || Number(inp.value) !== typed) inp.value = show(typed); // (a sum shows what it gives)
+          x = L ? UNITS.toMM(typed) : typed;
+          last = { text: inp.value, value: x };
+        }
+        valid();
+        if (v[f.key] !== x) { v[f.key] = x; this.changed(); }
+      };
+      inp.onkeydown = (e) => {
+        if (e.key === "Enter") { inp.onchange(); this.opts.onOK?.(this.args()); }
+        if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+        e.preventDefault(); // (the arrows step the value, as in a number box)
+        const now = readNumber(f, inp.value);
+        if (now === null) return;
+        const step = L ? (f.step ?? 1) / UNITS.f : f.step ?? 1;
+        inp.value = show(Math.max(f.min ?? -Infinity, now + (e.key === "ArrowUp" ? step : -step)));
+        inp.onchange();
+      };
       row.append(inp);
     } else if (f.type === "select") {
       if (f.withReverse) row.append(this._reverse(f.withReverse));

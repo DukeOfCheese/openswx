@@ -52,7 +52,7 @@ def test_a_dialog_opened_by_ok_stays_open(app):
 
 def test_ok_with_no_number_asks_for_one(app):
     ok = fillet_panel(app)
-    radius = app.locator("#pm input[type=number]")
+    radius = app.locator("#pm input[data-number=radius]")
     radius.fill("")
     ok.click()
     app.locator("#pm .pm-msg.err", has_text="Radius: enter a number").wait_for()

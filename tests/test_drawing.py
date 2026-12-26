@@ -30,6 +30,25 @@ def test_drawing_document(tmp_path):
     S.close_document("DwgPart")
 
 
+def test_save_drawing_document_of_the_automatic_drawing(tmp_path):
+    """Make Drawing shows Front, Top, Right and Isometric views without drawing_new: that sheet can be saved, and opening
+    it gives the same one. A document with nothing to draw is refused."""
+    S.new_part("Auto")
+    S.save_part(str(tmp_path / "auto.oswprt"))
+    with pytest.raises(S.CommandError, match="nothing to draw"):
+        S.save_drawing_document()
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [100, 60])
+    S.extrude(sk, depth=20)
+    S.save_part()
+    shown = S.create_drawing()["svg"]
+    saved = S.save_drawing_document()["saved"]
+    S.close_document("Auto")
+    assert S.open_part(saved)["open_drawing"]
+    assert S.create_drawing()["svg"] == shown
+    S.close_document("Auto")
+
+
 def test_open_solidworks_drawing(tmp_path, monkeypatch):
     """A SOLIDWORKS drawing (.slddrw): the referenced model is found beside the drawing and opened, and the
     sheets and views are recreated - model views in their orientations, projected views from them. (A

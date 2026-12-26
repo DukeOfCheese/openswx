@@ -17,6 +17,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from openswx import __version__
 from openswx import session as S
 from openswx.icons import sprite as icon_sprite
 from openswx.server.mesh_binary import encode_mesh
@@ -147,6 +148,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         html = (WEB / "index.html").read_text(encoding="utf-8")
         nonce = request.state.csp_nonce
         html = _INLINE_SCRIPT.sub(lambda m: f'{m.group(0)} nonce="{nonce}"', html)  # the inline import map: allowed
+        html = html.replace('<div id="app">', f'<div id="app" data-release="{__version__}">', 1)  # (Help > About)
         html = html.replace("<!-- icon-sprite -->", icon_sprite(), 1)  # one page request, no icon requests
         if S.home_at_start():  # Home up from the first paint: no frame of the empty graphics area before it
             html = html.replace('<div id="home" class="hidden">', '<div id="home" class="starting">', 1)

@@ -178,6 +178,13 @@ corrected, large assemblies are much faster, and openswx starts with less memory
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
 - Unknown units and negative tolerances are refused.
 - Exported drawings always use the document's own unit, for dimensions and tolerances.
+- In the desktop window, the drawing editor's tools no longer lie under the minimize, maximize and close buttons, and
+  they all stay in reach in a narrow window. A title row above them drags the window.
+- Save Drawing saves the drawing that Make Drawing shows. It said the document had no drawing yet. Opening a drawing
+  file now shows the drawing.
+- Help > About gives the version you are running. It said 0.1.
+- A size typed in a feature panel is read as in a sketch dimension: sums and units work, and anything else turns the box
+  red and changes nothing. 12,5 used to be read as 125.
 
 ## 0.7.3 (2026-12-24)
 
