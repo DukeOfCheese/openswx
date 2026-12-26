@@ -1,6 +1,6 @@
 """openswx: open-source parametric CAD with a SOLIDWORKS-style workflow and a built-in MCP server."""
 
-__version__ = "0.7.3"
+__version__ = "0.8.0"
 
 
 def _limit_maths_threads() -> None:

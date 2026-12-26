@@ -836,3 +836,27 @@ def test_clearing_an_equation_keeps_the_value():
         S.clear_equation(name)
         S.set_global_variable("w", 5)
         assert S.get_mass_properties()["volume"] == pytest.approx(80 * 20 * 30), name
+
+
+@pytest.mark.parametrize("formula", ['=sqrt("w"-30)*10', '=10+0**("w"-30)', '=("w"-30)**0.5*10', '=10/("w"-29)'])
+def test_an_equation_that_no_longer_has_a_value_can_be_cleared(formula):
+    S.new_part("Broken")
+    S.create_sketch("Front")
+    S.sketch_circle("Sketch1", [0, 0], 25)
+    S.sketch_dimension("Sketch1", "diameter", ["Circle1"], 50)
+    S.set_global_variable("w", 40)
+    S.set_equation("D1@Sketch1", formula)
+    S.set_global_variable("w", 29)
+    S.clear_equation("D1@Sketch1")
+    assert not S.get_equations()["equations"]
+    S.set_dimension("D1@Sketch1", 60)
+    assert S.APP.doc.dim_values["D1@Sketch1"] == 60
+
+
+def test_a_dimension_without_a_value_is_refused_with_a_message():
+    S.new_part("Nothing")
+    S.create_sketch("Front")
+    S.sketch_circle("Sketch1", [0, 0], 25)
+    S.sketch_dimension("Sketch1", "diameter", ["Circle1"], 50)
+    with pytest.raises(Exception, match="is not a number"):
+        S.set_dimension("D1@Sketch1", None)

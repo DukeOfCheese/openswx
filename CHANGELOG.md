@@ -6,6 +6,42 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- A study without connectors is refused too when nothing holds one of its components.
+- Contact holds a part only where the two faces lie over each other. A beam that hangs too far over an edge is refused
+  as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
+  away is refused too. The order in which the faces are picked no longer changes the answer.
+- Two loose parts joined by a spring or bolt that would tip over together are refused. The joint held them up as if it
+  was tied to the ground. When one does keep the other from tipping, how far they move no longer depends on the length of
+  the gap between them.
+- Studies with contact, springs or bolts first work out by statics whether the contacts, joints and fixtures can balance
+  the loads on every part, and are refused, naming the part, when they cannot. A side load beside a spring or bolt that
+  only holds along its axis disappeared before, and a large load on a neighbour, or squeezing a part, could excuse a
+  load that tips or rolls it. A wide dome that rocks a little and then stands is no longer refused.
+- The forces of every such study are added up when it is done. When they do not balance the loads it gives an error, for
+  example for a bolt in a hole smaller than the elements, which could report a reaction of 95 N for a load of 10 N.
+- Contact presses evenly on the area that the two faces share, as finely as the mesh is there. It pressed node on node,
+  which gave peaks in the stress: 450 MPa for a block that carries about 125.
+- Loads typed with few decimals, such as 1 N at an angle with three, count as straight when they are as near to
+  it as their decimals allow.
+- Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
+  such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
+- In voxel studies with springs, bolts or contact a load is spread over its face, and acts at the middle of it. It was put
+  on the mesh nodes near the face, so a block on springs with its load to one side leaned up to 25% too little or 5% too
+  much. On a sloping face some of it went to cells that the part barely fills, and a few newtons could move them by many
+  millimetres; where that still happens, the study gives an error.
+- Contact on shallow curves settles, and a contact study that does not settle gives an error instead of a result.
+- A contact study has a warning only when a part balances just because a small rest of its loads is taken for rounding. It
+  names the part and what is left, such as 0.1 N of 100.5 N against 100.4. It replaces the warning on every contact study.
+- A study that runs out of memory says so, and what to change.
+
+## 0.8.0 (2026-12-26)
+
+Typed sketch dimensions work again, open documents and the parts of assemblies are kept when names, tabs or files clash,
+and openswx asks before it reads files on a network share. Study results, toolpaths, cut lists and tolerances are
+corrected, large assemblies are much faster, and openswx starts with less memory.
+
 ### Added
 
 - **Files on network shares.** When a file uses parts on a network share you have not allowed, openswx asks first: open
@@ -36,6 +72,15 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A dimension that cannot be a size is refused with a message, and the part stays as it was. A length, radius or diameter
+  must be above 0, a distance 0 or more, and an angle 0 to 180 degrees. Before, -5 wrecked the part without a word, and 0
+  stopped the view. This also holds for equations, global variables, configuration values and design tables. A batch of
+  commands is judged by its end result.
+- A file saved with such a dimension opens with the error in the tree and can be corrected there. It used to fail to show,
+  with the previous document still on screen.
+- Parts whose sketches hold a line with no length, such as some imported from SOLIDWORKS, show again. Repeated points in
+  a DXF polyline are left out.
+- The Windows portable zip includes the LICENSE and NOTICE files.
 - Typed sketch dimensions work again. A value typed for a dimension, a sketch fillet or chamfer or a conic turned the box
   red and changed nothing, in 0.7.3 too. The box still takes sums and units, such as 25.4*2, (10+2)/3 or 1in.
 - A number typed over a dimension driven by an equation now replaces the equation, as one Undo step. Before, it was
@@ -60,7 +105,8 @@ formats or commands; files are migrated automatically and the change is listed h
   since. They take back the assembly's own steps only.
 - A recovered assembly keeps the changes its parts' files do not have: saving puts them in a new file beside the assembly
   and names it.
-- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. It replaces no file that is a
+- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. A part changed inside a
+  subassembly is packed as the subassembly's file has it: save the subassembly first. It replaces no file that is a
   part's own, is open or holds something else: it names those files and writes nothing. It packs openswx files only.
 - Closing the tab of a part that has no file of its own yet leaves the open assembly that uses it as it is, and the
   question on closing says so. A damaged part file no longer takes the place of the copy an assembly has. When an assembly
@@ -167,37 +213,20 @@ formats or commands; files are migrated automatically and the change is listed h
 - Contact between faces that wrap round, such as a pin in a hole, is refused with a message that names the contact and
   the bolt connector to use. It could move the pin against its load.
 - A contact study with a component that nothing holds is refused, and a soft spring beside a stiff one no longer is.
+  A part that would tip over, slide or roll away is still not always noticed, so the result and the report of every
+  contact study now say so: check yourself that each part is held.
 - Geometric tolerances show all their decimals, keep the unit they were written in and convert. Older frames keep their
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
 - Unknown units and negative tolerances are refused.
 - Exported drawings always use the document's own unit, for dimensions and tolerances.
-- A study without connectors is refused too when nothing holds one of its components.
-- Contact holds a part only where the two faces lie over each other. A beam that hangs too far over an edge is refused
-  as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
-  away is refused too. The order in which the faces are picked no longer changes the answer.
-- Two loose parts joined by a spring or bolt that would tip over together are refused. The joint held them up as if it
-  was tied to the ground. When one does keep the other from tipping, how far they move no longer depends on the length of
-  the gap between them.
-- Studies with contact, springs or bolts first work out by statics whether the contacts, joints and fixtures can balance
-  the loads on every part, and are refused, naming the part, when they cannot. A side load beside a spring or bolt that
-  only holds along its axis disappeared before, and a large load on a neighbour, or squeezing a part, could excuse a
-  load that tips or rolls it. A wide dome that rocks a little and then stands is no longer refused.
-- The forces of every such study are added up when it is done. When they do not balance the loads it gives an error, for
-  example for a bolt in a hole smaller than the elements, which could report a reaction of 95 N for a load of 10 N.
-- Contact presses evenly on the area that the two faces share, as finely as the mesh is there. It pressed node on node,
-  which gave peaks in the stress: 450 MPa for a block that carries about 125.
-- Loads typed with few decimals, such as 1 N at an angle with three, count as straight when they are as near to
-  it as their decimals allow.
-- Contact is refused between faces that look away from each other, and where the faces first touch at more than 15 degrees,
-  such as a flat bar in a bore or a block on its edge. These gave movements of up to 40 mm.
-- In voxel studies with springs, bolts or contact a load is spread over its face, and acts at the middle of it. It was put
-  on the mesh nodes near the face, so a block on springs with its load to one side leaned up to 25% too little or 5% too
-  much. On a sloping face some of it went to cells that the part barely fills, and a few newtons could move them by many
-  millimetres; where that still happens, the study gives an error.
-- Contact on shallow curves settles, and a contact study that does not settle gives an error instead of a result.
-- A contact study has a warning only when a part balances just because a small rest of its loads is taken for rounding. It
-  names the part and what is left, such as 0.1 N of 100.5 N against 100.4. It replaces the warning on every contact study.
-- A study that runs out of memory says so, and what to change.
+- In the desktop window, the drawing editor's tools no longer lie under the minimize, maximize and close buttons, and
+  they all stay in reach in a narrow window. A title row above them drags the window.
+- Save Drawing saves the drawing that Make Drawing shows. It said the document had no drawing yet. Opening a drawing
+  file now shows the drawing.
+- Help > About gives the version you are running. It said 0.1.
+- A size typed in a feature panel is read as in a sketch dimension: sums and units work, and anything else turns the box
+  red and changes nothing. 12,5 used to be read as 125. The number boxes of the drawing dialogs are read the same way.
+- In a narrow desktop window the search box no longer lies under the window buttons.
 
 ## 0.7.3 (2026-12-24)
 

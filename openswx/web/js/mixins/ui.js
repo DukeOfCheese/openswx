@@ -5,6 +5,38 @@ import { el, escapeHtml, SPECS } from "../propman.js";
 import { menuTree, renderMenu } from "../more.js";
 import { $ } from "../lib/dom.js";
 import { cap } from "../lib/helpers.js";
+import { arithmetic, typedValue } from "../lib/arithmetic.js";
+
+// The number boxes of dialogs (data-read), read as those of the feature panels: each kind's reading and what to ask
+// for. mm: a length (sums and units); size: a length above 0; number: sums only; count: a whole number above 0.
+const BOXES = {
+  mm: [(t) => typedValue(t), "a number"],
+  size: [(t) => { const v = typedValue(t); return v > 0 ? v : null; }, "a number above 0"],
+  number: [arithmetic, "a number"],
+  count: [(t) => { const v = arithmetic(t); return Number.isInteger(v) && v > 0 ? v : null; }, "a whole number above 0"],
+};
+// Writes each box's number into it, for the dialog to take; false (the box marked, with a message beside it) when
+// one holds none
+function readBoxes(box) {
+  box.querySelector(".field-err")?.remove();
+  let first = null;
+  for (const inp of box.querySelectorAll("input[data-read]")) {
+    const [read, wanted] = BOXES[inp.dataset.read], v = read(inp.value);
+    if (v === null) {
+      inp.setAttribute("aria-invalid", "true");
+      first ||= [inp, `${inp.dataset.label}: enter ${wanted}.`];
+    } else {
+      inp.removeAttribute("aria-invalid");
+      if (Number(inp.value) !== v) inp.value = String(v);
+    }
+  }
+  if (!first) return true;
+  const [inp, words] = first, msg = el("div", "field-err", escapeHtml(words));
+  msg.setAttribute("role", "alert");
+  inp.closest(".field, table").after(msg);
+  inp.focus();
+  return false;
+}
 
 // Where each dialog was dragged to, by title, for this page session: a dialog reopens where it was left.
 const dialogOffsets = new Map();
@@ -311,8 +343,9 @@ const MIXIN = {
       b.title = title; b.setAttribute("aria-label", title); b.onclick = () => api.window_control(act); box.append(b);
     }
     document.body.append(box);
-    // the bare bar: the top 30px of the title bar (or of Home, which covers it), not a menu, button or field on it
-    const bare = (e) => e.button === 0 && e.clientY <= 30 && e.target.closest("#titlebar, #home") && !e.target.closest("button, input, a, .menu-root, #searchresults");
+    // the bare bar: the top 30px of the title bar (or of Home or the drawing editor, which cover it), not a menu,
+    // button or field on it
+    const bare = (e) => e.button === 0 && e.clientY <= 30 && e.target.closest("#titlebar, #home, .dw-title") && !e.target.closest("button, input, a, .menu-root, #searchresults");
     document.addEventListener("mousedown", (e) => { if (bare(e) && e.detail === 1) api.window_control("drag"); });
     document.addEventListener("dblclick", (e) => { if (bare(e)) api.window_control("maximize"); });
   },
@@ -590,6 +623,7 @@ const MIXIN = {
       const ok = el("button", "btn primary", "OK"); foot.append(ok);
       ok.onclick = async () => {
         if (ok.disabled) return; // (a double-click, or Enter again while it works: once is enough)
+        if (!readBoxes(box)) return; // (the dialog stays, with what is wrong said beside its box)
         ok.disabled = dialog.busy = true;
         try {
           await onOK();

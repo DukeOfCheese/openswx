@@ -56,6 +56,18 @@ body.win-chrome #titlebar {
   background: #c42b1c;
   color: #fff;
 }
+/* a narrow desktop window: the window buttons take room, so the logo stands alone and the menus sit closer */
+@media (max-width: 1199px) {
+  body.win-chrome .brand-name,
+  body.mac-chrome .brand-name {
+    display: none;
+  }
+  body.win-chrome .menu-root,
+  body.mac-chrome .menu-root {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+}
 body.mac-chrome #titlebar {
   padding-left: 78px; /* (the window's close, minimise and zoom buttons) */
 }
@@ -213,6 +225,7 @@ body.native-menu #menubar {
 }
 #doctitle {
   flex: 1;
+  min-width: 48px; /* (in the desktop app, what is left to drag the window by) */
   text-align: center;
   font-size: 12.5px;
   color: var(--muted);
@@ -222,9 +235,12 @@ body.native-menu #menubar {
 }
 #search {
   position: relative;
+  flex: 0 1 210px; /* (gives way first in a narrow window) */
+  min-width: 110px;
 }
 #cmdsearch {
-  width: 210px;
+  width: 100%;
+  box-sizing: border-box;
   height: 22px;
   border: 1px solid transparent;
   border-radius: 11px;

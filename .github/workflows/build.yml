@@ -56,6 +56,20 @@ jobs:
           for m in openswx_collab_core openswx.collab.doc openswx.collab.commands_collab websockets; do
             grep -q "$m" bundled.txt || { echo "missing from the app: $m"; exit 1; }
           done
+      - name: The packages hold the licence and the notices
+        run: |
+          python - <<'EOF'
+          import glob, sys, zipfile
+          zips = glob.glob("dist/openswx-*.zip")
+          for z in zips:
+              names = zipfile.ZipFile(z).namelist()
+              top = "openswx.app/Contents/Resources/" if "-macos-" in z else "openswx/"
+              for f in ("LICENSE.txt", "NOTICE.txt"):
+                  if top + f not in names:
+                      sys.exit(f"{z} has no {top}{f}")
+          if not zips:
+              sys.exit("no zip was built")
+          EOF
       - name: Check the macOS app and installer
         if: runner.os == 'macOS'
         run: |
@@ -63,6 +77,8 @@ jobs:
           codesign --verify --deep --strict dist/openswx.app
           sudo installer -pkg dist/openswx-*.pkg -target /
           test -x /Applications/openswx.app/Contents/MacOS/openswx
+          test -f /Applications/openswx.app/Contents/Resources/LICENSE.txt
+          test -f /Applications/openswx.app/Contents/Resources/NOTICE.txt
           /usr/local/bin/openswx-cli --help
       - name: Smoke test (a tetrahedral study in the built app)
         run: |
