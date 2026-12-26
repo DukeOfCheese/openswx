@@ -284,7 +284,8 @@ export class Viewport {
       if (this.batches) continue; // (paint() writes them into the batch)
       if (Array.isArray(c)) m.geometry.setAttribute("color", new THREE.Float32BufferAttribute(c.flat(), 3));
       else m.geometry.deleteAttribute("color");
-      for (const mat of [m.material, m.userData.mat]) if (mat) { mat.vertexColors = Array.isArray(c); mat.needsUpdate = true; }
+      const mat = m.userData.mat ?? m.material; // (not zebra's own)
+      mat.vertexColors = Array.isArray(c); mat.needsUpdate = true;
     }
     this.analysisOn = !!colors; this._applyHighlights();
   }
@@ -356,7 +357,7 @@ export class Viewport {
     }
     const drawn = this.batches ? [...this.batches.values()].flatMap((part) => part.body || []) : this.faces.values();
     for (const m of drawn) {
-      if (on) { m.userData.mat ??= m.material; m.material = new THREE.MeshMatcapMaterial({ matcap: this.zebraTex, side: THREE.DoubleSide, clippingPlanes: m.userData.mat.clippingPlanes, vertexColors: m.userData.mat.vertexColors }); }
+      if (on) { m.userData.mat ??= m.material; m.material = new THREE.MeshMatcapMaterial({ matcap: this.zebraTex, side: THREE.DoubleSide, clippingPlanes: m.userData.mat.clippingPlanes, vertexColors: !!this.batches }); }
       else if (m.userData.mat) { m.userData.mat.clippingPlanes = m.material.clippingPlanes; m.material.dispose(); m.material = m.userData.mat; delete m.userData.mat; }
     }
     this.zebraOn = !!on; this._applyHighlights();
@@ -533,12 +534,12 @@ export class Viewport {
     // Hover updates two targets. Component selection updates their whole occurrences.
     const entries = (objects) => changed ? changed.filter((id) => objects.has(id)).map((id) => [id, objects.get(id)]) : objects;
     for (const [id, m] of entries(this.faces)) {
-      const a = m.userData.analysis; // analysis colouring wins over the appearance colour
+      const a = this.zebraOn ? null : m.userData.analysis; // analysis colouring wins over the appearance colour, zebra over both
       const base = this.style === "hlr" || Array.isArray(a) ? 0xffffff : a ?? (this.zebraOn ? 0xffffff : m.userData.base ?? COL.body);
       // Keep the precise face pick visible for mating and measurement.
-      if (isSel("face", id) || this.selFaces.has(id)) paint(m, inPart(id) ? COL.sel : partColor);
-      else if (isHov("face", id) || this.hoverFaces.has(id)) paint(m, tint(COL.hover));
-      else paint(m, inPart(id) ? partColor : base);
+      if (isSel("face", id) || this.selFaces.has(id)) paint(m, inPart(id) ? COL.sel : partColor, a);
+      else if (isHov("face", id) || this.hoverFaces.has(id)) paint(m, tint(COL.hover), a);
+      else paint(m, inPart(id) ? partColor : base, a);
     }
     for (const [id, l] of entries(this.edges)) {
       if (isSel("edge", id)) paint(l, COL.sel);

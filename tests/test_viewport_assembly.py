@@ -246,6 +246,16 @@ vp.setSelection([{kind: "face", id: "Right-1/Face0"}]);
 assert.equal(new THREE.Color(color("Right-1", 0)).g, 0); // (highlighted, each vertex still in its own colour)
 assert.notEqual(color("Right-1", 0), 0xff0000);
 vp.setSelection([]);
+// Zebra's stripes are black and white over them, in either order, and the colours are there again afterwards.
+vp.setZebra(true);
+const white = [0xffffff, 0xffffff, 0xffffff, 0xffffff];
+assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), white);
+vp.setAnalysis({"Left-1/Face0": 0x123456, "Right-1/Face0": [[0,0,1], [1,1,1], [1,0,0], [0,1,0]]});
+assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), white);
+assert.equal(color("Left-1"), 0xffffff);
+vp.setZebra(false);
+assert.equal(color("Left-1"), 0x123456);
+assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), [0x0000ff, 0xffffff, 0xff0000, 0x00ff00]);
 vp.setAnalysis(null);
 assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), [base, base, base, base]);
 assert.deepEqual(geometries(), before);
@@ -306,6 +316,24 @@ for (let i = 1; i < 60; i++) {
     for (const kinds of [["face"], ["edge"], ["vertex"]]) assert.deepEqual(vp.pick(x, y, {kinds}), exhaustive.pick(x, y, {kinds}));
   }
 }
+
+// The same stripes over analysis colours in a small model, whose faces are drawn one by one.
+assert.equal(vp.batches, null);
+const [oneId, one] = [...vp.faces][0], shades = [...Array(one.geometry.attributes.position.count)].map(() => [1, 0, 0]);
+const striped = () => {
+  assert.ok(one.material.isMeshMatcapMaterial);
+  assert.equal(one.material.vertexColors, false);
+  assert.equal(one.material.color.getHex(), 0xffffff);
+};
+vp.setAnalysis({[oneId]: shades});
+vp.setZebra(true);
+striped();
+vp.setAnalysis({[oneId]: shades});
+striped();
+vp.setZebra(false);
+assert.equal(one.material.vertexColors, true);
+vp.setAnalysis(null);
+assert.equal(one.material.vertexColors, false);
 """
     result = subprocess.run(["node", "--input-type=module"], input=script, cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

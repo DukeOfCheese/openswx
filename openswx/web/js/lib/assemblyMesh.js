@@ -49,8 +49,8 @@ function batch(objects, lines) {
 }
 
 // Analysis colours per vertex are multiplied by the colour, as the material does for an object of its own.
-export function paint(obj, hex) {
-  const range = obj.batchRange, analysis = obj.userData.analysis;
+export function paint(obj, hex, analysis = null) {
+  const range = obj.batchRange;
   if (range && range.hex === hex && range.analysis === analysis) return;
   const color = obj.material.color.setHex(hex);
   if (!range) return;
