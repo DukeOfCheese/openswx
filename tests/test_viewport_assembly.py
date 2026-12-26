@@ -223,9 +223,25 @@ vp.applyStyle("shaded_edges");
 assert.equal(material.emissive.getHex(), 0);
 assert.equal(color("Left-1"), base);
 
+// A section view that is turned on meanwhile still cuts the model afterwards.
+vp.renderer = {};
+vp.scene = new THREE.Scene();
+vp.setZebra(true);
+vp.setSection({normal: [0,0,1], origin: [0,0,5]});
+vp.setZebra(false);
+assert.equal(body.material, material);
+assert.equal(material.clippingPlanes.length, 1);
+assert.deepEqual(material.clippingPlanes[0].normal.toArray().map(v => v + 0), [0, 0, -1]);
+vp.setSection(null);
+assert.equal(material.clippingPlanes.length, 0);
+
 vp.setAnalysis({"Left-1/Face0": 0x123456, "Right-1/Face0": [[1,0,0], [0,1,0], [0,0,1], [1,1,1]]});
 assert.equal(color("Left-1"), 0x123456);
 assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), [0xff0000, 0x00ff00, 0x0000ff, 0xffffff]);
+// Another result right after it replaces its colours.
+vp.setAnalysis({"Right-1/Face0": [[0,0,1], [1,1,1], [1,0,0], [0,1,0]]});
+assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), [0x0000ff, 0xffffff, 0xff0000, 0x00ff00]);
+vp.setAnalysis({"Right-1/Face0": [[1,0,0], [0,1,0], [0,0,1], [1,1,1]]});
 vp.setSelection([{kind: "face", id: "Right-1/Face0"}]);
 assert.equal(new THREE.Color(color("Right-1", 0)).g, 0); // (highlighted, each vertex still in its own colour)
 assert.notEqual(color("Right-1", 0), 0xff0000);
@@ -242,8 +258,26 @@ assert.deepEqual(points(), rest.map((v, i) => i % 3 === 1 ? v + 6 : v));
 assert.equal(vp.pick(30, 40).id, "Left-1/Face0");
 vp.setDeformation(null);
 assert.deepEqual(points(), rest);
+// Moved far away, the batch is drawn where it is now: a view of that place alone does not leave it out.
+const left = vp.batches.get("Left-1").body;
+const there = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().makeOrthographic(-10, 10, 70, 50, -100, 100));
+assert.equal(there.intersectsObject(left), false);
+vp.setDeformation({"Left-1/Face0": Array(4).fill([0,60,0])});
+assert.equal(there.intersectsObject(left), true);
+vp.setDeformation(null);
+assert.equal(there.intersectsObject(left), false);
+// Edges come back after a deformed shape, but not in the style that has none.
+assert.equal(vp.groups.edges.visible, true);
+vp.applyStyle("shaded");
+vp.setDeformation({"Left-1/Face0": Array(4).fill([0,6,0])});
+vp.setDeformation(null);
+assert.equal(vp.groups.edges.visible, false);
+vp.applyStyle("shaded_edges");
+let freed = 0;
+left.geometry.addEventListener("dispose", () => freed++);
 vp.setFaceGeometry([{id: "Left-1/Face0", v: [-9,-2,0, -5,-2,0, -9,2,0], t: [0,1,2]}]);
 assert.equal(points().length, 9);
+assert.equal(freed, 1); // (the geometry the result's triangles replace)
 assert.equal(vp.pick(45, 85), null);
 vp.setFaceGeometry(null);
 assert.deepEqual(points(), rest);
