@@ -2,7 +2,7 @@
 
 import * as THREE from "three";
 import { componentOf, selectionComponent } from "./lib/component.js";
-import { buildBatches, paint } from "./lib/assemblyMesh.js";
+import { buildBatches, moveVertices, paint, rebuildBodies } from "./lib/assemblyMesh.js";
 
 // Decode /api/mesh.bin: magic "OSWXMESH", version, header length, compact JSON header in which {"$buf": i}
 // marks the little-endian typed arrays that follow, back to back. Builds the same object setMesh() expects.
@@ -82,6 +82,7 @@ export class Viewport {
     }
     this.faces = new Map(); this.edges = new Map(); this.sketchEnts = []; this.planeObjs = new Map(); this.refObjs = new Map();
     this.pickRuns = { faces: [], edges: [] };
+    this.batches = null; // a large assembly's components, each drawn as one body and one set of lines
     this.style = "shaded_edges";
     this.hover = null; this.selection = [];
     this.selectedParts = new Set();
@@ -114,6 +115,7 @@ export class Viewport {
     this.batches = null;
     const batch = mesh.faces.length + mesh.edges.length > 1000 && mesh.faces.some((f) => f.component);
     for (const g of ["body", "edges", "sketch", "planes"]) this._clear(this.groups[g]);
+    for (const o of [...this.faces.values(), ...this.edges.values()]) dispose(o); // (in batches they are in no group)
     this.faces.clear(); this.edges.clear(); this.sketchEnts = []; this.planeObjs.clear();
     const box = new THREE.Box3();
     for (const f of mesh.faces) {
@@ -180,27 +182,6 @@ export class Viewport {
     this.applyStyle();
     if (this.zebraOn) this.setZebra(true);
     if (this.section) this.setSection(this.section);
-  }
-
-  // Analysis and temporary geometry replace individual materials or vertices.
-  // Restore the original objects for those modes until the next mesh arrives.
-  _individualObjects() {
-    if (!this.batches) return;
-    for (const part of this.batches.values()) {
-      for (const [batch, objects] of [[part.body, part.faces], [part.lines, part.edges]]) {
-        if (!batch) continue;
-        const group = batch.parent;
-        group.remove(batch);
-        for (const obj of objects) {
-          delete obj.batchRange;
-          obj.material.clippingPlanes = batch.material.clippingPlanes;
-          group.add(obj);
-        }
-        batch.geometry.dispose();
-        batch.material.dispose();
-      }
-    }
-    this.batches = null;
   }
 
   _buildPlanes() {
@@ -297,28 +278,24 @@ export class Viewport {
 
   // analysis colours: {faceId: 0xrrggbb} (draft) or {faceId: [[r,g,b] per vertex]} (curvature); null restores
   setAnalysis(colors) {
-    if (colors) this._individualObjects();
     for (const [id, m] of this.faces) {
       const c = colors?.[id];
-      if (Array.isArray(c)) {
-        m.geometry.setAttribute("color", new THREE.Float32BufferAttribute(c.flat(), 3));
-        m.material.vertexColors = true; m.material.color.setHex(0xffffff);
-      } else {
-        m.material.vertexColors = false; m.geometry.deleteAttribute?.("color");
-        m.material.color.setHex(c ?? m.userData.base ?? COL.body);
-      }
       m.userData.analysis = c ?? null;
-      m.material.needsUpdate = true;
+      if (this.batches) continue; // (paint() writes them into the batch)
+      if (Array.isArray(c)) m.geometry.setAttribute("color", new THREE.Float32BufferAttribute(c.flat(), 3));
+      else m.geometry.deleteAttribute("color");
+      for (const mat of [m.material, m.userData.mat]) if (mat) { mat.vertexColors = Array.isArray(c); mat.needsUpdate = true; }
     }
-    this.analysisOn = !!colors; this.dirty = true;
+    this.analysisOn = !!colors; this._applyHighlights();
   }
 
   // temporarily show a different (e.g. refined result) triangulation per face; null restores the model mesh
   setFaceGeometry(faces) {
-    if (faces) this._individualObjects();
     const by = Object.fromEntries((faces || []).map((f) => [f.id, f]));
+    let changed = false;
     for (const [id, m] of this.faces) {
       const f = by[id];
+      changed ||= !!(f || m.userData.origGeo);
       if (f) {
         m.userData.origGeo ??= m.geometry;
         const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.Float32BufferAttribute(f.v, 3)); applyIndex(geo, f.t); geo.computeVertexNormals();
@@ -327,26 +304,36 @@ export class Viewport {
       } else if (m.userData.origGeo) { if (m.geometry !== m.userData.origGeo) m.geometry.dispose(); m.geometry = m.userData.origGeo; delete m.userData.origGeo; }
       delete m.userData.rest;
     }
-    this._indexPicks();
+    if (changed) {
+      this._indexPicks();
+      if (this.batches) { rebuildBodies(this.batches); this._applyHighlights(); }
+    }
     this.dirty = true;
   }
 
   // deformed shape: displace each face's vertices by scale * displacement ({faceId: [[dx,dy,dz] per vertex]})
   setDeformation(disp, scale = 1) {
-    if (disp) this._individualObjects();
+    let changed = false;
     for (const [id, m] of this.faces) {
+      if (!disp && !m.userData.rest) continue;
+      changed = true;
       const pos = m.geometry.getAttribute("position");
       m.userData.rest ??= Float32Array.from(pos.array);
       const d = disp?.[id];
-      for (let i = 0; i < pos.count; i++) {
-        const o = d?.[i] || [0, 0, 0];
+      if (!d) pos.array.set(m.userData.rest);
+      else for (let i = 0; i < pos.count; i++) {
+        const o = d[i] || [0, 0, 0];
         pos.setXYZ(i, m.userData.rest[3 * i] + scale * o[0], m.userData.rest[3 * i + 1] + scale * o[1], m.userData.rest[3 * i + 2] + scale * o[2]);
       }
       pos.needsUpdate = true; m.geometry.computeVertexNormals();
-      m.geometry.computeBoundingBox(); m.geometry.computeBoundingSphere();
+      m.geometry.boundingBox = m.geometry.boundingSphere = null; // (worked out again when asked for)
+      if (!disp) delete m.userData.rest;
     }
-    this._indexPicks();
-    this.groups.edges.visible = !disp; // edges are not deformed: hide them while showing the deformed shape
+    if (changed) {
+      this._indexPicks();
+      if (this.batches) moveVertices(this.batches);
+    }
+    this.groups.edges.visible = !disp && this.style !== "shaded"; // edges are not deformed: hide them while showing the deformed shape
     this.dirty = true;
   }
 
@@ -362,33 +349,34 @@ export class Viewport {
 
   // zebra stripes: a striped matcap shows surface continuity like SOLIDWORKS' Zebra Stripes
   setZebra(on) {
-    if (on) this._individualObjects();
     if (on && !this.zebraTex) {
       const cv = document.createElement("canvas"); cv.width = cv.height = 256; const g = cv.getContext("2d");
       for (let y = 0; y < 256; y += 16) { g.fillStyle = (y / 16) % 2 ? "#111" : "#f4f4f4"; g.fillRect(0, y, 256, 16); }
       this.zebraTex = new THREE.CanvasTexture(cv);
     }
-    for (const m of this.faces.values()) {
-      if (on) { m.userData.mat ??= m.material; m.material = new THREE.MeshMatcapMaterial({ matcap: this.zebraTex, side: THREE.DoubleSide, clippingPlanes: m.userData.mat.clippingPlanes }); }
-      else if (m.userData.mat) { m.material.dispose(); m.material = m.userData.mat; delete m.userData.mat; }
+    const drawn = this.batches ? [...this.batches.values()].flatMap((part) => part.body || []) : this.faces.values();
+    for (const m of drawn) {
+      if (on) { m.userData.mat ??= m.material; m.material = new THREE.MeshMatcapMaterial({ matcap: this.zebraTex, side: THREE.DoubleSide, clippingPlanes: m.userData.mat.clippingPlanes, vertexColors: m.userData.mat.vertexColors }); }
+      else if (m.userData.mat) { m.userData.mat.clippingPlanes = m.material.clippingPlanes; m.material.dispose(); m.material = m.userData.mat; delete m.userData.mat; }
     }
-    this.zebraOn = !!on; this.dirty = true;
+    this.zebraOn = !!on; this._applyHighlights();
   }
 
   // motion playback: move each component's faces/edges by pose * current^-1 (poses are [rotvec, translation])
   setComponentPoses(poses, current) {
-    if (poses) this._individualObjects();
     const M = (x) => { const rv = new THREE.Vector3(x[0], x[1], x[2]), a = rv.length();
       const q = a > 1e-12 ? new THREE.Quaternion().setFromAxisAngle(rv.clone().divideScalar(a), a) : new THREE.Quaternion();
       return new THREE.Matrix4().compose(new THREE.Vector3(x[3], x[4], x[5]), q, new THREE.Vector3(1, 1, 1)); };
     const delta = {};
     for (const [n, x] of Object.entries(poses || {})) if (current[n]) delta[n] = M(x).multiply(M(current[n]).invert());
-    for (const obj of [...this.faces.values(), ...this.edges.values()]) {
-      const comp = componentOf(obj.userData.id), d = delta[comp];
-      obj.matrixAutoUpdate = !d; if (d) obj.matrix.copy(d); else obj.matrix.identity();
-      obj.updateMatrixWorld(true);
+    const place = (obj, d) => { obj.matrixAutoUpdate = !d; if (d) obj.matrix.copy(d); else obj.matrix.identity(); obj.updateMatrixWorld(true); };
+    for (const run of [...this.pickRuns.faces, ...this.pickRuns.edges]) {
+      const d = delta[run.name];
+      if (!d && run.box === run.rest) continue; // (it is where it was)
+      for (const obj of run.objects) place(obj, d);
+      run.box = d ? run.rest.clone().applyMatrix4(d) : run.rest;
     }
-    this._indexPicks();
+    for (const [name, part] of this.batches || []) for (const obj of [part.body, part.lines]) if (obj) place(obj, delta[name]);
     this.dirty = true;
   }
 
@@ -480,15 +468,14 @@ export class Viewport {
     const s = this.style;
     for (const [id, m] of this.faces) {
       m.visible = s !== "wireframe" && this.componentShown(id);
-      m.material.color.setHex(s === "hlr" ? 0xffffff : m.userData.base ?? COL.body);
-      m.material.emissive?.setHex(s === "hlr" ? 0xffffff : 0x000000);
+      (m.userData.mat ?? m.material).emissive.setHex(s === "hlr" ? 0xffffff : 0x000000); // (zebra's own material has none)
     }
     this.groups.edges.visible = s !== "shaded";
     for (const [id, l] of this.edges) { l.material.depthTest = s !== "wireframe"; l.visible = this.componentShown(id); }
     if (this.batches) for (const part of this.batches.values()) {
       if (part.body) {
         part.body.visible = part.faces[0].visible;
-        part.body.material.emissive.copy(part.faces[0].material.emissive);
+        (part.body.userData.mat ?? part.body.material).emissive.copy(part.faces[0].material.emissive);
       }
       if (part.lines) {
         part.lines.visible = part.edges[0].visible;
@@ -547,8 +534,7 @@ export class Viewport {
     const entries = (objects) => changed ? changed.filter((id) => objects.has(id)).map((id) => [id, objects.get(id)]) : objects;
     for (const [id, m] of entries(this.faces)) {
       const a = m.userData.analysis; // analysis colouring wins over the appearance colour
-      const base = this.style === "hlr" ? 0xffffff : Array.isArray(a) ? 0xffffff : a ?? m.userData.base ?? COL.body;
-      if (!m.material.color) continue; // matcap (zebra) material
+      const base = this.style === "hlr" || Array.isArray(a) ? 0xffffff : a ?? (this.zebraOn ? 0xffffff : m.userData.base ?? COL.body);
       // Keep the precise face pick visible for mating and measurement.
       if (isSel("face", id) || this.selFaces.has(id)) paint(m, inPart(id) ? COL.sel : partColor);
       else if (isHov("face", id) || this.hoverFaces.has(id)) paint(m, tint(COL.hover));
@@ -790,27 +776,31 @@ export class Viewport {
       for (const [id, obj] of this[kind]) {
         const name = id.includes("/") ? componentOf(id) : null;
         if (!run || run.name !== name) {
-          run = { name, objects: [], box: new THREE.Box3() };
+          run = { name, objects: [], rest: new THREE.Box3() };
           this.pickRuns[kind].push(run);
         }
         run.objects.push(obj);
         if (!name) continue;
         if (kind === "edges") {
-          run.box.union(edgeBox.setFromArray(obj.userData.pts));
+          run.rest.union(edgeBox.setFromArray(obj.userData.pts));
         } else {
           if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
-          run.box.union(obj.geometry.boundingBox);
+          run.rest.union(obj.geometry.boundingBox);
         }
       }
-      for (const { box, objects } of this.pickRuns[kind]) {
-        if (!objects[0].matrixAutoUpdate) box.applyMatrix4(objects[0].matrixWorld);
+      for (const run of this.pickRuns[kind]) { // (rest: the box where the mesh has it, box: where motion has moved it)
+        const obj = run.objects[0];
+        run.box = obj.matrixAutoUpdate ? run.rest : run.rest.clone().applyMatrix4(obj.matrixWorld);
       }
     }
   }
 
+  // What the region may hit. The boxes are a little larger (a pixel, and a ten-thousandth of their size): a point
+  // exactly on a part's outline must not miss it by a rounding error.
   *_candidates(kind, region) {
+    const pixel = this.viewHeight / this.h, near = new THREE.Box3(), size = new THREE.Vector3();
     for (const { name, box, objects } of this.pickRuns[kind]) {
-      if (name && !region.intersectsBox(box)) continue;
+      if (name && !region.intersectsBox(near.copy(box).expandByScalar(pixel + 1e-4 * box.getSize(size).length()))) continue;
       for (const obj of objects) if (obj.visible) yield obj;
     }
   }
@@ -1053,7 +1043,12 @@ export class Viewport {
     }
   }
 
-  _clear(group) { while (group.children.length) { const o = group.children.pop(); o.traverse?.((x) => { x.geometry?.dispose(); x.material?.dispose?.(); }); } }
+  _clear(group) { while (group.children.length) { const o = group.children.pop(); o.traverse?.(dispose); } }
+}
+
+// (mat, origGeo: what zebra stripes and a result's triangles stand in for)
+function dispose({ geometry, material, userData }) {
+  for (const x of [geometry, material, userData?.mat, userData?.origGeo]) x?.dispose?.();
 }
 
 function segDistT(px, py, ax, ay, bx, by) {

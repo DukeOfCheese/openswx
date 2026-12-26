@@ -13,7 +13,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
-- Large assemblies orbit, highlight and select much faster, and use less graphics memory.
+- Large assemblies orbit, highlight and select much faster, and use less graphics memory. Dragging a component, motion,
+  zebra stripes, analysis colours and the section view are faster in them too.
+- Zebra stripes stay black and white when the mouse moves over the model or something is selected. They used to take on
+  the colours of the parts. What is selected is still highlighted.
 - Hidden components can no longer be highlighted or selected through their edges and corners.
 - **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
   This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
@@ -22,6 +25,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- Zebra stripes turned off while a section view is on leave the model cut. It was drawn whole again.
 - A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
   the drawing's title block showed that one (Part1, say) after it was closed and opened again. A file saved that way is
   put right by saving it once more. A component inserted from such a file is named after the file too.

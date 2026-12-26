@@ -158,12 +158,120 @@ function checkBatches() {
   assert.equal(vp.batches.get(front).body.visible, false);
   assert.equal(vp.pick(100, 104).id, back + "/Edge0");
   vp.setHiddenComponents([]);
-  vp.setAnalysis({[front + "/Face0"]: 0x123456});
-  assert.equal(vp.groups.body.children[0].material.color.getHex(), 0x123456);
-  assert.equal(vp.groups.edges.children.length, edges.length);
-  assert.equal(vp.pick(100, 100).id, front + "/Face0");
 }
 checkBatches();
+
+// Two plates of one face each (the second at x 5..9), and enough edges to be drawn in batches.
+function plates() {
+  const plate = (name, x) => ({component: name, id: name + "/Face0", v: [x,-2,0, x+4,-2,0, x+4,2,0, x,2,0], t: [0,1,2, 0,2,3]});
+  vp.setMesh({faces: [plate("Left-1", -9), plate("Right-1", 5)],
+    edges: Array.from({length: 1001}, (_, i) => ({id: "Right-1/Edge" + i, p: [5,-2,0, 9,-2,0]}))});
+}
+const drawn = () => [...vp.groups.body.children, ...vp.groups.edges.children];
+const geometries = () => drawn().map(o => o.geometry);
+const color = (name, i = 0) => new THREE.Color().fromBufferAttribute(vp.batches.get(name).body.geometry.attributes.color, i).getHex();
+const at = {"Left-1": [0,0,0,0,0,0], "Right-1": [0,0,0,0,0,0]};
+vp.camera = new THREE.OrthographicCamera(-10, 10, 10, -10, -100, 100);
+vp.camera.position.z = 20;
+vp.camera.updateMatrixWorld();
+
+// A drag moves the component's batch: nothing is split, built again or uploaded again.
+plates();
+const before = geometries();
+assert.equal(before.length, 3);
+const versions = () => geometries().flatMap(g => Object.values(g.attributes).map(a => a.version));
+const uploaded = versions();
+vp.setComponentPoses({"Right-1": [0,0,0,-3,5,0]}, at);
+assert.deepEqual(geometries(), before);
+assert.deepEqual(versions(), uploaded);
+const { body, lines } = vp.batches.get("Right-1");
+assert.deepEqual(new THREE.Vector3().setFromMatrixPosition(body.matrixWorld).toArray(), [-3, 5, 0]);
+assert.deepEqual(lines.matrixWorld.toArray(), body.matrixWorld.toArray());
+assert.ok(vp.batches.get("Left-1").body.matrixAutoUpdate);
+assert.equal(vp.pick(170, 100), null);
+assert.equal(vp.pick(140, 50).id, "Right-1/Face0"); // (its place in the picture: x 4, y 5)
+assert.equal(vp.pick(140, 70).kind, "edge");
+vp.setSelection([{kind: "component", id: "Right-1"}]);
+assert.notEqual(color("Right-1"), color("Left-1"));
+vp.setSelection([]);
+compare();
+// Another one is moved in the next frame: the first is back where it was.
+vp.setComponentPoses({"Left-1": [0,0,Math.PI/2,0,0,0]}, at);
+assert.equal(vp.pick(170, 100).id, "Right-1/Face0");
+assert.equal(vp.pick(100, 170).id, "Left-1/Face0");
+compare();
+vp.setComponentPoses(null, {});
+assert.equal(vp.pick(30, 100).id, "Left-1/Face0");
+assert.deepEqual(geometries(), before);
+compare();
+
+// Zebra stripes and analysis colours are drawn by the batches, and leave them as they were.
+const material = body.material, base = color("Left-1");
+vp.zebraTex = new THREE.Texture();
+vp.setZebra(true);
+assert.ok(vp.groups.body.children.every(m => m.material.isMeshMatcapMaterial));
+assert.equal(color("Left-1"), 0xffffff);
+vp.setHover({kind: "face", id: "Left-1/Face0"});
+assert.notEqual(color("Left-1"), 0xffffff);
+vp.setHover(null);
+assert.equal(color("Left-1"), 0xffffff);
+vp.applyStyle("hlr"); // (a style chosen meanwhile is there afterwards)
+vp.setZebra(false);
+assert.equal(body.material, material);
+assert.equal(material.emissive.getHex(), 0xffffff);
+vp.applyStyle("shaded_edges");
+assert.equal(material.emissive.getHex(), 0);
+assert.equal(color("Left-1"), base);
+
+vp.setAnalysis({"Left-1/Face0": 0x123456, "Right-1/Face0": [[1,0,0], [0,1,0], [0,0,1], [1,1,1]]});
+assert.equal(color("Left-1"), 0x123456);
+assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), [0xff0000, 0x00ff00, 0x0000ff, 0xffffff]);
+vp.setSelection([{kind: "face", id: "Right-1/Face0"}]);
+assert.equal(new THREE.Color(color("Right-1", 0)).g, 0); // (highlighted, each vertex still in its own colour)
+assert.notEqual(color("Right-1", 0), 0xff0000);
+vp.setSelection([]);
+vp.setAnalysis(null);
+assert.deepEqual([0, 1, 2, 3].map(i => color("Right-1", i)), [base, base, base, base]);
+assert.deepEqual(geometries(), before);
+
+// A deformed shape and a result's own triangles change the vertices of the batch, and it is put back.
+const points = () => [...vp.batches.get("Left-1").body.geometry.attributes.position.array];
+const rest = points();
+vp.setDeformation({"Left-1/Face0": [[0,6,0], [0,6,0], [0,6,0], [0,6,0]]});
+assert.deepEqual(points(), rest.map((v, i) => i % 3 === 1 ? v + 6 : v));
+assert.equal(vp.pick(30, 40).id, "Left-1/Face0");
+vp.setDeformation(null);
+assert.deepEqual(points(), rest);
+vp.setFaceGeometry([{id: "Left-1/Face0", v: [-9,-2,0, -5,-2,0, -9,2,0], t: [0,1,2]}]);
+assert.equal(points().length, 9);
+assert.equal(vp.pick(45, 85), null);
+vp.setFaceGeometry(null);
+assert.deepEqual(points(), rest);
+assert.equal(vp.pick(45, 85).id, "Left-1/Face0");
+assert.equal(color("Left-1"), base);
+assert.equal(drawn().length, 3);
+
+// The next mesh lets go of all of it, zebra's spare materials too.
+vp.setZebra(true);
+let gone = 0;
+const held = [...drawn().flatMap(o => [o.geometry, o.material, o.userData.mat]), ...[...vp.faces.values(), ...vp.edges.values()].flatMap(o => [o.geometry, o.material])].filter(Boolean);
+for (const x of held) x.addEventListener("dispose", () => { x.gone ||= ++gone; });
+vp.zebraOn = false;
+plates();
+assert.equal(gone, held.length);
+
+// A ray along the very outline of a part: the box must not be what misses it. Turned views, where the corner's
+// place on the screen is rounded.
+vp.setMesh(collapsed);
+for (let i = 1; i < 60; i++) {
+  vp.camera.quaternion.setFromEuler(new THREE.Euler(0.11 * i, 0.07 * i, 0));
+  vp.camera.position.set(0, 0, 20).applyQuaternion(vp.camera.quaternion);
+  vp.camera.updateMatrixWorld();
+  for (const edge of vp.edges.values()) {
+    const [x, y] = vp.toScreen(edge.userData.pts.slice(0, 3));
+    for (const kinds of [["face"], ["edge"], ["vertex"]]) assert.deepEqual(vp.pick(x, y, {kinds}), exhaustive.pick(x, y, {kinds}));
+  }
+}
 """
     result = subprocess.run(["node", "--input-type=module"], input=script, cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

@@ -2,7 +2,10 @@
 // line segments per occurrence. Faces retain separate vertices at sharp edges.
 import * as THREE from "three";
 
-function batch(objects, lines) {
+const WHITE = [1, 1, 1];
+
+// One geometry for all the objects. Each remembers its vertices in it, to be painted there.
+function merge(objects, lines) {
   let vertices = 0, indices = 0;
   for (const { geometry } of objects) {
     const count = geometry.attributes.position.count;
@@ -24,7 +27,8 @@ function batch(objects, lines) {
       }
     } else {
       normals.set(geo.attributes.normal.array, offset * 3);
-      for (const i of geo.index.array) index[next++] = offset + i;
+      const own = geo.index.array;
+      for (let i = 0; i < own.length; i++) index[next++] = offset + own[i];
     }
     obj.batchRange = { colors, offset, count: pos.count };
     offset += pos.count;
@@ -34,18 +38,51 @@ function batch(objects, lines) {
   if (normals) geo.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
   geo.setAttribute("color", colors);
   geo.setIndex(new THREE.BufferAttribute(index, 1));
-  const mat = objects[0].material.clone();
+  return geo;
+}
+
+function batch(objects, lines) {
+  const geo = merge(objects, lines), mat = objects[0].material.clone();
   mat.color.setHex(0xffffff);
   mat.vertexColors = true;
   return lines ? new THREE.LineSegments(geo, mat) : new THREE.Mesh(geo, mat);
 }
 
+// Analysis colours per vertex are multiplied by the colour, as the material does for an object of its own.
 export function paint(obj, hex) {
+  const range = obj.batchRange, analysis = obj.userData.analysis;
+  if (range && range.hex === hex && range.analysis === analysis) return;
   const color = obj.material.color.setHex(hex);
-  if (!obj.batchRange) return;
-  const { colors, offset, count } = obj.batchRange;
-  for (let i = offset; i < offset + count; i++) colors.setXYZ(i, color.r, color.g, color.b);
+  if (!range) return;
+  Object.assign(range, { hex, analysis });
+  const { colors, offset, count } = range, own = Array.isArray(analysis) ? analysis : [];
+  for (let i = 0, k = 3 * offset; i < count; i++) {
+    const c = own[i] || WHITE;
+    colors.array[k++] = color.r * c[0]; colors.array[k++] = color.g * c[1]; colors.array[k++] = color.b * c[2];
+  }
   colors.needsUpdate = true;
+}
+
+// The faces' vertices have moved (a deformed shape).
+export function moveVertices(parts) {
+  for (const { body, faces } of parts.values()) {
+    if (!body) continue;
+    for (const name of ["position", "normal"]) {
+      const all = body.geometry.attributes[name];
+      for (const f of faces) all.array.set(f.geometry.attributes[name].array, 3 * f.batchRange.offset);
+      all.needsUpdate = true;
+    }
+    body.geometry.boundingSphere = null; // (worked out again when it is drawn)
+  }
+}
+
+// The faces have other vertices (a result's own triangles). They have to be painted again.
+export function rebuildBodies(parts) {
+  for (const { body, faces } of parts.values()) {
+    if (!body) continue;
+    body.geometry.dispose();
+    body.geometry = merge(faces, false);
+  }
 }
 
 export function buildBatches(groups, runs) {

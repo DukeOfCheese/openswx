@@ -188,6 +188,52 @@ def test_component_selection_in_tree_and_view(page, tmp_path, count):
     assert selected.count() == 0 and page.evaluate("T.colors", last) == base
 
 
+def test_dragging_a_component_keeps_a_large_assembly_in_batches(page, tmp_path):
+    """The dragged component is one of the bodies drawn: it moves, and is picked, where the mouse takes it, and
+    nothing is drawn or uploaded piece by piece, neither then nor after zebra stripes."""
+    from build123d import Box
+    from openswx.core.document import PartDocument
+    from openswx.core.features import encode_shape
+
+    part = PartDocument("Block")
+    part.add_feature("import", {"brep": encode_shape(Box(10, 10, 10))})
+    components = [{"name": f"Block-{i + 1}", "part": part.to_dict(), "fixed": i == 0,
+                   "x": [0, 0, 0, 20 * (i % 10), 20 * (i // 10), 0]} for i in range(60)]
+    path = tmp_path / "Floating.oswasm"
+    path.write_text(json.dumps({"format": "openswx-assembly", "version": 1, "name": path.stem, "components": components}))
+    assert page.evaluate("p => T.open(p)", str(path))["ok"]
+    page.wait_for_function("app.model.name === 'Floating' && app.vp.faces.size === 360 && !app.refreshing")
+    page.evaluate("""() => {
+        const v = app.vp;
+        v._setView("front", false);
+        v.zoomFit(false);
+        T.drawn = () => { v.renderer.render(v.scene, v.camera); const i = v.renderer.info; return [i.render.calls, i.memory.geometries]; };
+    }""")
+    box = page.locator("#view").bounding_box()
+
+    def screen(x, y):
+        sx, sy, _ = page.evaluate("p => app.vp.toScreen(p)", [x, y, 5])
+        return sx, sy
+
+    def picked(x, y):
+        return page.evaluate("p => app.vp.pick(...p)?.id.split('/')[0]", list(screen(x, y)))
+
+    before = page.evaluate("T.drawn()")
+    (x0, y0), (x1, y1) = screen(20, 20), screen(30, 30)  # (Block-12, to between four others)
+    page.mouse.move(box["x"] + x0, box["y"] + y0)
+    page.mouse.down()
+    page.mouse.move(box["x"] + x1, box["y"] + y1, steps=4)
+    assert picked(30, 30) == "Block-12" and picked(18, 18) is None
+    assert page.evaluate("T.drawn()") == before
+    page.mouse.up()
+    page.wait_for_function("Math.abs(app.model.components[11].pose[3] - 30) < 1 && !app.refreshing")
+    assert picked(30, 30) == "Block-12"
+    page.evaluate("app.toggleZebra()")
+    assert page.evaluate("T.drawn()") == before
+    page.evaluate("app.toggleZebra()")
+    assert page.evaluate("T.drawn()") == before
+
+
 def test_component_tools_use_the_highlighted_occurrences(page):
     """Two picks on one occurrence and a tree row with the same leaf name give exactly two targets."""
     calls = page.evaluate("""async () => {
