@@ -920,8 +920,9 @@ class _Builder:
         """Whether a face on the surface `idx` has a loop of one closed edge: its seam is still to be added."""
         for t, r in self.nodes.values():
             if t == 14 and r["surface"] == idx:
-                loop = r["loop"]
-                while loop:
+                loop, seen = r["loop"], set()
+                while loop and loop not in seen:  # (a damaged file can point back)
+                    seen.add(loop)
                     lr = self.node(loop)[1]
                     if lr["fin"] and self.node(lr["fin"])[1]["forward"] == lr["fin"] and self.node(lr["fin"])[1]["edge"]:
                         return True

@@ -341,6 +341,9 @@ def test_only_a_blend_between_closed_edges_is_made_longer(fins, rings):
         for k, fin in enumerate(loop):
             nodes[fin] = (17, {"forward": loop[(k + 1) % len(loop)], "edge": 30})
     assert _Builder._between_rings(SimpleNamespace(nodes=nodes, node=nodes.get), 5) is rings
+    last = 1 + len(fins)
+    nodes[last] = (15, {**nodes[last][1], "next": 2})  # (a damaged file, whose last loop points back at the first)
+    assert _Builder._between_rings(SimpleNamespace(nodes=nodes, node=nodes.get), 5) is rings
 
 
 @pytest.mark.parametrize("at", [15.3, 28.2, 50.0, 85.7])
