@@ -1,12 +1,13 @@
 """Application-level commands (same registry as session.py, which re-exports them): document recovery."""
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 
 from openswx.system import recovery, shareask, shares
 from openswx.core import sources
-from openswx.core.document import DocumentError, PartDocument
+from openswx.core.document import DocumentError, PartDocument, sizes_judged_later
 from openswx.session import APP, command
 
 __all__ = ["list_recovered", "recover_document", "discard_recovered", "save_diagnostic_report", "batch", "start_job", "job_status", "cancel_job", "import_sw_configurations", "agent_connection_info"]
@@ -123,6 +124,8 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
     sources_back = sources.keep()
     active = APP.active
     results = []
+    states = {id(d): (d, d.state) for d in APP.documents.values() if hasattr(d, "size_fault_since")}
+    later = sizes_judged_later if atomic else contextlib.nullcontext  # (linked values: judged together, at the end)
     try:
         for i, c in enumerate(commands):
             refusal = S.view_only_refusal(c["name"])  # (each command as if called alone: view-only mode's gate)
@@ -138,12 +141,19 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
                         raise S.CommandError(waiting["message"])
                 S._TL.in_batch = True
                 try:
-                    results.append(S.COMMANDS[c["name"]]["fn"](**args))
+                    with later():
+                        results.append(S.COMMANDS[c["name"]]["fn"](**args))
                 finally:
                     S._TL.in_batch = False
             except (S.CommandError, TypeError) as exc:
                 raise DocumentError(f"command {i + 1} ({c['name']}) failed: {exc}"
                                     + ("; nothing was changed" if atomic else f"; the {i} before it were kept")) from exc
+            for d in APP.documents.values():  # (one opened or made by this command: as it came)
+                if hasattr(d, "size_fault_since"):
+                    states.setdefault(id(d), (d, d.state))
+        for d, was in states.values() if atomic else ():
+            if APP.name_of(d) is not None and (problem := d.size_fault_since(was)):
+                raise DocumentError(f"{problem}, after all {len(commands)} commands; nothing was changed")
     except DocumentError:
         if atomic:
             APP.documents.clear()

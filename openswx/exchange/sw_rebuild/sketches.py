@@ -219,6 +219,8 @@ def _sketch_dimensions(sk: dict, data: dict, pid: dict, line_ids: dict, arc_ids:
             except Exception:
                 continue
             match = next((v for v in values if abs(got - v) <= 1e-6 * max(1.0, abs(v))), None)
+            if match is not None and probe.size_problem(d, match):
+                break  # (of a line with no length: nothing to drive)
             if match is not None and not any(sorted(o["refs"]) == sorted(d["refs"]) for o in out):
                 out.append({**d, "value": match})
                 break

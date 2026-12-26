@@ -6,6 +6,27 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Changed
+
+- **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
+  This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
+  way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.
+
+### Fixed
+
+- Undoing, deleting, suppressing or editing a feature gives back the part as it was before it. When two surfaces nearly
+  coincided, the next feature could lose most of the part, and the wrong volume was shown without a warning.
+- Interference checks, section views, drawings, comparing documents, assembly cuts and inserted parts no longer change the
+  parts they use. After an interference check of two nearly coinciding parts, the next feature could lose most of a part,
+  and a second check could give another answer.
+- More SOLIDWORKS parts keep their editable features when they open, and some open in seconds instead of minutes.
+
+## 0.8.0 (2026-12-26)
+
+Typed sketch dimensions work again, open documents and the parts of assemblies are kept when names, tabs or files clash,
+and openswx asks before it reads files on a network share. Study results, toolpaths, cut lists and tolerances are
+corrected, large assemblies are much faster, and openswx starts with less memory.
+
 ### Added
 
 - **Files on network shares.** When a file uses parts on a network share you have not allowed, openswx asks first: open
@@ -18,9 +39,6 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
-- **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
-  This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
-  way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.
 - An agent's files get an ending that belongs to their format, and an agent cannot change a file's ending when it
   renames it. G-code can end in .nc, .ngc, .gcode, .tap, .cnc, .txt and a few others. Your own exports are not limited.
 - Agent permissions and the agent workspace cover commands, batches, jobs and the files documents name. An open
@@ -39,6 +57,15 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A dimension that cannot be a size is refused with a message, and the part stays as it was. A length, radius or diameter
+  must be above 0, a distance 0 or more, and an angle 0 to 180 degrees. Before, -5 wrecked the part without a word, and 0
+  stopped the view. This also holds for equations, global variables, configuration values and design tables. A batch of
+  commands is judged by its end result.
+- A file saved with such a dimension opens with the error in the tree and can be corrected there. It used to fail to show,
+  with the previous document still on screen.
+- Parts whose sketches hold a line with no length, such as some imported from SOLIDWORKS, show again. Repeated points in
+  a DXF polyline are left out.
+- The Windows portable zip includes the LICENSE and NOTICE files.
 - Typed sketch dimensions work again. A value typed for a dimension, a sketch fillet or chamfer or a conic turned the box
   red and changed nothing, in 0.7.3 too. The box still takes sums and units, such as 25.4*2, (10+2)/3 or 1in.
 - A number typed over a dimension driven by an equation now replaces the equation, as one Undo step. Before, it was
@@ -63,7 +90,8 @@ formats or commands; files are migrated automatically and the change is listed h
   since. They take back the assembly's own steps only.
 - A recovered assembly keeps the changes its parts' files do not have: saving puts them in a new file beside the assembly
   and names it.
-- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. It replaces no file that is a
+- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. A part changed inside a
+  subassembly is packed as the subassembly's file has it: save the subassembly first. It replaces no file that is a
   part's own, is open or holds something else: it names those files and writes nothing. It packs openswx files only.
 - Closing the tab of a part that has no file of its own yet leaves the open assembly that uses it as it is, and the
   question on closing says so. A damaged part file no longer takes the place of the copy an assembly has. When an assembly
@@ -113,12 +141,6 @@ formats or commands; files are migrated automatically and the change is listed h
 - More SOLIDWORKS and Parasolid parts open with the right shape: trimmed curves and faces follow the saved direction and
   units, fillets that cross a seam or run along part of a closed curve are complete, and spherical and ring-shaped faces
   use the right side. A damaged trim gives a warning and no longer stops the file from opening. (Thanks to @gsibley.)
-- Undoing, deleting, suppressing or editing a feature gives back the part as it was before it. When two surfaces nearly
-  coincided, the next feature could lose most of the part, and the wrong volume was shown without a warning.
-- Interference checks, section views, drawings, comparing documents, assembly cuts and inserted parts no longer change the
-  parts they use. After an interference check of two nearly coinciding parts, the next feature could lose most of a part,
-  and a second check could give another answer.
-- More SOLIDWORKS parts keep their editable features when they open, and some open in seconds instead of minutes.
 - openswx sets much less memory aside when it starts, about 750 MB less on a computer with 16 processor threads.
   `OPENBLAS_NUM_THREADS` sets the number of maths threads yourself; the default is at most 4.
 - Large assemblies are much faster to open, mate, solve, move and undo.
@@ -182,6 +204,14 @@ formats or commands; files are migrated automatically and the change is listed h
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
 - Unknown units and negative tolerances are refused.
 - Exported drawings always use the document's own unit, for dimensions and tolerances.
+- In the desktop window, the drawing editor's tools no longer lie under the minimize, maximize and close buttons, and
+  they all stay in reach in a narrow window. A title row above them drags the window.
+- Save Drawing saves the drawing that Make Drawing shows. It said the document had no drawing yet. Opening a drawing
+  file now shows the drawing.
+- Help > About gives the version you are running. It said 0.1.
+- A size typed in a feature panel is read as in a sketch dimension: sums and units work, and anything else turns the box
+  red and changes nothing. 12,5 used to be read as 125. The number boxes of the drawing dialogs are read the same way.
+- In a narrow desktop window the search box no longer lies under the window buttons.
 
 ## 0.7.3 (2026-12-24)
 

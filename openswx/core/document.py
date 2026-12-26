@@ -1,20 +1,22 @@
 """Part document: ordered feature tree with parametric rebuild, rollback, suppression and undo."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import hashlib
 import json
 import re
+import threading
 import time
 from pathlib import Path
 
 from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, feature_param_path, get_path, is_expr, parse_target, set_path
 from openswx.core import naming, sources
-from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, build, mass_properties
+from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, build, end_condition_name, mass_properties
 from openswx.core.geom import edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
-from openswx.core.sketch import Sketch, SketchError, dim_name
+from openswx.core.sketch import SizeError, Sketch, SketchError, dim_name, size_text
 
 from openswx.system import shares, snapshots  # noqa: E402
 
@@ -160,6 +162,38 @@ def _sub_all(obj, pat, new: str):
 
 class DocumentError(ValueError):
     pass
+
+
+# feature dimensions that are sizes: above 0 (a depth only where the end condition uses it)
+_FEATURE_SIZES = {"extrude": ("depth",), "cut_extrude": ("depth",), "hole": ("diameter", "depth"),
+                  "fillet": ("radius",), "chamfer": ("distance",)}
+
+
+_LATER = threading.local()
+
+
+@contextlib.contextmanager
+def sizes_judged_later():
+    """For edits that belong together (an atomic batch): sizes may be impossible on the way. The caller judges the
+    end with `size_fault_since`."""
+    was, _LATER.on = _judged_later(), True
+    try:
+        yield
+    finally:
+        _LATER.on = was
+
+
+def _judged_later() -> bool:
+    return getattr(_LATER, "on", False)
+
+
+def _feature_size_problem(ftype: str, params: dict, path: str, value, units: str = "mm") -> str | None:
+    """Why `value` cannot be this feature dimension's size, or None (also for one that is not a plain size)."""
+    if path not in _FEATURE_SIZES.get(ftype, ()) or not isinstance(value, (int, float)) or value > 0:
+        return None
+    if path == "depth" and end_condition_name(params.get("end_condition", "Blind")) != "Blind":
+        return None
+    return f"{path} cannot be {size_text(value, units)}: it must be greater than 0"
 
 
 
@@ -498,18 +532,18 @@ class PartDocument(sources.HasPath):
     def edit_feature(self, name: str, params: dict, replace: bool = False) -> dict:
         feat = self.find(name)
         self._checkpoint()
-        old = copy.deepcopy(feat["params"])
+        old, before = copy.deepcopy(feat["params"]), self.state
         params = copy.deepcopy(params)
         if feat["type"] == "sketch" and "sketch" in params:
             params["sketch"] = _sketch_input(params["sketch"])
         feat["params"] = self._stored_refs(feat["type"], params if replace else {**feat["params"], **params})
         self.rebuild()
-        err = self.state.get(feat["name"], {}).get("error")
-        if err:
+        err = self.state.get(feat["name"], {}).get("error")  # (its own error always refuses: these are new parameters)
+        if problem := f"{feat['name']}: {err}" if err else self._edit_problem(feat["name"], before):
             feat["params"] = old
             self._undo.pop()
             self.rebuild()
-            raise DocumentError(f"{feat['name']}: {err}")
+            raise DocumentError(problem)
         return feat
 
     def edit_sketch(self, name: str, fn) -> dict:
@@ -518,8 +552,9 @@ class PartDocument(sources.HasPath):
         if feat["type"] != "sketch":
             raise DocumentError(f"{name} is not a sketch")
         self._checkpoint()
-        old = copy.deepcopy(feat["params"])
+        old, before = copy.deepcopy(feat["params"]), self.state
         sk = Sketch(feat["params"].get("sketch"))
+        sk.units = self.units
         try:
             result = fn(sk)
             sk.solve()
@@ -528,12 +563,11 @@ class PartDocument(sources.HasPath):
             raise DocumentError(str(exc)) from exc
         feat["params"]["sketch"] = sk.to_dict()
         self.rebuild()
-        err = self.state.get(feat["name"], {}).get("error")
-        if err:
+        if problem := self._edit_problem(feat["name"], before):
             feat["params"] = old
             self._undo.pop()
             self.rebuild()
-            raise DocumentError(f"{name}: {err}")
+            raise DocumentError(problem)
         return {"result": result, "status": sk.status}
 
     def delete_feature(self, name: str, with_children: bool = True) -> list[str]:
@@ -617,11 +651,15 @@ class PartDocument(sources.HasPath):
         self.rebuild()
 
     def set_variable(self, name: str, expression) -> None:
-        if not name.isidentifier():
+        self.set_variables({name: expression})
+
+    def set_variables(self, values: dict) -> None:
+        """Set global variables together. Refused when a dimension that follows them would no longer be a size."""
+        if not all(name.isidentifier() for name in values):
             raise DocumentError("global variable names must be identifiers (letters, digits, _)")
         self._checkpoint()
-        old = dict(self.variables)
-        self.variables[name] = str(expression)
+        old, before = dict(self.variables), self.state
+        self.variables.update({name: str(expression) for name, expression in values.items()})
         try:
             Evaluator(self.variables)
         except EquationError as exc:
@@ -629,6 +667,55 @@ class PartDocument(sources.HasPath):
             self._undo.pop()
             raise DocumentError(str(exc)) from exc
         self.rebuild()
+        if problem := self._edit_problem(None, before):
+            self.variables = old
+            self._undo.pop()
+            self.rebuild()
+            raise DocumentError(problem)
+
+    def size_fault_since(self, before: dict, edited: str | None = None) -> str | None:
+        """What went wrong with a size since `before` (the `state` of then), or None: a dimension that is no size, in
+        any feature (by its equations), or a line that lost its length. A feature that had an error is not counted."""
+        for n, st in self.state.items():
+            was = before.get(n, {})
+            if was.get("error"):
+                continue
+            if st.get("size_fault"):
+                return f"{n}: {st['error']}" if n == edited else f"{n} would fail: {st['error']}"
+            for eid, problem in st.get("collapsed", {}).items():
+                if eid not in was.get("collapsed", {}):
+                    return f"{n}: {problem}"
+        return None
+
+    def _edit_problem(self, name: str | None, before: dict) -> str | None:
+        """Why an edit (of the feature `name`) is refused after its rebuild, or None. A feature that had an error may
+        still have it, or show a size fault next: a file with several faults is repaired one by one."""
+        st = self.state.get(name, {})
+        err, was = st.get("error"), before.get(name, {}).get("error")
+        if st.get("size_fault") and _judged_later():
+            return None
+        if err and not (was and (st.get("size_fault") or err == was)):
+            return f"{name}: {err}"
+        return None if _judged_later() else self.size_fault_since(before, name)
+
+    def _check_size(self, target: str, value) -> None:
+        """Refuse a value (or a formula, by what it gives now) that cannot be the size of `target`."""
+        if is_expr(value) and _judged_later():
+            return
+        feat, (kind, slot) = self._target_slot(target)
+        try:
+            ev = Evaluator(self.variables)
+            ev.values.update(self.dim_values)
+            v = ev.eval(value)
+        except (ValueError, ArithmeticError, TypeError):  # (no value yet: the rebuild says why)
+            return
+        units = "mm" if is_expr(value) else self.units  # (a formula is in mm whatever the document shows)
+        if kind == "dim":
+            problem = Sketch(feat["params"].get("sketch")).size_problem(slot, v, units)
+        else:
+            problem = _feature_size_problem(feat["type"], feat["params"], slot, v, units)
+        if problem:
+            raise DocumentError(f"{feat['name']}: {problem}")
 
     def delete_variable(self, name: str) -> None:
         if name not in self.variables:
@@ -651,19 +738,19 @@ class PartDocument(sources.HasPath):
         """Drive a dimension/parameter by an equation, e.g. set_equation('D1@Sketch1', '"width"/2')."""
         feat, (kind, slot) = self._target_slot(target)
         expr = expression if str(expression).strip().startswith("=") else "=" + str(expression)
+        self._check_size(target, expr)
         self._checkpoint()
-        old = copy.deepcopy(feat["params"])
+        old, before = copy.deepcopy(feat["params"]), self.state
         if kind == "dim":
             slot["expr"] = expr
         else:
             set_path(feat["params"], slot, expr)
         self.rebuild()
-        err = self.state.get(feat["name"], {}).get("error")
-        if err:
+        if problem := self._edit_problem(feat["name"], before):
             feat["params"] = old
             self._undo.pop()
             self.rebuild()
-            raise DocumentError(f"{feat['name']}: {err}")
+            raise DocumentError(problem)
 
     def clear_equation(self, target: str) -> None:
         """Remove the equation driving a dimension/parameter, which keeps the value the equation gives now. When the
@@ -683,7 +770,9 @@ class PartDocument(sources.HasPath):
             ev = Evaluator(self.variables)
             ev.values.update(self.dim_values)
             value = ev.eval(expr)
-        except EquationError as exc:
+            if problem := Sketch(feat["params"].get("sketch")).size_problem(slot, value) if kind == "dim" else None:
+                raise SizeError(problem)
+        except (ValueError, ArithmeticError, TypeError) as exc:  # (an unknown name, the root of a negative number, 1/0)
             if kind != "dim" or expr is own:
                 raise DocumentError(f"{target} has no value to keep: {exc}") from exc
             value = slot["value"]  # (the size it had before the equation)
@@ -714,10 +803,12 @@ class PartDocument(sources.HasPath):
         if not formula:
             try:
                 value = float(value)
-            except ValueError:
+            except (TypeError, ValueError):
                 raise DocumentError(f"{value!r} is not a number; a formula starts with '='") from None
         if configurations is not None and not configurations:
             raise DocumentError("choose at least one configuration")
+        self._check_size(target, value)
+        was_state = self.state
         before = {n: self._effective_config(n)["values"].get(key, base) for n in configurations or []}
         own = [n for n, c in self.configurations.items() if key in c.get("values", {})]
         old, old_values = copy.deepcopy(feat["params"]), {n: dict(c.get("values", {})) for n, c in self.configurations.items()}
@@ -750,9 +841,8 @@ class PartDocument(sources.HasPath):
                         notes.append(f"{key} no longer follows its equation ({was}) in {n}.")
                     self.configurations[n].setdefault("values", {})[key] = value
             self.rebuild()
-            err = self.state.get(feat["name"], {}).get("error")
-            if err:
-                raise DocumentError(f"{feat['name']}: {err}")
+            if problem := self._edit_problem(feat["name"], was_state):
+                raise DocumentError(problem)
         except (SketchError, KeyError, DocumentError) as exc:
             feat["params"] = old
             for n, values in old_values.items():
@@ -887,12 +977,20 @@ class PartDocument(sources.HasPath):
         override (the configuration then uses the base value)."""
         self._config(config)
         k = self._config_key(target)
+        if value is not None:
+            self._check_size(k, value)
         self._checkpoint()
+        old, before = dict(self.configurations[config]["values"]), self.state
         if value is None:
             self.configurations[config]["values"].pop(k, None)
         else:
             self.configurations[config]["values"][k] = value
         self.rebuild()
+        if problem := self._edit_problem(None, before):
+            self.configurations[config]["values"] = old
+            self._undo.pop()
+            self.rebuild()
+            raise DocumentError(problem)
 
     def get_design_table(self) -> dict:
         """The design table: the stored one, or one made from the configurations (a column per overridden
@@ -931,6 +1029,10 @@ class PartDocument(sources.HasPath):
                 keys.append(("state", self.find(col[7:])["name"]))
             else:
                 keys.append(("value", self._config_key(col)))
+        for row in rows:
+            for (kind, key), cell in zip(keys, row.get("values", [])):
+                if kind == "value" and str(row["name"]).strip() and cell is not None and str(cell).strip():
+                    self._check_size(key, cell)
         self._checkpoint()
         made = []
         for row in rows:
@@ -1116,6 +1218,9 @@ class PartDocument(sources.HasPath):
                     continue
                 reuse = False
                 was = ctx.body
+                for path in _FEATURE_SIZES.get(f["type"], ()):
+                    if problem := _feature_size_problem(f["type"], params, path, params.get(path)):
+                        raise SizeError(problem)
                 before = build(ctx, f["type"], params, f["name"])  # (the features before keep their bodies as they are)
                 if ctx.body is not None and ctx.body is not was:  # persistent face names (openswx/core/naming.py)
                     sks = [(s, *ctx.sketches[s]) for s in consumed_sketches(f) if s in ctx.sketches]
@@ -1127,11 +1232,13 @@ class PartDocument(sources.HasPath):
                     _keep_solved(f, params["sketch"], ev)
                 state[f["name"]] = {"status": "ok", **ctx.info.get(f["name"], {})}
             except (FeatureError, SketchError, KeyError, ValueError, EquationError) as exc:
-                state[f["name"]] = {"status": "error", "error": str(exc)}
+                state[f["name"]] = {"status": "error", "error": str(exc),
+                                    **({"size_fault": True} if isinstance(exc, SizeError) else {})}
             except Exception as exc:  # kernel failures
                 state[f["name"]] = {"status": "error", "error": f"geometry kernel error: {exc}"}
             if key is not None:
-                solved = copy.deepcopy(params["sketch"]) if f["type"] == "sketch" and params else None
+                built = f["type"] == "sketch" and state[f["name"]]["status"] == "ok"
+                solved = copy.deepcopy(params["sketch"]) if built else None
                 cache[key] = (_ctx_copy(ctx), dict(state[f["name"]]), dict(ev.values), solved)
             bodies.append((f["name"], ctx.body))
         self.ctx, self.state, self.dim_values = ctx, state, dict(ev.values)
@@ -1176,7 +1283,7 @@ class PartDocument(sources.HasPath):
                 "status": st.get("status"), "error": st.get("error"), "sketch_state": st.get("sketch_state"),
                 "absorbed_by": (absorbers.get(f["name"]) or [None])[0],
                 # (sketches: shown or hidden in the graphics area; None for features that are not sketches)
-                "hidden": self.sketch_hidden(f["name"], absorbers) if f["name"] in self.ctx.sketches else None,
+                "hidden": self.sketch_hidden(f["name"], absorbers) if f["name"] in self.ctx.sketches or f["name"] in self.ctx.broken else None,
                 "rolled_back": self.rollback is not None and i >= self.rollback,
                 # (an imported SOLIDWORKS body: why its feature history was not rebuilt)
                 **({"history_not_rebuilt": f["params"]["history_not_rebuilt"]}
@@ -1299,16 +1406,23 @@ class PartDocument(sources.HasPath):
     def sketch_overlays(self) -> list[dict]:
         out = []
         absorbers = self._absorbers()
-        for name, (sk, plane) in self.ctx.sketches.items():
+        for name, (sk, plane) in {**self.ctx.sketches, **self.ctx.broken}.items():
             st = sk.status.get("entities", {})
             ents = []
+            gone = sk.collapsed()
             for eid, e in sk.entities.items():
+                if eid in gone:
+                    continue
                 if e["type"] == "point":
                     p = plane.from_local_coords(_v(sk.coords(e["p"])))
                     ents.append({"id": eid, "label": sk.label(eid), "type": "point", "p": [p.X, p.Y, p.Z], "state": st.get(eid)})
                     continue
                 from openswx.core.sketch import _entity_edges
-                for edge in _entity_edges(sk, e, plane):
+                try:
+                    edges = _entity_edges(sk, e, plane)
+                except Exception:  # (no curve, such as an arc of radius 0: the rest is still shown)
+                    continue
+                for edge in edges:
                     n = 2 if edge.geom_type.name.lower() == "line" else (12 if e["type"] == "text" else 48)
                     pts = [edge.position_at(t / (n - 1)) for t in range(n)]
                     ents.append({"id": eid, "label": sk.label(eid), "type": e["type"], "construction": e.get("construction", False),

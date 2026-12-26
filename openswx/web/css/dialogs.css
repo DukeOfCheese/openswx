@@ -156,6 +156,15 @@
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
+.field input[aria-invalid],
+.dw-bom input[aria-invalid] {
+  border: 1px solid var(--cancel);
+  box-shadow: 0 0 0 1px var(--cancel);
+}
+.field-err {
+  color: var(--cancel);
+  margin: 2px 0 6px;
+}
 .field input[type="checkbox"],
 .field input[type="radio"] {
   height: auto;
@@ -329,6 +338,25 @@
 .dw-pane.hidden {
   display: none;
 }
+/* desktop app: the window's own buttons are at the top, so the tools start below a title row (as #titlebar) */
+.dw-title {
+  display: none;
+  flex: none;
+  height: 30px;
+  line-height: 30px;
+  padding: 0 142px;
+  background: var(--chrome);
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.win-chrome .dw-title,
+body.mac-chrome .dw-title {
+  display: block;
+}
 .dw-bar {
   display: flex;
   align-items: center;
@@ -340,6 +368,8 @@
   color: var(--text);
 }
 .dw-btn {
+  flex: none;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -377,16 +407,18 @@
   background: var(--chrome-2);
   margin: 0 4px;
 }
-.dw-grow {
-  flex: 1;
-}
 .dw-hint {
+  flex: 1 1 320px; /* (its width never follows its words, so the tools do not move as the hint changes) */
+  min-width: 0;
+  text-align: right;
+  line-height: 14px;
   color: var(--muted);
   font: 12px var(--font);
   margin-right: 8px;
 }
 .dw-host {
   flex: 1;
+  min-height: 0;
   overflow: auto;
   display: flex;
   align-items: center;
@@ -397,7 +429,7 @@
   max-width: 100%;
   max-height: 100%;
   width: auto;
-  height: calc(100vh - 80px);
+  height: 100%;
   aspect-ratio: 1.414;
   background: #fff;
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
@@ -461,10 +493,8 @@
   border: 1px solid #888;
   border-radius: 2px;
 }
-.dw-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.dw-group:not(.hidden) {
+  display: contents; /* (its tools wrap with the others) */
 }
 .dw-tabs {
   display: flex;

@@ -382,6 +382,10 @@
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
+.pm-row input[aria-invalid] {
+  border-color: var(--cancel);
+  box-shadow: 0 0 0 1px var(--cancel);
+}
 .pm-icobtn {
   width: 26px;
   height: 24px;

@@ -61,6 +61,7 @@ class Ctx:
     body: Shape | None = None
     planes: dict = field(default_factory=lambda: dict(STD_PLANES))
     sketches: dict = field(default_factory=dict)  # name -> (Sketch, Plane)
+    broken: dict = field(default_factory=dict)  # the same for sketches with an error: shown, not built on
     tools: dict = field(default_factory=dict)  # feature name -> list[(op, Shape)]
     info: dict = field(default_factory=dict)  # feature name -> extra status
     axes: dict = field(default_factory=dict)  # reference axis name -> Axis
@@ -114,8 +115,7 @@ def resolve_plane(ctx: Ctx, spec) -> Plane:
 def sketch_line_ref(ctx: Ctx, spec: str) -> tuple[str, str]:
     """`Sketch1/<label or id>` -> (sketch name, the item's id in that sketch)."""
     sk_name, ent = spec.split("/", 1)
-    if sk_name not in ctx.sketches:
-        raise FeatureError(f"unknown sketch {sk_name}")
+    _sketch(ctx, sk_name)
     return sk_name, ctx.sketches[sk_name][0].resolve(ent)
 
 
@@ -192,6 +192,8 @@ def resolve_direction(ctx: Ctx, spec) -> Vector:
 
 
 def _sketch(ctx: Ctx, name: str):
+    if name in ctx.broken:
+        raise FeatureError(f"{name} has an error: correct that first")
     if name not in ctx.sketches:
         raise FeatureError(f"unknown sketch {name!r}")
     return ctx.sketches[name]

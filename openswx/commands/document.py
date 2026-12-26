@@ -593,8 +593,8 @@ def save_drawing_document(path: str | None = None) -> dict:
     that was opened on this document is never written over."""
     import os
     d = APP.active_doc
-    if not getattr(d, "drawing", None):
-        raise DocumentError("this document has no drawing yet (start one with drawing_new)")
+    if not getattr(d, "drawing", None) and d.body is None:  # (with a body, the automatic drawing can be saved as it is)
+        raise DocumentError("this document has nothing to draw yet: add a feature or start a drawing with drawing_new")
     if not getattr(d, "path", None):
         raise DocumentError("save the part / assembly first: the drawing refers to its file")
     model = Path(d.path).resolve()
@@ -604,7 +604,7 @@ def save_drawing_document(path: str | None = None) -> dict:
     except ValueError:  # another drive: keep the full path
         ref = str(model)
     from openswx.system import safefile
-    safefile.write_text(dp, json.dumps({"format": "openswx-drawing", "version": 1, "model": ref, "drawing": d.drawing}, indent=1))
+    safefile.write_text(dp, json.dumps({"format": "openswx-drawing", "version": 1, "model": ref, "drawing": d.drawing or {}}, indent=1))
     d.drawing_path = str(dp)
     return {"saved": str(dp), "model": str(model)}
 

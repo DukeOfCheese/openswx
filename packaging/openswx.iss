@@ -17,7 +17,7 @@
 
 #define AppName "openswx"
 #ifndef AppVersion
-  #define AppVersion "0.7.3"
+  #define AppVersion "0.8.0"
 #endif
 #define SourceDir "..\dist\openswx"
 #define LauncherDir "..\build-new\launcher"
@@ -62,7 +62,8 @@ Source: "{#LauncherDir}\openswx.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#LauncherDir}\openswx-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}"; DestName: "NOTICE.txt"; Flags: ignoreversion
-Source: "{#SourceDir}\*"; DestDir: "{#RuntimeDir}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; (the two at the top of the app folder are for the portable zip; packages' own licence files deeper down stay)
+Source: "{#SourceDir}\*"; Excludes: "\LICENSE.txt,\NOTICE.txt"; DestDir: "{#RuntimeDir}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{#RuntimeDir}"
