@@ -1,19 +1,17 @@
-"""The hand-off pack holds only what its run wrote, scripts hear export warnings, part names in any script export, and
-side folders a killed program left are removed."""
+"""The hand-off pack holds only what its run wrote, scripts hear export warnings, part names in any script export."""
+import collections
 import json
 import math
-import os
 import struct
-import time
 import warnings
 import zipfile
+from xml.etree import ElementTree
 
 import pytest
 
 from openswx import session as S
 
 NAME = "\u6e1b\u901f\u6a5f"  # a part name outside Latin-1 (CJK)
-DAY = 86400
 
 
 def cube(name, side=10.0):
@@ -135,57 +133,147 @@ def test_stl_triangles_face_outwards_on_curved_and_placed_faces(tmp_path):
     assert v == pytest.approx(2 * math.pi * (10 ** 2 - 4 ** 2) * 5, rel=5e-3)  # (flat triangles on a curve)
 
 
-# ------------------------------------------------------------------------------------------------ side folders
+# ------------------------------------------------------------------------------------------------ split bodies
 
-def left_over(folder, files=("Block.step", "check.step"), age=2 * DAY, hexes="0123456789ab"):
-    side = folder / f".openswx-{hexes}"
-    side.mkdir()
-    for name in files:
-        (side / name).write_text("half written", encoding="utf-8")
-    then = time.time() - age
-    os.utime(side, (then, then))
-    return side
-
-
-@pytest.mark.parametrize("name", ["new.step", "new.stl"])
-def test_an_old_side_folder_is_removed_by_the_next_write(tmp_path, name):
-    cube("Block")
-    old = left_over(tmp_path)
-    S.export_file(str(tmp_path / name))
-    assert not old.exists() and (tmp_path / name).is_file()
+def stl_triangles(path):
+    """(corners, normal) of every triangle of a binary STL, coordinates rounded to 0.0001 mm."""
+    data = path.read_bytes()
+    out = []
+    for i in range(struct.unpack_from("<I", data, 80)[0]):
+        v = struct.unpack_from("<12f", data, 84 + 50 * i)
+        out.append(([tuple(round(x, 4) for x in v[k:k + 3]) for k in (3, 6, 9)], v[:3]))
+    return out
 
 
-def test_other_folders_are_left_alone(tmp_path):
-    cube("Block")
-    kept = [left_over(tmp_path, age=DAY / 2, hexes="a" * 12),             # not old enough
-            left_over(tmp_path, files=("notes.txt",), hexes="b" * 12),    # a file we do not name
-            left_over(tmp_path, hexes="c" * 13),                          # not our pattern
-            left_over(tmp_path, hexes="project")]
-    nested = left_over(tmp_path, files=(), hexes="d" * 12)
-    (nested / "more.step").mkdir()
-    then = time.time() - 2 * DAY
-    os.utime(nested, (then, then))
-    S.export_file(str(tmp_path / "new.step"))
-    assert all(p.is_dir() for p in [*kept, nested])
-    assert (kept[1] / "notes.txt").is_file()
+def open_edges(triangles):
+    """How many edges are not matched by the same edge run the other way."""
+    runs = collections.Counter((c[k], c[(k + 1) % 3]) for c, _ in triangles for k in range(3))
+    return sum(max(0, n - runs[(b, a)]) for (a, b), n in runs.items())
 
 
-def test_a_linked_side_folder_is_not_followed(tmp_path):
-    cube("Block")
-    theirs = tmp_path / "theirs"
-    theirs.mkdir()
-    (theirs / "drawing.step").write_text("keep", encoding="utf-8")
-    then = time.time() - 2 * DAY
-    os.utime(theirs, (then, then))
-    link = tmp_path / "out" / ".openswx-0123456789ab"
-    link.parent.mkdir()
-    if os.name == "nt":
-        import _winapi
-        _winapi.CreateJunction(str(theirs), str(link))
-    else:
-        link.symlink_to(theirs, target_is_directory=True)
-    S.export_file(str(tmp_path / "out" / "new.step"))
-    assert (theirs / "drawing.step").read_text(encoding="utf-8") == "keep" and link.exists()
+def body_on(triangles, axis, at, side):
+    """The triangles of the body on one side (-1 or 1) of the cut at coordinate `at` of `axis`: those there, and
+    of the cut face the copy that faces away from that body."""
+    def of(t):
+        d = sum(c[axis] for c in t[0]) / 3 - at
+        return d * side > 0 if abs(d) > 1e-3 else t[1][axis] * side < 0
+    return [t for t in triangles if of(t)]
+
+
+def split_box(name="Split"):
+    cube(name)
+    S.reference_plane("Front", offset=4)
+    S.split_body(tool="Plane1")
+
+
+def check_split_box(path):
+    triangles = stl_triangles(path)
+    assert len(triangles) == 24 and open_edges(triangles) == 0
+    for side in (-1, 1):
+        body = body_on(triangles, 2, 4.0, side)
+        assert len(body) == 12 and open_edges(body) == 0
+    assert stl_volume(path)[1] == pytest.approx(1000.0, rel=1e-6)
+
+
+def test_stl_of_a_split_part_has_the_cut_face_on_both_bodies(tmp_path):
+    split_box()
+    S.export_file(str(tmp_path / "sp.stl"))
+    check_split_box(tmp_path / "sp.stl")
+
+
+def test_stl_of_a_cylinder_split_through_its_axis(tmp_path):
+    S.new_part("Rod")
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_circle(sk, [0, 0], 10.0)
+    S.extrude(sk, 5.0)
+    S.split_body(tool="Right")
+    S.export_file(str(tmp_path / "rod.stl"))
+    triangles = stl_triangles(tmp_path / "rod.stl")
+    assert open_edges(triangles) == 0
+    for side in (-1, 1):
+        body = body_on(triangles, 0, 0.0, side)
+        assert body and open_edges(body) == 0
+    assert stl_volume(tmp_path / "rod.stl")[1] == pytest.approx(math.pi * 10 ** 2 * 5, rel=5e-3)
+
+
+def test_stl_of_an_assembly_with_a_split_part(tmp_path):
+    split_box()
+    S.new_assembly("Both")
+    S.insert_component("Split", [0, 0, 0])
+    S.insert_component("Split", [40, 0, 0])
+    S.export_file(str(tmp_path / "both.stl"))
+    triangles = stl_triangles(tmp_path / "both.stl")
+    assert len(triangles) == 48 and open_edges(triangles) == 0
+    assert stl_volume(tmp_path / "both.stl")[1] == pytest.approx(2000.0, rel=1e-6)
+
+
+def test_the_pack_stl_of_a_split_part(tmp_path):
+    split_box()
+    S.export_handoff_pack(str(tmp_path / "pack"), formats=["stl"])
+    check_split_box(tmp_path / "pack" / "Split.stl")
+
+
+def test_3mf_of_a_split_part_has_the_cut_face_on_both_bodies(tmp_path):
+    split_box()
+    S.export_file(str(tmp_path / "sp.3mf"))
+    with zipfile.ZipFile(tmp_path / "sp.3mf") as z:
+        model = ElementTree.fromstring(z.read(next(n for n in z.namelist() if n.endswith(".model"))))
+    total = 0.0
+    meshes = [e for e in model.iter() if e.tag.endswith("}mesh")]
+    assert len(meshes) == 2
+    for mesh in meshes:
+        v = [tuple(float(e.get(k)) for k in "xyz") for e in mesh.iter() if e.tag.endswith("}vertex")]
+        triangles = [([v[int(e.get(k))] for k in ("v1", "v2", "v3")], None)
+                     for e in mesh.iter() if e.tag.endswith("}triangle")]
+        assert len(triangles) == 12 and open_edges(triangles) == 0
+        for (a, b, c), _ in triangles:
+            total += (a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2])
+                      + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6
+    assert total == pytest.approx(1000.0, rel=1e-6)
+
+
+# ------------------------------------------------------------------------------------------------ companion files
+
+def check_pack(result, out, wanted):
+    named = [f["file"] for f in result["files"]]
+    assert set(wanted) <= set(named) and len(named) == len(set(named))
+    with zipfile.ZipFile(result["zip"]) as z:
+        assert sorted(z.namelist()) == sorted([*named, "manifest.json"])
+    assert all((out / n).is_file() for n in named)
+    assert not [p.name for p in out.iterdir() if p.name.startswith(".")]
+
+
+def test_the_pack_holds_the_bin_file_a_gltf_writes(tmp_path):
+    cube("Pk")
+    out = tmp_path / "pack"
+    out.mkdir()
+    (out / "Old.bin").write_text("an earlier run", encoding="utf-8")
+    (out / "Pk.bin").write_text("an earlier run", encoding="utf-8")
+    r = S.export_handoff_pack(str(out), formats=["gltf", "glb"])
+    check_pack(r, out, ["Pk.gltf", "Pk.bin", "Pk.glb"])
+    assert "Old.bin" not in [f["file"] for f in r["files"]]
+    said = json.loads((out / "Pk.gltf").read_text(encoding="utf-8"))
+    buffer = said["buffers"][0]
+    assert buffer["uri"] == "Pk.bin" and (out / "Pk.bin").stat().st_size == buffer["byteLength"]
+
+
+def test_the_pack_holds_every_file_a_plugin_format_writes(tmp_path, monkeypatch):
+    from openswx.exchange import formats
+
+    def writer(body, path):
+        from pathlib import Path
+        Path(path).write_text("main", encoding="utf-8")
+        Path(path).with_suffix(".mtl").write_text("companion", encoding="utf-8")
+        (Path(path).parent / "textures").mkdir()
+        (Path(path).parent / "textures" / "a.tex").write_text("texture", encoding="utf-8")
+
+    spec = formats.FileFormat("demo", "Demo", (".demo",), export=True, writer=writer, plugin="test")
+    real = formats.by_id
+    monkeypatch.setattr(formats, "by_id", lambda i: spec if i == "demo" else real(i))
+    cube("Pk")
+    out = tmp_path / "pack"
+    r = S.export_handoff_pack(str(out), formats=["demo"])
+    check_pack(r, out, ["Pk.demo", "Pk.mtl", "textures/a.tex"])
 
 
 # ------------------------------------------------------------------------------------------------ download

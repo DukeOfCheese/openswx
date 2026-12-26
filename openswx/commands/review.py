@@ -384,10 +384,14 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     custom properties, for assemblies the BOM (CSV), for sheet metal the flat pattern (DXF), the requirements
     check - and manifest.json listing what is there (a file's "warning" says what is wrong or left out of it).
     The .zip holds what this run wrote, not other files already in the folder. Files are named after the document."""
+    import os
+    import shutil
     import zipfile
+    from uuid import uuid4
 
     from openswx import session as S
     from openswx.core.assembly import _file_name
+    from openswx.system import safefile
     doc = APP.active_doc
     out = Path(folder)
     out.mkdir(parents=True, exist_ok=True)
@@ -396,15 +400,31 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     def attempt(label, fn):
         try:
             p = fn()
-            p, said = p if isinstance(p, tuple) else (p, None)
             if p:
-                files.append({"file": Path(p).name, "what": label, **({"warning": said} if said else {})})
+                files.append({"file": Path(p).name, "what": label})
         except Exception as exc:  # noqa: BLE001 - one export failing must not lose the rest
             skipped.append({"what": label, "reason": str(exc)})
 
     def model(fmt):
-        p = out / f"{name}.{'igs' if fmt == 'iges' else fmt}"
-        return p, S.export_file.__wrapped__(str(p), fmt).get("warning")
+        # written into an empty folder first, so that every file the format writes is known (gltf has a .bin beside
+        # it, a plugin's format whatever it likes) and none that was there before is taken for one
+        side = out / f".openswx-{uuid4().hex[:12]}"
+        os.mkdir(side)
+        try:
+            main = side / f"{name}.{'igs' if fmt == 'iges' else fmt}"
+            said = S.export_file.__wrapped__(str(main), fmt).get("warning")
+            written = sorted((f for f in side.rglob("*") if f.is_file()), key=lambda f: (f != main, f))
+            places = [(f, out / f.relative_to(side)) for f in written]
+            for _, place in places:  # (all of them, before any is moved)
+                place.parent.mkdir(parents=True, exist_ok=True)
+                safefile.check_writable(place)
+            for f, place in places:
+                safefile._replace(f, Path(os.path.realpath(place)))
+                entry = {"file": place.relative_to(out).as_posix(), "what": f"model ({fmt})",
+                         **({"warning": said} if said and f == main else {})}
+                files[:] = [e for e in files if e["file"] != entry["file"]] + [entry]
+        finally:
+            shutil.rmtree(side, ignore_errors=True)
 
     for fmt in formats or ["step"]:
         attempt(f"model ({fmt})", lambda fmt=fmt: model(fmt))

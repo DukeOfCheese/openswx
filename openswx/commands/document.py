@@ -706,8 +706,6 @@ def export_file(path: str, format: str | None = None) -> dict:
         raise DocumentError(f"nothing to export: the assembly has surfaces and no solid, which {spec.name} cannot hold")
     from openswx.system import safefile
     safefile.check_writable(path)  # (several writers below only return False, or nothing, when they cannot write)
-    from openswx.exchange.file_check import remove_left_overs
-    remove_left_overs(Path(path).parent)
     ok, said = True, None
     if spec.plugin:
         try:

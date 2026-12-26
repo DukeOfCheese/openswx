@@ -15,18 +15,15 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
-import re
 import shutil
-import stat
 import tempfile
-import time
 from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
 from openswx.core.document import DocumentError
 
-__all__ = ["readable", "write_step", "write_3mf", "write_stl", "remove_left_overs"]
+__all__ = ["readable", "write_step", "write_3mf", "write_stl"]
 
 READ_BACK_LIMIT = 10_000_000  # bytes of a STEP file (about two seconds to read)
 FIT = 1e-4  # mm: how close a surface made for the file stays to the one it stands for
@@ -180,21 +177,28 @@ def write_stl(shape, path) -> None:
     import numpy as np
     from nanocct.BRep import BRep_Tool
     from nanocct.BRepMesh import BRepMesh_IncrementalMesh
-    from nanocct.TopAbs import TopAbs_REVERSED
+    from nanocct.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from nanocct.TopExp import TopExp_Explorer
     from nanocct.TopLoc import TopLoc_Location
+    from nanocct import TopoDS
     from openswx.system import safefile
     BRepMesh_IncrementalMesh(shape.wrapped, 0.01, True, 0.1, True)
     triangles = []
-    for face in shape.faces():
+    # every use of a face, not every face once (shape.faces()): two bodies of a split part share the cut face, and
+    # each needs it, turned its own way
+    walk = TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+    while walk.More():
+        face = TopoDS.Face(walk.Current())
+        walk.Next()
         loc = TopLoc_Location()
-        mesh = BRep_Tool.Triangulation_s(face.wrapped, loc)
+        mesh = BRep_Tool.Triangulation_s(face, loc)
         if mesh is None:
             continue
         trsf = loc.Transformation()
         nodes = [mesh.Node(i).Transformed(trsf) for i in range(1, mesh.NbNodes() + 1)]
         nodes = np.array([(p.X(), p.Y(), p.Z()) for p in nodes])
         corners = np.array([(t.Value(1), t.Value(2), t.Value(3)) for t in mesh.Triangles()], int).reshape(-1, 3) - 1
-        if face.wrapped.Orientation() == TopAbs_REVERSED:
+        if face.Orientation() == TopAbs_REVERSED:
             corners = corners[:, [0, 2, 1]]
         triangles.append(nodes[corners])
     v = np.concatenate(triangles) if triangles else np.zeros((0, 3, 3))
@@ -208,29 +212,6 @@ def write_stl(shape, path) -> None:
                          + records.tobytes())
 
 
-def remove_left_overs(folder) -> None:
-    """Remove the side folders (see _beside) a killed program left in `folder` more than a day ago. Only a folder
-    with our exact name holding nothing but files of the kinds written through one; links are not followed, and only
-    those files and the then empty folder are removed."""
-    def plain(st) -> bool:  # (not a link, nor a junction or other Windows reparse point)
-        return not (stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400)
-
-    with contextlib.suppress(OSError):
-        for side in Path(folder).iterdir():
-            if not re.fullmatch(r"\.openswx-[0-9a-f]{12}", side.name):
-                continue
-            with contextlib.suppress(OSError):
-                st = os.lstat(side)
-                if not (stat.S_ISDIR(st.st_mode) and plain(st)) or time.time() - st.st_mtime < 86400:
-                    continue
-                files = list(side.iterdir())
-                if all(f.suffix.lower() in (".step", ".stp", ".3mf") and stat.S_ISREG((s := os.lstat(f)).st_mode)
-                       and plain(s) for f in files):
-                    for f in files:
-                        f.unlink()
-                    side.rmdir()
-
-
 @contextlib.contextmanager
 def _beside(path):
     """A file to write in place of `path`: it takes `path`'s place when the block ends without an error, else `path`
@@ -238,7 +219,6 @@ def _beside(path):
     from openswx.system import safefile
     safefile.check_writable(path)
     target = Path(os.path.realpath(path))  # (through a link: the file it points to is written)
-    remove_left_overs(target.parent)
     folder = target.parent / f".openswx-{uuid4().hex[:12]}"
     try:
         os.mkdir(folder)  # (not tempfile: on Windows it takes a refusal for a name in use, and tries for ever)
