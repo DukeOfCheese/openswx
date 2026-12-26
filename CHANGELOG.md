@@ -6,6 +6,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+## 0.8.0 (2026-12-26)
+
 Typed sketch dimensions work again, open documents and the parts of assemblies are kept when names, tabs or files clash,
 and openswx asks before it reads files on a network share. Study results, toolpaths, cut lists and tolerances are
 corrected, large assemblies are much faster, and openswx starts with less memory.
