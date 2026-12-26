@@ -67,7 +67,7 @@ def build_intersect(ctx: Ctx, p: dict, name: str) -> None:
     if not regions:
         raise FeatureError("the bodies and surfaces do not enclose any region")
     regions.sort(key=lambda s: tuple(round(c, 6) for c in s.center()))
-    ctx.info[name] = {"regions": [{"index": i, "volume": integrals.volume(s), "center": list(s.center())} for i, s in enumerate(regions)]}
+    ctx.info[name] = {"regions": [{"index": i, "volume": integrals.known_volume(s), "center": list(s.center())} for i, s in enumerate(regions)]}
     drop = {int(i) for i in p.get("exclude", [])}
     keep = [s for i, s in enumerate(regions) if i not in drop]
     if not keep:

@@ -312,7 +312,7 @@ List current faces and edges with ids (Face0.., Edge0..), type, a point on each,
 get_mass_properties()
 ```
 
-Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass, inertia tensor at the centre of mass, bounding box and topology counts. When faces of an imported body do not fit together its volume cannot be told: volume, mass, surface area, centre and inertia are then null, and "warning" says why. A "warning" beside a number says by how much it can be out.
+Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass, inertia tensor at the centre of mass, bounding box and topology counts. When faces of an imported body do not fit together its volume cannot be told: volume, mass, surface area, centre and inertia are then null, and "warning" says why. A "warning" beside a number says by how much it can be out, or which components of an assembly it only holds an estimate for.
 
 ### `list_end_conditions` *(read-only)*
 
@@ -3062,7 +3062,7 @@ Sustainability: carbon footprint (kg CO2e), total energy (MJ) and water (L) of t
 compare_documents(a: str, b: str | None = None)
 ```
 
-What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass and surface area (and a part's bounding box). For parts it also gives the volume of material added and removed. identical: none of these differ.
+What changed between two versions of a design. `a`, `b`: open documents by name or .oswprt / .oswasm files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with what is open). Reports features (or components and mates) added, removed and changed - with the parameters that differ - plus the change in volume, mass and surface area (and a part's bounding box). For parts it also gives the volume of material added and removed. A volume or mass that is not known is null, with a warning in measures. identical: none of these differ.
 
 ### `check_requirements` *(read-only)*
 

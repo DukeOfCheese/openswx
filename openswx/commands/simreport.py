@@ -78,12 +78,12 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
                                          f"{_num(m.get('yield_strength') or m.get('tensile_strength') or 'not known')}"
                                          f"{' MPa' if m.get('yield_strength') or m.get('tensile_strength') else ''}")
                     for n, m in parts_]
-        grams = doc.mass_properties()["mass"]
+        mp = doc.mass_properties()
     else:
         from openswx.core.features import mass_properties
         material = [("Material", mat.get("name") or "(none)"), ("Elastic modulus", f"{_num(mat.get('elastic_modulus'))} MPa"),
                     ("Poisson ratio", _num(mat.get("poisson")))]
-        grams = mass_properties(doc.body, mat.get("density", 1000.0))["mass"]
+        mp = mass_properties(doc.body, mat.get("density", 1000.0))
     kind = r.get("mesh") or "voxel (hexahedral, finite-cell)"
     if kind.startswith("tetrahedral"):
         about = ("Quadratic tetrahedra that follow the faces: peak stresses at fillets and holes are resolved as the "
@@ -124,7 +124,8 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
     if png:
         parts.append(f"<img alt='model' src='data:image/png;base64,{png}'>")
     parts += ["<h2>Model</h2>", _table([("Document", doc.name), *material, *strength,
-                                        ("Mass", "not known" if grams is None else f"{_num(grams, 6)} g"),
+                                        ("Mass", ("not known" if mp["mass"] is None else f"{_num(mp['mass'], 6)} g")
+                                         + (f". {mp['warning']}" if mp.get("warning") else "")),
                                         ("Volume", f"{_num(r.get('mesh_volume'), 6)} mm3 (as meshed)")]),
               "<h2>Study</h2>", _table(fixtures + loads or [("", "no fixtures or loads recorded")]),
               "<h2>Mesh</h2>", _table([("Mesh", kind), ("Element size", f"{_num(r.get('element_size'))} mm"), ("Elements", r.get("elements")),

@@ -21,7 +21,7 @@ def _virtual_component(shape, base: str, description: str, properties: dict | No
         doc.properties[k] = str(v)
     doc.add_feature("import", {"brep": encode_shape(shape)})
     comp = asm.insert(doc, None, fixed=True)
-    return {"component": comp.name, "volume": integrals.volume(shape), "assembly": asm.summary()}
+    return {"component": comp.name, "volume": integrals.known_volume(shape), "assembly": asm.summary()}
 
 
 def _filleted_path(points, bend_radius: float):

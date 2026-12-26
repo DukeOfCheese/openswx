@@ -320,6 +320,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 doc.load_dict(data)
                 if any(v.get("status") == "error" for v in doc.state.values()):
                     raise DocumentError("the rebuilt history does not regenerate")
+                # (both by the kernel's quick volume: the same body gives the same number, right or not)
                 if "regenerated_volume" in report and abs((doc.body.volume if doc.body is not None else 0.0)
                                                           - report["regenerated_volume"]) > 1e-6 * max(1.0, report["regenerated_volume"]):
                     raise DocumentError("the rebuilt history regenerates to a different body")
@@ -334,14 +335,13 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 doc._undo.clear()
                 doc.path, doc.dirty = None, False
                 _sw_properties(doc, info, streams)
-                return {"model": doc.summary(include_volume=include_volume),
+                return {"model": (model := doc.summary(include_volume=include_volume)),
                         "geometry": "feature history rebuilt from the file (editable)" + (
                             f" up to {report['partial']['feature']}; the stored body stands in for the rest"
                             if (report.get("partial") or {}).get("feature") else
                             "; the stored body corrects the result" if report.get("partial") else ""),
                         "feature_history": {"features": report["features"],
-                                            "volume_mm3": round(report["volume"], 6),
-                                            "stored_volume_mm3": round(report["stored_volume"], 6),
+                                            **_history_volumes(model, report),
                                             "not_rebuilt": report["skipped"],
                                             "imported_geometry": report.get("imported", []),
                                             # partial open: where the editable history stops and why (the stored
@@ -628,6 +628,16 @@ def list_documents() -> dict:
         for n, d in APP.documents.items()]}
 
 
+def _history_volumes(model: dict, report: dict) -> dict:
+    """The volumes of the rebuilt body and of the one stored in the file, mm3. The rebuild compares the two by the kernel's
+    quick volume, which is off by as much for both: the difference it finds is taken from the model's own volume. None where
+    that is not known; left out where the model's summary leaves it out."""
+    if "volume_mm3" not in model:
+        return {}
+    v = model["volume_mm3"]
+    return {"volume_mm3": v, "stored_volume_mm3": None if v is None else round(v + report["stored_volume"] - report["volume"], 6)}
+
+
 def _summary(doc, include_volume: bool) -> dict:
     return doc.summary(include_volume=include_volume)
 
@@ -818,7 +828,8 @@ def get_mass_properties() -> dict:
     """Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass,
     inertia tensor at the centre of mass, bounding box and topology counts. When faces of an imported body do not fit
     together its volume cannot be told: volume, mass, surface area, centre and inertia are then null, and "warning" says
-    why. A "warning" beside a number says by how much it can be out."""
+    why. A "warning" beside a number says by how much it can be out, or which components of an assembly it only holds an
+    estimate for."""
     d = APP.active_doc
     if getattr(d, "kind", "part") == "assembly":
         return d.mass_properties()

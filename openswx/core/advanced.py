@@ -372,7 +372,7 @@ def build_tooling_split(ctx: Ctx, p: dict, name: str) -> None:
         raise FeatureError("the parting plane does not cut the mold block")
     bodies = (list(part.solids()) if p.get("keep_part", True) else []) + core.solids() + cavity.solids()
     ctx.body = _compound(bodies)
-    ctx.info[name] = {"level": level, "direction": list(d), "core_volume": integrals.volume(core), "cavity_volume": integrals.volume(cavity)}
+    ctx.info[name] = {"level": level, "direction": list(d), "core_volume": integrals.known_volume(core), "cavity_volume": integrals.known_volume(cavity)}
 
 
 _PART_CACHE: dict = {}  # (path, time of its last change) -> what `_load_part` returns
@@ -489,7 +489,7 @@ def build_insert_part(ctx: Ctx, p: dict, name: str) -> None:
     rx, ry, rz = (float(v) for v in (p.get("rotation") or [0, 0, 0]))
     shape = shape.moved(Location(tuple(float(v) for v in (p.get("position") or [0, 0, 0])), (rx, ry, rz)))
     apply_op(ctx, "cut" if p.get("op") == "cut" else "add", Compound(shape.solids()), p.get("merge", True))
-    ctx.info[name] = {"source": p["path"], "volume": integrals.volume(shape), **ctx.info.get(name, {})}
+    ctx.info[name] = {"source": p["path"], "volume": integrals.known_volume(shape), **ctx.info.get(name, {})}
 
 
 def build_cosmetic_thread(ctx: Ctx, p: dict, name: str) -> None:

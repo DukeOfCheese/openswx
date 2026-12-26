@@ -122,6 +122,22 @@ def volume(shape: Shape) -> float:
     return sum((of_solid(s).volume for s in _explore(shape.wrapped, TopAbs_SOLID)), 0.0)
 
 
+def known_volume(shape: Shape) -> float | None:
+    """The volume to show for a shape, mm3, or None when it is not known."""
+    got = of(shape)
+    return got.volume if got.known else None
+
+
+def with_unknown(warning: str | None, names: list[str]) -> str | None:
+    """The warning of a total, and the components in it whose own volume is not known: the total only holds an estimate."""
+    if not names:
+        return warning
+    listed = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+    said = (f"The volume and mass of {listed} are not known, because some of the faces do not fit together: the total holds "
+            f"an estimate for {'it' if len(names) == 1 else 'them'}.")
+    return f"{warning} {said}" if warning else said
+
+
 def area(shape: Shape) -> float:
     """The area of a shape's faces, mm2."""
     return sum((face_area(f) for f in _explore(shape.wrapped, TopAbs_FACE)), 0.0)

@@ -221,6 +221,70 @@ def test_whoever_reads_an_unknown_volume_says_so():
     assert got["mass"] is None and "Gap-1" in got["warning"]
 
 
+def _gap_part(name="Gap"):
+    S.new_part(name)
+    S.APP.doc.add_feature("import", {"brep": encode_shape(_without_a_side(Box(10, 10, 10).solids()[0], 0))})
+    S.APP.doc.rebuild()
+
+
+def test_a_total_with_an_unknown_part_says_so():
+    """A large block hides the doubt about a small part: the total is good, and still says what it does not know."""
+    _gap_part("Small")
+    S.new_part("Large")
+    sk = S.create_sketch("Front")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [200, 300])
+    S.extrude(sk, 400)
+    S.new_assembly("Both")
+    for part in ("Large", "Small", "Small"):
+        S.insert_component(part)
+    for got, key in ((S.call("get_mass_properties", {}), "volume"), (S.get_model(), "volume_mm3")):
+        assert got[key] == pytest.approx(200 * 300 * 400, rel=1e-3)
+        said = got.get("warning") or got["volume_warning"]
+        assert "Small-1, Small-2 are not known" in said and "estimate" in said
+
+
+def test_the_other_answers_with_an_unknown_volume(tmp_path):
+    from openswx import api
+    from openswx.commands.more.viewer import viewer_payload
+    _gap_part()
+    doc = S.APP.doc
+    part = api.Part(_existing=doc.name)
+    with pytest.warns(UserWarning, match="not known"):
+        assert part.volume is None
+    with pytest.warns(UserWarning, match="not known"):
+        assert part.mass is None
+    with pytest.warns(UserWarning, match="not known"):
+        assert part.area is None
+    shown = viewer_payload(doc)["properties"]
+    assert shown["Mass"] == shown["Volume"] == "not known" and "do not fit together" in shown["Note"]
+    with pytest.raises(Exception, match="not known"):
+        S.call("plastics_fill", {"gates": [[5, 5, 0]]})
+    with pytest.raises(Exception, match="not known"):
+        S.add_requirement("Light", "mass", "<", 5)
+    doc.requirements = [{"name": "Light", "quantity": "mass", "op": "<", "value": 5}]
+    check = S.check_requirements()
+    assert not check["ok"] and "not known" in check["requirements"][0]["error"]
+    doc.requirements = []
+    S.call("set_global_variable", {"name": "n", "expression": "1"})
+    study = S.call("design_study", {"variables": {"n": [1, 2]}, "objective": {"quantity": "mass", "goal": "min"}})
+    assert study["best"] is None and all(r["rebuilds"] and r["mass"] is None and "not known" in r["warning"] for r in study["runs"])
+
+
+def test_two_models_with_unknown_volumes_are_not_called_the_same():
+    from openswx.commands import review
+    _gap_part("One")
+    one = S.APP.doc
+    S.new_part("Two")
+    S.APP.doc.add_feature("import", {"brep": encode_shape(_without_a_side(Box(10, 10, 11).solids()[0], 0))})
+    S.APP.doc.rebuild()
+    two = S.APP.doc
+    assert review._measure(one)["volume"] is review._measure(two)["volume"] is None
+    assert not review._same(review._quick(one), review._quick(two))
+    got = S.compare_documents("One", "One")
+    assert got["identical"] and got["measures"]["volume"] == {"a": None, "b": None}
+    assert "not known" in got["measures"]["warning"]["a"]
+
+
 def test_the_window_opens_an_assembly_without_waiting_for_its_volume(monkeypatch):
     S.new_part("Pin")
     S.APP.doc.add_feature("import", {"brep": encode_shape(solid_of(uneven_cylinder(7.0, 40.0)))})
@@ -262,3 +326,16 @@ def test_a_blend_round_a_closed_edge_covers_its_quarter_turn(outside):
     quarter = 2 * math.pi * (around * ball * math.pi / 2 + ball * ball)  # (Pappus)
     want = quarter if outside else 4 * math.pi ** 2 * around * ball - quarter
     assert integrals.area(Face(fix.Face())) == pytest.approx(want, rel=1e-6)
+
+
+@pytest.mark.parametrize("fins, rings", [([[9]], True), ([[9, 10, 11]], False), ([[9, 10, 11], [12]], True)])
+def test_only_a_blend_between_closed_edges_is_made_longer(fins, rings):
+    """`fins`: the fins of each loop of the face. A blend that ends somewhere has its seam or needs none."""
+    from types import SimpleNamespace
+    nodes = {1: (14, {"surface": 5, "loop": 2}), 6: (14, {"surface": 7, "loop": 20}), 20: (15, {"fin": 21, "next": 0}),
+             21: (17, {"forward": 21, "edge": 3})}  # (a face on another surface, with a ring)
+    for i, loop in enumerate(fins):
+        nodes[2 + i] = (15, {"fin": loop[0], "next": 3 + i if i + 1 < len(fins) else 0})
+        for k, fin in enumerate(loop):
+            nodes[fin] = (17, {"forward": loop[(k + 1) % len(loop)], "edge": 30})
+    assert _Builder._between_rings(SimpleNamespace(nodes=nodes, node=nodes.get), 5) is rings

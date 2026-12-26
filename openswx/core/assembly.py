@@ -2332,7 +2332,7 @@ class AssemblyDocument(sources.HasPath):
         if cached and cached[0] == key:
             mp = cached[1]
         else:  # volume and body count do not depend on where components sit: sum the (cached) part values
-            total, nb = integrals.Integrals(), 0
+            total, nb, unknown = integrals.Integrals(), 0, []
             before, volumes = self.__dict__.get("_volumes", {}), {}  # id(body) -> (body, its integrals, its solids)
             for c in self.components:
                 body = None if c.envelope else self._local_body(c)  # (envelopes are reference only)
@@ -2342,11 +2342,14 @@ class AssemblyDocument(sources.HasPath):
                 if hit is None or hit[0] is not body or hit[1] is None and include_volume:
                     hit = (body, integrals.of(body) if include_volume or integrals.quick(body) else None, len(body.solids()))
                 volumes[id(body)] = hit
+                if hit[1] is not None and not hit[1].known:
+                    unknown.append(c.name)
                 total, nb = None if total is None or hit[1] is None else total + hit[1], nb + hit[2]
             self._volumes = volumes
             mp = {"bodies": nb}
             if total is not None:
-                mp |= {"volume": total.volume if total.known else None, "warning": total.warning}
+                mp |= {"volume": total.volume, "warning": integrals.with_unknown(total.warning, unknown)} if total.known else {
+                    "volume": None, "warning": total.warning}
                 self._mp_cache = (key, mp)
         coll = getattr(self, "_collab", None) if self.cloud else None
         marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None

@@ -204,7 +204,7 @@ def build_knit_surface(ctx: Ctx, p: dict, name: str) -> None:
             raise FeatureError("the knit surfaces do not enclose a volume (gaps?)")
         apply_op(ctx, "add", solid, p.get("merge", True))
         ctx.tools[name] = [("add", solid)]
-        ctx.info[name] = {"volume": integrals.volume(solid)}
+        ctx.info[name] = {"volume": integrals.known_volume(solid)}
         return
     _add_surface(ctx, name, sewn)
 

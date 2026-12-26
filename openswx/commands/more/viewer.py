@@ -32,7 +32,8 @@ def viewer_payload(doc) -> dict:
         mp = mass_properties(doc.body, mat.get("density") or 1000.0)
         known = mp["volume"] is not None
         props.update({"Material": mat.get("name") or "-", "Mass": f"{mp['mass'] / 1000:.4g} kg" if known else "not known",
-                      "Volume": f"{mp['volume']:.6g} mm³" if known else "not known"})
+                      "Volume": f"{mp['volume']:.6g} mm³" if known else "not known",
+                      **({"Note": mp["warning"]} if mp.get("warning") else {})})
     props.update({k: str(v) for k, v in (getattr(doc, "properties", {}) or {}).items()})
     units = getattr(doc, "units", "mm")
     return {"name": doc.name, "units": units, "unit_mm": UNIT_FACTORS.get(units, 1.0), "color": mat.get("color"), "faces": faces,

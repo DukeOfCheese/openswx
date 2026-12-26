@@ -361,7 +361,7 @@ def _mass_properties(shape: Shape, density_kg_m3: float) -> dict:
 
 def assembly_mass_properties(components) -> dict:
     """Combine placed solids in world coordinates: (shape, density, name) of each component."""
-    solids, kept, worst = [], {}, (0.0, "")
+    solids, kept, worst, unknown = [], {}, (0.0, ""), []
     total, weighted = integrals.Integrals(), integrals.Integrals()
     for shape, density, name in components:
         placed = list(shape.solids())
@@ -371,6 +371,8 @@ def assembly_mass_properties(components) -> dict:
         got = integrals.of(Compound(placed), kept)
         total = total + got
         worst = max(worst, (got.apart, name))
+        if not got.known:
+            unknown.append(name)
         if density > 0:
             weighted = weighted + got.times(density)
     if not solids:
@@ -379,6 +381,8 @@ def assembly_mass_properties(components) -> dict:
     out = _properties(Compound(solids), total, weighted, density if total.known else None)
     if "warning" in out:
         out["warning"] += f" Most of it comes from {worst[1]}."
+    if total.known and unknown:
+        out["warning"] = integrals.with_unknown(out.get("warning"), unknown)
     return out
 
 
