@@ -124,7 +124,7 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
     if png:
         parts.append(f"<img alt='model' src='data:image/png;base64,{png}'>")
     parts += ["<h2>Model</h2>", _table([("Document", doc.name), *material, *strength,
-                                        ("Mass", f"{_num(grams, 6)} g"),
+                                        ("Mass", "not known" if grams is None else f"{_num(grams, 6)} g"),
                                         ("Volume", f"{_num(r.get('mesh_volume'), 6)} mm3 (as meshed)")]),
               "<h2>Study</h2>", _table(fixtures + loads or [("", "no fixtures or loads recorded")]),
               "<h2>Mesh</h2>", _table([("Mesh", kind), ("Element size", f"{_num(r.get('element_size'))} mm"), ("Elements", r.get("elements")),

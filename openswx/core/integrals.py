@@ -1,0 +1,560 @@
+"""Volume, area, centre of mass and inertia of a shape: the one place the program works them out.
+
+The kernel (BRepGProp) spreads one set of at most 61 Gauss points over a whole face, or over a whole edge of it. That is
+exact on planes, cylinders and the like, but not where the surface or a boundary curve is made of pieces: a B-spline whose
+speed jumps from one span to the next, or an offset of one (the bore of an imported tube). There it can be out by three
+quarters of the volume, and asking it for a tolerance makes some of these worse. A solid with such a face is integrated
+here instead, piece by piece between the knots, with the points added where they are needed.
+
+The boundary of a closed solid has two properties that cost nothing extra to check: its area vectors add up to nothing, and
+the volume is the same seen along X, Y and Z. A solid that fails has a gap, or a face that covers the wrong area, and
+its volume is not known, whatever the integrals say."""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from build123d import Shape
+from nanocct import TopoDS
+from nanocct.BRep import BRep_Tool
+from nanocct.BRepGProp import BRepGProp
+from nanocct.BRepTools import BRepTools
+from nanocct.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_ElementarySurface, Geom_OffsetSurface,
+                          Geom_RectangularTrimmedSurface, Geom_SurfaceOfLinearExtrusion, Geom_SurfaceOfRevolution)
+from nanocct.GProp import GProp_GProps
+from nanocct.gp import gp_Pnt, gp_Pnt2d, gp_Vec, gp_Vec2d
+from nanocct.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID
+from nanocct.TopExp import TopExp_Explorer
+from nanocct.TopLoc import TopLoc_Location
+
+TOLERANCE = 1e-8  # of a face's own area (times its distance, for the volume): when a piece is fine enough
+EXACT, KNOWN = 0.001, 0.01  # how far the volumes seen along X, Y and Z may lie apart, as a part of the volume, before
+#                             that is said, and before the volume counts as not known
+ORDERS = (4, 6, 9, 13, 19, 28)  # Gauss points across one span of the surface: the first that agrees with the next
+ALONG = 6  # Gauss points along one piece of the boundary
+DEEPEST = 12  # times a piece of the boundary is halved
+BUDGET = 3_000_000  # surface points for one face
+CHUNK = 256  # spans worked out in one go: more of them no longer fit in the processor's cache
+_PAIRS = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+
+
+class Integrals:
+    """The integrals over a shape, in mm: `volume`, `area`, `first` (volume times centre) and `second` (the integrals of
+    x x, y y, z z, x y, x z, y z as a matrix), both about the origin. `apart`: how far the volume may be out, mm3."""
+
+    __slots__ = ("volume", "area", "first", "second", "apart")
+
+    def __init__(self, volume=0.0, area=0.0, first=None, second=None, apart=0.0):
+        self.volume, self.area, self.apart = volume, area, apart
+        self.first = np.zeros(3) if first is None else first
+        self.second = np.zeros((3, 3)) if second is None else second
+
+    def __add__(self, other: Integrals) -> Integrals:
+        return Integrals(self.volume + other.volume, self.area + other.area, self.first + other.first,
+                         self.second + other.second, self.apart + other.apart)
+
+    def times(self, density: float) -> Integrals:
+        """The same with every volume integral times `density`: the mass and its moments."""
+        return Integrals(self.volume * density, self.area, self.first * density, self.second * density, self.apart * density)
+
+    def placed(self, location: TopLoc_Location) -> Integrals:
+        """Of the shape put at `location`."""
+        if location.IsIdentity():
+            return self
+        m, t = _matrix(location)
+        k = abs(float(np.linalg.det(m)))  # (1 but for a scaled copy)
+        first, second = m @ self.first, m @ self.second @ m.T
+        cross = np.outer(first, t)
+        return Integrals(self.volume * k, self.area * k ** (2 / 3), k * (first + self.volume * t),
+                         k * (second + cross + cross.T + self.volume * np.outer(t, t)), self.apart * k)
+
+    @property
+    def centre(self) -> np.ndarray:
+        return self.first / self.volume if self.volume else np.zeros(3)
+
+    @property
+    def inertia(self) -> np.ndarray:
+        """The inertia tensor about the centre."""
+        s = self.second - self.volume * np.outer(self.centre, self.centre)
+        return np.trace(s) * np.eye(3) - s
+
+    @property
+    def known(self) -> bool:
+        """Whether the volume, and all that follows from it, can be told."""
+        return self.apart <= KNOWN * abs(self.volume)
+
+    @property
+    def warning(self) -> str | None:
+        """What to tell the user about the volume, or None when it is right."""
+        if not self.known:
+            return ("The volume, mass and centre of mass are not known: some faces of the body do not fit together, so it is "
+                    "not closed.")
+        if self.apart > EXACT * abs(self.volume):
+            return (f"The volume and mass can be out by about {100 * self.apart / abs(self.volume):.1f}%: some faces of the body "
+                    f"do not quite meet.")
+        return None
+
+    @property
+    def shown(self) -> dict:
+        """{"volume": mm3, or None when it is not known, "warning": when there is one}."""
+        return {"volume": round(self.volume, 6) if self.known else None, **({"warning": self.warning} if self.warning else {})}
+
+
+def of(shape: Shape, kept: dict | None = None) -> Integrals:
+    """The integrals of a shape: volume, centre and inertia of its solids, area of all its faces. `kept`: a dictionary that
+    is handed in again for the next shape, so that solids used many times are worked out once."""
+    total = Integrals()
+    for s in _explore(shape.wrapped, TopAbs_SOLID):
+        total = total + of_solid(s, kept)
+    for f in _explore(shape.wrapped, TopAbs_FACE, TopAbs_SOLID):  # (sheets have an area and no volume)
+        total.area += face_area(f)
+    return total
+
+
+def summary(mass_properties: dict) -> dict:
+    """The volume as a model's summary has it: {"volume_mm3": number, or None when it is not known, "volume_warning"}."""
+    v, warning = mass_properties["volume"], mass_properties.get("warning")
+    return {"volume_mm3": None if v is None else round(v, 6), **({"volume_warning": warning} if warning else {})}
+
+
+def volume(shape: Shape) -> float:
+    """The volume of a shape's solids, mm3 (less than nothing for one turned inside out)."""
+    return sum((of_solid(s).volume for s in _explore(shape.wrapped, TopAbs_SOLID)), 0.0)
+
+
+def area(shape: Shape) -> float:
+    """The area of a shape's faces, mm2."""
+    return sum((face_area(f) for f in _explore(shape.wrapped, TopAbs_FACE)), 0.0)
+
+
+_KEPT: dict = {}  # hash -> (solid where it was made, its integrals): the last ones worked out piece by piece
+
+
+def of_solid(solid, kept: dict | None = None) -> Integrals:
+    """The integrals of one TopoDS solid."""
+    home = solid.Located(TopLoc_Location())
+    key, out = hash(home), None
+    for store in (_KEPT, kept or {}):
+        if key in store and store[key][0].IsSame(home):
+            was, out = store[key]
+            if was.Orientation() != home.Orientation():  # (kept from the same solid turned inside out)
+                out = Integrals(-out.volume, out.area, -out.first, -out.second, out.apart)
+            break
+    if out is None:
+        plain = (all(map(_plain, _explore(home, TopAbs_FACE)))
+                 and all(BRep_Tool.IsClosed_s(s) for s in _explore(home, TopAbs_SHELL)))
+        if plain and kept is None:
+            return _by_kernel(solid)
+        out = _by_kernel(home) if plain else _by_pieces(home)
+        if kept is not None:
+            kept[key] = home, out
+        if not plain:
+            while len(_KEPT) >= 64:
+                _KEPT.pop(next(iter(_KEPT)), None)
+            _KEPT[key] = home, out
+    return out.placed(solid.Location())
+
+
+def _by_kernel(solid) -> Integrals:
+    v, a = GProp_GProps(), GProp_GProps()
+    BRepGProp.VolumeProperties_s(solid, v)
+    BRepGProp.SurfaceProperties_s(solid, a)
+    c, m = v.CentreOfMass(), v.MatrixOfInertia()
+    centre = np.array([c.X(), c.Y(), c.Z()])
+    inertia = np.array([[m.Value(i, j) for j in (1, 2, 3)] for i in (1, 2, 3)])
+    second = np.trace(inertia) / 2 * np.eye(3) - inertia + v.Mass() * np.outer(centre, centre)
+    return Integrals(v.Mass(), a.Mass(), v.Mass() * centre, second)
+
+
+def _by_pieces(solid) -> Integrals:
+    box = _corner_box(solid)
+    ref = box.mean(axis=0)
+    total, unfinished = np.zeros(16), 0.0
+    for f in _explore(solid, TopAbs_FACE):
+        got, left = _face(TopoDS.Face(f), ref)
+        total += got
+        unfinished += left
+    v = float(total[4:7].mean())
+    first = total[7:10]
+    second = np.empty((3, 3))
+    for k, (i, j) in enumerate(_PAIRS):
+        second[i, j] = second[j, i] = total[10 + k]
+    cross = np.outer(first, ref)
+    return Integrals(v, float(total[0]), first + v * ref, second + cross + cross.T + v * np.outer(ref, ref),
+                     float(np.ptp(total[4:7])) + unfinished * float(np.linalg.norm(np.ptp(box, axis=0))))
+
+
+def face_area(face) -> float:
+    """The area of one TopoDS face, mm2."""
+    face = TopoDS.Face(face)
+    if _plain(face):
+        a = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, a)
+        return a.Mass()
+    return float(_face(face, _corner_box(face).mean(axis=0))[0][0])
+
+
+def _corner_box(shape) -> np.ndarray:
+    from nanocct.Bnd import Bnd_Box
+    from nanocct.BRepBndLib import BRepBndLib
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box, False)
+    if box.IsVoid():
+        return np.zeros((2, 3))
+    lo, hi = box.CornerMin(), box.CornerMax()
+    return np.array([[lo.X(), lo.Y(), lo.Z()], [hi.X(), hi.Y(), hi.Z()]])
+
+
+def _explore(shape, kind, *avoid):
+    ex = TopExp_Explorer(shape, kind, *avoid)
+    while ex.More():
+        yield ex.Current()
+        ex.Next()
+
+
+def _matrix(location) -> tuple[np.ndarray, np.ndarray]:
+    t = location.Transformation()
+    m = np.array([[t.Value(i, j) for j in (1, 2, 3, 4)] for i in (1, 2, 3)])
+    return m[:, :3], m[:, 3]
+
+
+# which faces the kernel gets right
+
+def _plain(face) -> bool:
+    """Whether the surface and its boundary each run in one piece, so one set of points is enough."""
+    face = TopoDS.Face(face)
+    s = _bare(BRep_Tool.Surface_s(face, TopLoc_Location()))
+    if not (isinstance(s, Geom_ElementarySurface) or isinstance(s, Geom_BezierSurface)
+            or isinstance(s, Geom_BSplineSurface) and s.NbUKnots() == 2 == s.NbVKnots()
+            or isinstance(s, (Geom_SurfaceOfLinearExtrusion, Geom_SurfaceOfRevolution)) and len(_knots(s.BasisCurve())[0]) <= 2):
+        return False
+    return all(len(_knots(c)[0]) <= 2 for c, *_ in _boundary(face))
+
+
+def _bare(surface):
+    while isinstance(surface, Geom_RectangularTrimmedSurface):
+        surface = surface.BasisSurface()
+    return surface
+
+
+def _knots(curve) -> tuple[np.ndarray, np.ndarray, float | None]:
+    """(knots, which of them are corners, period) of a 2D or 3D curve; no knots when it is all one piece."""
+    while hasattr(curve, "BasisCurve"):  # (trimmed and offset curves)
+        curve = curve.BasisCurve()
+    if not hasattr(curve, "Multiplicities"):
+        return np.zeros(0), np.zeros(0, bool), None
+    return (np.array(curve.Knots(), float), np.array(curve.Multiplicities()) >= curve.Degree(),
+            curve.Period() if curve.IsPeriodic() else None)
+
+
+def _surface_knots(surface) -> tuple[tuple, tuple]:
+    """(knots, period) along u and along v."""
+    none = (np.zeros(0), None)
+    while isinstance(surface, (Geom_RectangularTrimmedSurface, Geom_OffsetSurface)):
+        surface = surface.BasisSurface()
+    if isinstance(surface, Geom_BSplineSurface):
+        return ((np.array(surface.UKnots(), float), surface.UPeriod() if surface.IsUPeriodic() else None),
+                (np.array(surface.VKnots(), float), surface.VPeriod() if surface.IsVPeriodic() else None))
+    if isinstance(surface, Geom_SurfaceOfLinearExtrusion):
+        return _knots(surface.BasisCurve())[::2], none
+    if isinstance(surface, Geom_SurfaceOfRevolution):
+        return none, _knots(surface.BasisCurve())[::2]
+    return none, none
+
+
+def _between(knots, period, lo, hi) -> np.ndarray:
+    """The knots inside (lo, hi), also those of the turns before and after."""
+    if period and len(knots):
+        turns = np.arange(math.floor((lo - knots[-1]) / period), math.ceil((hi - knots[0]) / period) + 1)
+        knots = np.unique((knots + period * turns[:, None]).ravel())
+    room = 1e-9 * (hi - lo)
+    return knots[(knots > lo + room) & (knots < hi - room)]
+
+
+def _boundary(face) -> list[tuple]:
+    """[(curve in the surface's u and v, from, to, +1 or -1)] of each edge, for the face seen from the surface's own side."""
+    f = TopoDS.TopoDS_Face(face)
+    f.Orientation(TopAbs_FORWARD)
+    out = []
+    for e in _explore(f, TopAbs_EDGE):
+        if e.Orientation() in (TopAbs_FORWARD, TopAbs_REVERSED):  # (not one lying inside the face)
+            curve, a, b = BRep_Tool.CurveOnSurface_s(TopoDS.Edge(e), f)
+            if curve is not None:
+                out.append((curve, a, b, 1 if e.Orientation() == TopAbs_FORWARD else -1))
+    return out
+
+
+# a face, piece by piece
+
+_GAUSS: dict = {}
+
+
+def _gauss(n: int):
+    if n not in _GAUSS:
+        _GAUSS[n] = np.polynomial.legendre.leggauss(n)
+    return _GAUSS[n]
+
+
+def _face(face, ref) -> tuple[np.ndarray, float]:
+    """A face's share, about `ref`: [area, area vector (3), volume seen along x, y, z (3), first moments (3), second
+    moments (6)], and the area that was still in doubt when the points ran out.
+
+    By Green's theorem: the integral over the face is that along its boundary of G dv, where G(u, v) is the integral of the
+    surface from u0 to u. Across, the points lie between the surface's knots; along, a piece of the boundary is halved until
+    its halves add up to it."""
+    location = TopLoc_Location()
+    surface = BRep_Tool.Surface_s(face, location)
+    edges = _boundary(face)
+    u0, u1, v0, v1 = ends = BRepTools.UVBounds_s(face)
+    if not edges:  # a whole closed surface, stored without edges
+        from nanocct.Geom2d import Geom2d_Line
+        from nanocct.gp import gp_Dir2d
+        edges = [(Geom2d_Line(gp_Pnt2d(u1, 0.0), gp_Dir2d(0.0, 1.0)), v0, v1, 1)]
+    lines = [_between(knots, period, *ends[2 * i:2 * i + 2]) for i, (knots, period) in enumerate(_surface_knots(surface))]
+    turned = len(lines[1]) < len(lines[0])  # (across the way that has the fewer spans: v and u change places)
+    m, t = _matrix(location)
+    sampler = _Sampler(surface, m, t - ref, np.concatenate([[ends[2 * turned]], lines[turned]]), turned)
+    pieces = [(k, a, b) for k, e in enumerate(edges) for a, b in _pieces(e, lines, (u1 - u0, v1 - v0), turned)]
+    out, left = np.zeros(16), 0.0
+    if pieces:
+        whole = sampler.along(edges, pieces, start=True)
+        size = max(float(np.abs(whole[:, 0]).sum()), 1e-300)
+        scale = size * _powers(max(sampler.reach, 1e-300))
+        for depth in range(DEEPEST + 1):
+            halves = [(k, *ab) for k, a, b in pieces for ab in ((a, (a + b) / 2), ((a + b) / 2, b))]
+            got = sampler.along(edges, halves)
+            both = got[::2] + got[1::2]
+            off = (np.abs(both - whole) / scale).max(axis=1)
+            rough = off > TOLERANCE
+            if depth == DEEPEST or sampler.used > BUDGET:
+                left = float(off[rough].sum()) * size
+                rough[:] = False
+            out += both[~rough].sum(axis=0)
+            if not rough.any():
+                break
+            again = np.repeat(rough, 2)
+            pieces, whole = [h for h, r in zip(halves, again) if r], got[again]
+    if turned:  # (the boundary then runs the other way round, and so does the normal: only the area sees one of the two)
+        out[0] = -out[0]
+    if face.Orientation() == TopAbs_REVERSED:
+        out[1:] = -out[1:]
+    return out, left
+
+
+def _powers(reach: float) -> np.ndarray:
+    return np.array([1.0] * 4 + [reach] * 3 + [reach ** 2] * 3 + [reach ** 3] * 6)
+
+
+def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
+    """An edge cut at its corners and where it crosses the surface's knots; none for one that runs straight across."""
+    curve, a, b, _ = edge
+    knots, corners, period = _knots(curve)
+    if len(knots) > 40:  # (a finely fitted curve: its other knots are too smooth to matter)
+        knots = knots[corners]
+    cuts = np.concatenate([[a], _between(knots, period, a, b), [b]])
+    ts = np.unique((cuts[:-1, None] + np.diff(cuts)[:, None] * np.linspace(0, 1, max(9, 200 // len(cuts)))).ravel())
+    p = gp_Pnt2d()
+
+    def at(t):
+        curve.D0(t, p)
+        return p.X(), p.Y()
+    uv = np.array([at(t) for t in ts.tolist()])
+    if np.ptp(uv[:, 0 if turned else 1]) <= 1e-12 * max(sizes[0 if turned else 1], 1e-300):
+        return []
+    found = []
+    for axis, at_knots in enumerate(lines):
+        side = uv[:, axis, None] - at_knots
+        side[np.abs(side) < 1e-12 * sizes[axis]] = 0.0  # (along the knot, not across it)
+        for i, k in zip(*np.nonzero(side[:-1] * side[1:] < 0)):
+            lo, hi, below = ts[i], ts[i + 1], side[i, k] < 0
+            for _ in range(48):
+                mid = (lo + hi) / 2
+                if (at(mid)[axis] < at_knots[k]) == below:
+                    lo = mid
+                else:
+                    hi = mid
+            found.append((lo + hi) / 2)
+    cuts = np.unique(np.concatenate([cuts, found]))
+    cuts = cuts[np.concatenate([[True], np.diff(cuts) > 1e-12 * (b - a)])]
+    return list(zip(cuts[:-1].tolist(), cuts[1:].tolist()))
+
+
+class _Sampler:
+    """The surface's integrands, and their integrals across u from the first of `breaks`. `turned`: u is the surface's v,
+    and v its u."""
+
+    def __init__(self, surface, m, shift, breaks, turned):
+        self.surface, self.m, self.shift, self.breaks, self.turned = surface, m, shift, breaks, turned
+        self.used, self.reach, self.order = 0, 0.0, None
+        self.spline = _Spline.of(surface, turned)
+        a, b, c, d = surface.Bounds()
+        self.limits = [(-np.inf, np.inf) if turns else ends
+                       for turns, ends in ((surface.IsUPeriodic(), (a, b)), (surface.IsVPeriodic(), (c, d)))]
+
+    def along(self, edges, pieces, start=False) -> np.ndarray:
+        """The integral of G dv along each piece."""
+        x, w = _gauss(ALONG)
+        p, d = gp_Pnt2d(), gp_Vec2d()
+        nodes = []
+        for k, a, b in pieces:
+            curve, sign, half = edges[k][0], edges[k][3], (b - a) / 2
+            for xi, wi in zip(x.tolist(), w.tolist()):
+                curve.D1(a + half * (1 + xi), p, d)
+                nodes.append((p.Y(), p.X(), sign * half * wi * d.X()) if self.turned else (p.X(), p.Y(), sign * half * wi * d.Y()))
+        nodes = np.array(nodes)
+        for axis, (lo, hi) in enumerate(self.limits[::-1] if self.turned else self.limits):  # (a boundary past the end of a spline, where it runs wild)
+            np.clip(nodes[:, axis], lo, hi, out=nodes[:, axis])
+        if start:
+            self._choose(nodes)
+        return self._across(nodes[:, 0], nodes[:, 1], nodes[:, 2], self.order).reshape(len(pieces), ALONG, 16).sum(axis=1)
+
+    def _choose(self, nodes):
+        """How many points a span needs, from the two nodes that reach furthest."""
+        far = nodes[np.argsort(-np.abs(nodes[:, 0] - self.breaks[0]))[[0, len(nodes) // 8]]]
+        before = None
+        for lower, order in zip((None, *ORDERS), ORDERS):
+            got = self._across(far[:, 0], far[:, 1], np.ones(2), order)
+            scale = max(float(np.abs(got[:, 0]).max()), 1e-300) * _powers(max(self.reach, 1e-300))
+            if before is not None and (np.abs(got - before) / scale).max() < TOLERANCE:
+                self.order = lower
+                return
+            before = got
+        self.order = ORDERS[-1]
+
+    def _across(self, u, v, weight, order) -> np.ndarray:
+        x, w = _gauss(order)
+        lo = np.broadcast_to(self.breaks, (len(u), len(self.breaks)))
+        hi = np.concatenate([lo[:, 1:], np.full((len(u), 1), np.inf)], axis=1)
+        hi = np.minimum(hi, u[:, None])
+        hi[:, 1:] = np.maximum(hi[:, 1:], lo[:, 1:])  # (the first span may run backwards: a boundary just before u0)
+        half = (hi - lo) / 2
+        row, col = np.nonzero(half)
+        out = np.zeros((len(u), 16))
+        if not len(row):
+            return out
+        half = half[row, col][:, None]
+        us = lo[row, col][:, None] + half * (1 + x)
+        vs, half = v[row], half * weight[row][:, None]
+        for i in range(0, len(row), CHUNK):
+            part = slice(i, i + CHUNK)
+            got = self._points(us[part], vs[part]).reshape(-1, order, 16)
+            np.add.at(out, row[part], np.einsum("rok,o->rk", got, w) * half[part])
+        return out
+
+    def _points(self, us, vs) -> np.ndarray:
+        """The integrands at the points us[i, :], vs[i], one after the other. Each row of `us` lies in one span."""
+        self.used += us.size
+        rows = self.spline.d1(us, vs) if self.spline is not None else None
+        if rows is None:
+            p, a, b, d1 = gp_Pnt(), gp_Vec(), gp_Vec(), self.surface.D1
+            rows = []
+            for u, v in zip(us.ravel().tolist(), np.repeat(vs, us.shape[1]).tolist()):
+                if self.turned:
+                    d1(v, u, p, b, a)
+                else:
+                    d1(u, v, p, a, b)
+                rows.append((p.X(), p.Y(), p.Z(), a.X(), a.Y(), a.Z(), b.X(), b.Y(), b.Z()))
+            rows = np.array(rows)
+        at = rows[:, :3] @ self.m.T + self.shift
+        n = np.cross(rows[:, 3:6] @ self.m.T, rows[:, 6:] @ self.m.T)
+        if np.linalg.det(self.m) < 0:
+            n = -n
+        self.reach = max(self.reach, float(np.sqrt((at * at).sum(axis=1).max())))
+        out = np.empty((len(rows), 16))
+        out[:, 0] = np.sqrt((n * n).sum(axis=1))
+        out[:, 1:4] = n
+        out[:, 4:7] = at * n
+        flux = out[:, 4:7].sum(axis=1)
+        out[:, 7:10] = at * (flux / 4)[:, None]
+        for k, (i, j) in enumerate(_PAIRS):
+            out[:, 10 + k] = at[:, i] * at[:, j] * flux / 5
+        return out
+
+
+class _Spline:
+    """A B-spline surface, or an offset of one, worked out for many points at once: asking the kernel for them one by one
+    takes ten times as long."""
+
+    def __init__(self, surface, offset: float, turned: bool):
+        self.offset, self.along = -offset if turned else offset, []
+        rational = surface.IsURational() or surface.IsVRational()
+        surface = surface.Copy()
+        for axis in "UV":
+            first, *_, last = np.array(getattr(surface, f"{axis}Knots")(), float)
+            period = None
+            if getattr(surface, f"Is{axis}Periodic")():
+                period = last - first
+                getattr(surface, f"Set{axis}NotPeriodic")()
+            knots = np.repeat(np.array(getattr(surface, f"{axis}Knots")(), float), np.array(getattr(surface, f"{axis}Multiplicities")()))
+            self.along.append((knots, getattr(surface, f"{axis}Degree")(), first, last, period))
+        poles = np.array(surface.Poles(), float)
+        w = np.array(surface.WeightsArray(), float) if rational else np.ones(poles.shape[:2])
+        self.poles = np.concatenate([poles * w[..., None], w[..., None]], axis=2)
+        if turned:
+            self.poles = self.poles.transpose(1, 0, 2)
+            self.along.reverse()
+
+    @classmethod
+    def of(cls, surface, turned: bool = False) -> _Spline | None:
+        surface, offset = _bare(surface), 0.0
+        if isinstance(surface, Geom_OffsetSurface):
+            surface, offset = _bare(surface.BasisSurface()), surface.Offset()
+        return cls(surface, offset, turned) if isinstance(surface, Geom_BSplineSurface) else None
+
+    def _basis(self, axis: int, x, most: int):
+        """(first pole, [the functions that are not nothing at x, their derivatives, ... up to `most`]) for the rows of x."""
+        knots, degree, first, last, period = self.along[axis]
+        middle = x.mean(axis=1)
+        if period:
+            turn = period * np.floor((middle - first) / period)
+            x, middle = x - turn[:, None], middle - turn
+        n = len(knots) - degree - 1  # poles
+        span = np.clip(np.searchsorted(knots, middle, side="right") - 1, degree, n - 1)
+        while (flat := knots[span] == knots[span + 1]).any():  # (at the very end: the last span that has a length)
+            span = span - flat
+        x = x[:, :, None]
+        got = [np.ones((*x.shape[:2], 1))]
+        for d in range(1, degree + 1):
+            at = span[:, None] + np.arange(1, d + 1)
+            lo, hi = knots[at - d][:, None], knots[at][:, None]
+            share = [g / (hi - lo) for g in got]
+            got = [np.zeros((*x.shape[:2], d + 1)) for _ in range(min(most, d) + 1)]
+            got[0][..., :-1] += (hi - x) * share[0]
+            got[0][..., 1:] += (x - lo) * share[0]
+            for k in range(1, len(got)):
+                got[k][..., :-1] -= d * share[k - 1]
+                got[k][..., 1:] += d * share[k - 1]
+        while len(got) <= most:
+            got.append(np.zeros_like(got[0]))
+        return span - degree, got
+
+    def d1(self, us, vs) -> np.ndarray | None:
+        """[x, y, z, du (3), dv (3)] at each point; None where an offset has no normal to follow."""
+        most = 2 if self.offset else 1
+        iu, bu = self._basis(0, us, most)
+        iv, bv = self._basis(1, vs[:, None], most)
+        poles = self.poles[(iu[:, None] + np.arange(bu[0].shape[2]))[:, :, None], (iv[:, None] + np.arange(bv[0].shape[2]))[:, None]]
+        rows = [np.einsum("rpqc,rq->rpc", poles, b[:, 0]) for b in bv]
+
+        def at(a, b):
+            return (bu[a] @ rows[b]).reshape(-1, 4)
+        h, hu, hv = at(0, 0), at(1, 0), at(0, 1)
+        w = h[:, 3:]
+        s = h[:, :3] / w
+        su, sv = (hu[:, :3] - hu[:, 3:] * s) / w, (hv[:, :3] - hv[:, 3:] * s) / w
+        if self.offset:
+            huu, huv, hvv = at(2, 0), at(1, 1), at(0, 2)
+            suu = (huu[:, :3] - 2 * hu[:, 3:] * su - huu[:, 3:] * s) / w
+            svv = (hvv[:, :3] - 2 * hv[:, 3:] * sv - hvv[:, 3:] * s) / w
+            suv = (huv[:, :3] - hu[:, 3:] * sv - hv[:, 3:] * su - huv[:, 3:] * s) / w
+            n = np.cross(su, sv)
+            size = np.sqrt((n * n).sum(axis=1))[:, None]
+            if (size <= 1e-12 * np.abs(su).max() * np.abs(sv).max()).any():
+                return None
+            n /= size
+            nu = (np.cross(suu, sv) + np.cross(su, suv)) / size
+            nv = (np.cross(suv, sv) + np.cross(su, svv)) / size
+            s = s + self.offset * n
+            su = su + self.offset * (nu - n * (n * nu).sum(axis=1)[:, None])
+            sv = sv + self.offset * (nv - n * (n * nv).sum(axis=1)[:, None])
+        return np.concatenate([s, su, sv], axis=1)

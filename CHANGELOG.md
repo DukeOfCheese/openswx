@@ -20,6 +20,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- The volume, mass, surface area, centre of mass and inertia of imported solids with uneven or offset spline faces, such as
+  tubes, elbows and blends, are right. One imported tube was shown with a quarter of its volume. This also corrects weights
+  in the bill of materials, costs and simulations. Parts made of planes, cylinders and the like keep their numbers.
+- When the faces of an imported body do not fit together, openswx says that its volume and mass are not known, and does
+  not show a number. When they do not quite meet, it says by how much the volume can be out.
+- A blend round a closed edge in a SOLIDWORKS or Parasolid file has its full width. It could come in too narrow.
 - A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
   the drawing's title block showed that one (Part1, say) after it was closed and opened again. A file saved that way is
   put right by saving it once more. A component inserted from such a file is named after the file too.

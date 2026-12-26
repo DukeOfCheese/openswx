@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from build123d import Shape, Solid, Vector
 
+from openswx.core import integrals
 from openswx.core.geom import resolve_face, vec
 
 from ._base import Ctx, FeatureError, _compound, resolve_plane
@@ -66,7 +67,7 @@ def build_intersect(ctx: Ctx, p: dict, name: str) -> None:
     if not regions:
         raise FeatureError("the bodies and surfaces do not enclose any region")
     regions.sort(key=lambda s: tuple(round(c, 6) for c in s.center()))
-    ctx.info[name] = {"regions": [{"index": i, "volume": s.volume, "center": list(s.center())} for i, s in enumerate(regions)]}
+    ctx.info[name] = {"regions": [{"index": i, "volume": integrals.volume(s), "center": list(s.center())} for i, s in enumerate(regions)]}
     drop = {int(i) for i in p.get("exclude", [])}
     keep = [s for i, s in enumerate(regions) if i not in drop]
     if not keep:

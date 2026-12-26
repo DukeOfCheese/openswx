@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from build123d import Location, Shape, Solid
 
+from openswx.core import integrals
 from openswx.core.geom import resolve_face, vec
 
 from ._base import Ctx, FeatureError, _path_wire, _sketch, apply_op, resolve_axis, resolve_plane, sketch_line_ref
@@ -22,7 +23,7 @@ def _sketch_wires(ctx: Ctx, name: str):
 
 def _add_surface(ctx: Ctx, name: str, shape) -> None:
     ctx.surfaces[name] = shape
-    ctx.info[name] = {"surface_area": round(shape.area, 6), "faces": len(shape.faces())}
+    ctx.info[name] = {"surface_area": round(integrals.area(shape), 6), "faces": len(shape.faces())}
 
 
 def build_extruded_surface(ctx: Ctx, p: dict, name: str) -> None:
@@ -203,7 +204,7 @@ def build_knit_surface(ctx: Ctx, p: dict, name: str) -> None:
             raise FeatureError("the knit surfaces do not enclose a volume (gaps?)")
         apply_op(ctx, "add", solid, p.get("merge", True))
         ctx.tools[name] = [("add", solid)]
-        ctx.info[name] = {"volume": solid.volume}
+        ctx.info[name] = {"volume": integrals.volume(solid)}
         return
     _add_surface(ctx, name, sewn)
 

@@ -10,6 +10,8 @@ from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
 from nanocct.BRepExtrema import BRepExtrema_DistShapeShape
 from nanocct.gp import gp_Pnt
 
+from openswx.core import integrals
+
 X, Y, Z = Vector(1, 0, 0), Vector(0, 1, 0), Vector(0, 0, 1)
 
 
@@ -123,7 +125,7 @@ def shared_volume(a: Shape, b: Shape) -> float:
             op.SetRunParallel(True)
             op.Build()
             if op.IsDone():
-                total += sum(s.volume for s in Shape.cast(op.Shape()).solids())
+                total += integrals.volume(Shape.cast(op.Shape()))
     return total
 
 
@@ -273,7 +275,7 @@ def geom_name(s: Shape) -> str:
 
 def face_info(i: int, f: Face) -> dict:
     p, _ = closest_point(f, f.center())
-    info = {"id": f"Face{i}", "type": geom_name(f), "point": tup(p), "area": round(f.area, 6)}
+    info = {"id": f"Face{i}", "type": geom_name(f), "point": tup(p), "area": round(integrals.area(f), 6)}
     info["normal"] = tup(face_normal(f, p))
     return info
 

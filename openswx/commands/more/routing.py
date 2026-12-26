@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from openswx.core import integrals
 from openswx.core.document import DocumentError
 from openswx.commands.support import _feat
 from openswx.session import APP, Vec3, command
@@ -20,7 +21,7 @@ def _virtual_component(shape, base: str, description: str, properties: dict | No
         doc.properties[k] = str(v)
     doc.add_feature("import", {"brep": encode_shape(shape)})
     comp = asm.insert(doc, None, fixed=True)
-    return {"component": comp.name, "volume": shape.volume, "assembly": asm.summary()}
+    return {"component": comp.name, "volume": integrals.volume(shape), "assembly": asm.summary()}
 
 
 def _filleted_path(points, bend_radius: float):

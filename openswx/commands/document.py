@@ -809,7 +809,9 @@ def get_topology() -> dict:
 @command(mutates=False, category="query")
 def get_mass_properties() -> dict:
     """Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass,
-    inertia tensor at the centre of mass, bounding box and topology counts."""
+    inertia tensor at the centre of mass, bounding box and topology counts. When faces of an imported body do not fit
+    together its volume cannot be told: volume, mass, surface area, centre and inertia are then null, and "warning" says
+    why. A "warning" beside a number says by how much it can be out."""
     d = APP.active_doc
     if getattr(d, "kind", "part") == "assembly":
         return d.mass_properties()

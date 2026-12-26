@@ -22,6 +22,8 @@ import math
 
 import numpy as np
 
+from openswx.core import integrals
+
 # rho (kg/m3, melt), k (W/m K), cp (J/kg K), n (power law), eta (Pa s at 1000 1/s and the reference melt
 # temperature), melt / mold / ejection / no-flow temperatures (C), b (1/K: eta ~ exp(-b (T - T_ref)))
 MATERIALS = {
@@ -121,7 +123,7 @@ def fill(body, gates: list, mat: dict, fill_time: float | None = None, max_press
     from scipy.sparse.linalg import cg, spsolve
 
     from openswx.analysis.fea import voxelize
-    V_mm3, A_mm2 = body.volume, body.area
+    V_mm3, A_mm2 = integrals.volume(body), integrals.area(body)
     nominal = 2 * V_mm3 / A_mm2  # thin-walled parts: V / A ~ t / 2
     h = float(element_size) if element_size else max(nominal / 2, (V_mm3 / max_cells) ** (1 / 3))
     frac, _flags, origin, n = voxelize(body, h, sub=2)

@@ -11,6 +11,7 @@ import zipfile
 from contextlib import nullcontext
 from pathlib import Path
 
+from openswx.core import integrals
 from openswx.core.assembly import NO_BODY, NO_SOLIDS
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import encode_shape
@@ -1035,7 +1036,7 @@ def _resolve_study(doc):
         face = rf(ld["face"])
         n = face_normal(face, face.center())
         if ld["type"] == "pressure":
-            vecf = [-c * ld["pressure"] * face.area for c in n]
+            vecf = [-c * ld["pressure"] * integrals.area(face) for c in n]
         elif ld.get("force") is not None:
             vecf = list(ld["force"])
         else:
@@ -1119,7 +1120,7 @@ def _measure_item(item):
         raise DocumentError(f"cannot measure {item!r}")
     info = {"kind": "face" if sub.startswith("Face") else "edge", "id": label, "type": geom_name(shape)}
     if info["kind"] == "face":
-        info["area"] = shape.area
+        info["area"] = integrals.area(shape)
         if info["type"] == "plane":
             info["normal"] = list(shape.normal_at())
         if info["type"] == "cylinder":

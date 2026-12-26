@@ -1,0 +1,247 @@
+"""Volume, area, centre and inertia of solids whose faces are B-splines with sudden changes of speed, and offsets of them:
+imported tubes and blends are made of these. Every expected value is a closed form (Pappus for the bent tubes)."""
+import math
+
+import numpy as np
+import pytest
+from build123d import Box, Cylinder, Edge, Face, Location, Shape, Solid, Vector, Wire
+from nanocct import TopoDS
+from nanocct.BRep import BRep_Builder
+from nanocct.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid,
+                                    BRepBuilderAPI_MakeWire, BRepBuilderAPI_Sewing)
+from nanocct.BRepLib import BRepLib
+from nanocct.Geom import Geom_BSplineCurve, Geom_BSplineSurface, Geom_Circle, Geom_OffsetSurface
+from nanocct.GeomAbs import GeomAbs_C2
+from nanocct.GeomConvert import GeomConvert
+from nanocct.GeomFill import GeomFill_Pipe
+from nanocct.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
+from nanocct.NCollection import (NCollection_Array1__double, NCollection_Array1__gp_Pnt, NCollection_Array1__int,
+                                 NCollection_Array2__double, NCollection_Array2__gp_Pnt)
+from nanocct.ShapeFix import ShapeFix_Face
+from nanocct.TopoDS import TopoDS_Face, TopoDS_Shell, TopoDS_Solid
+
+from openswx import session as S
+from openswx.core import integrals
+from openswx.core.features import encode_shape, mass_properties
+from openswx.core.features._base import assembly_mass_properties
+from openswx.exchange.parasolid import _as_long_as_round, _Builder
+
+W = math.sqrt(0.5)
+CIRCLE = [(1, 0, 1), (1, 1, W), (0, 1, 1), (-1, 1, W), (-1, 0, 1), (-1, -1, W), (0, -1, 1), (1, -1, W), (1, 0, 1)]
+
+
+def _array(kind, values):
+    out = kind(1, len(values))
+    for i, v in enumerate(values, 1):
+        out.SetValue(i, v)
+    return out
+
+
+def _surface(rows, v_knots, v_mults, v_degree):
+    """A B-spline surface with u round a circle of four arcs; `rows`: for each v pole a function (x, y) -> (point, weight)."""
+    poles, weights = NCollection_Array2__gp_Pnt(1, 9, 1, len(rows)), NCollection_Array2__double(1, 9, 1, len(rows))
+    for j, row in enumerate(rows, 1):
+        for i, (x, y, w) in enumerate(CIRCLE, 1):
+            p, wr = row(x, y)
+            poles.SetValue(i, j, gp_Pnt(*(float(c) for c in p)))
+            weights.SetValue(i, j, w * wr)
+    return Geom_BSplineSurface(poles, weights, _array(NCollection_Array1__double, [0.0, 1.0, 2.0, 3.0, 4.0]),
+                               _array(NCollection_Array1__double, v_knots), _array(NCollection_Array1__int, [3, 2, 2, 2, 3]),
+                               _array(NCollection_Array1__int, v_mults), 2, v_degree, False, False)
+
+
+def uneven_cylinder(r, h):
+    """The wall of a cylinder, its height run through at three very different speeds."""
+    z = [0.0, 0.9 * h, 0.95 * h, h]
+    return _surface([lambda x, y, z=z_: ((r * x, r * y, z), 1.0) for z_ in z], [0.0, 1.0, 2.0, 3.0], [2, 1, 1, 2], 1)
+
+
+def bent(r, straight, bend):
+    """The wall of a tube: straight along +Z, a quarter turn of radius `bend` towards +X, straight along +X."""
+    def line(z):
+        return lambda x, y: ((r * x, r * y, z), 1.0)
+
+    def out(d):
+        return lambda x, y: ((bend + d, r * y, straight + bend - r * x), 1.0)
+
+    def corner(x, y):  # (the middle pole of the quarter: where the tangents of its ends meet)
+        return (r * x, r * y, straight + bend - r * x), W
+    rows = [line(0.0), line(straight / 2), line(straight), corner, out(0.0), out(straight / 2), out(straight)]
+    return _surface(rows, [0.0, 1.0, 1.2, 4.0], [3, 2, 2, 3], 2)
+
+
+def solid_of(*walls):
+    """A closed solid from one or two walls (the second is the bore), with flat ends."""
+    faces = [Face(BRepBuilderAPI_MakeFace(w, 1e-6).Face()) for w in walls]
+    rims = [[e for e in f.edges() if (e @ 0 - e @ 1).length < 1e-6] for f in faces]
+    middle = [[(e @ 0 + e @ 0.5) * 0.5 for e in found] for found in rims]
+    ends = [Face(Wire([rims[0][i]]), [Wire([e]) for e, m in zip(rims[-1], middle[-1]) if len(walls) > 1 and (m - middle[0][i]).length < 1e-3])
+            for i in range(2)]
+    sew = BRepBuilderAPI_Sewing(1e-4)
+    for f in faces + ends:
+        sew.Add(f.wrapped)
+    sew.Perform()
+    made = BRepBuilderAPI_MakeSolid(TopoDS.Shell(Shape.cast(sew.SewedShape()).shells()[0].wrapped)).Solid()
+    BRepLib.OrientClosedSolid_s(made)
+    return Solid(made)
+
+
+def test_a_cylinder_whose_wall_changes_speed():
+    r, h = 7.0, 40.0
+    got = mass_properties(solid_of(uneven_cylinder(r, h)), 1000.0)
+    v = math.pi * r * r * h
+    assert got["volume"] == pytest.approx(v, rel=1e-8)
+    assert got["surface_area"] == pytest.approx(2 * math.pi * r * (r + h), rel=1e-8)
+    assert got["center_of_mass"] == pytest.approx([0, 0, h / 2], abs=1e-6)
+    m = v * 1e-3  # (g, at 1000 kg/m3)
+    side = m * (3 * r * r + h * h) / 12
+    assert np.array(got["inertia_at_com"]) == pytest.approx(np.diag([side, side, m * r * r / 2]), rel=1e-7, abs=1e-4)
+    assert "warning" not in got
+
+
+@pytest.mark.parametrize("wall", [0.0, 0.25, 1.5])
+def test_a_bent_tube(wall):
+    """Pappus: cross-section times the length of the centre line; the bore is an offset of the outer wall."""
+    r, straight, bend = 5.0, 60.0, 30.0
+    outer = bent(r, straight, bend)
+    solid = solid_of(outer, Geom_OffsetSurface(outer, -wall * _outward(outer))) if wall else solid_of(outer)
+    length = 2 * straight + math.pi / 2 * bend
+    section = math.pi * (r * r - (r - wall) ** 2 if wall else r * r)
+    got = mass_properties(solid)
+    assert got["volume"] == pytest.approx(section * length, rel=1e-6)
+    sides = 2 * math.pi * r * length + (2 * math.pi * (r - wall) * length if wall else 0)
+    assert got["surface_area"] == pytest.approx(sides + 2 * section, rel=1e-6)
+    x, _, z = got["center_of_mass"]  # (the tube is its own mirror image in the plane that halves the bend)
+    assert x - bend == pytest.approx(straight - z, abs=1e-4)
+    assert integrals.volume(solid) == pytest.approx(section * length, rel=1e-6)
+    assert "warning" not in got
+
+
+def _outward(surface) -> int:
+    """+1 where the surface's own normal points away from the tube's middle (at its first point, on the X axis)."""
+    p, du, dv = gp_Pnt(), gp_Vec(), gp_Vec()
+    surface.D1(0.01, 0.01, p, du, dv)
+    return 1 if du.Crossed(dv).X() > 0 else -1
+
+
+def test_a_flat_face_with_a_boundary_in_pieces():
+    """A plane is no problem for the kernel, but its outline can be: a stadium drawn as one spline."""
+    r, a, h = 3.0, 20.0, 5.0
+    points = [(0, -r, 1), (a / 2, -r, 1), (a, -r, 1), (a + r, -r, W), (a + r, 0, 1), (a + r, r, W), (a, r, 1), (a / 2, r, 1), (0, r, 1),
+              (-r, r, W), (-r, 0, 1), (-r, -r, W), (0, -r, 1)]
+    curve = Geom_BSplineCurve(_array(NCollection_Array1__gp_Pnt, [gp_Pnt(float(x), float(y), 0.0) for x, y, _ in points]),
+                              _array(NCollection_Array1__double, [float(w) for *_, w in points]),
+                              _array(NCollection_Array1__double, [0.0, 1.0, 1.1, 1.2, 4.0, 4.5, 5.0]),
+                              _array(NCollection_Array1__int, [3, 2, 2, 2, 2, 2, 3]), 2)
+    solid = Solid.extrude(Face(Wire([Edge(BRepBuilderAPI_MakeEdge(curve).Edge())])), Vector(0, 0, h))
+    section, round_ = 2 * r * a + math.pi * r * r, 2 * a + 2 * math.pi * r
+    got = mass_properties(solid)
+    assert got["volume"] == pytest.approx(section * h, rel=1e-8)
+    assert got["surface_area"] == pytest.approx(2 * section + round_ * h, rel=1e-7)
+    assert got["center_of_mass"] == pytest.approx([a / 2, 0, h / 2], abs=1e-6)
+
+
+def test_ordinary_solids_keep_the_kernels_numbers():
+    from nanocct.BRepGProp import BRepGProp
+    from nanocct.GProp import GProp_GProps
+    solid = (Location((5, 6, 7), (10, 20, 30)) * (Box(40, 30, 20) - Cylinder(5, 20))).solids()[0]
+    v, a = GProp_GProps(), GProp_GProps()
+    BRepGProp.VolumeProperties_s(solid.wrapped, v)
+    BRepGProp.SurfaceProperties_s(solid.wrapped, a)
+    got = mass_properties(solid, 1e6)  # (so that mass and volume are the same number)
+    assert got["volume"] == pytest.approx(v.Mass(), rel=1e-12) == pytest.approx(24000 - math.pi * 500, rel=1e-9)
+    assert got["surface_area"] == pytest.approx(a.Mass(), rel=1e-12)
+    c, m = v.CentreOfMass(), v.MatrixOfInertia()
+    assert got["center_of_mass"] == pytest.approx([c.X(), c.Y(), c.Z()], rel=1e-9)
+    assert np.array(got["inertia_at_com"]) == pytest.approx(np.array([[m.Value(i, j) for j in (1, 2, 3)] for i in (1, 2, 3)]), rel=1e-9, abs=1e-4)
+
+
+def test_an_ordinary_solid_piece_by_piece():
+    """Both ways of working give the same for a solid the kernel gets right, wherever it lies."""
+    solid = (Location((50, -60, 7), (10, 20, 30)) * (Box(40, 30, 20) - Cylinder(5, 20))).solids()[0]
+    a, b = integrals._by_kernel(solid.wrapped), integrals._by_pieces(solid.wrapped)
+    assert (b.volume, b.area) == pytest.approx((a.volume, a.area), rel=1e-7)
+    assert b.centre == pytest.approx(a.centre, abs=1e-5) and b.inertia == pytest.approx(a.inertia, rel=1e-6, abs=1.0)
+    assert b.apart < 1e-5 * a.volume
+
+
+def test_copies_of_a_part_in_an_assembly():
+    """Volume, centre and inertia of placed and turned copies: worked out once each, by the parallel axis theorem."""
+    r, h, s = 7.0, 40.0, solid_of(uneven_cylinder(7.0, 40.0))
+    v = math.pi * r * r * h
+    parts = [(Location((x, 0, 0)) * s, 1000.0, f"Pin-{x}") for x in (-100, 100)] + [(Location((0, 0, 0), (90, 0, 0)) * s, 3000.0, "Bar-1")]
+    got = assembly_mass_properties(parts)
+    assert got["volume"] == pytest.approx(3 * v, rel=1e-7) and got["mass"] == pytest.approx(5 * v * 1e-3, rel=1e-7)
+    centre = np.array([0, -h / 2 * 3 / 5, h / 2 * 2 / 5])  # (turned about X, the bar runs along -Y)
+    assert got["center_of_mass"] == pytest.approx(centre, abs=1e-5)
+    m = v * 1e-3
+    side, spin = (3 * r * r + h * h) / 12, r * r / 2
+    want = np.zeros((3, 3))
+    for x, mass, own, at in ((-100, m, (side, side, spin), (-100, 0, h / 2)), (100, m, (side, side, spin), (100, 0, h / 2)),
+                             (0, 3 * m, (side, spin, side), (0, -h / 2, 0))):
+        d = np.array(at) - centre
+        want += mass * (np.diag(own) + d @ d * np.eye(3) - np.outer(d, d))
+    assert np.array(got["inertia_at_com"]) == pytest.approx(want, rel=1e-6, abs=1e-1)
+    turned_over = integrals.volume(Solid(s.wrapped.Reversed()))
+    assert turned_over == pytest.approx(-v, rel=1e-7)
+
+
+def _without_a_side(solid, side: int):
+    """The solid with one of its faces left out."""
+    b, shell, out = BRep_Builder(), TopoDS_Shell(), TopoDS_Solid()
+    b.MakeShell(shell)
+    for i, f in enumerate(solid.faces()):
+        if i != side:
+            b.Add(shell, f.wrapped)
+    b.MakeSolid(out)
+    b.Add(out, shell)
+    return Solid(out)
+
+
+@pytest.mark.parametrize("side", range(3))
+def test_a_solid_with_a_gap_has_no_volume(side):
+    got = mass_properties(_without_a_side(solid_of(uneven_cylinder(7.0, 40.0)), side))
+    assert all(got[k] is None for k in ("volume", "mass", "surface_area", "center_of_mass", "inertia_at_com"))
+    assert "not known" in got["warning"] and got["bodies"] == 1
+
+
+def test_whoever_reads_an_unknown_volume_says_so():
+    S.new_part("Gap")
+    S.APP.doc.add_feature("import", {"brep": encode_shape(_without_a_side(Box(10, 10, 10).solids()[0], 0))})
+    S.APP.doc.rebuild()
+    model, props = S.call("get_model", {}), S.call("get_mass_properties", {})
+    assert model["volume_mm3"] is None and "not known" in model["volume_warning"] and props["volume"] is None
+    for name, args in (("costing", {}), ("sustainability_report", {})):
+        with pytest.raises(Exception, match="not known"):
+            S.call(name, args)
+    S.new_assembly("Holder")
+    S.insert_component("Gap")
+    assert S.get_model()["volume_mm3"] is None
+    got = S.call("get_mass_properties", {})
+    assert got["mass"] is None and "Gap-1" in got["warning"]
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_a_blend_round_a_closed_edge_covers_its_quarter_turn(outside):
+    """The face between the two contact circles of a ball rolled round a ring, on either side of them. ShapeFix, which adds
+    the face's seam, moved one of the circles by the length of the surface's v range: 1 here, as in the imported parts."""
+    around, ball = 20.0, 3.0
+
+    def circle(r, z):
+        return Geom_Circle(gp_Ax2(gp_Pnt(0, 0, z), gp_Dir(0, 0, 1)), r)
+    spine = GeomConvert.CurveToBSplineCurve_s(circle(around, 0.0))
+    knots = [spine.Knot(i) for i in range(1, spine.NbKnots() + 1)]
+    spine.SetKnots(_array(NCollection_Array1__double, [(k - knots[0]) / (knots[-1] - knots[0]) for k in knots]))
+    pipe = GeomFill_Pipe(spine, ball)
+    pipe.Perform(1e-7, False, GeomAbs_C2, 11, 1000)
+    face, b = TopoDS_Face(), BRep_Builder()
+    b.MakeFace(face, _Builder._periodic(_as_long_as_round(pipe.Surface())), 1e-7)
+    rings = [BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(c).Edge()).Wire() for c in (circle(around + ball, 0.0), circle(around, ball))]
+    rings[outside] = TopoDS.Wire(rings[outside].Reversed())
+    for ring in rings:
+        b.Add(face, ring)
+    fix = ShapeFix_Face(face)
+    fix.Perform()
+    quarter = 2 * math.pi * (around * ball * math.pi / 2 + ball * ball)  # (Pappus)
+    want = quarter if outside else 4 * math.pi ** 2 * around * ball - quarter
+    assert integrals.area(Face(fix.Face())) == pytest.approx(want, rel=1e-6)

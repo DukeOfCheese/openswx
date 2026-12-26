@@ -9,6 +9,7 @@ import operator
 from pathlib import Path
 from typing import Literal
 
+from openswx.core import integrals
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
 from openswx.system import safefile, scriptfile
@@ -121,12 +122,20 @@ def _measure(doc) -> dict:
     if _kind(doc) == "assembly":
         m = doc.mass_properties()
         return {"volume": m["volume"], "mass": m["mass"], "surface_area": m["surface_area"],
-                "components": len(doc.components), "mates": len(doc.mates)}
+                "components": len(doc.components), "mates": len(doc.mates), **_said(m)}
     if doc.body is None:
         return {"volume": 0.0, "mass": 0.0, "surface_area": 0.0, "faces": 0}
     m = mass_properties(doc.body, doc.material.get("density", 1000.0))
     return {"volume": m["volume"], "mass": m["mass"], "surface_area": m["surface_area"], "faces": m.get("faces"),
-            "bounding_box": m.get("bounding_box")}
+            "bounding_box": m.get("bounding_box"), **_said(m)}
+
+
+def _solid_volume(shape) -> float:
+    return integrals.volume(shape) if getattr(shape, "wrapped", None) is not None else 0.0
+
+
+def _said(m: dict) -> dict:
+    return {"warning": m["warning"]} if "warning" in m else {}
 
 
 @command(mutates=False, category="evaluate")
@@ -169,8 +178,8 @@ def compare_documents(a: str, b: str | None = None) -> dict:
             from openswx.core.geom import own_copy
             try:
                 added, removed = (own_copy(x) - own_copy(y) for x, y in ((db.body, da.body), (da.body, db.body)))
-                out["material_added_mm3"] = round(float(getattr(added, "volume", 0.0) or 0.0), 6)
-                out["material_removed_mm3"] = round(float(getattr(removed, "volume", 0.0) or 0.0), 6)
+                out["material_added_mm3"] = round(_solid_volume(added), 6)
+                out["material_removed_mm3"] = round(_solid_volume(removed), 6)
             except Exception:  # noqa: BLE001 - a boolean the kernel cannot do: the totals below still tell
                 pass
     ma, mb = _measure(da), _measure(db)
@@ -213,7 +222,10 @@ def _quantity(doc, quantity: str, target: str | None, cache: dict):
         return float(doc.dim_values[target])
     if asm:
         if quantity == "volume":
-            return float(doc.summary().get("volume_mm3") or 0.0)
+            got = doc.summary()
+            if got.get("volume_mm3") is None:
+                raise DocumentError(got.get("volume_warning") or "the volume is not known")
+            return float(got["volume_mm3"])
         raise DocumentError(f"{quantity!r} is a part quantity (assemblies: volume, components, interferences, errors)")
     if doc.body is None:
         raise DocumentError("the part has no body")
@@ -222,6 +234,8 @@ def _quantity(doc, quantity: str, target: str | None, cache: dict):
         cache["mp"] = mass_properties(doc.body, doc.material.get("density", 1000.0))
     mp = cache["mp"]
     if quantity in ("mass", "volume", "surface_area", "bodies"):
+        if mp[quantity] is None:
+            raise DocumentError(mp["warning"])
         return float(mp[quantity])
     bb = mp["bounding_box"]
     size = [bb["max"][i] - bb["min"][i] for i in range(3)]

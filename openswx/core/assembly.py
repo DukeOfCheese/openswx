@@ -27,7 +27,7 @@ from scipy.spatial.transform import Rotation
 
 from openswx.collab.ids import new_id  # (stdlib only: core does not need the collaboration extra)
 from openswx.core.document import FORMAT as PART_FORMAT
-from openswx.core import partnames, sources
+from openswx.core import integrals, partnames, sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.sources import Source
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
@@ -2302,7 +2302,7 @@ class AssemblyDocument(sources.HasPath):
         return kept[1]
 
     def _mass_shapes(self):
-        """Keep each leaf's density through nested placements, mirrors and assembly cuts."""
+        """(shape, density, name) of each leaf: its density is kept through nested placements, mirrors and assembly cuts."""
         for c in self.components:
             if c.envelope:
                 continue
@@ -2310,13 +2310,13 @@ class AssemblyDocument(sources.HasPath):
             if doc is None:
                 continue
             if isinstance(doc, AssemblyDocument):
-                bodies = doc._mass_shapes()
+                bodies = [(*b, f"{c.name}/{inner}") for *b, inner in doc._mass_shapes()]
             else:
-                bodies = [(doc.body, doc.material["density"])]
-            for body, density in bodies:
+                bodies = [(doc.body, doc.material["density"], c.name)]
+            for body, density, name in bodies:
                 local = self._modified_body(c, body, mirror)
                 if local is not None:
-                    yield local.moved(c.location()), density
+                    yield local.moved(c.location()), density, name
 
     def mass_properties(self):
         from openswx.core.features._base import assembly_mass_properties
@@ -2331,27 +2331,19 @@ class AssemblyDocument(sources.HasPath):
         if cached and cached[0] == key:
             mp = cached[1]
         else:  # volume and body count do not depend on where components sit: sum the (cached) part values
-            # a fast (fixed-order) volume for the summary; get_mass_properties integrates to full accuracy
-            from nanocct.BRepGProp import BRepGProp
-            from nanocct.GProp import GProp_GProps
-            vol, nb = 0.0, 0
-            before, volumes = self.__dict__.get("_volumes", {}), {}  # id(body) -> (body, volume of each solid)
+            total, nb = integrals.Integrals(), 0
+            before, volumes = self.__dict__.get("_volumes", {}), {}  # id(body) -> (body, its integrals, its solids)
             for c in self.components:
                 body = None if c.envelope else self._local_body(c)  # (envelopes are reference only)
                 if body is None:
                     continue
                 hit = volumes.get(id(body)) or before.get(id(body))
                 if hit is None or hit[0] is not body:
-                    hit = (body, [])
-                    for sol in body.solids():
-                        g = GProp_GProps()
-                        BRepGProp.VolumeProperties_s(sol.wrapped, g)
-                        hit[1].append(g.Mass())
+                    hit = (body, integrals.of(body), len(body.solids()))
                 volumes[id(body)] = hit
-                for v in hit[1]:
-                    vol, nb = vol + v, nb + 1
+                total, nb = total + hit[1], nb + hit[2]
             self._volumes = volumes
-            mp = {"volume": vol, "bodies": nb}
+            mp = {"volume": total.volume if total.known else None, "bodies": nb, "warning": total.warning}
             self._mp_cache = (key, mp)
         coll = getattr(self, "_collab", None) if self.cloud else None
         marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None
@@ -2378,7 +2370,7 @@ class AssemblyDocument(sources.HasPath):
                 + [{"id": m.get("id") if isinstance(m, dict) else None, "name": self.bad_mate_name(i, m),
                     "type": m.get("type") if isinstance(m, dict) and isinstance(m.get("type"), str) else None,
                     "error": True, "malformed": True} for i, m in getattr(self, "_bad_mates", [])],
-                "state": self.status.get("state"), "volume_mm3": round(mp["volume"], 6), "bodies": mp["bodies"],
+                "state": self.status.get("state"), **integrals.summary(mp), "bodies": mp["bodies"],
                 "errors": {m: "mate not satisfied" for m in self.status.get("failing", [])},
                 "features": [], "material": {"name": None, "density": 1000.0}, "units": "mm", "rollback": None,
                 "configurations": list(self.configurations), "active_config": self.active_config,

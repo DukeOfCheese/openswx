@@ -647,6 +647,24 @@ def _cone_intersection(a, b, points):
     return None
 
 
+def _as_long_as_round(s):
+    """A blend round a closed edge (periodic in u, closed in v) with a v range as long as its u period. ShapeFix adds the seam
+    of such a ring, and moves the boundary along u by the length of the v range on the way: with this length that is one
+    whole turn, with any other the face came out too narrow or too wide."""
+    from nanocct.Geom import Geom_BSplineSurface
+    from nanocct.NCollection import NCollection_Array1__double
+    if not (isinstance(s, Geom_BSplineSurface) and s.IsUPeriodic() and s.IsVClosed()):
+        return s
+    knots = [s.VKnot(i) for i in range(1, s.NbVKnots() + 1)]
+    k = s.UPeriod() / (knots[-1] - knots[0])
+    longer = NCollection_Array1__double(1, len(knots))
+    for i, v in enumerate(knots, 1):
+        longer.SetValue(i, (v - knots[0]) * k)
+    s = s.Copy()
+    s.SetVKnots(longer)
+    return s
+
+
 def _extend_natural(s, frac: float):
     """Copy of a (clamped, non-periodic) B-spline surface whose end spans are continued as the same
     polynomials by `frac` of the parameter range on all four sides: Parasolid's implicit extension
@@ -1020,7 +1038,7 @@ class _Builder:
                 except Exception:  # some spines defeat the approximation: fill from the boundary instead
                     pipe = None
                 if pipe is not None and pipe.IsDone():
-                    s = self._seam_away(pipe.Surface(), idx)
+                    s = _as_long_as_round(self._seam_away(pipe.Surface(), idx))
                     if pipe.ErrorOnSurf() > 1e-5:
                         self.warn(f"blend surface approximated to {pipe.ErrorOnSurf():.1e} mm")
             if s is None:

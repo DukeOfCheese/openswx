@@ -312,7 +312,7 @@ List current faces and edges with ids (Face0.., Edge0..), type, a point on each,
 get_mass_properties()
 ```
 
-Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass, inertia tensor at the centre of mass, bounding box and topology counts.
+Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass, inertia tensor at the centre of mass, bounding box and topology counts. When faces of an imported body do not fit together its volume cannot be told: volume, mass, surface area, centre and inertia are then null, and "warning" says why. A "warning" beside a number says by how much it can be out.
 
 ### `list_end_conditions` *(read-only)*
 

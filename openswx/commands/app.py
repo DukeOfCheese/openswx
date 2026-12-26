@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from openswx.system import recovery, shareask, shares
-from openswx.core import sources
+from openswx.core import integrals, sources
 from openswx.core.document import DocumentError, PartDocument, sizes_judged_later
 from openswx.session import APP, command
 
@@ -288,7 +288,7 @@ def import_sw_configurations(path: str, limit: int = 12) -> dict:
                                                        feat["name"]: False}, "values": {}}
             for i in imported:  # ... and the bodies of the configurations imported before it are hidden here too
                 doc.configurations[i["name"]]["suppressed"][feat["name"]] = True
-            imported.append({"name": name, "feature": feat["name"], "volume": round(float(shape.volume), 6)})
+            imported.append({"name": name, "feature": feat["name"], **integrals.of(shape).shown})
     finally:
         del doc._undo[n_undo:]  # one Undo step for the lot
     doc.rebuild()
