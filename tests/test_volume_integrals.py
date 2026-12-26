@@ -368,6 +368,17 @@ def test_a_notch_in_an_outline_of_many_pieces(at):
     assert integrals.area(front) == pytest.approx(2000 - across * deep, rel=1e-9)  # (what face_info and measure show)
 
 
+def test_spans_are_joined_only_where_one_polynomial_goes_through_them():
+    """200 spans of a parabola with a dent in the 71st: the dent keeps its own cuts, the rest needs few."""
+    cuts = np.linspace(0.0, 1.0, 201)
+    ts = np.linspace(0.0, 1.0, 1001)
+    dent = np.maximum(0.0, 1 - np.abs(ts - 0.3525) / 0.0025) ** 2 * 1e-4
+    keep = integrals._needed(cuts, ts, np.stack([ts, ts * (1 - ts) + dent], axis=1))
+    assert keep == sorted(set(keep)) and keep[0] == 0 and keep[-1] == 200
+    assert {70, 71} <= set(keep) and len(keep) < 25
+    assert integrals._needed(cuts, ts, np.stack([ts, ts * (1 - ts)], axis=1)) == [0, 200]
+
+
 def _faces_without(solid, left_out):
     b, shell, out = BRep_Builder(), TopoDS_Shell(), TopoDS_Solid()
     b.MakeShell(shell)

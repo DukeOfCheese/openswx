@@ -27,7 +27,7 @@ from nanocct.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_Elementa
 from nanocct.Geom2d import Geom2d_BSplineCurve, Geom2d_Line, Geom2d_TrimmedCurve
 from nanocct.GProp import GProp_GProps
 from nanocct.gp import gp_Pnt, gp_Pnt2d, gp_Vec, gp_Vec2d
-from nanocct.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID
+from nanocct.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
 from nanocct.TopExp import TopExp_Explorer
 from nanocct.TopLoc import TopLoc_Location
 
@@ -207,13 +207,13 @@ def _by_kernel(solid) -> Integrals:
 
 
 def _by_pieces(solid) -> Integrals:
-    box = _corner_box(solid)
-    size, ref = float(np.linalg.norm(np.ptp(box, axis=0))), _middle(box)
+    ref = _middle(_corner_box(solid))
     total, unfinished = np.zeros(16), 0.0
     for f in _explore(solid, TopAbs_FACE):
         got, left = _face(TopoDS.Face(f), ref)
         total += got
         unfinished += left
+    size = _size(solid, total[0])
     v = float(total[4:7].mean())
     first = total[7:10]
     second = np.empty((3, 3))
@@ -244,6 +244,13 @@ def _corner_box(shape) -> np.ndarray:
         return np.zeros((2, 3))
     lo, hi = box.CornerMin(), box.CornerMax()
     return np.array([[lo.X(), lo.Y(), lo.Z()], [hi.X(), hi.Y(), hi.Z()]])
+
+
+def _size(shape, area) -> float:
+    """About how far a body reaches. (Not from its box: that goes around the poles, and can be a thousand times too big.)"""
+    at = [BRep_Tool.Pnt_s(TopoDS.Vertex(v)) for v in _explore(shape, TopAbs_VERTEX)]
+    points = np.array([(p.X(), p.Y(), p.Z()) for p in at]) if at else np.zeros((1, 3))
+    return float(np.linalg.norm(np.ptp(points, axis=0))) + math.sqrt(abs(area))  # (a ball has its vertices at the poles)
 
 
 def _middle(box) -> np.ndarray:
@@ -495,11 +502,12 @@ def _powers(reach: float) -> np.ndarray:
 
 
 def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
-    """An edge cut at its knots and where it crosses the surface's; none for one that runs straight across."""
+    """An edge cut at its knots and where it crosses the surface's; none for one that runs straight across. The knots of a
+    finely fitted curve that one polynomial goes through all the same are left out (see `_needed`)."""
     curve, a, b, _ = edge
     knots, period = _knots(curve)
     cuts = np.concatenate([[a], _between(knots, period, a, b), [b]])
-    ts = np.unique((cuts[:-1, None] + np.diff(cuts)[:, None] * np.linspace(0, 1, max(9, 200 // len(cuts)))).ravel())
+    ts = np.unique((cuts[:-1, None] + np.diff(cuts)[:, None] * np.linspace(0, 1, max(6, 200 // len(cuts)))).ravel())
     p = gp_Pnt2d()
 
     def at(t):
@@ -508,6 +516,8 @@ def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
     uv = np.array([at(t) for t in ts.tolist()])
     if np.ptp(uv[:, 0 if turned else 1]) <= 1e-12 * max(sizes[0 if turned else 1], 1e-300):
         return []
+    if len(cuts) > 40:
+        cuts = cuts[_needed(cuts, ts, uv / np.maximum(sizes, 1e-300))]
     found = []
     for axis, at_knots in enumerate(lines):
         side = uv[:, axis, None] - at_knots
@@ -526,6 +536,24 @@ def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
     cuts = np.unique(np.concatenate([cuts, found]))
     cuts = cuts[np.concatenate([[True], np.diff(cuts) > 1e-12 * (b - a)])]
     return list(zip(cuts[:-1].tolist(), cuts[1:].tolist()))
+
+
+def _needed(cuts, ts, uv) -> list[int]:
+    """Which of the cuts to keep: neighbouring spans become one piece where the points taken in every one of them lie on
+    one polynomial of the degree that ALONG points can follow."""
+    at, keep, groups = np.searchsorted(ts, cuts), [0], [(0, len(cuts) - 1)]
+    while groups:
+        i, j = groups.pop()
+        if j - i > 1:
+            some = slice(at[i], at[j] + 1)
+            x = (2 * ts[some] - cuts[i] - cuts[j]) / (cuts[j] - cuts[i])
+            powers = np.polynomial.legendre.legvander(x, ALONG - 1)
+            fit = np.linalg.lstsq(powers, uv[some], rcond=None)[0]
+            if np.abs(powers @ fit - uv[some]).max() > TOLERANCE:
+                groups += [((i + j) // 2, j), (i, (i + j) // 2)]
+                continue
+        keep.append(j)
+    return keep
 
 
 class _Sampler:
