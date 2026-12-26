@@ -12,6 +12,7 @@ import secrets
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -368,10 +369,11 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         with _at_rest(document):  # (the file is named after the document it is of)
             tmp = _temp_path(f"{S.APP.active_doc.name}.{ext}", f"model.{ext}")  # assemblies export too
             try:
-                S.export_file(str(tmp), format)
+                said = S.export_file(str(tmp), format).get("warning")
             except S.CommandError as exc:
                 raise HTTPException(400, str(exc)) from exc
-        return FileResponse(tmp, filename=tmp.name)
+        # (the page shows it: the body is the file itself)
+        return FileResponse(tmp, filename=tmp.name, headers={"X-Openswx-Warning": quote(said)} if said else None)
 
     @app.get("/api/drawing")
     def drawing(sheet: str = "A3", projection: str = "third", document: str | None = None):

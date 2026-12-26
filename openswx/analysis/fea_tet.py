@@ -137,12 +137,14 @@ def mesh_body(body, element_size: float | None = None, target_elements: int = 12
     if not available():
         raise ValueError("the tetrahedral mesher is not installed (pip install netgen-mesher)")
     from build123d import export_step
+
+    from openswx.exchange.file_check import readable
     vol = float(body.volume)
     # a regular tetrahedron of edge h has volume h^3 / (6 sqrt 2); Netgen's graded meshes run about twice as fine
     h = float(element_size) if element_size else (vol * 2.0 / (target_elements * 0.1179)) ** (1 / 3)
     with tempfile.TemporaryDirectory(prefix="openswx-mesh-") as tmp:
         step = os.path.join(tmp, "part.step")
-        export_step(body, step)
+        export_step(readable(body), step)
         m = _run_mesher(step, h, timeout)
         if not element_size and len(m["tets"]) > 2.5 * target_elements:  # the curvature grading added a lot: coarsen once
             h *= (len(m["tets"]) / (1.5 * target_elements)) ** (1 / 3)

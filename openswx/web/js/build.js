@@ -72,7 +72,16 @@ const MIXIN = {
     const doc = this.docId(), folder = await this.askPath("save", `${this.model.name}-build`, ["Folder"], "Save Build Files (a folder)");
     if (!folder) return;
     const r = await this.run("build_files", { folder, bed: this.buildBed() }, { document: doc }).catch(() => null);
-    if (r) this.toast(`${r.result.files.length} files in ${escapeHtml(r.result.folder)}${r.result.failed.length ? ` (${r.result.failed.length} could not be written: ${escapeHtml(r.result.failed.map((f) => f.file).join(", "))})` : ""}`);
+    if (r) this.buildSaid(r.result);
+  },
+
+  // the files written, what could not be written and why, and the warnings (those of a file first)
+  buildSaid({ files, folder, failed, warnings }) {
+    const ofFile = (w) => /^[^:]+\.(step|3mf): /.test(w);
+    const said = [...failed.map((f) => `Not written: ${f.file}: ${f.reason}`), ...warnings.filter(ofFile), ...warnings.filter((w) => !ofFile(w))];
+    const more = said.length > 6 ? [`and ${said.length - 6} more, listed in BUILD.md`] : [];
+    const lines = [`${files.length} files in ${folder}`, ...said.slice(0, 6), ...more];
+    this.toast(lines.map(escapeHtml).join("<br>"), failed.length ? "err" : warnings.length ? "warn" : "", { html: true });
   },
 };
 
