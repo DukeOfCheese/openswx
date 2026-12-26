@@ -1079,7 +1079,7 @@ class AssemblyDocument(sources.HasPath):
         self._save_parts(p.parent)
         for s in self._sources():  # the current state of each part, kept as its copy
             s.take(self.live_docs)
-        data = self.to_dict()
+        data = {**self.to_dict(), "name": p.stem}  # (the name it has from now on, not the one it had)
         # Component paths are resolved. Use the same base even when the save folder is a symlink.
         base = p.parent.resolve()
         for cd in data["components"]:

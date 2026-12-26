@@ -225,12 +225,12 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         else:
             APP.active = APP.name_of(doc)
             if doc.dirty and doc.drawing and _same_file(p, getattr(doc, "drawing_path", None)):
-                return {**_already_open(doc), "open_drawing": True}  # (the drawing may be what has the changes)
+                return {**_already_open(doc), "open_drawing": True, "open_id": _S.open_id(doc)}  # (the drawing may be what has the changes)
             if doc.dirty and doc.drawing and doc.drawing != data.get("drawing"):
                 doc._checkpoint()  # (a drawing that may have unsaved changes gives way to this one: Undo brings it back)
         doc.drawing = data.get("drawing") or {}
         _drawing_file(doc, str(p.resolve()))
-        return {**doc.summary(), "open_drawing": True}
+        return {**doc.summary(), "open_drawing": True, "open_id": _S.open_id(doc)}
     if ext == ".oswasm":
         from openswx.core.assembly import AssemblyDocument, read_json
         from openswx.exchange import migrate
@@ -266,7 +266,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                                 "is not beside the drawing; put the part / assembly file next to it")
         res = _S.open_part(str(model), history)
         APP.active_doc.show_drawing = True  # the UI opens the drawing editor on the next refresh
-        return {**_recreate_drawing(drw), "model_file": str(model), "open_drawing": True, "model": APP.active_doc.summary(),
+        return {**_recreate_drawing(drw), "model_file": str(model), "open_drawing": True, "open_id": _S.open_id(APP.active_doc), "model": APP.active_doc.summary(),
                 "note": "sheets and views recreated from the SOLIDWORKS drawing (sheet size, view orientations, positions and scales), "
                         "dimensions placed by value on what measures them; notes and other annotations are not imported yet", "model_open": {k: v for k, v in res.items() if k != "model"}}
     if ext in (".sldprt", ".sldasm"):

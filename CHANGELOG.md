@@ -8,6 +8,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
+  the drawing's title block showed that one (Part1, say) after it was closed and opened again. A file saved that way is
+  put right by saving it once more. A component inserted from such a file is named after the file too.
+- The drawing editor no longer shows the drawing you had open before while the next one is read, and a slow answer no
+  longer puts an older drawing back over a newer one.
+- A wrong geometric tolerance, such as -1, is said beside the box and the dialog stays open with what you typed.
 - A study without connectors is refused too when nothing holds one of its components.
 - Contact holds a part only where the two faces lie over each other. A beam that hangs too far over an edge is refused
   as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
