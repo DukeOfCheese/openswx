@@ -7,6 +7,7 @@ import csv
 import re
 from pathlib import Path
 
+from openswx.core import partnames
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
@@ -21,12 +22,11 @@ def _parts(doc) -> list[dict]:
     if getattr(doc, "kind", "part") != "assembly":
         return [{"part": doc.name, "doc": doc, "components": []}]
     out: dict[str, dict] = {}
+    names = partnames.names(doc)  # (grouped as the BOM groups them)
     for c in doc.components:
         if c.envelope or c.placeholder:
             continue
-        key = c.source_name  # (grouped as the BOM groups them)
-        row = out.setdefault(key, {"part": Path(key.replace("\\", "/")).stem if c.link and re.search(r"[\\/]", key) else key,
-                                   "doc": c.doc(doc.live_docs), "components": []})
+        row = out.setdefault(names[c], {"part": names[c], "doc": c.doc(doc.live_docs), "components": []})
         row["components"].append(c.name)
     return list(out.values())
 

@@ -244,6 +244,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         shares.note_parts(data)
         asm.path = str(p)
         asm.load_dict(data)
+        asm.name = sources.name_of_file(p, asm.name)
         missing = asm.refresh_from_files(_S.agent_workspace())  # (each part from its own file, as saved since)
         asm.dirty = False
         asm.view_only = _local_view_only(p, asm)

@@ -9,7 +9,7 @@ import weakref
 from typing import Literal
 
 from openswx import session as _S
-from openswx.core import sources
+from openswx.core import partnames, sources
 from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file, _warned
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
 from openswx.system import safefile, shareask, shares
@@ -103,7 +103,7 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
                 data = read_json(p.read_text(encoding="utf-8"))
                 shares.note_parts(data)
                 part.load_dict(data)
-                part.path = str(p.resolve())
+                part.name, part.path = p.stem, str(p.resolve())
                 part.refresh_from_files(_S.agent_workspace())
                 link = None
             elif p.suffix.lower() == ".oswprt":
@@ -783,13 +783,14 @@ def assembly_cut_extrude(profile: list[Vec3], depth: float | None = None, revers
 @command(mutates=False, category="assembly")
 def assembly_bom() -> dict:
     """Bill of materials of the active assembly: item, part number, description (the part's Description
-    property) and quantity, parts grouped by source."""
+    property) and quantity, a row for each different part. Two parts of one name (from different folders, say) are two rows,
+    `plate` and `plate (2)`; a part keeps that name in this assembly, also for drawing_edit_bom and build_files."""
     from openswx.drawing.drawing_sheets import bom_rows
     asm = APP.asm
-    rows = bom_rows(asm, {})
+    rows, names = bom_rows(asm, {}), partnames.names(asm)
     for r in rows:
         if not r["description"]:
-            comp = next(c for c in asm.components if c.source_name == r["part"])
+            comp = next(c for c in asm.components if names[c] == r["part"] and not c.envelope)
             props = {k.lower(): v for k, v in getattr(comp.doc(asm.live_docs), "properties", {}).items()}
             r["description"] = props.get("description", "")
     return {"bom": rows}

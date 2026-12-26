@@ -20,6 +20,7 @@ from openswx.commands.support import (
     _next_ann,
     _views_edit,
 )
+from openswx.core import partnames
 from openswx.session import (
     APP,
     AnnotationUnit,
@@ -543,7 +544,8 @@ def drawing_edit_bom(part: str, part_number: str | None = None, description: str
                 parts = [r["part"] for r in rows]
                 if part not in parts:
                     raise DocumentError(f"no part {part!r} in the BOM (parts: {', '.join(parts)})")
-                o = tb.setdefault("rows", {}).setdefault(part, {})
+                o = {**partnames.table_of(APP.active_doc, tb)[1][part]}  # (it may be there under a name the part had)
+                tb.setdefault("rows", {})[part] = o
                 for k, val in (("part_number", part_number), ("description", description)):
                     if val is not None:
                         if val:

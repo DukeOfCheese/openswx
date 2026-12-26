@@ -17,6 +17,14 @@ formats or commands; files are migrated automatically and the change is listed h
 - A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
   the drawing's title block showed that one (Part1, say) after it was closed and opened again. A file saved that way is
   put right by saving it once more. A component inserted from such a file is named after the file too.
+- A part or assembly file opens under its file's name, whatever name is stored in it: files renamed or copied outside
+  openswx, and files saved under a new name by 0.8.0 and older, open right. Save a copy writes the copy's own name.
+- Two different parts of the same file name, in different folders, are two rows in the bill of materials, `plate` and
+  `plate (2)`, and two parts for balloons, the build guide and the build files. They could be counted as one, with the
+  geometry of the first. Each keeps its name in the assembly, so a part number or description typed for it in a drawing
+  stays with it. Components of the same part count together, also when they were inserted under different names.
+- A part number in the bill of materials keeps what follows a dot in the part's name: Bracket v1.5 was shown as Bracket v1.
+- When openswx does not answer, the drawing editor says so instead of staying on "Loading the drawing...".
 - The drawing editor no longer shows the drawing you had open before while the next one is read, and a slow answer no
   longer puts an older drawing back over a newer one.
 - A wrong geometric tolerance, such as -1, is said beside the box and the dialog stays open with what you typed.

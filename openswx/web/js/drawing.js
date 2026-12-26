@@ -146,13 +146,22 @@ export class DrawingEditor {
 
   async read() {
     const n = this.reads = (this.reads || 0) + 1;
-    const doc = this.doc, st = await this.app.api("/api/command", { name: "get_model", args: { include_volume: false }, document: doc });
-    const r = await fetch(`/api/drawing?t=${Date.now()}&document=${encodeURIComponent(doc || "")}`), text = await r.text();
+    const doc = this.doc;
+    let st, r, text;
+    try {
+      st = await this.app.api("/api/command", { name: "get_model", args: { include_volume: false }, document: doc });
+      r = await fetch(`/api/drawing?t=${Date.now()}&document=${encodeURIComponent(doc || "")}`);
+      text = await r.text();
+    } catch (err) { // (no answer at all)
+      console.error("/api/drawing", err);
+      if (n === this.reads) this.failed(st?.error || "openswx is not answering. Check that it is still running, then open the drawing again.");
+      return n === this.reads ? undefined : this.loading;
+    }
     if (n !== this.reads) return this.loading; // (asked again meanwhile: another document's drawing, or a newer one)
     this.state = st.result?.drawing || {};
     this.titleBar.textContent = st.result?.name ? `Drawing of ${st.result.name}` : "Drawing";
     this.titleBar.classList.toggle("pywebview-drag-region", document.body.classList.contains("mac-chrome"));
-    if (!r.ok) { this.host.innerHTML = `<div class="dw-err">${escapeHtml(text)}</div>`; this.svg = null; return; }
+    if (!r.ok) { this.failed(text); return; }
     this.host.innerHTML = text;
     this.svg = this.host.querySelector("svg");
     this.svg.removeAttribute("width"); this.svg.removeAttribute("height");
@@ -166,6 +175,8 @@ export class DrawingEditor {
     this.svg.querySelectorAll("[data-ann], [data-dim], [data-table]").forEach((a) => a.classList.add("dw-ann"));
     this.renderTabs();
   }
+
+  failed(why) { this.host.innerHTML = `<div class="dw-err" role="alert">${escapeHtml(why)}</div>`; this.svg = null; }
 
   renderTabs() {
     this.tabs.innerHTML = "";

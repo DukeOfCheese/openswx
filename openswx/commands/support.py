@@ -575,6 +575,8 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dic
     from build123d import import_brep
     p = Path(path)
     ext, notes, warning = p.suffix.lower(), [], None
+    from openswx.core import sources
+    from openswx.system import recent
     from openswx.exchange import formats
     plugin = formats.plugin_format(ext)
     if plugin is not None and plugin.reader is None:
@@ -607,6 +609,8 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None) -> dic
         params["notes"] = notes
     if warning:
         params["missing_files"] = warning
+    if ext == ".sldprt" and not doc.features and not recent._uploaded(p):
+        doc.origin = sources.origin_of(p)  # (whichever of its configurations: see sources.Source)
     return doc.add_feature("import", params)
 
 

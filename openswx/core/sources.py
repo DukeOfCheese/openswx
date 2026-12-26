@@ -3,7 +3,8 @@
 Each component of an assembly has a `Source`, shared by the components of the same part. A part with a file is known by
 that file: the component shows the document that is open from it, else what the file held when it was last read. A part
 without one (never saved, or a copy edited in the place of a file that could not be used) is known by the document
-itself. A name never decides: `link` is only what the bill of materials calls the part.
+itself. A name never decides: `link` is only the tab its document was last open in, and `called` what the bill of materials
+calls the part (core/partnames.py).
 
 The assembly's undo steps hold the same `Source` objects (`Snapshot.sources`), so what saving, renaming, moving or
 closing a document changes here holds for every state Undo can bring back.
@@ -12,14 +13,16 @@ closing a document changes here holds for every state Undo can bring back.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import weakref
 from pathlib import Path
 
-from openswx.system import shares
+from openswx.system import shares, snapshots
 
 _MU = threading.Lock()
 _ALL: "weakref.WeakSet[Source]" = weakref.WeakSet()
@@ -110,6 +113,15 @@ def same_place(a, b, *docs) -> bool:
         return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
+def name_of_file(path, stored: str) -> str:
+    """The name of a document opened from the file `path`, which holds the name `stored`: the file's. In the copy the browser
+    sent of a file, "_" stands for a character that is not kept in its name, so the stored name is taken where they agree."""
+    from openswx.system import recent
+    stem = Path(path).stem
+    alike = isinstance(stored, str) and len(stored) == len(stem) and all(b in (a, "_") for a, b in zip(stored, stem))
+    return stored if alike and recent._uploaded(Path(path)) else stem
+
+
 def owner(docs, file, but=None):
     """The open document other than `but` whose file is `file`, or None: two documents never have the same file."""
     return next((d for d in docs.values() if d is not but and getattr(d, "path", None) and same_place(file, d.path, d, but)), None)
@@ -165,12 +177,49 @@ def content_of(doc) -> str:
     return json.dumps({k: v for k, v in doc.to_dict().items() if k not in ("name", "journal")}, sort_keys=True, default=str)
 
 
+_ID = re.compile(r"[\w-]{1,64}\.[\w-]{8,64}\.\d+")  # (collab/ids.py: `<user id>.<client id>.<n>`)
+_NOT_THE_PART = {"name", "journal", "active_config", "drawing", "study", "named_views", "display_state"}
+
+
+def print_of(part: dict) -> str:
+    """A digest of what makes a stored part the part it is, to find copies of one part: made or read twice, it gets other ids,
+    and a name, a view or the configuration shown do not make another part."""
+    def bare(d):
+        out = {k: v for k, v in d.items() if k not in _NOT_THE_PART}
+        if isinstance(d.get("features"), list):
+            out["features"] = [body_apart(f) for f in d["features"]]
+        if isinstance(d.get("components"), list):
+            out["components"] = [{**{k: v for k, v in c.items() if k not in ("link", "file", "bom_name")},
+                                  "part": bare(c["part"]) if isinstance(c.get("part"), dict) else None}
+                                 for c in d["components"] if isinstance(c, dict)]
+        return out
+
+    def body_apart(f):  # (a SOLIDWORKS part has a body for each configuration, which the assembly may use several of)
+        params = f.get("params") if isinstance(f, dict) else None
+        if not isinstance(params, dict) or f.get("type") != "import" or not str(params.get("source", "")).lower().endswith(".sldprt"):
+            return f
+        return {**f, "params": {k: v for k, v in params.items() if k not in ("brep", "notes")}}
+    met: dict[str, str] = {}
+    text = json.dumps(snapshots._intern(bare(part), {}), sort_keys=True, default=str)
+    return hashlib.sha256(_ID.sub(lambda m: met.setdefault(m[0], f"#{len(met)}"), text).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def origin_of(path) -> str:
+    """What `Source.origin` is for a part read from the file `path`: tells files apart without giving the path away."""
+    return hashlib.sha256(path_key(os.path.abspath(path)).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
 class Source:
     """What one or more components of an assembly are of."""
 
     def __init__(self, part: dict, link: str | None = None, file: str | None = None, base=None):
         self.part = part  # the copy the assembly keeps, as last read or saved
-        self.link = link  # the part's name for the bill of materials: that of its document's tab, when it was open
+        self.link = link  # the name of its document's tab, when it was open
+        self.called: str | None = None  # the part's name for the bill of materials, once it has one (core/partnames.py)
+        self.called_for: str | None = None  # what the part itself was named then (`own_name`)
+        self.origin: str | None = None  # the SOLIDWORKS part it was read from (`origin_of`), whichever configuration
+        self.printed: tuple | None = None  # (core/partnames.py: a stored part, and its print as this version reads it)
+        self._print: tuple = (None, "")
         self.file = file  # its own file (.oswprt / .oswasm), when it has one
         self.base = base  # the folder a relative `file` is taken from
         self.doc = None  # the open document it follows while that has no file: a new part, or a copy (`stands_for`)
@@ -211,6 +260,43 @@ class Source:
             return None
         d = next((files[k] for k in self.keys() if k in files), None)
         return None if d is None or self.holder is not None and d is self.holder() else d
+
+    def own_name(self, docs) -> str | None:
+        """What the part itself is named: after its file, else as its document; None for one only the assembly has."""
+        if isinstance(self.file, str) and self.file:
+            return Path(shares.ordinary(self.file)).stem
+        d = self.open_in(docs)
+        return tab_of(docs, d) if d is not None and getattr(d, "stands_for", None) is None else None
+
+    def renamed(self, docs) -> str | None:
+        """The part's own name, when that is another one than it was when the bill of materials named it."""
+        now = self.own_name(docs) if self.called and self.called_for else None
+        return now if now != self.called_for else None
+
+    def changed_copy(self, docs) -> bool:
+        """Whether it shows a copy of its part that is not the part any more."""
+        d = self.open_in(docs)
+        return d is not None and getattr(d, "stands_for", None) is not None and not self.copy_in_place(d)
+
+    def identity(self, docs) -> tuple:
+        """What it is of, the same for each source of the same part; a part without a file is ("held", name, print)."""
+        if isinstance(self.file, str) and self.file:
+            key = (self.keys() or (path_key(self.file),))[-1]
+            return ("file", key, id(self)) if self.unsaved or self.changed_copy(docs) else ("file", key)
+        d = self.open_in(docs)
+        if d is not None and getattr(d, "stands_for", None) is None:
+            return "open", id(d)
+        name = self.part.get("name")
+        if self.origin and not self.changed_copy(docs):
+            return "held", name if isinstance(name, str) else "", "", self.origin
+        return "held", name if isinstance(name, str) else "", self.print_now(docs)
+
+    def print_now(self, docs) -> str:
+        if self.changed_copy(docs):
+            return print_of(self.open_in(docs).to_dict())
+        if self._print[0] is not self.part:
+            self._print = (self.part, print_of(self.part))
+        return self._print[1]
 
     def copy_in_place(self, doc) -> bool:
         """Whether `doc` is a copy edited in place of its part and nobody changed it: then the part is as it was."""
@@ -296,6 +382,7 @@ def closed(doc) -> None:
             if s.loaded is doc:  # (a part only the assembly has: edited there, so its changes stay)
                 part = copy.deepcopy(doc.to_dict())
                 if not s.copy_in_place(doc):
+                    s.origin = None  # (another part than the file's from now on)
                     s._changed()
                 s.part = {**part, "name": doc.stands_for["name"]}
                 doc.name = doc.stands_for["name"]
@@ -374,12 +461,18 @@ def _cased(s: Source, rest: str) -> str:
 
 
 def relink(docs) -> None:
-    """Name each part after the tab of the document it follows (a copy in its place has a tab name of its own)."""
-    names = _index(docs)[0]
+    """Note the tab of the document each part follows (a copy in its place has a tab name of its own), and let the bills of
+    materials call a part that has a new name by that."""
+    from openswx.core import partnames
+    names, asms = _index(docs)[0], {}
     for s in every():
+        if s.holder is not None and s.renamed(docs) and (asm := s.holder()) is not None:
+            asms[id(asm)] = asm
         d = s.open_in(docs)
         if d is not None and getattr(d, "stands_for", None) is None:
             s.link = names[id(d)]
+    for asm in asms.values():
+        partnames.settle(asm)
 
 
 def keep():
