@@ -29,8 +29,13 @@ formats or commands; files are migrated automatically and the change is listed h
   `plate (2)`, and two parts for balloons, the build guide and the build files. They could be counted as one, with the
   geometry of the first. Each keeps its name in the assembly, so a part number or description typed for it in a drawing
   stays with it. Components of the same part count together, also when they were inserted under different names.
-  In a SOLIDWORKS assembly, the configurations of one part are one row, also when some of them are in a subassembly, and
-  a part stored inside the assembly is told from a file of the same name.
+  A part stored inside a SOLIDWORKS assembly is told from a file of the same name.
+- Each size (configuration) of a SOLIDWORKS part used in an assembly is a row of its own in the bill of materials, with
+  its own quantity, part number, balloon and build files: `slip on weld flange (NPS4)` and `slip on weld flange (NPS1)`.
+  They were counted as one part, and the build files held only the first size. When the assembly uses one size, the name
+  stays as it was. An .oswasm saved before does not say which sizes it has and keeps one row: open the .sldasm again
+  to get a row for each. When a SOLIDWORKS file does not hold the body of a size, the build guide says that another one is
+  shown. A SOLIDWORKS part edited in the assembly is no longer counted with the ones that were not.
 - A part number or description typed in a drawing that has its own file stays when the part's file is renamed in Home. It
   no longer goes to another part that is put in the assembly later, also when that was made from the first with Save As.
 - A part number in the bill of materials keeps what follows a dot in the part's name: Bracket v1.5 was shown as Bracket v1.
