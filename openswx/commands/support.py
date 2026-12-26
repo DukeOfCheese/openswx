@@ -133,13 +133,14 @@ _IMPORT_ISSUES = {"no_body": (NO_BODY, "without a stored body"),
 def _assemble(p: Path, tree: dict, embedded):
     """The assembly `tree` (see sldprt.assembly_tree) of the file `p`; `embedded` unpacks its virtual components."""
     from scipy.spatial.transform import Rotation
+    from openswx.core import partnames, sources
     from openswx.core.assembly import AssemblyDocument, Component
     from openswx.system import jobs
     asm = AssemblyDocument(p.stem)
     asm.live_docs = APP.documents
     if tree["configuration"] and tree["configuration"] not in asm.configurations:
         asm.add_configuration(tree["configuration"])
-    parts, placed, failed, hidden = {}, {}, [], []
+    parts, origins, placed, failed, hidden = {}, {}, {}, [], []
     marked: dict[str, list[str]] = {k: [] for k in _IMPORT_ISSUES}
     comps = [c for c in tree["components"] if not c["suppressed"]]
     cuts, not_cut = _assembly_cuts(p, tree, embedded)
@@ -155,6 +156,8 @@ def _assemble(p: Path, tree: dict, embedded):
         if key not in parts:
             try:
                 parts[key] = _component_part(c, embedded, cut)
+                if (c["path"], c["virtual"]) not in origins:  # (not of the file its body was unpacked to)
+                    origins[c["path"], c["virtual"]] = sources.origin_of(c["path"], c["virtual"])
             except jobs.Cancelled:
                 raise
             except Exception as exc:
@@ -170,6 +173,7 @@ def _assemble(p: Path, tree: dict, embedded):
         own = copy.deepcopy(data, {id(item): item for item in data["appearance"]["faces"]})
         comp = Component(name, own, None, [*Rotation.from_matrix(c["rotation"]).as_rotvec(), *c["translation"]], True)
         comp.source.holder = weakref.ref(asm)
+        comp.source.origin, comp.source.at = origins[c["path"], c["virtual"]]
         if c["exclude_from_bom"]:
             comp.raw["exclude_from_bom"] = True
         if c["configuration"]:
@@ -188,6 +192,7 @@ def _assemble(p: Path, tree: dict, embedded):
         raise DocumentError("no component could be read" + (f" ({'; '.join(why)})" if why else ""))
     if hidden:
         asm.save_display_state("Imported", hidden)
+    partnames.settle(asm)
     asm.evaluate()
     jobs.progress(1.0, "reading the mates")
     notes, all_mates, held = _import_sldasm_mates(asm, p, placed, tree["configuration_id"])
@@ -855,6 +860,8 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None, surfac
     from build123d import import_brep
     p = Path(path)
     ext, notes, warning = p.suffix.lower(), [], None
+    from openswx.core import sources
+    from openswx.system import recent
     from openswx.exchange import formats
     plugin = formats.plugin_format(ext)
     if plugin is not None and plugin.reader is None:
@@ -887,6 +894,10 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None, surfac
         params["notes"] = notes
     if warning:
         params["missing_files"] = warning
+    if ext == ".sldprt" and not doc.features:
+        doc.origin = sources.origin_of(p)  # (whichever of its configurations: see sources.Source)
+        if recent._uploaded(p):  # (a copy the browser sent: where it is says nothing)
+            doc.origin = (doc.origin[0], None)
     return doc.add_feature("import", params)
 
 

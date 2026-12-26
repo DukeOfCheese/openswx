@@ -102,8 +102,114 @@ def test_save_drawing_saves_what_is_on_screen_and_opens_as_it_was(drawing, tmp_p
     assert saved.exists()
     drawing.locator(".dw-btn", has_text="Close").click()
     drawing.evaluate("async (p) => { await T.run('close_document', {}); await app.refresh(); await app.openPath(p); }", str(saved))
-    drawing.locator("#drawing-pane .dw-host svg").wait_for()
+    assert drawing.locator("#drawing-pane").is_visible()  # (opening the .oswdrw shows its drawing)
+    loaded(drawing)  # (read again: not what the pane still held from before it was closed)
+    assert drawing.evaluate("app.model.name") == "plate"
     assert drawing.locator(".dw-host").inner_html() == shown
+
+
+ASKED = "**/api/drawing?*"
+OTHER = """async (made) => { await T.run('new_part', {name: 'Other'}); await T.run('create_sketch', {plane: 'Front'});
+    await T.run(made[0], {sketch: 'Sketch1', ...made[1]}); await T.run('extrude', {sketch: 'Sketch1', depth: 5}); await app.refresh(); }"""
+ROUND = ["sketch_circle", {"center": [0, 0], "radius": 20}]
+
+
+def until(page, done):  # noqa: F811
+    for _ in range(400):
+        if done():
+            return
+        page.wait_for_timeout(25)
+    raise AssertionError("it did not happen")
+
+
+def test_the_drawing_of_the_document_before_is_not_shown_while_the_next_one_is_read(drawing):
+    drawing.locator(".dw-btn", has_text="Close").click()
+    drawing.evaluate(OTHER, ROUND)
+    held = []
+    drawing.route(ASKED, held.append)
+    try:
+        drawing.evaluate("() => { app.dwg.open(); }")
+        until(drawing, lambda: held)
+        assert drawing.locator("#drawing-pane").is_visible()
+        assert drawing.locator(".dw-host svg").count() == 0
+        assert drawing.locator(".dw-host").inner_text() == "Loading the drawing…"
+        held[0].continue_()
+        drawing.locator(".dw-host svg").wait_for()
+    finally:
+        drawing.unroute(ASKED)
+
+
+def test_an_older_answer_for_the_drawing_does_not_replace_a_newer_one(drawing):
+    held = []
+
+    def hold_the_first(route):
+        if held:
+            route.continue_()
+        else:
+            held.append((route, route.fetch()))  # (read now, handed to the page later)
+
+    drawing.route(ASKED, hold_the_first)
+    try:
+        drawing.evaluate("() => { window.first = app.dwg.open(); }")
+        until(drawing, lambda: held)
+        drawing.evaluate("async () => { await T.run('drawing_add_note', {text: 'Deburr', x: 100, y: 100}); app.dwg.open(); }")
+        note = drawing.locator(".dw-host svg", has_text="Deburr")
+        note.wait_for()
+        route, old = held[0]
+        route.fulfill(response=old)
+        drawing.evaluate("async () => { await window.first; }")
+        assert note.count() == 1
+    finally:
+        drawing.unroute(ASKED)
+
+
+def test_an_opened_drawing_is_shown_though_another_document_became_the_active_one(drawing, tmp_path):
+    part, saved = tmp_path / "plate.oswprt", tmp_path / "plate.oswdrw"
+    drawing.evaluate("""async ([p, d]) => { await T.run('save_part', {path: p}); await T.run('save_drawing_document', {path: d});
+        await app.refresh(); await app.dwg.load(); await T.run('close_document', {}); await app.refresh(); }""", [str(part), str(saved)])  # (nothing still reading it)
+    drawing.locator(".dw-btn", has_text="Close").click()
+    drawing.evaluate(OTHER, ROUND)
+    other = drawing.evaluate("app.model.name")
+    held, released = [], []
+
+    def hold(route):  # (the page asks what is open: answered once another document is the active one)
+        if released:
+            route.continue_()
+        else:
+            held.append(route)
+
+    drawing.route("**/api/state?*", hold)
+    try:
+        drawing.evaluate("(p) => { window.opening = app.openPath(p); }", str(saved))
+        until(drawing, lambda: any(d["name"] == "plate" and d["drawing"] for d in drawing.evaluate(
+            "async () => (await T.run('list_documents')).result.documents")))
+        drawing.evaluate("async (n) => { await T.run('activate_document', {name: n}); }", other)
+        released.append(True)
+        for route in held:
+            route.continue_()
+        drawing.evaluate("async () => { await window.opening; }")
+        drawing.locator(".dw-host svg", has_text="plate").wait_for()
+    finally:
+        drawing.unroute("**/api/state?*")
+
+
+def test_a_refused_geometric_tolerance_keeps_the_dialog_and_what_was_typed(drawing):
+    drawing.evaluate("async () => { await T.run('drawing_new', {}); await app.dwg.load(); }")
+    loaded(drawing)
+    drawing.locator(".dw-btn", has_text="Geometric Tolerance").click()
+    spot = drawing.locator(".dw-host svg").bounding_box()
+    drawing.mouse.click(spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2)
+    drawing.locator("#dwt").fill("-1")
+    drawing.locator("#dwr").fill("B")
+    drawing.locator("#modal-box .primary").click()
+    drawing.locator("#modal-box .field-err", has_text="Tolerance: enter a number of zero or more.").wait_for()
+    assert drawing.locator("#dwt").input_value() == "-1" and drawing.locator("#dwt").get_attribute("aria-invalid") == "true"
+    assert drawing.locator("#dwr").input_value() == "B"
+    drawing.locator("#dwt").fill("0")  # (zero is a tolerance: a perfect form at MMC)
+    drawing.locator("#modal-box .primary").click()
+    drawing.locator("#modal").wait_for(state="hidden")
+    gdt = drawing.evaluate("async () => (await T.run('get_model')).result.drawing.sheets[0].gdt")
+    assert [(g["tolerance"], g["datums"]) for g in gdt] == [(0, ["B"])]
 
 
 def test_about_gives_the_version_of_the_program(page):  # noqa: F811

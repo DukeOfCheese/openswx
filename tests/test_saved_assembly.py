@@ -597,6 +597,176 @@ def test_a_part_left_out_of_the_bom_is_left_out_everywhere(tmp_path):
     assert str(drawing._balloons(S.APP.asm, lambda x, y: (x, y), S.APP.asm.body)).count("<text") == 1
 
 
+def _bom() -> list[tuple]:
+    return [(r["part"], r["qty"]) for r in S.call("assembly_bom", {})["bom"]]
+
+
+def _kept(folder: Path) -> None:
+    """The open assembly, saved, closed and opened again."""
+    saved = S.call("save_part", {"path": str(folder / "kept.oswasm")})["saved"]
+    S.call("close_document", {})
+    S.call("open_part", {"path": saved})
+
+
+def _same_named(folder: Path, bodies=("cut_thru", "cut_blind8")) -> str:
+    """a/plate.SLDPRT twice and b/plate.SLDPRT, another part, twice: once left out of the bill of materials, as is tool."""
+    for sub, body in zip("ab", bodies):
+        (folder / sub).mkdir()
+        _part(folder / sub, "plate", {0: body})
+    _part(folder, "tool", {0: "cut_thru"})
+    files = {"t": "asm.SLDASM", "a": str(folder / "a" / "plate.SLDPRT"), "b": str(folder / "b" / "plate.SLDPRT"), "x": "tool.SLDPRT"}
+    out = {"swExcludeFromBOM": "YES"}
+    return _write(folder / "asm.SLDASM", _xml(files, [
+        ("one", "a", {}, []), ("two", "b", {}, []), ("tool", "x", {}, []),
+        ("top", "t", {}, [_ref("tool", "tool", **out), _ref("plate", "one", at=(0, 0, 100)), _ref("plate", "two", 2, at=(0, 0, 200)),
+                          _ref("plate", "one", 3, at=(0, 0, 300)), _ref("plate", "two", 4, at=(0, 0, 400), **out)])]))
+
+
+def test_two_files_of_one_name_and_a_part_left_out_of_the_bom(tmp_path):
+    S.call("open_part", {"path": _same_named(tmp_path)})
+    for again in (False, True):
+        if again:
+            _kept(tmp_path)
+        assert [c.name for c in S.APP.asm.components] == ["tool-1", "plate-1", "plate-2", "plate-3", "plate-4"]
+        assert _bom() == [("plate", 2), ("plate (2)", 1)]
+        assert [(p["part"], p["components"]) for p in S.call("build_guide", {})["parts"]] == [
+            ("plate", ["plate-1", "plate-3"]), ("plate (2)", ["plate-2"])]
+        S.call("drawing_new", {})
+        view = S.call("drawing_add_view", {"orientation": "isometric", "x": 200, "y": 150})["view"]["id"]
+        balloons = S.call("drawing_auto_balloon", {"view": view})["balloons"]
+        assert len(balloons) == 2 and {b["component"] for b in balloons} <= {"plate-1", "plate-2", "plate-3"}
+    from openswx.commands.build import _parts
+    assert [p["doc"].body.volume for p in _parts(S.APP.asm)] == [pytest.approx(THROUGH), pytest.approx(BLIND)]
+
+
+def test_two_files_of_one_name_without_a_body_are_two_parts(tmp_path):
+    path = _same_named(tmp_path, ("", ""))
+    _part(tmp_path / "b", "plate", {0: "", 1: ""})  # (another file: two of the same content count as one)
+    _part(tmp_path, "tool", {0: "cut_thru"})
+    S.call("open_part", {"path": path})
+    assert _bom() == [("plate", 2), ("plate (2)", 1)]
+    _kept(tmp_path)
+    assert _bom() == [("plate", 2), ("plate (2)", 1)]
+
+
+def test_a_virtual_part_counts_with_itself_and_not_with_a_file_of_its_name(tmp_path):
+    """pin is stored in the assembly file, used twice; a file pin.SLDPRT beside it is another part."""
+    _part(tmp_path, "pin", {0: "cut_blind8"})
+    inside = _sw_package({"Contents/Config-0-Partition": _partition("cut_thru")})
+    virtual = {"swIsVirtualComponent": "YES"}
+    path = _write(tmp_path / "asm.SLDASM", _xml({"t": "asm.SLDASM", "v": "C:\\Temp\\pin.SLDPRT", "f": "pin.SLDPRT"}, [
+        ("inside", "v", {}, []), ("file", "f", {}, []),
+        ("top", "t", {}, [_ref("pin", "inside", **virtual), _ref("pin", "inside", 2, at=(0, 0, 100), **virtual),
+                          _ref("pin", "file", 3, at=(0, 0, 200))])]), **{"VirtualComp/pin-sldprt": inside})
+    S.call("open_part", {"path": path})
+    assert _volumes() == {"pin-1": pytest.approx(THROUGH), "pin-2": pytest.approx(THROUGH), "pin-3": pytest.approx(BLIND)}
+    assert _bom() == [("pin", 2), ("pin (2)", 1)]
+    origins = [c.source.origin for c in S.APP.asm.components]
+    S.call("close_document", {})
+    S.call("open_part", {"path": path})  # (unpacked to another folder: the same part all the same)
+    assert [c.source.origin for c in S.APP.asm.components] == origins
+    _kept(tmp_path)
+    assert _bom() == [("pin", 2), ("pin (2)", 1)]
+
+
+def _insert(path) -> None:
+    S.call("insert_component", {"source": str(path)})
+
+
+def _project(folder: Path) -> Path:
+    """proj/rig.oswasm of proj/block.SLDPRT."""
+    folder.mkdir()
+    _part(folder, "block", {0: "cut_thru"})
+    S.call("new_assembly", {"name": "rig"})
+    _insert(folder / "block.SLDPRT")
+    S.call("save_part", {"path": str(folder / "rig.oswasm")})
+    S.call("close_document", {})
+    return folder
+
+
+def test_a_solidworks_part_is_known_after_the_project_moved(tmp_path):
+    moved = _project(tmp_path / "proj").rename(tmp_path / "proj_moved")
+    S.call("open_part", {"path": str(moved / "rig.oswasm")})
+    _insert(moved / "block.SLDPRT")
+    assert _bom() == [("block", 2)]
+
+
+def test_a_solidworks_part_changed_since_is_known_by_its_place(tmp_path):
+    moved = _project(tmp_path / "proj").rename(tmp_path / "proj_moved")
+    _part(moved, "block", {0: "cut_blind8"})
+    (moved / "sub").mkdir()
+    _part(moved / "sub", "block", {0: "", 1: "cut_thru"})
+    S.call("open_part", {"path": str(moved / "rig.oswasm")})
+    _insert(moved / "block.SLDPRT")
+    assert _bom() == [("block", 2)]
+    _part(moved / "sub", "block", {0: "cut_thru", 1: "cut_blind8"})
+    _insert(moved / "sub" / "block.SLDPRT")
+    assert _bom() == [("block", 2), ("block (2)", 1)]
+
+
+def test_a_solidworks_part_put_in_again_has_its_number_again(tmp_path):
+    _part(tmp_path, "block", {0: "cut_thru"})
+    _part(tmp_path, "tool", {0: "cut_thru"})
+    S.call("new_assembly", {"name": "rig"})
+    for name in ("tool", "block"):
+        _insert(tmp_path / f"{name}.SLDPRT")
+    S.call("drawing_new", {})
+    S.call("drawing_edit_bom", {"part": "block", "part_number": "B-1"})
+    S.call("delete_component", {"name": "block-1"})
+    _kept(tmp_path)
+    _insert(tmp_path / "block.SLDPRT")
+    assert [(r["part"], r["part_number"]) for r in S.call("drawing_info", {})["sheets"][0]["tables"][0]["rows"]] == [
+        ("tool", "tool"), ("block", "B-1")]
+
+
+def test_an_assembly_file_does_not_say_where_a_part_outside_its_folder_was(tmp_path):
+    """Nor lets a guess be checked: the digest is of what the part file holds."""
+    import hashlib
+    _part(tmp_path, "block", {0: "cut_thru"})
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    S.call("new_assembly", {"name": "rig"})
+    _insert(tmp_path / "block.SLDPRT")
+    S.call("save_part", {"path": str(folder / "rig.oswasm")})
+    kept = json.loads((folder / "rig.oswasm").read_text(encoding="utf-8"))["components"][0]
+    assert kept["origin"] == hashlib.sha256((tmp_path / "block.SLDPRT").read_bytes()).hexdigest()[:32]
+    assert "origin_at" not in kept and str(tmp_path.name) not in json.dumps({k: v for k, v in kept.items() if k != "part"})
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_the_parts_of_a_subassembly_left_out_of_the_bom_are_left_out(tmp_path, listed):
+    """Also when the outer file does not list them and the group's own file is read."""
+    _part(tmp_path, "block", {0: "cut_thru"})
+    inside = [_ref("block", "part"), _ref("block", "part", 2, at=(0, 0, 50))]
+    _write(tmp_path / "group.SLDASM", _xml({"g": "group.SLDASM", "p": "block.SLDPRT"}, [("part", "p", {}, []), ("group", "g", {}, inside)]))
+    path = _write(tmp_path / "asm.SLDASM", _xml({"t": "asm.SLDASM", "g": "group.SLDASM", "p": "block.SLDPRT"}, [
+        ("part", "p", {}, []), ("group", "g", {}, inside if listed else []),
+        ("top", "t", {}, [_ref("group", "group", swExcludeFromBOM="YES"), _ref("block", "part", 2, at=(0, 0, 100))])]))
+    S.call("open_part", {"path": path})
+    assert len(S.APP.asm.components) == 3 and _bom() == [("block", 1)]
+    _kept(tmp_path)
+    assert _bom() == [("block", 1)]
+
+
+def test_two_configurations_of_one_part_are_one_row(tmp_path, monkeypatch):
+    """Also when they differ in colour and properties."""
+    _part(tmp_path, "block", {2: "cut_blind8", 7: "cut_thru"}, [(2, "Shallow", "YES"), (7, "Deep", "NO")])
+    real = support._sw_properties
+
+    def told_apart(part, info, streams, config=None):
+        real(part, info, streams, config)
+        part.properties["Finish"], part.appearance["part"] = f"finish {config}", f"#00000{config}"
+    monkeypatch.setattr(support, "_sw_properties", told_apart)
+    shallow, deep = _config("Shallow", 2), _config("Deep", 7)
+    S.call("open_part", {"path": _write(tmp_path / "asm.SLDASM", _xml({"t": "asm.SLDASM", "p": "block.SLDPRT"}, [
+        ("s", "p", shallow, []), ("d", "p", deep, []),
+        ("top", "t", {}, [_ref("block", "s", **shallow), _ref("block", "d", 2, at=(0, 0, 100), **deep)])]))})
+    assert _volumes() == {"block-1": pytest.approx(BLIND), "block-2": pytest.approx(THROUGH)}
+    assert _bom() == [("block", 2)]
+    _kept(tmp_path)
+    assert _bom() == [("block", 2)]
+
+
 # ------------------------------------------------------------------------------------------------------------- mates
 
 
@@ -963,7 +1133,7 @@ def test_a_cut_made_in_an_assembly_is_only_in_the_component_it_goes_through(tmp_
     r = S.call("open_part", {"path": path}, "ui")
     want = {"group-1/block-1": pytest.approx(BLIND), "group-1/block-2": pytest.approx(THROUGH), "block-2": pytest.approx(BLIND)}
     assert _volumes() == want and "warning" not in r
-    assert [b["qty"] for b in S.call("assembly_bom", {})["bom"]] == [2, 1]  # (cut or not, it is the same part: two in the group)
+    assert _bom() == [("block", 3)]  # (cut or not, in the group or beside it, it is the same part)
     saved = S.call("save_part", {"path": str(tmp_path / "kept.oswasm")})["saved"]
     S.call("close_document", {})
     S.call("open_part", {"path": saved})

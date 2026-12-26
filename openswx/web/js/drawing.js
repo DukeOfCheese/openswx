@@ -41,7 +41,9 @@ export class DrawingEditor {
 
   async open(doc = this.app.model?.open_id) {
     if (!this.pane) this.build();
-    if (doc !== this.doc) { this.drag = this.sel = null; this.setTool(null); } // (what was picked or held is of the drawing before)
+    const other = doc !== this.doc;
+    if (other) { this.drag = this.sel = null; this.setTool(null); } // (what was picked or held is of the drawing before)
+    if (other || !this.isOpen()) this.blank(); // (the pane never shows what it last held while another drawing is read)
     this.doc = doc; // (the document whose drawing it is: what every tool here acts on)
     this.pane.classList.remove("hidden");
     await this.load();
@@ -55,6 +57,13 @@ export class DrawingEditor {
   }
 
   close() { this.pane?.classList.add("hidden"); this.setTool(null); }
+
+  blank() {
+    this.svg = this.sel = null; this.state = {};
+    this.host.innerHTML = `<div class="dw-wait" role="status">Loading the drawing…</div>`;
+    this.titleBar.textContent = "Drawing";
+    this.tabs.innerHTML = ""; this.tabs.classList.add("hidden");
+  }
 
   build() {
     const p = el("div", "dw-pane hidden"); p.id = "drawing-pane";
@@ -131,14 +140,28 @@ export class DrawingEditor {
 
   async cmd(name, args) { try { await this.app.run(name, args); } catch { /* toast shown */ } await this.load(); }
 
-  async load() {
-    const doc = this.doc, st = await this.app.api("/api/command", { name: "get_model", args: { include_volume: false }, document: doc });
-    const r = await fetch(`/api/drawing?t=${Date.now()}&document=${encodeURIComponent(doc || "")}`), text = await r.text();
-    if (this.doc !== doc) return; // (another document's drawing was opened meanwhile)
+  // Reads the drawing and shows it. Only the answer to the last one asked for is shown: an earlier one that arrives
+  // late is dropped, and who waits for it gets the last one's.
+  load() { return this.loading = this.read(); }
+
+  async read() {
+    const n = this.reads = (this.reads || 0) + 1;
+    const doc = this.doc;
+    let st, r, text;
+    try {
+      st = await this.app.api("/api/command", { name: "get_model", args: { include_volume: false }, document: doc });
+      r = await fetch(`/api/drawing?t=${Date.now()}&document=${encodeURIComponent(doc || "")}`);
+      text = await r.text();
+    } catch (err) { // (no answer at all)
+      console.error("/api/drawing", err);
+      if (n === this.reads) this.failed(st?.error || "openswx is not answering. Check that it is still running, then open the drawing again.");
+      return n === this.reads ? undefined : this.loading;
+    }
+    if (n !== this.reads) return this.loading; // (asked again meanwhile: another document's drawing, or a newer one)
     this.state = st.result?.drawing || {};
     this.titleBar.textContent = st.result?.name ? `Drawing of ${st.result.name}` : "Drawing";
     this.titleBar.classList.toggle("pywebview-drag-region", document.body.classList.contains("mac-chrome"));
-    if (!r.ok) { this.host.innerHTML = `<div class="dw-err">${escapeHtml(text)}</div>`; this.svg = null; return; }
+    if (!r.ok) { this.failed(text); return; }
     this.host.innerHTML = text;
     this.svg = this.host.querySelector("svg");
     this.svg.removeAttribute("width"); this.svg.removeAttribute("height");
@@ -152,6 +175,8 @@ export class DrawingEditor {
     this.svg.querySelectorAll("[data-ann], [data-dim], [data-table]").forEach((a) => a.classList.add("dw-ann"));
     this.renderTabs();
   }
+
+  failed(why) { this.host.innerHTML = `<div class="dw-err" role="alert">${escapeHtml(why)}</div>`; this.svg = null; }
 
   renderTabs() {
     this.tabs.innerHTML = "";
@@ -538,7 +563,7 @@ export class DrawingEditor {
   // A GD&T tolerance with the unit its number is in: the document's unit unless the frame has its own.
   toleranceField(value, unit) {
     const own = unit || this.app.model?.units || "mm";
-    return `<div class="field"><label>Tolerance</label><input id="dwt" data-read="number" data-label="Tolerance" inputmode="decimal" value="${escapeHtml(value ?? (own === "in" ? 0.005 : 0.1))}"></div>
+    return `<div class="field"><label>Tolerance</label><input id="dwt" data-read="zone" data-label="Tolerance" inputmode="decimal" value="${escapeHtml(value ?? (own === "in" ? 0.005 : 0.1))}"></div>
       <div class="field"><label>Unit</label><select id="dwtu">${["mm", "cm", "m", "in", "ft"].map((u) => `<option${u === own ? " selected" : ""}>${u}</option>`).join("")}</select></div>`;
   }
 

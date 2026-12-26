@@ -27,7 +27,7 @@ from scipy.spatial.transform import Rotation
 
 from openswx.collab.ids import new_id  # (stdlib only: core does not need the collaboration extra)
 from openswx.core.document import FORMAT as PART_FORMAT
-from openswx.core import sources
+from openswx.core import partnames, sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.sources import Source
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
@@ -266,9 +266,10 @@ class Component:
 
     @property
     def source_name(self) -> str:
-        """The part this component is of, as the BOM counts it: its open document, else its name without the
-        instance number - but Replace Components keeps the name, so then the part it now holds."""
-        if self.link:
+        """The name of its part when the assembly has none for it yet (core/partnames.py decides which components are of one
+        part): its open document's, else the component's without the instance number - but Replace Components keeps the
+        name, so then the part it now holds."""
+        if self.link and self.ref is None:
             return self.link
         base = self.name.rsplit("-", 1)[0]
         if self.ref is not None:
@@ -672,6 +673,7 @@ class AssemblyDocument(sources.HasPath):
         self.features: list[dict] = []  # component patterns / mirror components
         self.explode: dict = {"steps": [], "active": False}
         self.drawing: dict = {}
+        self.row_places: dict[str, str] = {}  # of the parts that the drawing has rows for, gone ones too (core/partnames.py)
         self.study: dict = {"fixtures": [], "loads": [], "element_size": None}
         # the alternate position this user is looking at (a per-user key): its poses are shown, no `x` changes
         self.active_alternate_position: str | None = None
@@ -708,7 +710,8 @@ class AssemblyDocument(sources.HasPath):
                     out[key] = v
         else:
             out = {"name": c.name, "part": c.part, "link": c.link, "x": c.x.tolist(), "fixed": c.fixed, **extra,
-                   **({"file": c.file} if c.file else {}), **({"speedpak": True} if c.speedpak else {}),
+                   **({"file": c.file} if c.file else {}),
+                   **(c.source.saved() if c.ref is None else {}), **({"speedpak": True} if c.speedpak else {}),
                    "id": c.id, **({"ref": ref} if ref is not None else {})}
         return {**out, **c.raw}
 
@@ -839,7 +842,8 @@ class AssemblyDocument(sources.HasPath):
         ph = cd.get("~placeholder")  # (put there by asmform.fill; never written)
         c.placeholder = ph if ph in ("no_access", "not_here") else None
         c.deleted = cd.get("~deleted") is True
-        c.raw = {k: v for k, v in cd.items() if k not in _COMPONENT_KEYS and not k.startswith("~")}
+        ours = () if cloud or c.ref is not None else sources.SAVED_KEYS  # (read by _take_sources)
+        c.raw = {k: v for k, v in cd.items() if k not in _COMPONENT_KEYS and k not in ours and not k.startswith("~")}
         if pose is None and "x" in cd:  # (placed at the origin; the value is written back as it came)
             c.raw["x"] = cd["x"]
         if c.ref is None and cd.get("ref") is not None:  # (a pin openswx cannot use: written back as it came)
@@ -889,7 +893,7 @@ class AssemblyDocument(sources.HasPath):
                 if c.id in met:
                     c.id = new_id()
                 met.add(c.id)
-        self._take_sources(from_ or {})
+        self._take_sources(from_ or {}, d.get("components", []))
         self.alternate_positions = d.get("alternate_positions", {})
         aap = d.get("active_alternate_position")
         self.active_alternate_position = aap if isinstance(aap, str) else None
@@ -911,6 +915,8 @@ class AssemblyDocument(sources.HasPath):
         self._park()
         self.share_state_docs(docs)  # (before the mates load any component's document)
         self._load_pinned()
+        if not cloud:
+            partnames.settle(self)  # (as it was saved: before a part's file is read again)
         if solve:
             self.solve()
         else:
@@ -932,9 +938,9 @@ class AssemblyDocument(sources.HasPath):
             self._made_configs["Default"] = _json(default["Default"])
         self.configurations = good or default
 
-    def _take_sources(self, given: dict) -> None:
+    def _take_sources(self, given: dict, saved: list[dict]) -> None:
         base, me, seeds = Path(self.path).parent if self.path else self.folder, weakref.ref(self), {}
-        for c in self.components:
+        for c, cd in zip(self.components, saved):
             if c.ref is not None:
                 continue
             seed = seeds.get(c.derived.get("seed")) if c.derived and c.derived.get("mirror") else None
@@ -944,6 +950,8 @@ class AssemblyDocument(sources.HasPath):
                 c.source = seed.source
             else:
                 c.source.base, c.source.holder = base, me
+                if not self.cloud:
+                    c.source.read_saved(cd)
             seeds[c.name] = c
 
     def _share_source(self, c: Component, met: dict[str, list[Source]]) -> None:
@@ -966,6 +974,8 @@ class AssemblyDocument(sources.HasPath):
         s.holder = weakref.ref(self)
         if file is None and link is not None:
             s.doc = part
+        elif file is None:
+            s.origin, s.at = getattr(part, "origin", None) or (None, None)
         if file is not None:
             from openswx.session import agent_workspace
             with shares.allowing(self.shares_once):
@@ -1045,7 +1055,7 @@ class AssemblyDocument(sources.HasPath):
         reference), writing no part files: the open document keeps its name, file and state (view-only Save a copy)."""
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswasm")
-        safefile.write_text(p, json.dumps(self.to_dict(), indent=1))
+        safefile.write_text(p, json.dumps({**self.to_dict(), "name": p.stem}, indent=1))
         _note_saved(p)
         return str(p)
 
@@ -1085,12 +1095,18 @@ class AssemblyDocument(sources.HasPath):
         self._save_parts(p.parent)
         for s in self._sources():  # the current state of each part, kept as its copy
             s.take(self.live_docs)
-        data = self.to_dict()
+        partnames.settle(self)  # (a part may have got its file, and its name, just now)
+        data = {**self.to_dict(), "name": p.stem}  # (the name it has from now on, not the one it had)
         # Component paths are resolved. Use the same base even when the save folder is a symlink.
         base = p.parent.resolve()
-        for cd in data["components"]:
+        partnames.keep_places(self, base)
+        for cd, c in zip(data["components"], self._all_components()):
             if cd.get("file"):
                 cd["file"] = _relative(cd["file"], base)
+            if "bom_for" in cd:
+                cd["bom_for"] = sources.mark_of(cd["part"], cd.get("file"))
+            if c.ref is None and (at := c.source.at_from(p.parent, base)):
+                cd["origin_at"] = at
         safefile.write_text(p, json.dumps(data, indent=1))
         _note_saved(p)
 
@@ -1212,6 +1228,7 @@ class AssemblyDocument(sources.HasPath):
         sources.relink(self.live_docs)
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
+        partnames.settle(self)
         self.solve()
         return missing
 
@@ -1471,10 +1488,12 @@ class AssemblyDocument(sources.HasPath):
         """The assembly as it is now, for `restore`: with what each component is of, which no step takes back."""
         s = snapshots.pack(self.to_dict())
         s.sources = {c.id: c.source for c in self._all_components() if c.ref is None}
+        s.names = [(x, x.called) for x in s.sources.values() if x.called]
         return s
 
     def restore(self, s) -> None:
         self.load_dict(snapshots.unpack(s), owned=True, from_=s.sources)
+        partnames.restored(self, s.names)
 
     def _checkpoint(self):
         self._undo.append(self.snapshot())
@@ -1603,6 +1622,7 @@ class AssemblyDocument(sources.HasPath):
         comp.source = self._source_for(part, copy.deepcopy(part.to_dict()), link)
         self.components.append(comp)
         self.solve()
+        partnames.settle(self)
         return comp
 
     def _pinned_doc(self, probe: Component, need_body: bool = True):
@@ -1697,6 +1717,7 @@ class AssemblyDocument(sources.HasPath):
         """Replace Components: swap a component's part (keeping where it is); mates are re-resolved on the new
         part and any that no longer find their faces are reported failing. Returns the replaced names."""
         c = self.component(name)
+        partnames.settle(self)  # (where its file is now, for its row in the drawing)
         self._checkpoint()
         targets = [x for x in self.components if x.part is c.part] if all_instances else [c]
         source = self._source_for(part, copy.deepcopy(part.to_dict()) if hasattr(part, "to_dict") else part, link)
@@ -1708,11 +1729,13 @@ class AssemblyDocument(sources.HasPath):
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
         self.solve()
+        partnames.settle(self)
         return [x.name for x in targets]
 
     @_all_or_nothing
     def delete_component(self, name: str) -> None:
         self.component(name)
+        partnames.settle(self)  # (where its file is now, for its row in the drawing)
         self._checkpoint()
         gone = {name} | {c.name for c in self.components if c.derived and c.derived.get("seed") == name}
         self.components = [c for c in self.components if c.name not in gone]

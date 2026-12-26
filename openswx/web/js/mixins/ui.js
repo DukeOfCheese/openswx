@@ -8,11 +8,11 @@ import { cap } from "../lib/helpers.js";
 import { arithmetic, typedValue } from "../lib/arithmetic.js";
 
 // The number boxes of dialogs (data-read), read as those of the feature panels: each kind's reading and what to ask
-// for. mm: a length (sums and units); size: a length above 0; number: sums only; count: a whole number above 0.
+// for. mm: a length (sums and units); size: a length above 0; zone: sums only, 0 or more; count: a whole number above 0.
 const BOXES = {
   mm: [(t) => typedValue(t), "a number"],
   size: [(t) => { const v = typedValue(t); return v > 0 ? v : null; }, "a number above 0"],
-  number: [arithmetic, "a number"],
+  zone: [(t) => { const v = arithmetic(t); return v !== null && v >= 0 ? v : null; }, "a number of zero or more"],
   count: [(t) => { const v = arithmetic(t); return Number.isInteger(v) && v > 0 ? v : null; }, "a whole number above 0"],
 };
 // Writes each box's number into it, for the dialog to take; false (the box marked, with a message beside it) when

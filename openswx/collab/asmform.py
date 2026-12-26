@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 from openswx.collab import ids
 from openswx.collab.patch import PatchError, _walk, edit_list, edit_node
+from openswx.core import partnames, sources
 from openswx.core.assembly import FORMAT, _pose_of, _usable_config, usable_mate
 from openswx.core.assembly import valid_ref as _valid
 from openswx.core.document import PartDocument
@@ -307,8 +308,10 @@ _KNOWN = {"format", "version", "name", "mate_counter", "components", "mates", "f
           "study", "named_views", "alternate_positions", "large_assembly_mode", "render", "electrical", "composer",
           "journal", "requirements", "configurations", "active_config", "display_states", "display_state",
           "active_alternate_position"}
-# the keys of a component that `to_dict` writes itself; the others are written back as they came
-_COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
+# the keys of a component that `to_dict` writes itself, or that only a local assembly has; the others are written back as they
+# came
+_COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref",
+                   *sources.SAVED_KEYS}
 
 
 def _json(v) -> str:
@@ -400,6 +403,7 @@ def cloud_form(data: dict, ref_of: Callable[[int, dict], dict], new_id: Callable
                        "fixed": bool(c.get("fixed", False)), **extra,
                        **({"speedpak": True} if c.get("speedpak") else {}), **raw})
 
+    partnames.by_name(d.get("drawing"))
     mates = d.get("mates", [])
     mates = mates if isinstance(mates, list) else []
     features = d.get("features", [])

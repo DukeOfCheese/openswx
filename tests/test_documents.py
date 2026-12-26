@@ -468,3 +468,18 @@ def test_list_documents_gives_each_documents_kind(tmp_path):
     S.save_part(str(tmp_path / "Plate.oswprt"))
     docs = {d["name"]: d for d in S.list_documents()["documents"]}
     assert docs["Plate"]["dirty"] is False and docs["Plate"]["path"].endswith("Plate.oswprt")
+
+
+def test_a_file_saved_under_a_new_name_opens_under_that_name(tmp_path):
+    S.new_part("Typed")
+    block()
+    S.save_part(str(tmp_path / "plate.oswprt"))
+    S.new_assembly("Typed assembly")
+    S.save_part(str(tmp_path / "rig.oswasm"))
+    for name in ("plate", "rig"):
+        S.close_document(name)
+    S.open_part(str(tmp_path / "rig.oswasm"))
+    assert S.get_model()["name"] == "rig"
+    S.open_part(str(tmp_path / "plate.oswprt"))
+    assert S.get_model()["name"] == "plate"
+    assert ">plate</text>" in S.call("create_drawing", {})["svg"]

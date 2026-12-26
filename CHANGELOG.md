@@ -20,6 +20,24 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
+  the drawing's title block showed that one (Part1, say) after it was closed and opened again. A file saved that way is
+  put right by saving it once more. A component inserted from such a file is named after the file too.
+- A part or assembly file opens under its file's name, whatever name is stored in it: files renamed or copied outside
+  openswx, and files saved under a new name by 0.8.0 and older, open right. Save a copy writes the copy's own name.
+- Two different parts of the same file name, in different folders, are two rows in the bill of materials, `plate` and
+  `plate (2)`, and two parts for balloons, the build guide and the build files. They could be counted as one, with the
+  geometry of the first. Each keeps its name in the assembly, so a part number or description typed for it in a drawing
+  stays with it. Components of the same part count together, also when they were inserted under different names.
+  In a SOLIDWORKS assembly, the configurations of one part are one row, also when some of them are in a subassembly, and
+  a part stored inside the assembly is told from a file of the same name.
+- A part number or description typed in a drawing that has its own file stays when the part's file is renamed in Home. It
+  no longer goes to another part that is put in the assembly later, also when that was made from the first with Save As.
+- A part number in the bill of materials keeps what follows a dot in the part's name: Bracket v1.5 was shown as Bracket v1.
+- When openswx does not answer, the drawing editor says so instead of staying on "Loading the drawing...".
+- The drawing editor no longer shows the drawing you had open before while the next one is read, and a slow answer no
+  longer puts an older drawing back over a newer one.
+- A wrong geometric tolerance, such as -1, is said beside the box and the dialog stays open with what you typed.
 - A study without connectors is refused too when nothing holds one of its components.
 - Contact holds a part only where the two faces lie over each other. A beam that hangs too far over an edge is refused
   as tipping over, where it could be given a safety factor of 5 or more, and a shaft or roller that its load would roll
@@ -69,7 +87,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - Components made of surfaces are in the STEP, IGES, BREP, STL and glTF files of an assembly. They were left out without a
   word. Where only solids can be used (Parasolid and 3MF files, Interference Detection, Section View, drawings, Defeature),
   a message names the components that are left out.
-- A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either.
+- A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either, and so
+  do the parts of a subassembly that is left out.
 
 ## 0.8.0 (2026-12-26)
 

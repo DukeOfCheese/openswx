@@ -2247,7 +2247,7 @@ Assembly Extruded Cut: cut the closed planar polygon `profile` (world points, mm
 assembly_bom()
 ```
 
-Bill of materials of the active assembly: item, part number, description (the part's Description property) and quantity, parts grouped by source.
+Bill of materials of the active assembly: item, part number, description (the part's Description property) and quantity, a row for each different part. Two parts of one name (from different folders, say) are two rows, `plate` and `plate (2)`; a part keeps that name in this assembly, also for drawing_edit_bom and build_files.
 
 ### `list_fasteners` *(read-only)*
 
