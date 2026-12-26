@@ -186,7 +186,31 @@ rejected by CRC-32 and size checks. Verified: every stream of the sample files p
 
 Serialized objects use an MFC-style class tag: `FF FF 01 00 <u16 len> <ascii class name>`.
 
+#### Material and display colours of a part
 
+Checked by reading the 919 parts of the SOLIDWORKS 2025 samples and CAM examples; it is what
+`openswx/exchange/sw_appearance.py` relies on.
+
+- `Contents/Config-<n>-LWDATA` has the configuration's density in kg/m³ as a double at byte 84, right before the class
+  tag of `gcXhatch_c` (every such stream of the samples). A part of gold holds 19000, one of cedar 470. A part without a
+  material holds 1000; ten parts of the Plastics examples, without a material too, hold 1.
+- `swXmlContents/MATERIALTREE` is XML: a `classification` holds one or more `material` elements named
+  `library|material`, with a colour (`swatchcolor`, RGB in hex) and `physicalproperties` in SI units (`DENS` in
+  kg/m³; `EX`, `SIGXT` and `SIGYLD` in Pa: 2.1e11 for the modulus of alloy steel). In 23 of 26 parts one of its
+  materials has the density in LWDATA; the other three hold 1000 there.
+- The first `moVisualProperties_c` in `Contents/DisplayLists` is the part's own colour: RGB and a zero byte,
+  4 bytes, another RGB and a zero byte (6 parts have something else in place of a zero), then two strings (`ff fe ff`, a
+  count, UTF-16). The second is `library|material|number` for a
+  part with a material, and "Steel" or nothing for many without one. Where that colour is a strong one, the preview
+  picture in the file has the same hue in 163 of 178 parts (the others show results or painted faces).
+- 81 parts (most of them CAM examples) have triangle strips per face after `uoTempFaceTessData_c`: u32 triangles, strips, 4, 8, 2,
+  strips again, the length of each strip, 12, 100, 2, the number of vertices (triangles + 2 × strips), then the vertices
+  as three float32 each, in metres and part coordinates. On flat faces they are on the face, on curved ones up to
+  0.3 % of its size off.
+- After the strips and the u32 pair 1, 0xffffffff, a u16 links the face to its display properties: 0 for the part's
+  colour, one with the high bit set for new properties that follow, and otherwise the number of properties met before.
+  Class names and objects are numbered in one list, in the order they come. Read like that, 896 of the 897 saved
+  face colours that are not the part's own fit one face of the stored body.
 
 ### 3.3 Geometry: Parasolid binary transmit
 
@@ -306,12 +330,66 @@ SOLIDWORKS' own mass properties as ground truth):
 - `.sldasm`: `swXmlContents/COMPINSTANCETREE` (plain XML) lists swFile (doc type, absolute path), swModel
   (configuration id, bounding box in m) and per-component swReference (swTransform: row-major 4x4 in m:
   three rows of [component axis, 0], then [translation, 1]; nested swModels for subassemblies).
+  Checked by reading the 173 assemblies of the SOLIDWORKS 2025 samples:
+  - `swConfigurationList` holds the assembly's own configurations. Each `swConfiguration` names its root `swModel` in
+    `swModelRef`, and the one the file was saved in has `swMostRecentConfiguration="YES"` (exactly one in every
+    file). Its `swID` is the n of `Contents/Config-<n>-MatesList`. 18 of the files hold several configurations, and in 26
+    the first model that has references belongs to another assembly.
+  - A reference gives the configuration's name and id, and so does the model it links to. In 16 references the id is
+    an old one: the name is the same as the model's, and only the model's id has a partition in the part file. An id of
+    -1 stands for none (83 references, on one side or on both), sometimes with an empty name. In one file
+    reference and model name two configurations, and the part stores only the model's.
+  - A component with `swIsVirtualComponent="YES"` is a document stored inside the one that holds it (88 references in 12
+    files). `Pin^Holder.SLDPRT` is the stream `VirtualComp/Pin-sldprt` (`-sldasm` for a subassembly) of the document
+    Holder, a container of its own, which can hold further ones. A long name is cut short in the stream's name (one
+    case); the `swFile` in the embedded document's own XML has the whole name. The path in the reference is a
+    temporary one and no such file exists.
+  - `swHidden`, `swSuppressed` and `swExcludeFromBOM` are "YES" or "NO" on the reference (the last is "YES" once, on a
+    component that is neither hidden nor suppressed).
+  - 24 parts have a partition without a body. 21 of them store the bodies as single transmit files in
+    `Config-<n>-FeatureBodies/LocalBodies`; three hold only sketches. Where a part has solids and sheets, the
+    bounding box of its model is that of the solids (cabinet: a sheet 40 mm outside of it).
 - Mates (`Contents/Config-<n>-MatesList`, MFC-style serialisation: a class name is written once, later
   objects of the class follow untagged): per mate a name, then pairs of a UTF-16 face reference such as
   `moFromSktEntSurfIdRep_c,22,3` / `moEndFaceSurfIdRep_c,22,1,0` and a component `name-1@assembly`. The
   numbers are a feature id and payload that match the `FACE_ID_2001` Parasolid attribute on the part's
   faces: records of (code, feature id, time stamp, 0, payload...), e.g. 74 = face from sketch entity k,
   40 = end cap; prefixed records mark later modifying features (a shell's inner copies).
+  Checked by reading the 173 assemblies of the SOLIDWORKS 2025 samples:
+  - A component in a subassembly is named by its path, `sub-1@asm/part-2@sub`: each step ends in the document that holds
+    it (all 103). The names in a path can come again on their own right after it (20 times).
+  - After a component's path there can be 9 bytes (u32 0, u32 1, byte 1) and 13 doubles: three axes, a translation in
+    metres and a scale, here always 1. They are the component's position in the assembly (all 1593 agree with the
+    tree, the ones in subassemblies too).
+  - Every string has a stated length: `ff fe ff`, a one-byte count (255: a u16 count follows), UTF-16 (all 10744 texts of three
+    characters or more). The two bytes before it are 0 or a reference to the class of what holds it (its high bit is set).
+    One such reference stands before the names of all mates of a file (144 of 144 files with default names) and of their
+    dimensions (`D1`). Another one stands before a document's path, name and configuration, of which any can be missing. So a
+    string with the first one, not called D and a number, is where a mate starts, also with a name of the user's own. Folders
+    of the tree have it too; the class before their names is that of the string that ends in `___EndTag___` (one file).
+  - Several face references can stand before one component (317 times, up to 111): they are the lines of one string. Where
+    the last one names no face of the part, an earlier one often does: the nearest in most files, the 12th in one.
+  - `moDerivedSurfIdRep_c,<feature>,<moEndFaceSurfIdRep_c,...>` is a face made from another one. The face's attribute
+    starts with 55 and that feature id (22 of 22) and holds the record of the inner reference (20 of 22).
+  - A plane, axis or origin of a component takes two strings: the component's path alone, then the name, `@` and the same path
+    (`Front Plane@sub-1@asm/part-2@sub`). A path alone, with no reference before it and no such string after it, also
+    occurs: what is meant there is not known. A mate with the assembly's own planes or origin names one component only (106 such
+    mates hold on one of them at the saved positions).
+  - A width mate names four faces, two of each component, as a, a, b, b or as a, b, a, b (both occur).
+- Cuts made in an assembly leave a body of their own for each component they go through. Checked on the six sample
+  assemblies whose top `swModel` has a non-empty `swAssemblyFeatureEffectedComponents` (ids of the `swFile`s of the parts in the
+  cuts' scope; they are also the only ones where `Contents/Config-<n>-Attachment` holds more than 2 bytes):
+  - `Contents/Config-<n>-Attachment` has a record for each component: its `swID` (u32), a 2-byte class reference and its name
+    with the number (`bolt-1`; `ff fe ff`, a one-byte count, UTF-16). After `moReplaceBodyPosition_c` a string of the same form
+    names `Config-<n>_caBodyPartition_<hex>`. The n is the configuration of the assembly.
+  - The stream `Attachments/<that name>` holds a partition and then a deltas transmit. The partition is what is left
+    of the part, in the part's coordinates: in 13 of 13 bodies that could be compared nothing lies outside the part's own body
+    and the volume is smaller.
+  - In three of the files a record names a stream that is not in the file: `bolt-1` and `bolthole-1` in pliers, `slider-3` in
+    lens_mount and toolbox-tutorial. These four have the string `__NullBody__` between the component and the stream's name, and
+    none of the 26 records whose stream is there has it. The two parts of pliers are not in the cuts' scope; the slider is.
+    The four records of pipingassembly, whose parts are in the scope, have `__NullBody__` and no stream's name. Whether it
+    stands for "not cut" is not confirmed.
 - Helix forms: type 163 is the SURFACE helix form (axis_pt, axis_dir, hand, turns, pitch, gap, tol) and 184 the
   CURVE form (axis_pt, axis_dir, point, hand, turns, pitch, tol): the reference has the two swapped.
 - B-surfaces flagged periodic are stored unwrapped; faces bounded only by ring edges need them treated as

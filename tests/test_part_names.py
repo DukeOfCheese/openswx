@@ -187,6 +187,25 @@ def test_the_row_of_a_part_follows_a_rename_of_its_file(plates, tmp_path):
     assert [(r["part"], r["part_number"]) for r in rows] == [("plate", "plate"), ("cover", "P-LARGE")]
 
 
+def test_a_drawing_with_its_own_file_finds_the_rows_of_a_renamed_part(plates, tmp_path):
+    from openswx.commands.document import _shown_again
+    S.save_part(str(tmp_path / "asm.oswasm"))
+    S.drawing_new()
+    S.drawing_edit_bom("plate (2)", part_number="P-LARGE")
+    drawing = S.save_drawing_document(str(tmp_path / "asm.oswdrw"))["saved"]
+    S.APP.asm.drawing, S.APP.asm.drawing_path = {}, None  # (the drawing is closed when the file is renamed)
+    for name in ("cover", "lid"):
+        old = next((tmp_path / "b").glob("*.oswprt"))
+        old.rename(new := tmp_path / "b" / f"{name}.oswprt")
+        sources.moved(old, new)
+        _shown_again()
+    S.save_part()
+    close_all()
+    S.open_part(drawing)
+    rows = S.drawing_info()["sheets"][0]["tables"][0]["rows"]
+    assert [(r["part"], r["part_number"]) for r in rows] == [("plate", "plate"), ("lid", "P-LARGE")]
+
+
 def test_a_changed_copy_of_a_missing_part_keeps_its_row(plates, tmp_path):
     rig = S.save_part(str(tmp_path / "rig.oswasm"))["saved"]
     close_all()

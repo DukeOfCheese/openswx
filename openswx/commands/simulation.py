@@ -11,6 +11,7 @@ from openswx.commands.support import (
     NO_MEMORY,
     _direction,
     _eval_body,
+    _surfaces_left_out,
     _face,
     _plane_spec,
     _resolve_study,
@@ -98,7 +99,8 @@ def curvature_analysis() -> dict:
 @command(mutates=False, category="evaluate", mcp=False)
 def section_view(plane: str = "Front", offset: float = 0.0, flip: bool = False) -> dict:
     """Evaluate > Section View: cut plane ('Front'/'Top'/'Right', a reference plane or 'FaceN') offset along
-    its normal; returns the plane and the cross-section cap mesh and area."""
+    its normal; returns the plane and the cross-section cap mesh and area. `warning` names an assembly's components made of
+    surfaces only, which have no cross-section."""
     from openswx.analysis.evaluate import section_view as sv
     from openswx.core.features import resolve_plane
     from build123d import Plane
@@ -109,14 +111,14 @@ def section_view(plane: str = "Front", offset: float = 0.0, flip: bool = False) 
         ctx = Ctx()
     pl = resolve_plane(ctx, _plane_spec(doc, plane) if getattr(doc, "kind", "part") == "part" else plane)
     pl = Plane(origin=pl.origin + pl.z_dir * offset, x_dir=pl.x_dir, z_dir=pl.z_dir)
-    return sv(_eval_body(), pl, flip)
+    return {**sv(_eval_body(), pl, flip), **_surfaces_left_out(doc)}
 
 
 @command(mutates=False, category="evaluate")
 def section_properties(plane: str = "Front", offset: float = 0.0) -> dict:
     """Area of the body's cross-section on a plane (Section Properties), e.g. for a cut through a part."""
     r = _S.section_view(plane, offset)
-    return {"area": r["area"], "origin": r["origin"], "normal": r["normal"]}
+    return {k: r[k] for k in ("area", "origin", "normal", "warning") if k in r}
 
 
 @command(mutates=False, category="evaluate")

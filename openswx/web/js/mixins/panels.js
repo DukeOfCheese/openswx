@@ -277,7 +277,7 @@ const MIXIN = {
   sectionDialog() {
     const upd = async () => {
       const r = await this.evalCall("section_view", { plane: $("#svp").value, offset: parseFloat($("#svo").value) || 0, flip: $("#svf").checked });
-      if (r) { this.vp.setSection(r); $("#sva").textContent = `Section area: ${r.area.toFixed(3)} mm²`; }
+      if (r) { this.vp.setSection(r); $("#sva").textContent = `Section area: ${r.area.toFixed(3)} mm²${r.warning ? `. ${r.warning}.` : ""}`; }
     };
     const bb = this.mesh?.faces?.length ? this.vp.bbox : null, ext = bb ? Math.ceil(bb.getSize(new this.vp.bbox.max.constructor()).length() / 2) : 100;
     this.modal("Section View", `<div class="field"><label>Section plane</label><select id="svp"><option>Front</option><option>Top</option><option>Right</option>

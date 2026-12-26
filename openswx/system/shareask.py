@@ -138,7 +138,8 @@ class _Scan:
         from openswx.exchange.sldprt import assembly_tree
         while True:
             tree = assembly_tree(str(p))
-            more = [c["stored_path"] for c in tree["components"] if not c["suppressed"] and not c["path"] and c["not_looked_at"]]
+            more = [c["named"] for c in [*tree["components"], *(s for s in tree["subassemblies"] if s["cuts"])]
+                    if not c["suppressed"] and not c["path"] and c["not_looked_at"]]
             if not any([self.met(stored, p, known=False) for stored in more]):  # (each of them, to ask about all)
                 break  # (else: allowed now, and what is there can name others)
         self.trees[os.path.normcase(os.path.abspath(p))] = tree

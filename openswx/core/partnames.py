@@ -5,7 +5,8 @@ What a component is of decides, never a name: its file, the open document it fol
 that only the assembly has, what that part holds. Two parts of one name in different folders are two rows, `plate` and
 `plate (2)`, numbered as tabs are. A name once given stays with its part (`Source.called`, saved with the assembly), so the
 part number and description a drawing gives a row stay with the part they were made for. Only a new name of the part
-itself (its first save, a rename of its file) changes it, and the drawing's rows follow.
+itself (its first save, a rename of its file) changes it, and the drawing's rows follow; in a drawing saved as its own file
+they are found by the names the part had (`Source.before`).
 """
 
 from __future__ import annotations
@@ -88,7 +89,7 @@ def groups(asm) -> list[Group]:
         own = [c.source for c in g.components if c.ref is None]
         called = [s.called for s in own if s.called]
         renamed = next((n for s in own if (n := s.renamed(asm.live_docs))), None)
-        g.was.update(called)
+        g.was.update(called, *((s.before or "").split("/") for s in own))
         if called and renamed is None and called[0] not in taken:
             g.name = called[0]
             taken.add(g.name)
@@ -125,6 +126,7 @@ def settle(asm) -> None:
                 continue  # (a preview's copy of the assembly)
             if s.called and s.called != g.name and s.renamed(asm.live_docs):
                 new[s.called] = g.name
+                s.before = "/".join(dict.fromkeys([*(s.before or "").split("/"), s.called])).strip("/")
             s.called, s.called_for = g.name, s.own_name(asm.live_docs) or s.called_for
     rename_rows(asm.drawing, new)
 
@@ -155,7 +157,7 @@ def rename_rows(drawing, new: dict[str, str]) -> None:
 
 def table_of(asm, tb: dict) -> tuple[list[Group], dict[str, dict]]:
     """(the parts to list in the BOM `tb`, in its order, {name: what the user changed in its row})."""
-    shown = {c for c in asm.components if not c.envelope}
+    shown = {c for c in asm.components if c.in_bom}
     listed = [g for g in groups(asm) if not shown.isdisjoint(g.components)]
     order, rows = tb.get("order") or [], tb.get("rows") or {}
     place = {name: i for i, name in reversed(list(enumerate(order)))}

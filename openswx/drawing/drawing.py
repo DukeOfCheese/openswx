@@ -392,7 +392,7 @@ def _balloons(doc, t_iso, body) -> list[str]:
     c0 = body.bounding_box().center()
     items, out, seen, names = {}, [], set(), partnames.names(doc)
     for c in doc.components:
-        if c.envelope:  # (not an item of the BOM)
+        if not c.in_bom:
             continue
         key = names[c]
         items.setdefault(key, len(items) + 1)

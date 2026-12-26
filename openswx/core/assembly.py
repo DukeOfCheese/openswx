@@ -141,7 +141,7 @@ def valid_ref(r) -> bool:
 # a component's keys that openswx reads; others are kept in `raw` and written back as they came
 _COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
 # more of them in a local assembly: what its Source has of these names
-_SOURCE_KEYS = {"bom_name": "called", "origin": "origin"}
+_SOURCE_KEYS = {"bom_name": "called", "bom_before": "before", "origin": "origin"}
 # in the cloud form, these come as they were given and go back the same while nothing local changed them
 _GIVEN_KEYS = (("fixed", False), ("envelope", False), ("speedpak", False), ("derived", None))
 _ABSENT = object()  # (a kept field that was not there: written back absent)
@@ -310,6 +310,11 @@ class Component:
     def place(self) -> None:
         """A local command has put it somewhere: its own `x` from now on (an unshowable value given before goes)."""
         self.raw.pop("x", None)
+
+    @property
+    def in_bom(self) -> bool:
+        """Whether the bill of materials counts it: not an envelope, nor one that its assembly leaves out of it."""
+        return not self.envelope and self.raw.get("exclude_from_bom") is not True
 
     @property
     def state_key(self) -> tuple | None:
@@ -571,6 +576,7 @@ def _numbers(comps: list[int]) -> list[int]:
     return [6 * i + k for i in comps for k in range(6)]
 
 
+NO_BODY, NO_SOLIDS = "No stored body", "No solid bodies"  # marks of an imported component (its `raw["import_issue"]`)
 MET = 1e-6  # a mate's largest residual when it counts as met
 
 
@@ -1713,6 +1719,8 @@ class AssemblyDocument(sources.HasPath):
         source = self._source_for(part, copy.deepcopy(part.to_dict()) if hasattr(part, "to_dict") else part, link)
         for x in targets:
             x.source, x.follows = source, None
+            for k in ("import_issue", "source_configuration"):  # (said of the part it had)
+                x.raw.pop(k, None)
         self._unshare(targets)
         self.__dict__.pop("_ent_cache", None)
         self.__dict__.pop("_cut_cache", None)
@@ -1750,6 +1758,7 @@ class AssemblyDocument(sources.HasPath):
         comp = Component(f"{base}-{n}", seed.part, seed.link, seed.x.tolist(), False,
                          {"feature": feature, "seed": seed.name, **extra})
         comp.ref, comp.follows = copy.deepcopy(seed.ref), seed.follows
+        comp.raw = {k: seed.raw[k] for k in ("exclude_from_bom", "import_issue") if k in seed.raw}
         if seed.ref is None:
             comp.source = seed.source
         else:
@@ -1887,7 +1896,7 @@ class AssemblyDocument(sources.HasPath):
         inv = c.location().inverse()
         for f in cuts:
             res = out.cut(_cut_tool(f, self).moved(inv))
-            out = Compound(list(res.solids())) if res is not None else out
+            out = out if res is None else Compound(list(res.solids())) if out.solids() else res  # (or a cut of surfaces)
         if len(cache) > max(64, 4 * len(self.components)):
             cache.clear()
         cache[key] = (body, out, work)  # (work: the names of the faces the cuts left alone are kept with it)
@@ -2245,6 +2254,35 @@ class AssemblyDocument(sources.HasPath):
     def body(self):
         return self._one_body("_body", [s for c, s in self.world_shapes() if not c.envelope])  # (envelopes are reference only)
 
+    def surface_shapes(self) -> list:
+        """[(component's name, shape)] of the components made of surfaces only, those in subassemblies included, placed as
+        `body` has the others: `body` holds solids and has none of these."""
+        out = []
+        for c in self.components:
+            if c.envelope:
+                continue
+            doc, _mirror = self._source_and_mirror(c, True)
+            if isinstance(doc, AssemblyDocument):
+                inside = [(f"{c.name}/{n}", s) for n, s in doc.surface_shapes()]
+            else:
+                inside = [(c.name, doc.body)] if doc is not None and doc.body is not None and not doc.body.solids() else []
+            off = self._explode_offset(c.name) if inside else None
+            for name, shape in inside:
+                shape = self._modified_body(c, shape, _mirror).moved(c.location(self.shown_pose(c)))
+                out.append((name, shape.moved(Location(Vector(*off))) if off.any() else shape))
+        return out
+
+    def _import_issue(self, c) -> dict:
+        """{"import_issue": what is not as in the SOLIDWORKS file}, while it holds: the part can have got a body since."""
+        issue = c.raw.get("import_issue")
+        if not isinstance(issue, str):
+            return {}
+        if NO_BODY in issue or NO_SOLIDS in issue:
+            body = self._local_body(c)
+            now = {NO_BODY: body is None, NO_SOLIDS: body is not None and not body.solids()}
+            issue = ". ".join(x for x in issue.split(". ") if now.get(x, True))
+        return {"import_issue": issue} if issue else {}
+
     def _one_body(self, use: str, shapes: list):
         """The shapes as one body: the same one while nothing in it changed, as a part has between rebuilds."""
         if not shapes:
@@ -2311,11 +2349,14 @@ class AssemblyDocument(sources.HasPath):
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
         pending = coll.pending_repin_ids() if marks is not None and hasattr(coll, "pending_repin_ids") else frozenset()
         dup = self.duplicate_names() if marks is not None else frozenset()
-        return {**cloud, "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
+        warning = getattr(self, "_extra", {}).get("import_warning")
+        return {**cloud, **({"import_warning": warning} if isinstance(warning, str) else {}),
+                "kind": "assembly", "name": self.name, "path": self.path, "revision": self.revision,
                 "dirty": self.dirty, "can_undo": bool(self._undo), "can_redo": bool(self._redo),
                 "assembly_features": self.features, "explode": self.explode, "drawing": self.drawing,
                 "components": [{"name": c.name, "fixed": c.fixed is True, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
                                 "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
+                                **self._import_issue(c),
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,

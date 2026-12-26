@@ -347,7 +347,7 @@ def _rebuild_all(path: str, doc: PartDocument, config: int | None, budget: float
 def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, trust_built: bool,
              import_after_base: bool = False) -> dict:
     from openswx.core.geom import edge_ref, face_ref
-    from openswx.exchange.sldprt import read_sldprt
+    from openswx.exchange.sldprt import EmptyPartition, read_sldprt
     from openswx.exchange.sw_sketch import read_sketches, read_sketches3d
     from openswx.exchange.sw_tree import _stream, read_tree
 
@@ -369,10 +369,10 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
         sketches3d = {}
     try:
         shape, _ = read_sldprt(path, config)
-    except ValueError as exc:  # a part of sketches and planes only has no body to compare with
+    except EmptyPartition:  # a part of sketches and planes only has no body to compare with
         sketch_only = all(f.get("cls") in SKIP | NEUTRAL | {"moProfileFeature_c", "mo3DProfileFeature_c", None}
                           for f in tree)
-        if not (sketch_only and re.fullmatch(r"no bodies found in \S+", str(exc))):
+        if not sketch_only:
             raise
         from build123d import Compound
         shape = Compound([])

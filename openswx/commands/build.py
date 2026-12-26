@@ -24,7 +24,7 @@ def _parts(doc) -> list[dict]:
     out: dict[str, dict] = {}
     names = partnames.names(doc)  # (grouped as the BOM groups them)
     for c in doc.components:
-        if c.envelope or c.placeholder:
+        if not c.in_bom or c.placeholder:
             continue
         row = out.setdefault(names[c], {"part": names[c], "doc": c.doc(doc.live_docs), "components": []})
         row["components"].append(c.name)

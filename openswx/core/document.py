@@ -1138,7 +1138,7 @@ class PartDocument(sources.HasPath):
 
     def face_colors(self) -> list:
         """Per-face display colour (None = default), in body.faces() order: face > feature > part."""
-        from openswx.core.geom import resolve_face
+        from openswx.core.geom import face_ref, resolve_face
         body = self.body
         if body is None:
             return []
@@ -1155,6 +1155,10 @@ class PartDocument(sources.HasPath):
                     cols[i] = self.appearance["features"][name]
         for item in self.appearance.get("faces", []):
             try:
+                k = item.get("index")  # where it was in an imported body: one look, not one at every face
+                if type(k) is int and 0 <= k < len(faces) and face_ref(faces[k], body) == item["ref"]:
+                    cols[k] = item["color"]
+                    continue
                 target = resolve_face(body, item["ref"])
             except Exception:  # the face no longer exists after an edit
                 continue

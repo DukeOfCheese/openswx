@@ -189,7 +189,7 @@ def print_of(part: dict) -> str:
         if isinstance(d.get("features"), list):
             out["features"] = [body_apart(f) for f in d["features"]]
         if isinstance(d.get("components"), list):
-            out["components"] = [{**{k: v for k, v in c.items() if k not in ("link", "file", "bom_name")},
+            out["components"] = [{**{k: v for k, v in c.items() if k not in ("link", "file", "bom_name", "bom_before")},
                                   "part": bare(c["part"]) if isinstance(c.get("part"), dict) else None}
                                  for c in d["components"] if isinstance(c, dict)]
         return out
@@ -204,9 +204,11 @@ def print_of(part: dict) -> str:
     return hashlib.sha256(_ID.sub(lambda m: met.setdefault(m[0], f"#{len(met)}"), text).encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def origin_of(path) -> str:
-    """What `Source.origin` is for a part read from the file `path`: tells files apart without giving the path away."""
-    return hashlib.sha256(path_key(os.path.abspath(path)).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+def origin_of(path, virtual: tuple[str, ...] = ()) -> str:
+    """What `Source.origin` is for a part read from the file `path`: tells files apart without giving the path away.
+    virtual: the names that lead to a part stored inside that file."""
+    text = "\n".join([path_key(os.path.abspath(path)), *(v.lower() for v in virtual)])
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:32]
 
 
 class Source:
@@ -216,6 +218,7 @@ class Source:
         self.part = part  # the copy the assembly keeps, as last read or saved
         self.link = link  # the name of its document's tab, when it was open
         self.called: str | None = None  # the part's name for the bill of materials, once it has one (core/partnames.py)
+        self.before: str | None = None  # the names it had there before, with a / between them: a drawing's own file can have them
         self.called_for: str | None = None  # what the part itself was named then (`own_name`)
         self.origin: str | None = None  # the SOLIDWORKS part it was read from (`origin_of`), whichever configuration
         self.printed: tuple | None = None  # (core/partnames.py: a stored part, and its print as this version reads it)

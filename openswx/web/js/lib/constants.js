@@ -40,6 +40,8 @@ Object.assign(TYPE_ICON, MORE_TYPE_ICON);
 Object.assign(FEATURE_TO_SPEC, MORE_FEATURE_TO_SPEC);
 
 // commands that read or write a part's file, and say so when it was read without some of the files it uses, or could not
-// be used and a copy is edited or saved in its place; undo and redo, when they left an assembly's parts as they are
+// be used and a copy is edited or saved in its place; undo and redo, when they left an assembly's parts as they are; and
+// those that use solids, when an assembly has components of surfaces
 export const NAMES_A_FILE = new Set(["import_file", "insert_part", "mirror_part", "insert_component", "replace_component",
-  "edit_feature", "redefine_feature", "edit_in_context", "save_part", "hole_series", "undo", "redo"]);
+  "edit_feature", "redefine_feature", "edit_in_context", "save_part", "hole_series", "undo", "redo",
+  "export_file", "defeature", "create_drawing", "drawing_new", "drawing_add_view"]);

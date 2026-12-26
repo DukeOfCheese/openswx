@@ -28,7 +28,7 @@ def item_numbers(doc, sheet: dict) -> dict:
     tb = next((t for t in sheet.get("tables", []) if t["type"] == "bom"), {})
     item = {r["part"]: r["item"] for r in bom_rows(doc, tb)}
     names = partnames.names(doc)
-    return {c.name: item.get(names[c]) for c in doc.components}
+    return {c.name: item.get(names[c]) if c.in_bom else None for c in doc.components}
 
 
 def _sheet_tables(doc, st, sheet, W, H, margin, cache) -> list[str]:
@@ -69,7 +69,7 @@ def bom_rows(doc, tb: dict) -> list[dict]:
     (core/partnames.py), in the table's own order (tb["order"]) then as they come, with the user's part number /
     description overrides."""
     listed, over = partnames.table_of(doc, tb)
-    shown = {c for c in doc.components if not c.envelope}
+    shown = {c for c in doc.components if c.in_bom}
     return [{"item": i, "part": g.name, "part_number": over[g.name].get("part_number") or g.name,
              "description": over[g.name].get("description", ""), "qty": sum(c in shown for c in g.components)}
             for i, g in enumerate(listed, 1)]
