@@ -13,6 +13,11 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Large assemblies orbit, highlight and select much faster, and use less graphics memory. Dragging a component, motion,
+  zebra stripes, analysis colours and the section view are faster in them too.
+- Zebra stripes stay black and white when the mouse moves over the model or something is selected. They used to take on
+  the colours of the parts. What is selected is still highlighted.
+- Hidden components can no longer be highlighted or selected through their edges and corners.
 - **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
   This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
   way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.
@@ -108,6 +113,7 @@ formats or commands; files are migrated automatically and the change is listed h
   a message names the components that are left out.
 - A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either, and so
   do the parts of a subassembly that is left out.
+- Zebra stripes turned off while a section view is on leave the model cut. It was drawn whole again.
 
 ## 0.8.0 (2026-12-26)
 
