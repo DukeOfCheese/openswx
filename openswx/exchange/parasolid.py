@@ -916,6 +916,18 @@ class _Builder:
             return None
         return _along(c, check)
 
+    def _between_rings(self, idx) -> bool:
+        """Whether a face on the surface `idx` has a loop of one closed edge: its seam is still to be added."""
+        for t, r in self.nodes.values():
+            if t == 14 and r["surface"] == idx:
+                loop = r["loop"]
+                while loop:
+                    lr = self.node(loop)[1]
+                    if lr["fin"] and self.node(lr["fin"])[1]["forward"] == lr["fin"] and self.node(lr["fin"])[1]["edge"]:
+                        return True
+                    loop = lr["next"]
+        return False
+
     def _seam_away(self, s, idx):
         """Move the u-seam of a periodic blend tube into the widest gap between the blend's boundary points
         (chart points of the intersection curves that lie on it), so the blend face does not straddle it."""
@@ -1038,7 +1050,9 @@ class _Builder:
                 except Exception:  # some spines defeat the approximation: fill from the boundary instead
                     pipe = None
                 if pipe is not None and pipe.IsDone():
-                    s = _as_long_as_round(self._seam_away(pipe.Surface(), idx))
+                    s = self._seam_away(pipe.Surface(), idx)
+                    if self._between_rings(idx):
+                        s = _as_long_as_round(s)
                     if pipe.ErrorOnSurf() > 1e-5:
                         self.warn(f"blend surface approximated to {pipe.ErrorOnSurf():.1e} mm")
             if s is None:
