@@ -1,12 +1,14 @@
 """SOLIDWORKS assemblies open as they were saved: the configuration, virtual components, what is hidden, suppressed or left
 out of the bill of materials, and components whose part has no body stored."""
 
+import csv
 import json
 import math
 import struct
 from pathlib import Path
 
 import pytest
+from build123d import import_step
 
 from core_helpers import SW_DATA, S, _sw_package, _sw_part
 from test_stored_paths import HOST, share  # noqa: F401
@@ -748,23 +750,291 @@ def test_the_parts_of_a_subassembly_left_out_of_the_bom_are_left_out(tmp_path, l
     assert _bom() == [("block", 1)]
 
 
-def test_two_configurations_of_one_part_are_one_row(tmp_path, monkeypatch):
-    """Also when they differ in colour and properties."""
-    _part(tmp_path, "block", {2: "cut_blind8", 7: "cut_thru"}, [(2, "Shallow", "YES"), (7, "Deep", "NO")])
-    real = support._sw_properties
+def _refs(*rows, start=1) -> list[str]:
+    """(size, its id, attributes) for each component `flange`, 100 mm apart."""
+    return [_ref("flange", f"m{i}", n, at=(0, 0, 100 * n), **_config(name, i), **more)
+            for n, (name, i, *rest) in enumerate(rows, start) for more in [rest[0] if rest else {}]]
 
-    def told_apart(part, info, streams, config=None):
-        real(part, info, streams, config)
-        part.properties["Finish"], part.appearance["part"] = f"finish {config}", f"#00000{config}"
-    monkeypatch.setattr(support, "_sw_properties", told_apart)
-    shallow, deep = _config("Shallow", 2), _config("Deep", 7)
-    S.call("open_part", {"path": _write(tmp_path / "asm.SLDASM", _xml({"t": "asm.SLDASM", "p": "block.SLDPRT"}, [
-        ("s", "p", shallow, []), ("d", "p", deep, []),
-        ("top", "t", {}, [_ref("block", "s", **shallow), _ref("block", "d", 2, at=(0, 0, 100), **deep)])]))})
-    assert _volumes() == {"block-1": pytest.approx(BLIND), "block-2": pytest.approx(THROUGH)}
-    assert _bom() == [("block", 2)]
+
+NPS1, NPS4 = ("NPS1", 2), ("NPS4", 7)  # flange: NPS1 has a hole 8 mm deep (BLIND), NPS4 one right through (THROUGH)
+
+
+def _flanges(folder: Path, *rows, name="rig", sizes=(NPS1, NPS4)) -> str:
+    """An assembly of components of flange.SLDPRT, a part in two sizes. A list among `rows` is a subassembly of its own."""
+    _part(folder, "flange", {2: "cut_blind8", 7: "cut_thru"}, [(i, n, "YES" if i == 2 else "NO") for n, i in sizes])
+    files = {"t": f"{name}.SLDASM", "p": "flange.SLDPRT", "g": "group.SLDASM"}
+    models = [(f"m{i}", "p", _config(n, i), []) for n, i in sizes]
+    top = [r for r in rows if not isinstance(r, list)]
+    inside = [r for r in rows if isinstance(r, list)]
+    refs = _refs(*top)
+    for r in inside:
+        models.append(("group", "g", {}, _refs(*r)))
+        refs.append(_ref("group", "group", at=(500, 0, 0)))
+    return _write(folder / f"{name}.SLDASM", _xml(files, [*models, ("top", "t", {}, refs)]))
+
+
+def _built(folder: Path) -> dict:
+    """{part: (quantity, the volume of the body in its .step)} as `build_files` wrote them."""
+    r = S.call("build_files", {"folder": str(folder)})
+    assert not r["failed"]
+    with open(folder / "parts.csv", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    steps = {row["Part"]: next(n for n in r["files"] if n.endswith(".step") and n in row["Files"]) for row in rows}
+    assert len(set(steps.values())) == len(rows)
+    return {row["Part"]: (int(row["Quantity"]), pytest.approx(import_step(folder / steps[row["Part"]]).volume, rel=1e-6)) for row in rows}
+
+
+def _numbers() -> list[tuple]:
+    return [(r["part"], r["part_number"]) for r in S.call("drawing_info", {})["sheets"][0]["tables"][0]["rows"]]
+
+
+BOTH = [("flange (NPS1)", 1), ("flange (NPS4)", 2)]
+
+
+def test_each_size_of_a_part_is_a_row_with_its_own_build_file(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS4, NPS1, NPS4)})
+    for again in (False, True):
+        if again:
+            _kept(tmp_path)
+        assert sorted(_bom()) == BOTH
+        guide = {p["part"]: p["components"] for p in S.call("build_guide", {})["parts"]}
+        assert guide == {"flange (NPS4)": ["flange-1", "flange-3"], "flange (NPS1)": ["flange-2"]}
+        assert _built(tmp_path / f"build{again}") == {"flange (NPS4)": (2, THROUGH), "flange (NPS1)": (1, BLIND)}
+        S.call("export_bom", {"path": str(tmp_path / "bom.csv")})
+        assert "flange (NPS4)" in (tmp_path / "bom.csv").read_text(encoding="utf-8-sig")
+        S.call("drawing_new", {})
+        view = S.call("drawing_add_view", {"orientation": "isometric", "x": 200, "y": 150})["view"]["id"]
+        balloons = S.call("drawing_auto_balloon", {"view": view})["balloons"]
+        assert len(balloons) == 2 and "flange-2" in {b["component"] for b in balloons}
+        from openswx.drawing import drawing
+        assert str(drawing._balloons(S.APP.asm, lambda x, y: (x, y), S.APP.asm.body)).count("<text") == 2
+
+
+def test_sizes_with_the_same_body_are_two_rows(tmp_path):
+    path = _flanges(tmp_path, NPS1, NPS4)
+    _part(tmp_path, "flange", {2: "cut_thru", 7: "cut_thru"}, [(2, "NPS1", "YES"), (7, "NPS4", "NO")])
+    S.call("open_part", {"path": path})
+    assert _bom() == [("flange (NPS1)", 1), ("flange (NPS4)", 1)]
     _kept(tmp_path)
-    assert _bom() == [("block", 2)]
+    assert _bom() == [("flange (NPS1)", 1), ("flange (NPS4)", 1)]
+
+
+def test_a_size_counts_together_in_and_out_of_a_subassembly(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4, [NPS4, NPS4])})
+    assert len(S.APP.asm.components) == 4 and sorted(_bom()) == [("flange (NPS1)", 1), ("flange (NPS4)", 3)]
+
+
+def test_one_size_alone_has_the_plain_name(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS4, NPS4)})
+    assert _bom() == [("flange", 2)]
+    _kept(tmp_path)
+    assert _bom() == [("flange", 2)]
+    assert _built(tmp_path / "build") == {"flange": (2, THROUGH)}
+
+
+def test_a_part_number_stays_with_its_size(tmp_path):
+    """One size is there first, under the plain name; a second one comes (the part inserted from its file shows NPS1, the
+    size it was saved in), and goes again."""
+    S.call("open_part", {"path": _flanges(tmp_path, NPS4)})
+    S.call("drawing_new", {})
+    S.call("drawing_edit_bom", {"part": "flange", "part_number": "F-4", "item": 1})
+    _insert(tmp_path / "flange.SLDPRT")
+    assert _numbers() == [("flange (NPS4)", "F-4"), ("flange (NPS1)", "flange (NPS1)")]
+    S.call("undo", {})
+    assert _numbers() == [("flange", "F-4")]
+    S.call("redo", {})
+    S.call("drawing_edit_bom", {"part": "flange (NPS1)", "part_number": "F-1", "item": 1})
+    want = [("flange (NPS1)", "F-1"), ("flange (NPS4)", "F-4")]
+    assert _numbers() == want
+    _kept(tmp_path)
+    assert _numbers() == want
+    S.call("delete_component", {"name": "flange-1"})  # (NPS4)
+    assert _numbers() == [("flange", "F-1")]
+    S.call("drawing_edit_bom", {"part": "flange", "description": "small"})  # (under the name the other one had once)
+    _kept(tmp_path)
+    assert _numbers() == [("flange", "F-1")]
+
+
+def test_a_size_put_in_again_has_its_number_and_another_has_not(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4)})
+    S.call("drawing_new", {})
+    S.call("drawing_edit_bom", {"part": "flange (NPS1)", "part_number": "F-1"})
+    S.call("drawing_edit_bom", {"part": "flange (NPS4)", "part_number": "F-4"})
+    S.call("delete_component", {"name": "flange-1"})
+    assert _numbers() == [("flange", "F-4")]
+    S.call("drawing_edit_bom", {"part": "flange", "description": "large"})
+    _kept(tmp_path)
+    _insert(tmp_path / "flange.SLDPRT")  # (NPS1)
+    assert sorted(_numbers()) == [("flange (NPS1)", "F-1"), ("flange (NPS4)", "F-4")]
+
+
+def test_the_number_of_a_size_that_is_gone_is_not_the_other_ones(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS4)})
+    S.call("drawing_new", {})
+    S.call("drawing_edit_bom", {"part": "flange", "part_number": "F-4"})
+    _part(tmp_path, "other", {0: "cut_thru"})
+    _insert(tmp_path / "other.SLDPRT")
+    S.call("delete_component", {"name": "flange-1"})
+    _insert(tmp_path / "flange.SLDPRT")  # (NPS1)
+    assert _numbers() == [("other", "other"), ("flange", "flange")]
+    S.call("drawing_edit_bom", {"part": "flange", "part_number": "F-1"})
+    assert _numbers() == [("other", "other"), ("flange", "F-1")]
+    held = S.APP.asm.drawing["sheets"][0]["tables"][0]["rows"]
+    assert sorted(r["part_number"] for r in held.values() if "part_number" in r) == ["F-1", "F-4"]
+
+
+def test_sizes_after_pack_and_go(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4, NPS4)})
+    S.call("drawing_new", {})
+    S.call("drawing_edit_bom", {"part": "flange (NPS4)", "part_number": "F-4"})
+    S.call("pack_and_go", {"folder": str(tmp_path / "packed")})
+    S.call("close_document", {})
+    S.call("open_part", {"path": str(next((tmp_path / "packed").glob("*.oswasm")))})
+    assert _bom() == BOTH and _numbers() == [("flange (NPS1)", "flange (NPS1)"), ("flange (NPS4)", "F-4")]
+    assert _built(tmp_path / "build") == {"flange (NPS1)": (1, BLIND), "flange (NPS4)": (2, THROUGH)}
+
+
+def test_a_size_left_out_of_the_bom(tmp_path):
+    """It is in the assembly all the same, so the other one says its size."""
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, (*NPS4, {"swExcludeFromBOM": "YES"}), NPS1)})
+    assert _bom() == [("flange (NPS1)", 2)]
+    assert _built(tmp_path / "build") == {"flange (NPS1)": (2, BLIND)}
+
+
+def test_the_size_of_patterned_and_replaced_components(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4)})
+    S.APP.asm.add_component_pattern("linear", ["flange-2"], 3, 50.0)
+    assert sorted(_bom()) == [("flange (NPS1)", 1), ("flange (NPS4)", 3)]
+    _kept(tmp_path)
+    assert sorted(_bom()) == [("flange (NPS1)", 1), ("flange (NPS4)", 3)]
+    S.call("replace_component", {"name": "flange-2", "source": str(tmp_path / "flange.SLDPRT")})  # (with NPS1)
+    assert sorted(_volumes().values()) == [pytest.approx(v) for v in (BLIND, BLIND, THROUGH, THROUGH)][::-1]
+    assert sorted(_bom()) == [("flange (NPS1)", 2), ("flange (NPS4)", 2)]
+    S.call("undo", {})
+    assert sorted(_bom()) == [("flange (NPS1)", 1), ("flange (NPS4)", 3)]
+
+
+def test_a_size_edited_in_the_assembly_is_a_part_of_its_own(tmp_path):
+    """Both get the same edit, which tells them from the file's sizes and not from each other."""
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4, NPS1)})
+    for name in ("flange-2", "flange-3"):
+        S.call("edit_in_context", {"component": name})
+        S.call("set_custom_property", {"name": "Finish", "value": "Black"})
+        S.call("return_to_assembly", {})
+    assert [q for _, q in _bom()] == [1, 1, 1] and len({p for p, _ in _bom()}) == 3
+    assert list(_built(tmp_path / "build").values()) == [(1, BLIND), (1, THROUGH), (1, BLIND)]
+
+
+@pytest.mark.parametrize("one,two,rows,files", [
+    ("1", "2", ["flange (size 1)", "flange (size 2)"], ["flange (size 1)", "flange (size 2)"]),
+    ("NPS1/2", "NPS1_2", ["flange (NPS1/2)", "flange (NPS1_2)"], ["flange (NPS1_2)", "flange (NPS1_2) (2)"]),
+    ("Long", "long", ["flange (Long)", "flange (long)"], ["flange (Long)", "flange (long) (2)"]),
+    ("1/2&quot; pipe", "a:b*?", ['flange (1/2" pipe)', "flange (a:b*?)"], ["flange (1_2_ pipe)", "flange (a_b__)"]),
+])
+def test_names_of_sizes_and_of_their_files(tmp_path, one, two, rows, files):
+    S.call("open_part", {"path": _flanges(tmp_path, (one, 2), (two, 7), sizes=((one, 2), (two, 7)))})
+    assert _bom() == [(r, 1) for r in rows]
+    got = S.call("build_files", {"folder": str(tmp_path / "out")})
+    assert not got["failed"] and [f[:-5] for f in got["files"] if f.endswith(".step")] == files
+    assert all((tmp_path / "out" / f"{f}.step").is_file() for f in files)
+
+
+def test_long_names_of_sizes_give_files_that_can_be_written(tmp_path):
+    one, two = "w" * 300 + "1", "w" * 300 + "2"
+    S.call("open_part", {"path": _flanges(tmp_path, (one, 2), (two, 7), sizes=((one, 2), (two, 7)))})
+    assert _bom() == [(f"flange ({one})", 1), (f"flange ({two})", 1)]
+    built = S.call("build_files", {"folder": str(tmp_path / "out")})
+    steps = [f for f in built["files"] if f.endswith(".step")]
+    assert not built["failed"] and len(steps) == 2 and all(len(f.encode("utf-8")) < 200 for f in steps)
+    assert [import_step(tmp_path / "out" / f).volume for f in steps] == [pytest.approx(BLIND), pytest.approx(THROUGH)]
+
+
+def test_a_size_is_not_taken_for_another_part(tmp_path):
+    """Another flange.SLDPRT, one named after a size, and a size called 2."""
+    sizes = (("2", 2), ("NPS4", 7))
+    S.call("open_part", {"path": _flanges(tmp_path, *sizes, sizes=sizes)})
+    (tmp_path / "b").mkdir()
+    _part(tmp_path / "b", "flange", {0: "cut_blind8"})
+    _part(tmp_path, "flange (NPS4)", {0: "cut_thru", 1: "cut_blind8"})
+    _insert(tmp_path / "b" / "flange.SLDPRT")
+    _insert(tmp_path / "flange (NPS4).SLDPRT")
+    want = [("flange (size 2)", 1), ("flange (NPS4)", 1), ("flange (2)", 1), ("flange (NPS4) (2)", 1)]
+    assert _bom() == want
+    _kept(tmp_path)
+    assert _bom() == want
+
+
+@pytest.mark.parametrize("names,rows", [
+    ([], [("flange", 2)]), ([(2, "Default", "YES")], [("flange", 2)]),  # (no list; a list of one)
+    ([(2, "NPS1", "YES"), (9, "NPS9", "NO")], [("flange", 1), ("flange (NPS1)", 1)])])  # (one the part does not list)
+def test_a_size_that_is_not_known_is_not_said(tmp_path, names, rows):
+    path = _flanges(tmp_path, NPS1, NPS4)
+    _part(tmp_path, "flange", {2: "cut_blind8", 7: "cut_thru"}, names)
+    S.call("open_part", {"path": path})
+    assert sorted(_bom()) == rows
+
+
+def test_a_size_that_is_not_stored_is_said_with_its_build_file(tmp_path):
+    """The body of another one is shown, and written: the file must not be taken for that size."""
+    path = _write(tmp_path / "rig.SLDASM", _xml({"t": "rig.SLDASM", "p": "flange.SLDPRT"}, [
+        ("m", "p", _config("NPS4", 7), []),
+        ("top", "t", {}, [_ref("flange", "m", **_config("NPS9", 9)), _ref("flange", "m", 2, at=(0, 0, 100), **_config("NPS4", 7))])]))
+    _part(tmp_path, "flange", {7: "cut_thru"}, [(7, "NPS4", "YES"), (9, "NPS9", "NO")])
+    S.call("open_part", {"path": path})
+    _kept(tmp_path)
+    r = S.call("build_files", {"folder": str(tmp_path / "out")})
+    assert _bom() == [("flange (NPS9)", 1), ("flange (NPS4)", 1)]
+    said = [w for w in r["warnings"] if "another configuration" in w]
+    assert len(said) == 1 and said[0].startswith("flange (NPS9)")
+
+
+def _as_601abf9(path) -> None:
+    """The .oswasm as the version before wrote it: everything but the size."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    for c in data["components"]:
+        assert c.pop("bom_size", None)
+    Path(path).write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_an_assembly_saved_before_keeps_one_row(tmp_path):
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4)})
+    saved = S.call("save_part", {"path": str(tmp_path / "kept.oswasm")})["saved"]
+    S.call("close_document", {})
+    _as_601abf9(saved)
+    S.call("open_part", {"path": saved})
+    assert _bom() == [("flange", 2)]
+    S.call("drawing_new", {})
+    S.call("drawing_edit_bom", {"part": "flange", "part_number": "F-0"})
+    _kept(tmp_path)
+    assert _numbers() == [("flange", "F-0")]
+
+
+def test_a_component_another_version_changed_does_not_keep_the_size(tmp_path):
+    """0.8.0 writes the keys it does not know back, also when the component has another part; an instance it makes has none."""
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4)})
+    S.APP.asm.add_component_pattern("linear", ["flange-2"], 2, 50.0)
+    saved = Path(S.call("save_part", {"path": str(tmp_path / "kept.oswasm")})["saved"])
+    S.call("close_document", {})
+    data = json.loads(saved.read_text(encoding="utf-8"))
+    for k in ("bom_name", "bom_id", "bom_for", "bom_size", "origin", "origin_at"):
+        data["components"][2].pop(k)
+    saved.write_text(json.dumps(data), encoding="utf-8")
+    S.call("open_part", {"path": str(saved)})
+    assert _bom() == [("flange (NPS1)", 1), ("flange (NPS4)", 2)]
+    S.call("close_document", {})
+    data["components"][0]["part"] = {**data["components"][0]["part"], "name": "bolt"}
+    saved.write_text(json.dumps(data), encoding="utf-8")
+    S.call("open_part", {"path": str(saved)})
+    assert _bom()[0] == ("bolt", 1) and S.APP.asm.components[0].source.size is None
+
+
+def test_the_size_is_not_sent_to_the_cloud(tmp_path):
+    from openswx.collab import asmform
+    S.call("open_part", {"path": _flanges(tmp_path, NPS1, NPS4)})
+    data = json.loads(Path(S.call("save_part", {"path": str(tmp_path / "kept.oswasm")})["saved"]).read_text(encoding="utf-8"))
+    assert [c["bom_size"] for c in data["components"]] == ["NPS1", "NPS4"]
+    form = asmform.cloud_form(data, lambda i, c: {"document": f"d{i}", "seq": 1})
+    assert not any(k.startswith(("bom_", "origin")) for c in form["components"] for k in c)
 
 
 # ------------------------------------------------------------------------------------------------------------- mates

@@ -123,10 +123,11 @@ def _open_sldasm_native(p: Path):
 
 
 # what is said of a component that is not shown as in the file: the kind, its mark in the tree, how many have it
+OTHER_SHOWN = "Another configuration is shown"
 _IMPORT_ISSUES = {"no_body": (NO_BODY, "without a stored body"),
                   "surfaces": (NO_SOLIDS, "with surfaces only"),
                   "invalid": ("Invalid solid geometry", "with a solid that fails its check"),
-                  "other": ("Another configuration is shown", "shown in another configuration, the only one stored"),
+                  "other": (OTHER_SHOWN, "shown in another configuration, the only one stored"),
                   "cut": ("An assembly cut is missing", "shown whole, because a cut made in the assembly could not be read")}
 
 
@@ -167,13 +168,14 @@ def _assemble(p: Path, tree: dict, embedded):
         if parts[key] is None:
             failed.append(f"{name}: {Path(c['stored_path'].replace(chr(92), '/')).name} could not be read (as above)")
             continue
-        source, config, data, issues = parts[key]
+        source, config, data, issues, size = parts[key]
         # placed directly (Euler angles lose information at gimbal lock), and all of them before anything is solved
         # (the parts' colours of single faces, a list as long as the part has faces, are never changed in place: not copied)
         own = copy.deepcopy(data, {id(item): item for item in data["appearance"]["faces"]})
         comp = Component(name, own, None, [*Rotation.from_matrix(c["rotation"]).as_rotvec(), *c["translation"]], True)
         comp.source.holder = weakref.ref(asm)
         comp.source.origin, comp.source.at = origins[c["path"], c["virtual"]]
+        comp.source.size = size
         if c["exclude_from_bom"]:
             comp.raw["exclude_from_bom"] = True
         if c["configuration"]:
@@ -284,16 +286,17 @@ def _assembly_cuts(p: Path, tree: dict, embedded) -> tuple[dict, list[str]]:
     return out, notes[:5] + ([f"and in {len(notes) - 5} more"] if len(notes) > 5 else [])
 
 
-def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, int | None, dict, list[str]]:
+def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, int | None, dict, list[str], str | None]:
     """(the file its faces are named in, the configuration shown, what an assembly keeps of the part, what is not as in the
-    file: keys of _IMPORT_ISSUES) for the component `c` of `sldprt.assembly_tree`. cut: what a cut in an assembly leaves of
-    it (`_assembly_cuts`); where that cannot be read, the part is shown as its own file has it."""
-    from openswx.exchange.sldprt import EmptyPartition, component_configuration, file_properties
+    file: keys of _IMPORT_ISSUES, the name of its size) for the component `c` of `sldprt.assembly_tree`. cut: what a cut in
+    an assembly leaves of it (`_assembly_cuts`); where that cannot be read, the part is shown as its own file has it."""
+    from openswx.exchange.sldprt import EmptyPartition, component_configuration, file_properties, size_name
     source = embedded.file(c["path"], c["virtual"])
     part = PartDocument(Path(c["stored_path"].replace(chr(92), "/")).stem if c["virtual"] else Path(c["path"]).stem)
     streams, config, body, issues = embedded.read(source), None, None, []
+    wanted = [(c["configuration"], c["configuration_id"]), c["linked_configuration"]]
     try:
-        config, other = component_configuration(streams, [(c["configuration"], c["configuration_id"]), c["linked_configuration"]])
+        config, other = component_configuration(streams, wanted)
         body = _cut_body(part, cut, embedded, Path(source).name) if cut is not None else None
         if cut is not None and body is None:
             issues.append("cut")
@@ -311,7 +314,7 @@ def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, i
         elif not part.body.is_valid:
             issues.append("invalid")
     _sw_properties(part, {"properties": file_properties(streams)}, streams, config)
-    return body or source, config, part.to_dict(), issues
+    return body or source, config, part.to_dict(), issues, size_name(streams, wanted)
 
 
 def _cut_body(part, cut: tuple, embedded, source: str) -> str | None:
@@ -863,6 +866,7 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None, surfac
     from openswx.core import sources
     from openswx.system import recent
     from openswx.exchange import formats
+    from openswx.exchange.sldprt import shown_size
     plugin = formats.plugin_format(ext)
     if plugin is not None and plugin.reader is None:
         raise DocumentError(f"{plugin.name} ({ext}) files can be exported but not read: plugin {plugin.plugin} has no reader")
@@ -898,6 +902,8 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None, surfac
         doc.origin = sources.origin_of(p)  # (whichever of its configurations: see sources.Source)
         if recent._uploaded(p):  # (a copy the browser sent: where it is says nothing)
             doc.origin = (doc.origin[0], None)
+        if config is None and not surfaces:  # (else the assembly it is read for knows)
+            doc.origin_size = shown_size(str(p))
     return doc.add_feature("import", params)
 
 

@@ -208,6 +208,27 @@ def component_configuration(streams: dict, wanted: list[tuple[str | None, int | 
     return None, False
 
 
+MAX_SIZE_NAME = 1000  # characters of a configuration's name that tells the sizes of a part apart
+
+
+def size_name(streams: dict, wanted: list[tuple[str | None, int | None]]) -> str | None:
+    """The name of the configuration a component uses, as the part lists it, to tell the sizes of one part apart. `wanted`: as
+    for `component_configuration`. None when the part lists only one, or none of those."""
+    listed = _listed_configurations(streams)
+    for name, cid in wanted if len(listed) > 1 else ():
+        same = [c for c in listed if name and c["name"] == name] or [c for c in listed if name and c["name"].casefold() == name.casefold()] \
+            or [c for c in listed if c["id"] == cid]
+        if same:
+            return same[0]["name"] if same[0]["name"].strip() and len(same[0]["name"]) <= MAX_SIZE_NAME else None
+    return None
+
+
+def shown_size(path: str) -> str | None:
+    """`size_name` of the configuration that `read_sldprt` shows of the part when none is asked for."""
+    streams = read_streams(path)
+    return size_name(streams, [(None, _partition(streams, None)[0])]) if _stored(streams) else None
+
+
 def _active_config(streams: dict) -> int | None:
     """Id of the active configuration (swMostRecentConfiguration in swXmlContents/Features): the one
     SOLIDWORKS opens. Its geometry is Contents/Config-<id>-Partition."""

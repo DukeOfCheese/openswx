@@ -250,7 +250,7 @@ def mark_of(part: dict, file: str | None) -> str:
     return f"{first_id(part)} {file or part.get('name', '')}"
 
 
-SAVED_KEYS = ("bom_name", "bom_id", "bom_for", "origin", "origin_at")  # of a component, in a local assembly's file
+SAVED_KEYS = ("bom_name", "bom_id", "bom_for", "bom_size", "origin", "origin_at")  # of a component, in a local assembly's file
 
 
 class Source:
@@ -262,8 +262,9 @@ class Source:
         self.called: str | None = None  # the part's name for the bill of materials, once it has one (core/partnames.py)
         self.tag: str | None = None  # tells it from the assembly's other parts, whatever its name: a drawing's rows have it
         self.called_for: str | None = None  # what the part itself was named then (`own_name`)
-        self.origin: str | None = None  # the SOLIDWORKS part it was read from, whichever configuration: a digest of the file,
+        self.origin: str | None = None  # the SOLIDWORKS part it was read from, whichever size: a digest of the file,
         self.at: str | None = None  # and where that was, to know it when it was changed since (only saved relative)
+        self.size: str | None = None  # the name of the configuration it shows of that part, when the part has several
         self.printed: tuple | None = None  # (core/partnames.py: a stored part, and its print as this version reads it)
         self._print: tuple = (None, "")
         self.file = file  # its own file (.oswprt / .oswasm), when it has one
@@ -325,7 +326,8 @@ class Source:
         return d is not None and getattr(d, "stands_for", None) is not None and not self.copy_in_place(d)
 
     def identity(self, docs) -> tuple:
-        """What it is of, the same for each source of the same part; a part without a file is ("held", name, print)."""
+        """What it is of, the same for each source of the same part; a part without a file is ("held", name, size, print): two
+        sizes of a SOLIDWORKS part are two parts."""
         if isinstance(self.file, str) and self.file:
             key = (self.keys() or (path_key(self.file),))[-1]
             return ("file", key, id(self)) if self.unsaved or self.changed_copy(docs) else ("file", key)
@@ -334,12 +336,12 @@ class Source:
             return "open", id(d)
         name = self.part.get("name")
         if self.origin and not self.changed_copy(docs):
-            return "held", name if isinstance(name, str) else "", "", self.origin, self.at
-        return "held", name if isinstance(name, str) else "", self.print_now(docs)
+            return "held", name if isinstance(name, str) else "", self.size, "", self.origin, self.at
+        return "held", name if isinstance(name, str) else "", self.size, self.print_now(docs)
 
     def place(self, docs) -> str:
         """What tells that a part put in later is this one: "<id> <file's key>", or "<id> |<name>" without a file (what it holds
-        is the id then). "" when nothing does: a copy that was changed, or a part without ids. Never saved as it is (the path
+        is the id then), with "|<size>" after it for one that has a size. "" when nothing does: a copy that was changed, or a part without ids. Never saved as it is (the path
         is a whole one: see partnames.keep_places)."""
         if self.unsaved or self.changed_copy(docs):
             return ""
@@ -349,13 +351,13 @@ class Source:
         elif self.open_in(docs) is not None:
             who, where = first_id(self.part), name
         else:
-            who, where = self.origin or self.print_now(docs), name
+            who, where = self.origin or self.print_now(docs), name + (f"|{self.size}" if self.size else "")
         return f"{who} {where}" if who and where else ""
 
     def saved(self) -> dict:
         """What an assembly's file says of it besides the part and its file. Another version keeps these keys when it gives the
         component another part, so `bom_for` says what they are about."""
-        out = {k: v for k, v in (("bom_name", self.called), ("bom_id", self.tag), ("origin", self.origin)) if v}
+        out = {k: v for k, v in (("bom_name", self.called), ("bom_id", self.tag), ("bom_size", self.size), ("origin", self.origin)) if v}
         return {**out, "bom_for": mark_of(self.part, self.file)} if out else {}
 
     def read_saved(self, given: dict) -> None:
@@ -369,7 +371,7 @@ class Source:
             fits = (was_id, was) == (now_id, now)
         if not fits:
             return
-        self.called, self.tag, self.origin = (given.get(k) for k in ("bom_name", "bom_id", "origin"))
+        self.called, self.tag, self.size, self.origin = (given.get(k) for k in ("bom_name", "bom_id", "bom_size", "origin"))
         if self.origin and self.base is not None and "origin_at" in given:
             self.at = f"{path_key(os.path.abspath(self.base))}/{given['origin_at']}"
 
@@ -469,7 +471,7 @@ def closed(doc) -> None:
             if s.loaded is doc:  # (a part only the assembly has: edited there, so its changes stay)
                 part = copy.deepcopy(doc.to_dict())
                 if not s.copy_in_place(doc):
-                    s.origin = s.at = None  # (another part than the file's from now on)
+                    s.origin = s.at = s.size = None  # (another part than the file's from now on)
                     s._changed()
                 s.part = {**part, "name": doc.stands_for["name"]}
                 doc.name = doc.stands_for["name"]

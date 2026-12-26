@@ -784,7 +784,9 @@ def assembly_cut_extrude(profile: list[Vec3], depth: float | None = None, revers
 def assembly_bom() -> dict:
     """Bill of materials of the active assembly: item, part number, description (the part's Description
     property) and quantity, a row for each different part. Two parts of one name (from different folders, say) are two rows,
-    `plate` and `plate (2)`; a part keeps that name in this assembly, also for drawing_edit_bom and build_files."""
+    `plate` and `plate (2)`; a part keeps that name in this assembly, also for drawing_edit_bom and build_files. The sizes
+    (configurations) of one SOLIDWORKS part are a row each, `flange (NPS4)` and `flange (NPS1)`, when the assembly has more
+    than one of them."""
     from openswx.drawing.drawing_sheets import bom_rows
     asm = APP.asm
     rows, names = bom_rows(asm, {}), partnames.names(asm)

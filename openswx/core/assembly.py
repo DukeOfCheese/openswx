@@ -952,6 +952,9 @@ class AssemblyDocument(sources.HasPath):
                 c.source.base, c.source.holder = base, me
                 if not self.cloud:
                     c.source.read_saved(cd)
+                    of = seeds.get(c.derived.get("seed")) if c.derived else None
+                    if of is not None and of.source.size and c.source.size is None and c.source.part == of.source.part:
+                        c.source = of.source  # (an instance made by a version that does not know sizes)
             seeds[c.name] = c
 
     def _share_source(self, c: Component, met: dict[str, list[Source]]) -> None:
@@ -976,6 +979,7 @@ class AssemblyDocument(sources.HasPath):
             s.doc = part
         elif file is None:
             s.origin, s.at = getattr(part, "origin", None) or (None, None)
+            s.size = getattr(part, "origin_size", None)
         if file is not None:
             from openswx.session import agent_workspace
             with shares.allowing(self.shares_once):

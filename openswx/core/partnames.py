@@ -4,7 +4,9 @@ build guide and the build files.
 What a component is of decides, never a name: its file, the open document it follows, its cloud document, or, for a part
 that only the assembly has, what that part holds. Two parts of one name in different folders are two rows, `plate` and
 `plate (2)`, numbered as tabs are. A name once given stays with its part (`Source.called`, saved with the assembly), so the
-part number and description a drawing gives a row stay with the part they were made for. Only a new name of the part
+part number and description a drawing gives a row stay with the part they were made for. The sizes (configurations) of one
+SOLIDWORKS part are different parts that share that name: while the assembly has more than one of them they are listed as
+`flange (NPS4)` and `flange (NPS1)`, and one alone as `flange`. Only a new name of the part
 itself (its first save, a rename of its file) changes it, and the drawing's rows follow. A row says which part it is of
 (`for`: the part's `Source.tag`, one for each part put in), so it is found under a name the part had. When that part is gone,
 only the same part put in again gets the row: `of` says what it was (`Source.place`, with a relative path), and both the id
@@ -31,10 +33,16 @@ def plain(name: str) -> str:
 
 
 class Group:
-    """The components of one part. `name`: see above; `was`: the names its rows in a drawing can still have."""
+    """The components of one part. `called`: its name; `name`: the same, with its size where the assembly has several; `was`:
+    the names its rows in a drawing can still have."""
 
     def __init__(self, first):
-        self.components, self.name, self.was, self.tag = [first], "", set(), ""
+        self.components, self.called, self.name, self.was, self.tag = [first], "", "", set(), ""
+
+    @property
+    def size(self) -> str | None:
+        c = self.components[0]
+        return c.source.size if c.ref is None else None
 
 
 def _as_loaded(c, docs) -> str | None:
@@ -50,10 +58,16 @@ def _as_loaded(c, docs) -> str | None:
     return s.printed[1]
 
 
+def _one_origin(a: tuple, b: tuple) -> bool:
+    """Whether two (`Source.origin`, `Source.at`) are of one file, or of the file that is there now in place of the one read
+    before."""
+    return a[0] == b[0] or a[1] is not None and a[1] == b[1]
+
+
 def _same_held(a, b, docs) -> bool:
-    """Whether two components whose parts only the assembly has, of one name, hold the same part."""
-    if a.source.origin and b.source.origin:  # (one file, or the file that is there now in place of the one read before)
-        return a.source.origin == b.source.origin or a.source.at is not None and a.source.at == b.source.at
+    """Whether two components whose parts only the assembly has, of one name and size, hold the same part."""
+    if a.source.origin and b.source.origin and not a.source.changed_copy(docs) and not b.source.changed_copy(docs):
+        return _one_origin((a.source.origin, a.source.at), (b.source.origin, b.source.at))
     if a.source.print_now(docs) == b.source.print_now(docs):
         return True
     one = _as_loaded(a, docs)
@@ -63,9 +77,9 @@ def _same_held(a, b, docs) -> bool:
 def _grouped(asm) -> list[Group]:
     docs, out = asm.live_docs, []
     known: dict[tuple, Group] = {}
-    held: dict[str, list[tuple]] = {}  # name -> [(a component, its group)], one for each different key
+    held: dict[tuple, list[tuple]] = {}  # (name, size) -> [(a component, its group)], one for each different key
     of: dict[int, tuple] = {}  # (asked once for each source: a copy being edited is compared whole)
-    for c in asm._all_components():  # (suppressed ones and envelopes too: no configuration changes a name)
+    for c in asm._all_components():  # (suppressed ones and envelopes too: no configuration of the assembly changes a name)
         if c.ref is not None:
             key = ("cloud", c.ref["document"])
         elif not c.part:
@@ -74,42 +88,87 @@ def _grouped(asm) -> list[Group]:
             key = of.get(id(c.source)) or of.setdefault(id(c.source), c.source.identity(docs))
         group = known.get(key)
         if group is None and key[0] == "held":
-            group = next((g for x, g in held.get(key[1], ()) if _same_held(x, c, docs)), None)
+            group = next((g for x, g in held.get(key[1:3], ()) if _same_held(x, c, docs)), None)
             if group is not None:
                 known[key] = group
-                held[key[1]].append((c, group))
+                held[key[1:3]].append((c, group))
         if group is not None:
             group.components.append(c)
             continue
         known[key] = group = Group(c)
         out.append(group)
         if key[0] == "held":
-            held.setdefault(key[1], []).append((c, group))
+            held.setdefault(key[1:3], []).append((c, group))
+    return out
+
+
+def _families(asm, found: list[Group]) -> list[list[Group]]:
+    """The groups, those that are sizes of one part together."""
+    out: list[list[Group]] = []
+    sized: dict[str, list[tuple]] = {}  # name -> [(where the family's parts were read, the family)]
+    for g in found:
+        c = g.components[0]
+        key = c.source.identity(asm.live_docs) if c.ref is None and c.part and c.source.origin else ("",)
+        if key[0] != "held" or len(key) != 6:  # (not as it was read from its file)
+            out.append([g])
+            continue
+        mine = {(x.source.origin, x.source.at) for x in g.components}
+        near = sized.setdefault(key[1], [])
+        got = next((f for f in near if any(_one_origin(a, b) for a in f[0] for b in mine)), None)
+        if got is None:
+            out.append([g])
+            near.append((mine, out[-1]))
+        else:
+            got[0].update(mine)
+            got[1].append(g)
+    return out
+
+
+def _with_size(name: str, size: str) -> str:
+    """`flange (NPS4)`; a size that is only a number is not to be taken for that of another part of the same name."""
+    size = " ".join("".join(ch if ch.isprintable() else " " for ch in size).split())
+    return f"{name} (size {size})" if size.isdigit() else f"{name} ({size})"
+
+
+def _free(name: str, taken: set[str]) -> str:
+    """The name, with a number when there is one like it."""
+    out, n = name, 1
+    while out in taken:
+        n += 1
+        out = f"{name} ({n})"
+    taken.add(out)
     return out
 
 
 def groups(asm) -> list[Group]:
     """The parts of the assembly, in the order they were first put in it, each with a name no other one has. Changes
     nothing (`settle` does)."""
-    out, taken, left = _grouped(asm), set(), []
-    for g in out:
-        own = [c.source for c in g.components if c.ref is None]
+    out, taken, kept, left = _grouped(asm), set(), [], []
+    families = _families(asm, out)
+    for f in families:
+        own = [c.source for g in f for c in g.components if c.ref is None]
         called = [s.called for s in own if s.called]
         renamed = next((n for s in own if (n := s.renamed(asm.live_docs))), None)
-        g.was.update(called)
+        for g in f:
+            g.was.update(called)
         if called and renamed is None and called[0] not in taken:
-            g.name = called[0]
-            taken.add(g.name)
+            taken.add(called[0])
+            kept.append((f, called[0]))
         else:
-            left.append((g, renamed))
-    for g, renamed in left:
-        wanted = renamed or plain(g.components[0].source_name)
-        g.name, n = wanted, 1
-        while g.name in taken:
-            n += 1
-            g.name = f"{wanted} ({n})"
-        taken.add(g.name)
+            left.append((f, renamed))
+
+    def name(f, called):
+        for g in f:
+            g.called = called
+            g.name = _free(_with_size(called, g.size), taken) if len(f) > 1 and g.size else called
+    for f, called in kept:  # (the sizes too, before another part can get such a name)
+        name(f, called)
+    for f, renamed in left:
+        name(f, _free(renamed or plain(f[0].components[0].source_name), taken))
     for g in out:
+        if g.name != g.called:  # (a row with the plain name does not say which size it is of)
+            g.was = set()
+            continue
         spelled = {c.source_name for c in g.components}
         if g.name in {plain(s) for s in spelled}:  # (not of a part with a number: that name was another one's)
             g.was |= spelled
@@ -136,11 +195,29 @@ def settle(asm) -> None:
         for s in {id(c.source): c.source for c in g.components if c.ref is None}.values():
             if s.holder is not None and s.holder() is not asm:
                 continue  # (a preview's copy of the assembly)
-            if s.called and s.called != g.name and s.renamed(asm.live_docs):
-                new[s.called] = g.name
-            s.tag, s.called, s.called_for = g.tag or None, g.name, s.own_name(asm.live_docs) or s.called_for
+            if s.called and s.called != g.called and s.renamed(asm.live_docs):
+                new[s.called] = g.called
+            s.tag, s.called, s.called_for = g.tag or None, g.called, s.own_name(asm.live_docs) or s.called_for
     _own_rows(asm, found)
     rename_rows(asm.drawing, new)
+    _under_their_names(asm.drawing, found)
+
+
+def _under_their_names(drawing, found: list[Group]) -> None:
+    """Put the rows that say which part they are of under the name it has now, so that none is in the way of another part's."""
+    now, names = {g.tag: g.name for g in found if g.tag}, {g.name for g in found}
+    for tb in _tables(drawing):
+        rows, new = tb.get("rows") or {}, {}
+        for k, row in rows.items():
+            if _tag(row) in now:
+                new.setdefault(k, now[_tag(row)])
+        used = names | {k for k in rows if not _tag(rows[k])}
+        for k, row in rows.items():
+            if _tag(row) and _tag(row) not in now and k in names:  # (of a part that is gone, whose name another one has)
+                new[k] = _free(k, used | set(rows))
+                used.add(new[k])
+        if any(k != v for k, v in new.items()):
+            rename_rows({"sheets": [{"tables": [tb]}]}, new)
 
 
 def _tag(row) -> str | None:
@@ -263,6 +340,8 @@ def row_to_edit(asm, tb: dict, part: str) -> dict:
     key = _key_in(asm, rows, g, {g.tag for g in found})
     row = {**(rows.pop(key) if key is not None else {}), **({"for": g.tag} if g.tag and not asm.cloud else {})}
     rows[part] = row
+    if key is not None and key != part and tb.get("order"):
+        tb["order"] = [part if name == key else name for name in tb["order"]]
     if "for" in row:
         row.pop("of", None)
         asm.row_places[g.tag] = _place_of(asm, g)
