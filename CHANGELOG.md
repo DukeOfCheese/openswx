@@ -196,6 +196,7 @@ corrected, large assemblies are much faster, and openswx starts with less memory
 - Large assemblies are much faster to open, mate, solve, move and undo.
 - Interference checks skip components that are too far apart to touch.
 - Selecting many faces in a large assembly is faster.
+- Picking skips distant assembly components and checks edge occlusion once per pick.
 - The degrees of freedom shown for a mated component are right also when solving turned it by one or more full turns.
 - A command is recorded in the document it changed, also when another client switches documents as it ends, and a command
   that worked is no longer reported as failed when it cannot be recorded in a macro or script.
