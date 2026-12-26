@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from openswx.core.sketch import Sketch, SketchError
+from openswx.core.sketch import _TOO_SHORT, Sketch, SketchError
 
 
 def import_into_sketch(sk: Sketch, path: str, scale: float = 1.0, offset=(0.0, 0.0)) -> list[str]:
@@ -18,9 +18,11 @@ def import_into_sketch(sk: Sketch, path: str, scale: float = 1.0, offset=(0.0, 0
     ox, oy = offset
     pts: dict[tuple, str] = {}
 
+    def place(x, y):  # (points this near each other are one)
+        return round(x * scale + ox, 6), round(y * scale + oy, 6)
+
     def P(x, y):
-        q = [x * scale + ox, y * scale + oy]
-        key = (round(q[0], 6), round(q[1], 6))
+        q, key = [x * scale + ox, y * scale + oy], place(x, y)
         if key not in pts:
             pts[key] = sk.point_id(q)
         return pts[key]
@@ -30,6 +32,9 @@ def import_into_sketch(sk: Sketch, path: str, scale: float = 1.0, offset=(0.0, 0
         s = P(cx + r * math.cos(math.radians(a0)), cy + r * math.sin(math.radians(a0)))
         e = P(cx + r * math.cos(math.radians(a1)), cy + r * math.sin(math.radians(a1)))
         return sk.add_arc(c, s, e)
+
+    def apart(p0, p1):  # (repeated points and lines with no length are left out)
+        return place(*p0) != place(*p1) and math.dist(p0, p1) * abs(scale) > _TOO_SHORT
 
     def bulge_seg(p0, p1, b):
         if abs(b) < 1e-12:
@@ -44,7 +49,7 @@ def import_into_sketch(sk: Sketch, path: str, scale: float = 1.0, offset=(0.0, 0
         try:
             if t == "LINE":
                 a, b = e.dxf.start, e.dxf.end
-                if math.dist((a.x, a.y), (b.x, b.y)) > 1e-9:
+                if apart((a.x, a.y), (b.x, b.y)):
                     made.append(sk.add_line(P(a.x, a.y), P(b.x, b.y)))
             elif t == "CIRCLE":
                 c = e.dxf.center
@@ -56,12 +61,14 @@ def import_into_sketch(sk: Sketch, path: str, scale: float = 1.0, offset=(0.0, 0
                 v = list(e.get_points("xyb"))
                 segs = list(zip(v, v[1:] + ([v[0]] if e.closed else [])))
                 for (x0, y0, b), (x1, y1, _b) in segs:
-                    made.append(bulge_seg((x0, y0), (x1, y1), b))
+                    if apart((x0, y0), (x1, y1)):
+                        made.append(bulge_seg((x0, y0), (x1, y1), b))
             elif t == "POLYLINE":
                 v = [(p.dxf.location.x, p.dxf.location.y, p.dxf.bulge) for p in e.vertices]
                 segs = list(zip(v, v[1:] + ([v[0]] if e.is_closed else [])))
                 for (x0, y0, b), (x1, y1, _b) in segs:
-                    made.append(bulge_seg((x0, y0), (x1, y1), b))
+                    if apart((x0, y0), (x1, y1)):
+                        made.append(bulge_seg((x0, y0), (x1, y1), b))
             elif t == "SPLINE":
                 fit = list(e.fit_points) or list(e.flattening(0.01))
                 ids = [P(p[0], p[1]) for p in fit]

@@ -7,7 +7,7 @@ from build123d import Axis, Compound, Kind, Location, Plane, Shape, Solid, Vecto
 from build123d import offset as b3d_offset
 
 from openswx.core.geom import STD_AXES, resolve_face, vec
-from openswx.core.sketch import SizeError, Sketch
+from openswx.core.sketch import Sketch
 
 from ._base import Ctx, FeatureError, _compound, _path_wire, _sketch, _solids, _through_length, apply_op, end_condition_name, resolve_axis, resolve_plane
 
@@ -28,11 +28,9 @@ def _ext_alive(body, ref: dict) -> bool:
 def build_sketch(ctx: Ctx, p: dict, name: str) -> None:
     plane = resolve_plane(ctx, p.get("plane", "Front"))
     sk = Sketch(p.get("sketch"))
-    ctx.broken[name] = (sk, plane)  # (until it is known to be sound)
+    ctx.broken[name] = (sk, plane)  # (until its dimensions are known to be sizes)
     sk.check_sizes()
     st = sk.solve()
-    if gone := sk.collapsed():
-        raise SizeError(next(iter(gone.values())))
     del ctx.broken[name]
     # dangling: converted geometry whose model edge has gone (SOLIDWORKS draws it brown)
     ext = [eid for eid, e in sk.entities.items() if e.get("ext")]
@@ -43,6 +41,8 @@ def build_sketch(ctx: Ctx, p: dict, name: str) -> None:
     ctx.sketches[name] = (sk, plane)
     ctx.info[name] = {"sketch_state": st["state"], "dof": st["dof"], "plane_origin": list(plane.origin),
                       "plane_x": list(plane.x_dir), "plane_z": list(plane.z_dir)}
+    if gone := sk.collapsed(construction=False):  # (no fault: features that use the sketch may still build)
+        ctx.info[name]["collapsed"] = gone
 
 
 def _extrude_dir(ctx, p, which, plane, cut):

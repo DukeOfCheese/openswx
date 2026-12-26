@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from openswx import session as S
+from openswx.core.document import PartDocument
 
 PLATE = 60 * 40 * 10 - math.pi * 5**2 * 10  # mm3: the plate below with its hole
 
@@ -116,9 +117,9 @@ def test_points_may_be_no_distance_apart_unless_a_line_disappears():
     assert math.hypot(*between(a["points"][1], b["points"][1])) < 1e-6
     S.APP.doc.mesh()
     S.sketch_delete(sk, d.split("@")[0])
-    for name, args in (("sketch_relation", {"relation": "coincident", "refs": b["points"]}),  # (the ends of one line)
-                       ("sketch_dimension", {"kind": "distance", "refs": b["points"], "value": 0})):
-        with pytest.raises(S.CommandError, match="Line.* no length"):
+    for name, args, why in (("sketch_relation", {"relation": "coincident", "refs": b["points"]}, "Line.* no length"),
+                            ("sketch_dimension", {"kind": "distance", "refs": b["points"], "value": 0}, "length must be greater than 0")):
+        with pytest.raises(S.CommandError, match=why):  # (the two ends of one line)
             S.call(name, {"sketch": sk, **args})
         assert not S.APP.doc.summary()["errors"]
         S.APP.doc.mesh()
@@ -154,8 +155,8 @@ def test_equations_and_global_variables():
 def test_a_dimension_that_another_equation_follows():
     lines, long, short = plate()
     S.set_equation("D1@Boss-Extrude1", f'"{long}"-"{short}"-10')  # (60 - 40 - 10: 10 deep, as it was)
-    refused("set_dimension", {"dimension": short, "value": 55}, "Boss-Extrude1: depth cannot be -5")
-    refused("set_equation", {"target": long, "expression": "45"}, "Boss-Extrude1: depth cannot be -5")
+    refused("set_dimension", {"dimension": short, "value": 55}, "Boss-Extrude1 would fail: depth cannot be -5 mm")
+    refused("set_equation", {"target": long, "expression": "45"}, "Boss-Extrude1 would fail: depth cannot be -5")
     runs = S.design_study({long: [60, 30, 60], short: [40, 15, 40]}, measures=["size_y"], mode="paired")["runs"]
     assert [r["size_y"] for r in runs] == pytest.approx([10, 5, 10], abs=1e-6)  # mm (30 before 15 is refused at first)
 
@@ -257,24 +258,135 @@ def test_two_faults_in_a_file_are_repaired_one_at_a_time(tmp_path):
     assert vol() == pytest.approx(PLATE, rel=1e-6) and not S.APP.doc.summary()["errors"]
 
 
-def test_a_collapsed_line_in_a_file_is_a_rebuild_error(tmp_path):
-    """No dimension to blame: the two ends of a line are saved in one place."""
+def imported_plate(construction, shared_point=False):
+    """A 60 x 40 x 10 plate as an importer writes it, whose sketch also holds a line with no length."""
+    corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]]
+    points = {f"P{i}": c for i, c in enumerate(corners, 1)} | {"P5": [70.0, 5.0], "P6": [70.0, 5.0 + 5e-14]}
+    ents = {f"Line{i}": {"type": "line", "p1": f"P{i}", "p2": f"P{i % 4 + 1}", "construction": False} for i in range(1, 5)}
+    ents["Line9"] = {"type": "line", "p1": "P5", "p2": "P5" if shared_point else "P6", "construction": construction}
+    doc = PartDocument("Imported")
+    doc.add_feature("sketch", {"plane": "Top", "sketch": {"points": points, "entities": ents, "relations": [], "dimensions": [],
+                                                          "counter": 9, "status": {}}}, name="Sketch1")
+    return doc
+
+
+@pytest.mark.parametrize("construction", [True, False])
+@pytest.mark.parametrize("shared_point", [True, False])
+def test_an_imported_line_with_no_length_does_not_cost_the_sketch(construction, shared_point):
+    doc = imported_plate(construction, shared_point)
+    assert doc.state["Sketch1"]["status"] == "ok"
+    drawn = [e["label"] for e in doc.mesh()["sketches"][0]["entities"]]
+    assert len(drawn) == 4 and "Line9" not in drawn
+    if construction:
+        doc.add_feature("extrude", {"sketch": "Sketch1", "depth": 10})
+        assert doc.body.volume == pytest.approx(60 * 40 * 10, rel=1e-6)
+    doc.edit_sketch("Sketch1", lambda sk: sk.add_line([100, 100], [110, 100], construction=True))  # (it can still be edited)
+    again = PartDocument("Opened")
+    again.load_dict(doc.to_dict())
+    assert not again.summary()["errors"] and again.mesh()["sketches"]
+
+
+def test_a_plate_with_an_empty_construction_line_goes_into_an_assembly(tmp_path):
+    doc = imported_plate(True)
+    doc.add_feature("extrude", {"sketch": "Sketch1", "depth": 10})
+    path = doc.save(str(tmp_path / "plate.oswprt"))
+    S.new_assembly("Holder")
+    S.insert_component(path, [0, 0, 0])
+    assert vol() == pytest.approx(24000, rel=1e-6)
+
+
+def test_an_imported_dimension_of_a_line_with_no_length_is_left_out():
+    from openswx.exchange.sw_rebuild.sketches import _sketch_dimensions
+    data = {"points": {"P1": [1.0, 2.0], "P2": [1.0, 2.0], "P3": [9.0, 2.0]}, "relations": [], "dimensions": [],
+            "entities": {"Line1": {"type": "line", "p1": "P1", "p2": "P2"}, "Line2": {"type": "line", "p1": "P2", "p2": "P3"}}}
+    sk = {"refmap": {1: "l"}, "handles": {("l", 0): ("line", (0, 1)), ("l", 1): ("line", (1, 2))}, "point_order": [],
+          "dimensions": [{"refs": [(1, 0)], "values": [0.0], "angle": False}, {"refs": [(1, 1)], "values": [0.008], "angle": False}]}
+    lines = {frozenset((0, 1)): "Line1", frozenset((1, 2)): "Line2"}
+    assert [(d["refs"], d["value"]) for d in _sketch_dimensions(sk, data, {}, lines, {})] == [(["Line2"], 8.0)]  # (0.008 m)
+
+
+def batch(*commands, atomic=True):
+    return S.call("batch", {"commands": [{"name": n, "args": a} for n, a in commands], "atomic": atomic})
+
+
+def variables(**values):
+    return [("set_global_variable", {"name": k, "expression": v}) for k, v in values.items()]
+
+
+def test_linked_values_in_a_batch_are_judged_together():
+    """Each batch goes from one valid part to another through a state that is not."""
+    _, long, short = plate()
+    batch(*variables(h=50, w=40, L=100, m=20))
+    S.set_equation("D1@Boss-Extrude1", '"h"-"w"')
+    S.set_equation(long, '"L"-2*"m"')
+    batch(*variables(h=20, w=10))
+    batch(*variables(L=30, m=5))
+    assert vol() == pytest.approx(20 * 40 * 10 - math.pi * 25 * 10, rel=1e-6)
+    before = model()
+    with pytest.raises(S.CommandError, match="Boss-Extrude1 would fail: depth cannot be -10 mm.*nothing was changed"):
+        batch(*variables(L=100, h=5, w=15))
+    assert model() == before and not S.APP.doc.summary()["errors"]
+    with pytest.raises(S.CommandError, match="depth cannot be -5 mm"):  # (each by itself)
+        batch(*variables(h=5, w=2), atomic=False)
+    with pytest.raises(S.CommandError, match="length must be greater than 0"):
+        batch(("set_dimension", {"dimension": short, "value": -5}))
+    assert model() == before
+
+
+def test_two_dimensions_in_a_batch_with_a_depth_that_follows_both():
+    _, long, short = plate()
+    S.set_equation("D1@Boss-Extrude1", f'"{long}"-"{short}"-10')
+    batch(("set_dimension", {"dimension": long, "value": 45}), ("set_dimension", {"dimension": short, "value": 25}))
+    assert S.APP.doc.dim_values["D1@Boss-Extrude1"] == pytest.approx(10)
+    assert not S.APP.doc.summary()["errors"]
+
+
+def test_a_file_with_a_fault_can_be_opened_in_a_batch(tmp_path):
+    path = saved_with(tmp_path, -5)
+    batch(("open_part", {"path": path}), ("set_global_variable", {"name": "a", "expression": 1}))
+    assert "Sketch1" in S.APP.doc.summary()["errors"]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_two_faulty_sketches_one_on_the_other(order):
+    """Sketch2 lies on a face of the body Sketch1 makes, and each holds a -5."""
+    from core_helpers import top_face
+    plate()
+    top = S.create_sketch(top_face())["sketch"]
+    line = S.sketch_rectangle(top, [0, 0], [10, 10])["result"]["entities"][0]
+    S.sketch_dimension(top, "length", [line], 10)
+    S.extrude(top, 5)
+    whole = vol()
+    d = S.APP.doc.to_dict()
+    for sketch in [f["params"]["sketch"] for f in d["features"] if f["type"] == "sketch"]:
+        sketch.pop("~solved", None)
+        sketch["dimensions"][0]["value"] = -5
+    S.APP.doc.load_dict(d)
+    for i in order:
+        S.set_dimension(f"D1@Sketch{i + 1}", (60, 10)[i])
+    assert not S.APP.doc.summary()["errors"]
+    assert vol() == pytest.approx(whole, rel=1e-6)
+
+
+def test_a_refused_size_is_given_in_the_units_of_the_document():
+    _, _, short = plate()
+    S.set_units("in")
+    refused("set_dimension", {"dimension": short, "value": -127}, r"D2 cannot be -5 in: a length")
+    refused("sketch_dimension", {"sketch": "Sketch1", "kind": "radius", "refs": [next(e for e in labels() if e[0] == "C")],
+                                 "value": -25.4}, "cannot be -1 in: a radius")
+
+
+def test_repeated_points_of_a_dxf_polyline_are_left_out(tmp_path):
+    ezdxf = pytest.importorskip("ezdxf")
+    drawing = ezdxf.new()
+    drawing.modelspace().add_lwpolyline([(0, 0), (60, 0), (60, 0), (60, 40), (0, 40), (0, 0)], close=True)
+    path = tmp_path / "plate.dxf"
+    drawing.saveas(path)
     S.new_part("P")
     sk = S.create_sketch("Top")["sketch"]
-    S.sketch_line(sk, [0, 0], [10, 0])
-    S.sketch_line(sk, [0, 5], [10, 5])
-    d = S.APP.doc.to_dict()
-    sketch = d["features"][0]["params"]["sketch"]
-    sketch.pop("~solved", None)
-    ends = next(iter(sketch["entities"].values()))
-    sketch["points"][ends["p2"]]["xy"] = list(sketch["points"][ends["p1"]]["xy"])
-    path = tmp_path / "flat.oswprt"
-    path.write_text(json.dumps(d), encoding="utf-8")
-    S.open_part(str(path))
-    assert "no length" in S.APP.doc.summary()["errors"]["Sketch1"]
-    assert len(S.APP.doc.mesh()["sketches"][0]["entities"]) == 1  # (the other line)
-    S.sketch_delete(sk, "Line3" if "Line3" in labels(sk) else labels(sk)[0])
-    assert not S.APP.doc.summary()["errors"]
+    S.import_dxf(str(path), sk)
+    S.extrude(sk, 10)
+    assert vol() == pytest.approx(24000, rel=1e-6)
 
 
 def test_undo_and_a_repeated_rebuild_keep_the_fault(tmp_path):
