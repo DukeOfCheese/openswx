@@ -533,11 +533,21 @@ def design_study(variables: dict[str, list[float]], measures: list[str] | None =
         raise DocumentError(f"{len(combos)} runs is over max_runs={max_runs}; try fewer values or raise it")
 
     def apply(combo):
-        for n, v in zip(names, combo):
-            if n in doc.variables:
-                S.set_global_variable.__wrapped__(n, float(v))
-            else:
-                S.set_dimension.__wrapped__(n, float(v))
+        # the variables together: on the way from one valid run to the next a formula may be no size
+        together = {n: float(v) for n, v in zip(names, combo) if n in doc.variables}
+        if together:
+            doc.set_variables(together)
+        left = {n: float(v) for n, v in zip(names, combo) if n not in doc.variables}
+        while left:  # (likewise dimensions: one refused now may be possible after the others)
+            waiting, problem = {}, None
+            for n, v in left.items():
+                try:
+                    S.set_dimension.__wrapped__(n, v)
+                except DocumentError as exc:
+                    waiting[n], problem = v, exc
+            if len(waiting) == len(left):
+                raise problem
+            left = waiting
 
     doc._checkpoint()
     n_undo = len(doc._undo)

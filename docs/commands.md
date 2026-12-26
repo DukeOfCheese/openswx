@@ -745,7 +745,7 @@ Move a sketch dimension's label to position (sketch [x, y]); the geometry does n
 set_dimension(dimension: str, value: float | str, sketch: str | None = None, configurations: str | list[str] | None = None)
 ```
 
-Change a dimension value, e.g. set_dimension('D1@Sketch1', 42) (mm or degrees), or link it to an equation: '="width"/2'. Rebuilds the model. A number replaces the equation that drove the dimension. configurations (as in the Modify box): None or 'all' sets it in all configurations (the base value; overrides of it are removed), 'this' only in the active configuration, or a list of configuration names. `notes` in the reply says what else changed: an equation removed, configurations that lost their own value, or a design table that still has the old one.
+Change a dimension value, e.g. set_dimension('D1@Sketch1', 42) (mm or degrees), or link it to an equation: '="width"/2'. Rebuilds the model. A number replaces the equation that drove the dimension. A length, radius or diameter must be above 0, a distance 0 or more, an angle 0 to 180; others are refused. configurations (as in the Modify box): None or 'all' sets it in all configurations (the base value; overrides of it are removed), 'this' only in the active configuration, or a list of configuration names. `notes` in the reply says what else changed: an equation removed, configurations that lost their own value, or a design table that still has the old one.
 
 ### `sketch_delete`
 
