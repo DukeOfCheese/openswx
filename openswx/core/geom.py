@@ -294,18 +294,17 @@ _nodes_held = 0  # how many are kept now
 _NODES_MU = threading.Lock()  # for the two above; nothing else is taken while it is held
 
 
-def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict:
+def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2, *, placement: tuple | None = None) -> dict:
     """Triangles of every face ("Face<i>" in shape.faces() order) and a polyline per edge ("Edge<i>"), as flat
-    coordinate lists rounded to 1e-5 mm. Cached per shape (shapes never change; a rebuild makes new ones), so
-    showing the same body again costs nothing; callers get their own dicts and lists of them."""
-    out = {"faces": [], "edges": []}
+    coordinate lists rounded to 1e-5 mm. Cache in the shape's own frame. Apply an occurrence's optional
+    (rotation matrix, translation) before rounding, so the same mesh serves every placement."""
     if shape is None:
-        return out
+        return {"faces": [], "edges": []}
     key = (hash(shape), str(shape.wrapped.Location().Transformation().TranslationPart().Coord()), tol, ang)
     hit = _TESS_CACHE.pop(key, None)
-    if hit is None or not hit[0].IsSame(shape.wrapped):
+    if hit is None or not hit[0].IsEqual(shape.wrapped):
         made = _tessellate(shape, tol, ang)
-        size = sum(len(f["v"]) + len(f["t"]) for f in made["faces"]) + sum(len(e["p"]) for e in made["edges"])
+        size = sum(f["v"].size + len(f["t"]) for f in made["faces"]) + sum(e["p"].size for e in made["edges"])
         hit = (shape.wrapped, made, size)
         total = size + sum(h[2] for h in list(_TESS_CACHE.values()))
         for old in list(_TESS_CACHE):  # (by size, not number: an assembly has a mesh for each of its components)
@@ -313,8 +312,16 @@ def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2) -> dict
                 break
             total -= _TESS_CACHE.pop(old, (None, None, 0))[2]
     _TESS_CACHE[key] = hit
+
+    def coordinates(points):
+        if placement is not None:
+            rotation, translation = placement
+            points = points @ rotation.T + translation
+        return points.round(5).ravel().tolist()
+
     m = hit[1]
-    return {"faces": [dict(f) for f in m["faces"]], "edges": [dict(e) for e in m["edges"]]}
+    return {"faces": [dict(f, v=coordinates(f["v"])) for f in m["faces"]],
+            "edges": [dict(e, p=coordinates(e["p"])) for e in m["edges"]]}
 
 
 def _nodes(poly) -> tuple:
@@ -385,8 +392,7 @@ def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
                                      for r in (1, 2, 3)])
             if f.wrapped.Orientation() == TopAbs_REVERSED:
                 t = t[:, [0, 2, 1]]
-        out["faces"].append({"id": f"Face{i}", "type": geom_name(f), "v": np.round(v, 5).ravel().tolist(),
-                             "t": t.ravel().tolist()})
+        out["faces"].append({"id": f"Face{i}", "type": geom_name(f), "v": v, "t": t.ravel().tolist()})
     defl = max(diag * 5e-4, 1e-4)
     for i, e in enumerate(shape.edges()):
         if geom_name(e) == "line":
@@ -401,7 +407,7 @@ def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
             if pts is None or len(pts) < 2:
                 q = [e.position_at(t / 47) for t in range(48)]
                 pts = np.array([(p.X, p.Y, p.Z) for p in q])
-        out["edges"].append({"id": f"Edge{i}", "p": np.round(pts, 5).ravel().tolist()})
+        out["edges"].append({"id": f"Edge{i}", "p": pts})
     return out
 
 

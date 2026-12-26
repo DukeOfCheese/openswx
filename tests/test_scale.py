@@ -193,15 +193,27 @@ def extent(f: dict) -> tuple:
     return [v.min(axis=0), v.max(axis=0)], np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1).sum() / 2
 
 
-def test_moving_one_component_meshes_one_component(count):
+def test_moving_one_component_reuses_its_local_mesh(count):
     asm = assembly(24)
-    S.get_mesh()
+    geom._TESS_CACHE.clear()
     calls = count(geom, "_tessellate")
     S.get_mesh()
-    assert len(calls) == 0
+    assert len(calls) == len(SIZES)
+    calls.clear()
+    S.get_mesh()
+    assert not calls
     S.move_component("Bar-3", position=[5, 80, 5], rotation_deg=[0, 0, 40])
     moved = S.get_mesh()
-    assert len(calls) == 1
+    assert not calls  # a rigid placement only transforms the local coordinates
+    # The Top sketch spans negative Z and its extrusion runs along positive Y.
+    width, height, depth = SIZES["Bar"]
+    angle = math.radians(40)
+    low = [5 - depth * math.sin(angle), 80, 5 - height]
+    high = [5 + width * math.cos(angle), 80 + width * math.sin(angle) + depth * math.cos(angle), 5]
+    for group, key in (("faces", "v"), ("edges", "p")):
+        points = np.vstack([np.reshape(item[key], (-1, 3)) for item in moved[group] if item["id"].startswith("Bar-3/")])
+        np.testing.assert_allclose(points.min(axis=0), low, atol=1e-5)
+        np.testing.assert_allclose(points.max(axis=0), high, atol=1e-5)
     S.undo()  # (new component objects, the same bodies)
     S.get_mesh()
     assert len(calls) <= 2
