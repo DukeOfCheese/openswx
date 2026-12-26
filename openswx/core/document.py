@@ -13,7 +13,7 @@ from pathlib import Path
 
 from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, feature_param_path, get_path, is_expr, parse_target, set_path
 from openswx.core import naming, sources
-from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, end_condition_name, mass_properties
+from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, build, end_condition_name, mass_properties
 from openswx.core.geom import edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
 from openswx.core.sketch import SizeError, Sketch, SketchError, dim_name, size_text
@@ -1218,12 +1218,12 @@ class PartDocument(sources.HasPath):
                     bodies.append((f["name"], ctx.body))
                     continue
                 reuse = False
-                before = ctx.body
+                was = ctx.body
                 for path in _FEATURE_SIZES.get(f["type"], ()):
                     if problem := _feature_size_problem(f["type"], params, path, params.get(path)):
                         raise SizeError(problem)
-                BUILDERS[f["type"]](ctx, params, f["name"])
-                if ctx.body is not None and ctx.body is not before:  # persistent face names (openswx/core/naming.py)
+                before = build(ctx, f["type"], params, f["name"])  # (the features before keep their bodies as they are)
+                if ctx.body is not None and ctx.body is not was:  # persistent face names (openswx/core/naming.py)
                     sks = [(s, *ctx.sketches[s]) for s in consumed_sketches(f) if s in ctx.sketches]
                     try:
                         naming.register(ctx.body, naming.name_faces(ctx.body, before, f["name"], sks))

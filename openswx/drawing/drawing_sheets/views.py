@@ -6,6 +6,7 @@ import math
 import numpy as np
 from build123d import Compound, Keep, Plane, Vector
 
+from openswx.core.geom import own_copy
 from openswx.drawing import drawing as D
 from openswx.drawing.drawing_sheets.helpers import (
     DrawingError,
@@ -84,7 +85,7 @@ def _section_shape(body, st: dict, view: dict):
     fr = frame(st, view)
     p0 = to3d(view["a"], pfr)
     pl = Plane(origin=tuple(p0), z_dir=tuple(fr[0]))
-    kept = body.split(pl, keep=Keep.BOTTOM)
+    kept = own_copy(body).split(pl, keep=Keep.BOTTOM)
     shapes = kept if isinstance(kept, (list, tuple)) else [kept]
     solids = [s for sh in shapes if sh is not None for s in sh.solids()]
     if not solids:
@@ -155,7 +156,7 @@ def _broken_out(body, fr, cuts: list[dict]):
     corners = [np.array([x, y, z]) for x in (bb.min.X, bb.max.X) for y in (bb.min.Y, bb.max.Y) for z in (bb.min.Z, bb.max.Z)]
     front = max(float(c @ d) for c in corners)
     reach = float(bb.diagonal) + 1.0
-    shape, levels = body, []
+    shape, levels = own_copy(body), []
     for c in cuts:
         level = front - float(c["depth"])
         if c.get("radius"):

@@ -10,7 +10,7 @@ import math
 
 from build123d import Plane, Shape, Vector
 
-from openswx.core.geom import face_normal, tessellate
+from openswx.core.geom import face_normal, own_copy, shared_volume, tessellate
 
 
 def draft_analysis(body: Shape, direction: Vector, angle: float = 1.0) -> dict:
@@ -72,7 +72,7 @@ def section_view(body: Shape, plane: Plane, flip: bool = False) -> dict:
     """Cut the body by a plane: returns the plane and the tessellated cap (cross-section) faces."""
     from build123d import Compound, Keep
     n = -plane.z_dir if flip else plane.z_dir
-    kept = body.split(Plane(origin=plane.origin, z_dir=n, x_dir=plane.x_dir), keep=Keep.BOTTOM)
+    kept = own_copy(body).split(Plane(origin=plane.origin, z_dir=n, x_dir=plane.x_dir), keep=Keep.BOTTOM)
     cap_faces = []
     for piece in kept if isinstance(kept, (list, tuple)) else [kept] if kept is not None else []:  # (several bodies: a list)
         for f in piece.faces():
@@ -115,9 +115,7 @@ def body_interference(body: Shape) -> dict:
     pairs = []
     for i in range(len(solids)):
         for j in range(i + 1, len(solids)):
-            inter = solids[i].intersect(solids[j])
-            parts = list(inter) if isinstance(inter, (list, tuple)) else ([inter] if inter is not None else [])
-            vol = sum(s.volume for p in parts for s in p.solids())
+            vol = shared_volume(solids[i], solids[j])
             if vol > 1e-9:
                 pairs.append({"bodies": [i, j], "volume": round(vol, 6)})
     return {"bodies": len(solids), "interferences": pairs}

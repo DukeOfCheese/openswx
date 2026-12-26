@@ -6,6 +6,12 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Changed
+
+- **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
+  This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
+  way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.
+
 ### Fixed
 
 - A part or assembly saved under a new name opens under that name. Its file held the name it had before, so the tab and
@@ -41,6 +47,12 @@ formats or commands; files are migrated automatically and the change is listed h
 - A contact study has a warning only when a part balances just because a small rest of its loads is taken for rounding. It
   names the part and what is left, such as 0.1 N of 100.5 N against 100.4. It replaces the warning on every contact study.
 - A study that runs out of memory says so, and what to change.
+- Undoing, deleting, suppressing or editing a feature gives back the part as it was before it. When two surfaces nearly
+  coincided, the next feature could lose most of the part, and the wrong volume was shown without a warning.
+- Interference checks, section views, drawings, comparing documents, assembly cuts and inserted parts no longer change the
+  parts they use. After an interference check of two nearly coinciding parts, the next feature could lose most of a part,
+  and a second check could give another answer.
+- More SOLIDWORKS parts keep their editable features when they open, and some open in seconds instead of minutes.
 
 ## 0.8.0 (2026-12-26)
 
