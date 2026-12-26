@@ -205,7 +205,7 @@ export class Sketcher {
         if (c.length === 3) { // then the rho (unitless: passed as an "angle" so no unit conversion)
           const args = { start: c[0].ref, end: c[1].ref, apex: c[2].uv };
           this.reset();
-          this.openModify(e.x, e.y, "Conic rho (0.5: parabola)", this.app.conicRho || 0.5, true, async (v) => {
+          this.openModify(e.x, e.y, "Conic rho (0.5: parabola)", this.app.conicRho || 0.5, null, async (v) => {
             this.app.conicRho = Math.min(0.99, Math.max(0.01, v));
             await run("sketch_conic", { ...args, rho: this.app.conicRho }).catch(() => {});
           });
@@ -528,7 +528,7 @@ export class Sketcher {
   openModify(x, y, title, value, isAngle, onOK, target = null, equation = null) {
     if (this.app.editBlocked?.()) return; // (view only: a dimension shown on the model is not changed)
     if (typeof isAngle === "function") { onOK = isAngle; isAngle = false; }
-    const unit = isAngle ? 1 : UNITS.f;
+    const unit = isAngle === false ? UNITS.f : 1; // (true: an angle, null: a plain number)
     if (unit !== 1) title = `${title} (${UNITS.name})`;
     this.closeModify();
     const box = el("div", ""); box.id = "modify";

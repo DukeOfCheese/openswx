@@ -2,7 +2,7 @@
 under the page's Content-Security-Policy, as test_ui_policy.py."""
 
 import pytest
-from test_ui_policy import RECTANGLE, page, tab  # noqa: F401 - the same page, under the same policy
+from test_ui_policy import RECTANGLE, click, page, sketch, tab  # noqa: F401 - the same page, under the same policy
 from test_ui_smoke import server  # noqa: F401
 
 import openswx
@@ -243,3 +243,95 @@ def test_a_drawing_dialog_reads_its_numbers_as_the_panels_do(drawing, wrong, typ
     drawing.locator("#modal").wait_for(state="hidden")
     notes = drawing.evaluate("async () => (await T.run('get_model')).result.drawing.sheets[0].notes")
     assert [n["size"] for n in notes] == [stored_as]
+
+
+def test_a_length_driven_by_an_equation_is_shown_as_its_text_in_inches(page):  # noqa: F811
+    page.evaluate("async () => { await T.run('set_units', {units: 'in'}); await T.run('set_global_variable', {name: 'w', expression: 50}); }")
+    page.evaluate(PART, RECTANGLE)
+    page.evaluate("""async () => { const r = await T.run('set_equation', {target: 'D1@Boss-Extrude1', expression: '"w"/2'});
+        if (!r.ok) throw new Error(r.error); await app.refresh(); }""")
+    panel(page, "Boss-Extrude1")
+    assert box(page, "depth").input_value() == '="w"/2'
+    ok(page)
+    page.wait_for_function("!app.pm.active && !app.refreshing")
+    assert stored(page, "depth") == '="w"/2'
+
+
+def test_the_first_click_after_a_wrong_value_counts(page):  # noqa: F811
+    page.evaluate(PART, RECTANGLE)
+    page.set_viewport_size({"width": 1024, "height": 600})
+    try:
+        panel(page, "Boss-Extrude1")
+        page.wait_for_timeout(800)  # (the preview asked for on opening has answered: the panel has its full message)
+        depth = box(page, "depth")
+        depth.fill("12,5")
+        draft = page.locator("#pm label.pm-check", has_text="Draft On/Off")
+        at = draft.bounding_box()
+        page.mouse.click(at["x"] + 8, at["y"] + at["height"] / 2)
+        assert draft.locator("input").is_checked()
+        # the click drew the panel again: what was typed is still there, marked, and OK does not take the old value
+        assert depth.input_value() == "12,5" and depth.get_attribute("aria-invalid") == "true"
+        page.locator("#pm .pm-msg.err", has_text="D1: enter a number").wait_for()
+        ok(page)
+        page.wait_for_timeout(200)
+        assert page.evaluate("app.pm.active")
+        page.locator("#pm .pm-btn[title=Cancel]").click()
+    finally:
+        page.set_viewport_size({"width": 1400, "height": 850})
+
+
+def test_a_length_box_refuses_an_angle(page):  # noqa: F811
+    page.evaluate(PART, RECTANGLE)
+    panel(page, "Boss-Extrude1")
+    depth = box(page, "depth")
+    depth.fill("30deg")
+    depth.press("Tab")
+    assert depth.get_attribute("aria-invalid") == "true"
+    page.locator("#pm .pm-btn[title=Cancel]").click()
+
+
+def test_a_mate_s_value_is_an_angle_or_a_length_by_its_type(page):  # noqa: F811
+    page.evaluate("async () => { await T.run('set_units', {units: 'in'}); await app.refresh(); }")
+    page.evaluate("async () => { const {SPECS} = await import('/static/js/propman.js'); app.openPM(SPECS.mate); }")
+    for kind, key, label, good, bad in (("Angle", "value", "Value", "30deg", "30mm"), ("Distance", "value", "Value (in)", "25.4mm", "30deg"),
+                                        ("Limit angle", "lmax", "Maximum", "30deg", "1in")):
+        page.locator("#pm .pm-radio label", has_text=kind).first.click()
+        field = box(page, key)
+        assert field.get_attribute("aria-label") == label
+        field.fill(bad)
+        field.press("Tab")
+        assert field.get_attribute("aria-invalid") == "true", (kind, bad)
+        field.fill(good)
+        field.press("Tab")
+        assert field.get_attribute("aria-invalid") is None, (kind, good)
+        assert field.input_value() == ("1" if good == "25.4mm" else "30")
+    page.locator("#pm .pm-btn[title=Cancel]").click()
+
+
+def test_a_drawing_dialog_refuses_an_angle_for_a_length(drawing):
+    drawing.evaluate("async () => { await T.run('drawing_new', {}); await app.dwg.load(); }")
+    loaded(drawing)
+    drawing.locator(".dw-btn", has_text="Note").first.click()
+    spot = drawing.locator(".dw-host svg").bounding_box()
+    drawing.mouse.click(spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2)
+    drawing.locator("#dws").fill("30deg")
+    drawing.locator("#modal-box .primary").click()
+    assert drawing.locator("#dws").get_attribute("aria-invalid") == "true"
+
+
+@pytest.mark.parametrize("made, where, wrong", [
+    ([["sketch_rectangle", {"corner1": [0, 0], "corner2": [50, 30]}]], [(20, 0), (20, 8)], "30deg"),
+    ([["sketch_line", {"start": "ORIGIN", "end": [50, 0]}], ["sketch_line", {"start": "ORIGIN", "end": [40, 25]}]],
+     [(30, 0), (24, 15), (35, 9)], "30mm")])
+def test_the_dimension_box_refuses_a_unit_of_the_wrong_kind(page, made, where, wrong):  # noqa: F811
+    sketch(page, *made)
+    page.locator("#cm-buttons").get_by_text("Dimension").click()
+    for u, v in where:
+        click(page, u, v)
+    field = page.locator("#modify > input")
+    field.wait_for()
+    field.fill(wrong)
+    field.press("Enter")
+    page.wait_for_timeout(200)
+    assert field.count() == 1 and "red" in field.get_attribute("style")
+    field.press("Escape")
