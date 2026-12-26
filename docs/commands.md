@@ -2279,7 +2279,7 @@ Smart Fasteners: find the cylindrical holes of `component`, pick the ISO size wh
 check_interference()
 ```
 
-Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded view is ignored: the components are checked where they are assembled. `warning` names the components made of surfaces only, which have no volume to check.
+Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded view is ignored: the components are checked where they are assembled. `estimate` is true beside a volume that is not known, because some faces of the overlap do not fit together. `warning` names the components made of surfaces only, which have no volume to check.
 
 ### `hole_series`
 
@@ -3038,7 +3038,7 @@ Tools > Check: B-rep validity, open shells, very short edges, minimum edge lengt
 body_interference()
 ```
 
-Interference between the solid bodies of a multibody part (pairs and overlap volume).
+Interference between the solid bodies of a multibody part (pairs and overlap volume, mm3). `estimate` is true beside a volume that is not known, because some faces of the overlap do not fit together.
 
 ### `costing` *(read-only)*
 

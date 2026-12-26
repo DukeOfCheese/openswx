@@ -116,9 +116,9 @@ def body_interference(body: Shape) -> dict:
     pairs = []
     for i in range(len(solids)):
         for j in range(i + 1, len(solids)):
-            vol = shared_volume(solids[i], solids[j])
-            if vol > 1e-9:
-                pairs.append({"bodies": [i, j], "volume": round(vol, 6)})
+            shared = shared_volume(solids[i], solids[j])
+            if shared.volume > 1e-9:
+                pairs.append({"bodies": [i, j], "volume": round(shared.volume, 6), **({} if shared.known else {"estimate": True})})
     return {"bodies": len(solids), "interferences": pairs}
 
 

@@ -7,8 +7,9 @@ quarters of the volume, and asking it for a tolerance makes some of these worse.
 here instead, piece by piece between the knots, with the points added where they are needed.
 
 The boundary of a closed solid has two properties that cost nothing extra to check: its area vectors add up to nothing, and
-the volume is the same seen along X, Y and Z. A solid that fails either has a gap, or a face that covers the wrong area, and
-its volume is not known, whatever the integrals say. (Gaps that lie the same way round in every direction, such as the same
+the volume is the same seen along every direction. A solid that fails either has a gap, or a face that covers the wrong area.
+How much volume that can cost says whether the volume is known (`_by_pieces`): a thin sheet with a hair's gap along its edge
+is fine, a box without a side is not. (Gaps that lie the same way round in every direction, such as the same
 hole in all six sides of a box, pass both.)"""
 from __future__ import annotations
 
@@ -32,15 +33,18 @@ from nanocct.TopExp import TopExp_Explorer
 from nanocct.TopLoc import TopLoc_Location
 
 SMOOTH = 1e-7  # of the same: how small the fourth and fifth waves along a piece must be to take its six points as enough
+MANY = 200  # pieces of a boundary: from here on the smooth ones are taken as they are
 TOLERANCE = 1e-8  # of a face's own area (times its distance, for the volume): when a piece is fine enough
 EXACT, KNOWN = 0.001, 0.01  # how far the volumes seen along X, Y and Z may lie apart, as a part of the volume, before
 #                             that is said, and before the volume counts as not known
-ORDERS = (3, 4, 6, 9, 13, 19, 28)  # Gauss points across one span of the surface: the first that agrees with the next
+ORDERS = (4, 6, 9, 13, 19, 28)  # Gauss points across one span of the surface: the first that agrees with the next
 ALONG = 6  # Gauss points along one piece of the boundary
 DEEPEST = 12  # times a piece of the boundary is halved
 BUDGET = 3_000_000  # surface points for one face, or three times those of the first go
 CHUNK = 256  # spans worked out in one go: more of them no longer fit in the processor's cache
 _PAIRS = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+_MIXED = ((0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1))
+TERMS = 22  # integrals over a face: see _pieced
 
 
 class Integrals:
@@ -208,21 +212,59 @@ def _by_kernel(solid) -> Integrals:
 
 def _by_pieces(solid) -> Integrals:
     ref = _middle(_corner_box(solid))
-    total, unfinished = np.zeros(16), 0.0
+    total, unfinished = np.zeros(TERMS), 0.0
     for f in _explore(solid, TopAbs_FACE):
         got, left = _face(TopoDS.Face(f), ref)
         total += got
         unfinished += left
-    size = _size(solid, total[0])
-    v = float(total[4:7].mean())
+    seen = np.diag(total[4:7])  # (the sum of place times area vector: the volume times the unit matrix for a closed solid)
+    for k, (i, j) in enumerate(_MIXED):
+        seen[i, j] = total[16 + k]
+    size, vector = _size(solid, total[0]), total[1:4]
+    apart = max(_spread(seen), float(np.linalg.norm(vector)) * size / 6)
+    v = float(np.trace(seen)) / 3
+    if apart > EXACT / 10 * abs(v):  # (else it does not matter how far)
+        at = _points_on(solid) - ref
+        middle = (at.min(axis=0) + at.max(axis=0)) / 2
+        seen = seen - np.outer(middle, vector)
+        v = float(np.trace(seen)) / 3
+        # the volume between the middle and a hole with that area vector, as far out as the body goes that way
+        apart = max(_spread(seen), float(np.ptp(at @ vector)) / 6)
     first = total[7:10]
     second = np.empty((3, 3))
     for k, (i, j) in enumerate(_PAIRS):
         second[i, j] = second[j, i] = total[10 + k]
     cross = np.outer(first, ref)
-    gap = float(np.linalg.norm(total[1:4])) * size / 6  # (the volume between the middle and a hole of that area at the outside)
     return Integrals(v, float(total[0]), first + v * ref, second + cross + cross.T + v * np.outer(ref, ref),
-                     max(float(np.ptp(total[4:7])), gap) + unfinished * size)
+                     apart + unfinished * size)
+
+
+def _spread(seen) -> float:
+    """How far apart the volumes are that a solid has seen along different directions. Each gap adds (its place) times (its
+    area vector) to the matrix. That changes one eigenvalue, by the volume the gap costs, however the body is turned; the
+    volumes along X, Y and Z also change with how far to the side the gap lies."""
+    e = np.linalg.eigvals(seen)
+    return float(np.abs(e[:, None] - e).max())
+
+
+def _points_on(shape) -> np.ndarray:
+    """Some points of every face: along its edges, and inside where it is curved."""
+    out, p = [], gp_Pnt()
+    for f in _explore(shape, TopAbs_FACE):
+        face, location = TopoDS.Face(f), TopLoc_Location()
+        surface = BRep_Tool.Surface_s(face, location)
+        a, b, c, d = surface.Bounds()
+        uv = [(q.X(), q.Y()) for curve, lo, hi, _ in _boundary(face) for q in map(curve.Value, np.linspace(lo, hi, 5).tolist())]
+        if not uv or not isinstance(_bare(surface), Geom_Plane):
+            u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
+            uv += [(u, v) for u in np.linspace(u0, u1, 5).tolist() for v in np.linspace(v0, v1, 5).tolist()]
+        m, t = _matrix(location)
+        at = []
+        for u, v in uv:
+            surface.D0(u if surface.IsUPeriodic() else min(max(u, a), b), v if surface.IsVPeriodic() else min(max(v, c), d), p)
+            at.append((p.X(), p.Y(), p.Z()))
+        out.append(np.array(at) @ m.T + t)
+    return np.concatenate(out)
 
 
 def face_area(face) -> float:
@@ -386,12 +428,13 @@ def _flat(face, ref) -> np.ndarray | None:
     corner = m @ o + t - ref + ends[0, :2] @ axes
     corners = np.stack([np.broadcast_to(corner, (len(a), 3)), corner + a @ axes, corner + b @ axes], axis=1)
     middle = corners.sum(axis=1)
-    out, flux = np.empty(16), corner @ n
+    out, flux = np.empty(TERMS), corner @ n
     out[0], out[1:4] = areas.sum() * np.linalg.norm(n), areas.sum() * n
     first = areas @ middle / 3
     second = (np.einsum("t,tki,tkj->ij", areas, corners, corners) + np.einsum("t,ti,tj->ij", areas, middle, middle)) / 12
     out[4:7], out[7:10] = first * n, first * flux / 4
-    out[10:] = [second[i, j] * flux / 5 for i, j in _PAIRS]
+    out[10:16] = [second[i, j] * flux / 5 for i, j in _PAIRS]
+    out[16:] = [first[i] * n[j] for i, j in _MIXED]
     if face.Orientation() == TopAbs_REVERSED:
         out[1:] = -out[1:]
     return out
@@ -444,11 +487,12 @@ def _same_face(face, ref) -> bytes | None:
 
 def _pieced(face, ref) -> tuple[np.ndarray, float]:
     """A face's share, about `ref`: [area, area vector (3), volume seen along x, y, z (3), first moments (3), second
-    moments (6)], and the area that was still in doubt when the points ran out.
+    moments (6), place times area vector for two different axes (6, `_MIXED`)], and the area that was still in doubt when the
+    points ran out.
 
     By Green's theorem: the integral over the face is that along its boundary of G dv, where G(u, v) is the integral of the
     surface from u0 to u. Across, the points lie between the surface's knots; along, a piece of the boundary, which holds no
-    knot, is halved until it is smooth or its halves add up to it."""
+    knot, is halved until its halves add up to it."""
     location = TopLoc_Location()
     surface = BRep_Tool.Surface_s(face, location)
     edges = _boundary(face)
@@ -461,23 +505,26 @@ def _pieced(face, ref) -> tuple[np.ndarray, float]:
     m, t = _matrix(location)
     sampler = _Sampler(surface, m, t - ref, np.concatenate([[ends[2 * turned]], lines[turned]]), turned)
     pieces = [(k, a, b) for k, e in enumerate(edges) for a, b in _pieces(e, lines, (u1 - u0, v1 - v0), turned)]
-    out, left = np.zeros(16), 0.0
+    out, left = np.zeros(TERMS), 0.0
     if pieces:
         whole, waves = sampler.along(edges, pieces, start=True)
         budget = max(BUDGET, 3 * sampler.used)
         size = max(float(np.abs(whole[:, 0]).sum()), 1e-300)
         scale = size * _powers(max(sampler.reach, 1e-300))
-        for depth in range(DEEPEST + 1):
-            rough = (waves / scale).max(axis=1) > SMOOTH
-            out += whole[~rough].sum(axis=0)
-            if not rough.any():
-                break
+        if len(pieces) > MANY:  # (a dense face: most pieces need no halves, if every eighth of them shows that)
+            smooth = np.nonzero((waves / scale).max(axis=1) <= SMOOTH)[0]
+            tried = smooth[::8].tolist()
+            got = sampler.along(edges, [half for i in tried for half in _halves(*pieces[i])])[0] if tried else np.zeros((0, TERMS))
+            if (np.abs(got[::2] + got[1::2] - whole[tried]) / scale <= TOLERANCE).all():
+                out += whole[smooth].sum(axis=0)
+                rest = np.setdiff1d(np.arange(len(pieces)), smooth).tolist()
+                pieces, whole, waves = [pieces[i] for i in rest], whole[rest], waves[rest]
+        for depth in range(DEEPEST + 1 if pieces else 0):
             if sampler.used > budget:
-                left = float((waves[rough] / scale).max(axis=1).sum()) * size
-                out += whole[rough].sum(axis=0)
+                left = float((waves / scale).max(axis=1).sum()) * size
+                out += whole.sum(axis=0)
                 break
-            pieces, whole = [p for p, r in zip(pieces, rough) if r], whole[rough]
-            halves = [(k, *ab) for k, a, b in pieces for ab in ((a, (a + b) / 2), ((a + b) / 2, b))]
+            halves = [half for piece in pieces for half in _halves(*piece)]
             got, waves = sampler.along(edges, halves)
             both = got[::2] + got[1::2]
             off = (np.abs(both - whole) / scale).max(axis=1)
@@ -497,8 +544,12 @@ def _pieced(face, ref) -> tuple[np.ndarray, float]:
     return out, left
 
 
+def _halves(edge, a, b) -> list[tuple]:
+    return [(edge, a, (a + b) / 2), (edge, (a + b) / 2, b)]
+
+
 def _powers(reach: float) -> np.ndarray:
-    return np.array([1.0] * 4 + [reach] * 3 + [reach ** 2] * 3 + [reach ** 3] * 6)
+    return np.array([1.0] * 4 + [reach] * 3 + [reach ** 2] * 3 + [reach ** 3] * 6 + [reach] * 6)
 
 
 def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
@@ -607,16 +658,17 @@ class _Sampler:
             np.clip(nodes[:, axis], lo, hi, out=nodes[:, axis])
         if start:
             self._choose(nodes)
-        got = self._across(nodes[:, 0], nodes[:, 1], nodes[:, 2], self.order).reshape(len(pieces), ALONG, 16)
+        got = self._across(nodes[:, 0], nodes[:, 1], nodes[:, 2], self.order).reshape(len(pieces), ALONG, TERMS)
         waves = [np.abs(np.einsum("pkc,k->pc", got, np.polynomial.legendre.Legendre.basis(k)(x))) for k in (4, 5)]
         return got.sum(axis=1), np.maximum(*waves)
 
     def _choose(self, nodes):
-        """How many points a span needs, from the two nodes that reach furthest."""
-        far = nodes[np.argsort(-np.abs(nodes[:, 0] - self.breaks[0]))[[0, len(nodes) // 8]]]
+        """How many points a span needs, from eight nodes spread over the half that reaches furthest."""
+        order = np.argsort(-np.abs(nodes[:, 0] - self.breaks[0]), kind="stable")
+        far = nodes[order[np.linspace(0, len(nodes) // 2, 8).astype(int)]]
         before = None
         for lower, order in zip((None, *ORDERS), ORDERS):
-            got = self._across(far[:, 0], far[:, 1], np.ones(2), order)
+            got = self._across(far[:, 0], far[:, 1], np.ones(len(far)), order)
             scale = max(float(np.abs(got[:, 0]).max()), 1e-300) * _powers(max(self.reach, 1e-300))
             if before is not None and (np.abs(got - before) / scale).max() < TOLERANCE:
                 self.order = lower
@@ -633,7 +685,7 @@ class _Sampler:
         x, w = _gauss(order)
         lo, half = self.breaks[:-1], np.diff(self.breaks) / 2
         us = lo[:, None] + half[:, None] * (1 + x)
-        out = np.zeros((len(u), 16))
+        out = np.zeros((len(u), TERMS))
         lines = np.argsort(-full, kind="stable")
         lines = lines[full[lines] > 0]
         while len(lines):
@@ -643,7 +695,7 @@ class _Sampler:
             if rows is None:
                 return self._spans(u, v, weight, order, self.breaks)
             self.used += len(rows)
-            got = self._integrands(rows).reshape(len(part), spans, order, 16)
+            got = self._integrands(rows).reshape(len(part), spans, order, TERMS)
             got = np.einsum("lsoc,o->lsc", got, w) * half[:spans, None]
             got[np.arange(spans) >= full[part][:, None]] = 0.0
             out[part] = got.sum(axis=1) * weight[part][:, None]
@@ -660,7 +712,7 @@ class _Sampler:
         hi[:, 1:] = np.maximum(hi[:, 1:], lo[:, 1:])  # (the first span may run backwards: a boundary just before u0)
         half = (hi - lo) / 2
         row, col = np.nonzero(half)
-        out = np.zeros((len(u), 16))
+        out = np.zeros((len(u), TERMS))
         if not len(row):
             return out
         half = half[row, col][:, None]
@@ -668,7 +720,7 @@ class _Sampler:
         vs, half = v[row], half * weight[row][:, None]
         for i in range(0, len(row), CHUNK):
             part = slice(i, i + CHUNK)
-            got = self._points(us[part], vs[part]).reshape(-1, order, 16)
+            got = self._points(us[part], vs[part]).reshape(-1, order, TERMS)
             np.add.at(out, row[part], np.einsum("rok,o->rk", got, w) * half[part])
         return out
 
@@ -694,7 +746,7 @@ class _Sampler:
         if np.linalg.det(self.m) < 0:
             n = -n
         self.reach = max(self.reach, float(np.sqrt((at * at).sum(axis=1).max())))
-        out = np.empty((len(rows), 16))
+        out = np.empty((len(rows), TERMS))
         out[:, 0] = np.sqrt((n * n).sum(axis=1))
         out[:, 1:4] = n
         out[:, 4:7] = at * n
@@ -702,6 +754,8 @@ class _Sampler:
         out[:, 7:10] = at * (flux / 4)[:, None]
         for k, (i, j) in enumerate(_PAIRS):
             out[:, 10 + k] = at[:, i] * at[:, j] * flux / 5
+        for k, (i, j) in enumerate(_MIXED):
+            out[:, 16 + k] = at[:, i] * n[:, j]
         return out
 
 

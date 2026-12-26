@@ -31,7 +31,7 @@ formats or commands; files are migrated automatically and the change is listed h
   like keep their numbers.
 - When the faces of an imported body do not fit together, openswx says that its volume and mass are not known, and does
   not show a number. When they do not quite meet, it says by how much the volume can be out. The total of an assembly
-  names the parts that it only holds an estimate for.
+  names the parts that it only holds an estimate for. Interference Detection says so of an overlap.
 - Exporting an imported tube to STEP no longer warns that the volume reads back different when the file is right.
 - A blend round a closed edge in a SOLIDWORKS or Parasolid file has its full width. It could come in too narrow.
 - A STEP file of some imported parts, such as a reducer in the SOLIDWORKS piping samples, read back as loose surfaces

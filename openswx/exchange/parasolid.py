@@ -916,18 +916,65 @@ class _Builder:
             return None
         return _along(c, check)
 
-    def _between_rings(self, idx) -> bool:
-        """Whether a face on the surface `idx` has a loop of one closed edge: its seam is still to be added."""
+    def _between_rings(self, idx, s=None) -> bool:
+        """Whether a face on the blend surface `idx` (`s`) has a loop that goes all the way round: its seam is still to be
+        added. One closed edge does; of several edges it is seen from the points stored with their curves."""
         for t, r in self.nodes.values():
             if t == 14 and r["surface"] == idx:
                 loop, seen = r["loop"], set()
                 while loop and loop not in seen:  # (a damaged file can point back)
                     seen.add(loop)
                     lr = self.node(loop)[1]
-                    if lr["fin"] and self.node(lr["fin"])[1]["forward"] == lr["fin"] and self.node(lr["fin"])[1]["edge"]:
+                    fins, f = [], lr["fin"]
+                    while f and f not in fins and len(fins) < 1000:
+                        fins.append(f)
+                        f = self.node(f)[1]["forward"]
+                    if fins and all(self.node(f)[1]["edge"] for f in fins) and (len(fins) == 1 or self._goes_round(fins, s)):
                         return True
                     loop = lr["next"]
         return False
+
+    def _goes_round(self, fins, s) -> bool:
+        """Whether the edges of a loop run once along the whole closed spine of the blend surface `s` (its v)."""
+        from nanocct.ShapeAnalysis import ShapeAnalysis_Surface
+        if s is None or not s.IsVClosed():
+            return False
+        points = []
+        for f in fins:
+            fr = self.node(f)[1]
+            some = self._chart_points(self.node(fr["edge"])[1])
+            if some is None:
+                return False
+            points += some[::-1] if fr["sense"] == "-" else some
+        sas, (_, _, v0, v1) = ShapeAnalysis_Surface(s), s.Bounds()
+        vs = [sas.ValueOfUV(p, 1e-4).Y() / (v1 - v0) for p in points]
+        steps = [(b - a + 0.5) % 1.0 - 0.5 for a, b in zip(vs, vs[1:] + vs[:1])]
+        return max(map(abs, steps)) < 0.4 and abs(abs(sum(steps)) - 1.0) < 0.1
+
+    def _chart_points(self, er):
+        """Points along an edge between two vertices, from its start to its end: those stored with its intersection curve.
+        None for another curve."""
+        t, r = self.node(er["curve"]) if er["curve"] else (None, None)
+        start, end = self._edge_vertices(er)
+        if t != 38 or not start or not end:
+            return None
+        points = [self._pnt(h) for h in self.node(r["chart"])[1]["hvec"] if h]
+        if len(points) < 2:
+            return None
+        ends = [self._pnt(self.node(self.node(v)[1]["point"])[1]["pvec"]) for v in (start, end)]
+        if r.get("sense", "+") == "-":
+            ends.reverse()
+        i, j = (min(range(len(points)), key=lambda k, p=p: points[k].Distance(p)) for p in ends)
+        if points[0].Distance(points[-1]) < 1e-6:  # the whole of a closed curve, whose start the edge may run across
+            n = len(points) - 1
+            i, j = i % n, j % n
+            points = [points[k % n] for k in range(i, j + 1 if j > i else j + n + 1)]
+        elif i <= j:
+            points = points[i:j + 1]
+        else:
+            return None
+        points = [ends[0], *points, ends[1]]
+        return points[::-1] if r.get("sense", "+") == "-" else points
 
     def _seam_away(self, s, idx):
         """Move the u-seam of a periodic blend tube into the widest gap between the blend's boundary points
@@ -1052,7 +1099,7 @@ class _Builder:
                     pipe = None
                 if pipe is not None and pipe.IsDone():
                     s = self._seam_away(pipe.Surface(), idx)
-                    if self._between_rings(idx):
+                    if self._between_rings(idx, s):
                         s = _as_long_as_round(s)
                     if pipe.ErrorOnSurf() > 1e-5:
                         self.warn(f"blend surface approximated to {pipe.ErrorOnSurf():.1e} mm")

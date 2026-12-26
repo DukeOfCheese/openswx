@@ -331,20 +331,70 @@ def test_a_blend_round_a_closed_edge_covers_its_quarter_turn(outside):
     assert integrals.area(Face(fix.Face())) == pytest.approx(want, rel=1e-6)
 
 
+def _reader(nodes):
+    made = _Builder.__new__(_Builder)
+    made.nodes = nodes
+    return made
+
+
 @pytest.mark.parametrize("fins, rings", [([[9]], True), ([[9, 10, 11]], False), ([[9, 10, 11], [12]], True)])
 def test_only_a_blend_between_closed_edges_is_made_longer(fins, rings):
     """`fins`: the fins of each loop of the face. A blend that ends somewhere has its seam or needs none."""
-    from types import SimpleNamespace
     nodes = {1: (14, {"surface": 5, "loop": 2}), 6: (14, {"surface": 7, "loop": 20}), 20: (15, {"fin": 21, "next": 0}),
              21: (17, {"forward": 21, "edge": 3})}  # (a face on another surface, with a ring)
     for i, loop in enumerate(fins):
         nodes[2 + i] = (15, {"fin": loop[0], "next": 3 + i if i + 1 < len(fins) else 0})
         for k, fin in enumerate(loop):
             nodes[fin] = (17, {"forward": loop[(k + 1) % len(loop)], "edge": 30})
-    assert _Builder._between_rings(SimpleNamespace(nodes=nodes, node=nodes.get), 5) is rings
+    assert _reader(nodes)._between_rings(5) is rings
     last = 1 + len(fins)
     nodes[last] = (15, {**nodes[last][1], "next": 2})  # (a damaged file, whose last loop points back at the first)
-    assert _Builder._between_rings(SimpleNamespace(nodes=nodes, node=nodes.get), 5) is rings
+    assert _reader(nodes)._between_rings(5) is rings
+
+
+@pytest.mark.parametrize("whole", [True, False])
+@pytest.mark.parametrize("edges", [1, 2, 3])
+def test_rings_of_several_edges(edges, whole):
+    """A ball rolled round a circle, between two rings of `edges` edges each. `whole`: every edge refers to the points of the
+    whole circle, else to its own. The edges of the second loop run against the first. And a loop that comes back."""
+    circle = GeomConvert.CurveToBSplineCurve_s(Geom_Circle(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 20.0))
+    pipe = GeomFill_Pipe(circle, 3.0)
+    pipe.Perform(1e-7, False, GeomAbs_C2, 11, 1000)
+
+    def ring(radius, z, against, back):
+        def at(k):  # (metres)
+            t = 2 * math.pi * k / 60 + 0.3
+            return [radius * math.cos(t) / 1000, radius * math.sin(t) / 1000, z / 1000]
+        stops = [60 * k // edges for k in range(edges)] + [60]
+        ways = [(i, j, "-" if against else "+") for i, j in zip(stops, stops[1:])]
+        if back:  # (all but the last one, and the same again on the way back)
+            ways = ways[:-1] + [(i, j, "-") for i, j, _ in ways[-2::-1]]
+        base, n = len(nodes) + 10, len(ways)
+        for k, (i, j, sense) in enumerate(ways):
+            fin, edge, curve, chart, start, end, other = (base + 10 * k + m for m in range(7))
+            nodes[chart] = (40, {"hvec": [at(m) for m in range(0 if whole else i, (60 if whole else j) + 1, 2)]})
+            nodes[curve] = (38, {"chart": chart, "sense": "+"})
+            nodes[edge] = (16, {"curve": curve, "fin": fin})
+            for v, m in ((start, i), (end, j)):
+                nodes[v] = (18, {"point": 1000 + v})
+                nodes[1000 + v] = (29, {"pvec": at(m)})
+            step = -1 if against else 1
+            nodes[fin] = (17, {"forward": base + 10 * ((k + step) % n), "edge": edge, "vertex": end, "other": other,
+                               "sense": sense})
+            nodes[other] = (17, {"vertex": start})
+        return base
+
+    def reader(*loops):
+        for i, fin in enumerate(loops):
+            nodes[2 + i] = (15, {"fin": fin, "next": 3 + i if i + 1 < len(loops) else 0})
+        nodes[1] = (14, {"surface": 5, "loop": 2})
+        return _reader(nodes)
+    for against in (False, True):
+        nodes = {}
+        assert reader(ring(23.0, 0.0, against, False))._between_rings(5, pipe.Surface())
+    if edges > 1:
+        nodes = {}
+        assert not reader(ring(23.0, 0.0, False, True))._between_rings(5, pipe.Surface())
 
 
 @pytest.mark.parametrize("at", [15.3, 28.2, 50.0, 85.7])
@@ -423,6 +473,51 @@ def test_a_gap_that_looks_the_same_along_x_y_and_z():
         assert got["volume"] is None and "not known" in got["warning"]
 
 
+def _sewn_short(length, width, thick, short):
+    """A block of six spline faces, whose top ends `short` before two of the sides: sewn all the same, closed and valid."""
+    def face(a, b, c, d):
+        poles = NCollection_Array2__gp_Pnt(1, 3, 1, 2)  # (degree 1, with a knot in the middle)
+        for i in range(3):
+            for j, (p, q) in enumerate(((a, b), (d, c))):
+                poles.SetValue(i + 1, j + 1, gp_Pnt(*(x + (y - x) * i / 2 for x, y in zip(p, q))))
+        u, v = _array(NCollection_Array1__double, [0.0, 1.0, 2.0]), _array(NCollection_Array1__double, [0.0, 1.0])
+        um, vm = _array(NCollection_Array1__int, [2, 1, 2]), _array(NCollection_Array1__int, [2, 2])
+        return BRepBuilderAPI_MakeFace(Geom_BSplineSurface(poles, u, v, um, vm, 1, 1, False, False), 1e-6).Face()
+    a, b, c, d = (0, 0, 0), (length, 0, 0), (length, width, 0), (0, width, 0)
+    up = [(x, y, thick) for x, y, _ in (a, b, c, d)]
+    top = [(min(x, length - short), min(y, width - short), z) for x, y, z in up]
+    sewing = BRepBuilderAPI_Sewing(2.5 * short)
+    for f in (face(a, d, c, b), face(*top), face(a, b, up[1], up[0]), face(b, c, up[2], up[1]), face(c, d, up[3], up[2]), face(d, a, up[0], up[3])):
+        sewing.Add(f)
+    sewing.Perform()
+    solid = BRepBuilderAPI_MakeSolid(Shape.cast(sewing.SewedShape()).shells()[0].wrapped).Solid()
+    BRepLib.OrientClosedSolid_s(solid)
+    return Solid(solid)
+
+
+@pytest.mark.parametrize("turn", [(0, 0, 0), (20, 35, 50), (45, 0, 0), (80, 3, 10)])
+@pytest.mark.parametrize("length, width, thick, short", [(1000, 1000, 0.5, 0.01), (400, 400, 0.3, 0.01), (1000, 5, 5, 0.01), (1000, 1000, 1, 0.003)])
+def test_a_hairs_gap_at_the_edge_of_a_thin_body(length, width, thick, short, turn):
+    """The strip that is missing lies far from the middle, along itself: that costs no volume. What it can cost is its area
+    times the thickness."""
+    solid = _sewn_short(length, width, thick, short).moved(Location((5, 6, 7), turn))
+    assert solid.is_valid and not integrals.quick(solid)
+    volume, missing = length * width * thick, (length + width) * short * thick
+    got = integrals.of(solid)
+    assert abs(got.volume) == pytest.approx(volume, abs=missing) and got.known
+    assert abs(abs(got.volume) - volume) <= got.apart <= 1.1 * missing
+    assert mass_properties(solid)["volume"] is not None
+
+
+@pytest.mark.parametrize("turn", [(0, 0, 0), (20, 35, 50), (35.26, 45, 0)])
+def test_every_missing_side_is_noticed(turn):
+    for block in (Solid.make_box(20, 14, 9), Solid.make_box(300, 200, 1), Solid.make_box(500, 5, 5)):
+        for gone in [{i} for i in range(6)] + [{0, 1}, {2, 3}, {4, 5}]:  # (a side, and two that face each other)
+            faces = iter(range(6))
+            open_one = _faces_without(block, lambda f: next(faces) in gone).moved(Location((5, 6, 7), turn))
+            assert mass_properties(open_one)["volume"] is None, (gone, turn)
+
+
 def test_facets_that_share_no_edges():
     """A box and a pyramid as loose triangles: closed all the same, and exact."""
     def loose(points, triangles):
@@ -486,3 +581,18 @@ def test_several_threads_at_once():
         return got is None or got % 7 == i % 5
     with ThreadPoolExecutor(8) as pool:
         assert all(pool.map(use, range(20_000))) and len(kept.items) == 3
+
+
+def test_an_overlap_that_is_not_known_is_an_estimate(monkeypatch):
+    S.new_part("Block")
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Solid.make_box(10, 10, 10))})
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Solid.make_box(10, 10, 10).moved(Location((6, 0, 0))))})
+    S.new_assembly("Pair")
+    S.insert_component("Block")
+    S.insert_component("Block", position=[0, 0, 7])
+    hits = S.call("check_interference", {})["interferences"]
+    assert [set(h) for h in hits] == [{"a", "b", "volume"}]
+    monkeypatch.setattr(integrals, "KNOWN", -1)  # (nothing counts as known)
+    assert S.call("check_interference", {})["interferences"] == [{**hits[0], "estimate": True}]
+    S.activate_document("Block")
+    assert all(p["estimate"] is True for p in S.call("body_interference", {})["interferences"])

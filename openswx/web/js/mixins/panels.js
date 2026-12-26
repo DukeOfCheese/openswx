@@ -358,7 +358,7 @@ const MIXIN = {
 
   async bodyInterference() {
     const r = await this.evalCall("body_interference"); if (!r) return;
-    this.modal("Body Interference", r.interferences.length ? `<div class="kv">${r.interferences.map((i) => `<div>Bodies ${i.bodies.join(" & ")}</div><div>${i.volume.toFixed(3)} mm³</div>`).join("")}</div>`
+    this.modal("Body Interference", r.interferences.length ? `<div class="kv">${r.interferences.map((i) => `<div>Bodies ${i.bodies.join(" & ")}</div><div>${i.estimate ? "about " : ""}${i.volume.toFixed(3)} mm³${i.estimate ? " (estimate)" : ""}</div>`).join("")}</div>`
       : `<p>No interference between the ${r.bodies} bodies.</p>`, null, "interference");
   },
 

@@ -105,8 +105,8 @@ def own_copy(value):
     return twin(value)
 
 
-def shared_volume(a: Shape, b: Shape) -> float:
-    """The volume (mm3) the solids of two shapes have in common, solid by solid. Both shapes stay as they are, without a
+def shared_volume(a: Shape, b: Shape) -> integrals.Integrals:
+    """The integrals (`volume` in mm3, `known`) of what the solids of two shapes have in common, solid by solid. Both shapes stay as they are, without a
     copy of each (see own_copy): an assembly has hundreds of pairs, and in this mode the kernel copies what it changes."""
     from nanocct.BRepAlgoAPI import BRepAlgoAPI_Common
     from nanocct.NCollection import NCollection_List__TopoDS_Shape
@@ -115,7 +115,7 @@ def shared_volume(a: Shape, b: Shape) -> float:
         out = NCollection_List__TopoDS_Shape()
         out.Append(s.wrapped)
         return out
-    total = 0.0
+    total = integrals.Integrals()
     for x in a.solids():
         for y in b.solids():
             op = BRepAlgoAPI_Common()
@@ -125,7 +125,7 @@ def shared_volume(a: Shape, b: Shape) -> float:
             op.SetRunParallel(True)
             op.Build()
             if op.IsDone():
-                total += integrals.volume(Shape.cast(op.Shape()))
+                total = total + integrals.of(Shape.cast(op.Shape()))
     return total
 
 
