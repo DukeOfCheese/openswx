@@ -31,7 +31,8 @@ formats or commands; files are migrated automatically and the change is listed h
   stays with it. Components of the same part count together, also when they were inserted under different names.
   In a SOLIDWORKS assembly, the configurations of one part are one row, also when some of them are in a subassembly, and
   a part stored inside the assembly is told from a file of the same name.
-- A part number or description typed in a drawing that has its own file stays when the part's file is renamed in Home.
+- A part number or description typed in a drawing that has its own file stays when the part's file is renamed in Home. It
+  no longer goes to another part of the same name that is put in the assembly later.
 - A part number in the bill of materials keeps what follows a dot in the part's name: Bracket v1.5 was shown as Bracket v1.
 - When openswx does not answer, the drawing editor says so instead of staying on "Loading the drawing...".
 - The drawing editor no longer shows the drawing you had open before while the next one is read, and a slow answer no
@@ -86,7 +87,8 @@ formats or commands; files are migrated automatically and the change is listed h
 - Components made of surfaces are in the STEP, IGES, BREP, STL and glTF files of an assembly. They were left out without a
   word. Where only solids can be used (Parasolid and 3MF files, Interference Detection, Section View, drawings, Defeature),
   a message names the components that are left out.
-- A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either.
+- A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either, and so
+  do the parts of a subassembly that is left out.
 
 ## 0.8.0 (2026-12-26)
 

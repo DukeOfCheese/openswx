@@ -189,7 +189,7 @@ def print_of(part: dict) -> str:
         if isinstance(d.get("features"), list):
             out["features"] = [body_apart(f) for f in d["features"]]
         if isinstance(d.get("components"), list):
-            out["components"] = [{**{k: v for k, v in c.items() if k not in ("link", "file", "bom_name", "bom_before")},
+            out["components"] = [{**{k: v for k, v in c.items() if k not in ("link", "file", "bom_name", "bom_id", "bom_for", "origin_at")},
                                   "part": bare(c["part"]) if isinstance(c.get("part"), dict) else None}
                                  for c in d["components"] if isinstance(c, dict)]
         return out
@@ -204,11 +204,31 @@ def print_of(part: dict) -> str:
     return hashlib.sha256(_ID.sub(lambda m: met.setdefault(m[0], f"#{len(met)}"), text).encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def origin_of(path, virtual: tuple[str, ...] = ()) -> str:
-    """What `Source.origin` is for a part read from the file `path`: tells files apart without giving the path away.
-    virtual: the names that lead to a part stored inside that file."""
-    text = "\n".join([path_key(os.path.abspath(path)), *(v.lower() for v in virtual)])
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+def origin_of(path, virtual: tuple[str, ...] = ()) -> tuple[str, str]:
+    """(`Source.origin`, `Source.at`) of a part read from the file `path`. virtual: the names that lead to a part stored
+    inside that file."""
+    with open(path, "rb") as f:
+        held = hashlib.file_digest(f, "sha256")
+    inside = "".join(f"|{v.lower()}" for v in virtual)
+    held.update(inside.encode("utf-8", "surrogatepass"))
+    return held.hexdigest()[:32], path_key(os.path.abspath(path)) + inside
+
+
+def first_id(part: dict) -> str:
+    """The id of the first feature of a stored part (of the first component of an assembly), which it keeps when it is edited,
+    saved or moved; "" when it has none."""
+    items = part.get("features") or part.get("components")
+    got = items[0].get("id") if isinstance(items, list) and items and isinstance(items[0], dict) else None
+    return got if isinstance(got, str) else ""
+
+
+def mark_of(part: dict, file: str | None) -> str:
+    """What the keys an assembly saves about a part are about (`Source.saved`): its first id, and its file as the assembly
+    writes it, or its name when it has none."""
+    return f"{first_id(part)} {file or part.get('name', '')}"
+
+
+SAVED_KEYS = ("bom_name", "bom_id", "bom_for", "origin", "origin_at")  # of a component, in a local assembly's file
 
 
 class Source:
@@ -218,9 +238,10 @@ class Source:
         self.part = part  # the copy the assembly keeps, as last read or saved
         self.link = link  # the name of its document's tab, when it was open
         self.called: str | None = None  # the part's name for the bill of materials, once it has one (core/partnames.py)
-        self.before: str | None = None  # the names it had there before, with a / between them: a drawing's own file can have them
+        self.tag: str | None = None  # tells it from the assembly's other parts, whatever its name: a drawing's rows have it
         self.called_for: str | None = None  # what the part itself was named then (`own_name`)
-        self.origin: str | None = None  # the SOLIDWORKS part it was read from (`origin_of`), whichever configuration
+        self.origin: str | None = None  # the SOLIDWORKS part it was read from, whichever configuration: a digest of the file,
+        self.at: str | None = None  # and where that was, to know it when it was changed since (only saved relative)
         self.printed: tuple | None = None  # (core/partnames.py: a stored part, and its print as this version reads it)
         self._print: tuple = (None, "")
         self.file = file  # its own file (.oswprt / .oswasm), when it has one
@@ -291,8 +312,34 @@ class Source:
             return "open", id(d)
         name = self.part.get("name")
         if self.origin and not self.changed_copy(docs):
-            return "held", name if isinstance(name, str) else "", "", self.origin
+            return "held", name if isinstance(name, str) else "", "", self.origin, self.at
         return "held", name if isinstance(name, str) else "", self.print_now(docs)
+
+    def saved(self) -> dict:
+        """What an assembly's file says of it besides the part and its file. Another version keeps these keys when it gives the
+        component another part, so `bom_for` says what they are about."""
+        out = {k: v for k, v in (("bom_name", self.called), ("bom_id", self.tag), ("origin", self.origin)) if v}
+        return {**out, "bom_for": mark_of(self.part, self.file)} if out else {}
+
+    def read_saved(self, given: dict) -> None:
+        """Take what `saved` wrote, once `file` and `base` are known, if it is about this part."""
+        given = {k: v for k in SAVED_KEYS if isinstance(v := given.get(k), str) and 0 < len(v) <= 8192}
+        (was_id, _, was), (now_id, _, now) = (m.partition(" ") for m in (given.get("bom_for", ""), mark_of(self.part, self.file)))
+        if self.file:  # (the assembly can have been saved in another folder: the end of the path is the same)
+            end = "/" + path_key(was).lstrip("./") if was else "/"
+            fits = was == now or bool(now_id) and was_id == now_id and end != "/" and f"/{(self.keys() or ('',))[0]}".endswith(end)
+        else:
+            fits = (was_id, was) == (now_id, now)
+        if not fits:
+            return
+        self.called, self.tag, self.origin = (given.get(k) for k in ("bom_name", "bom_id", "origin"))
+        if self.origin and self.base is not None and "origin_at" in given:
+            self.at = f"{path_key(os.path.abspath(self.base))}/{given['origin_at']}"
+
+    def at_from(self, *folders) -> str | None:
+        """`at` relative to the first of the folders it is in; None when it is elsewhere, which is not for others to read."""
+        tops = [path_key(os.path.abspath(f)) + "/" for f in folders]
+        return next((self.at[len(t):] for t in tops if self.at.startswith(t)), None) if self.origin and self.at else None
 
     def print_now(self, docs) -> str:
         if self.changed_copy(docs):
@@ -315,7 +362,7 @@ class Source:
         """Make that its copy. (Of an open document really a copy: what `to_dict` returns shares its features, which go on
         changing. Nobody changes one that is only shown: see commands/assembly.py, _copy_tab.)"""
         now = self.current(docs)
-        if now is not self.part:
+        if now is not self.part and now != self.part:  # (else what was worked out of the copy still holds)
             self.part = copy.deepcopy(now) if self.open_in(docs) is not None else now
 
     def not_in_file(self, docs) -> bool:
@@ -385,7 +432,7 @@ def closed(doc) -> None:
             if s.loaded is doc:  # (a part only the assembly has: edited there, so its changes stay)
                 part = copy.deepcopy(doc.to_dict())
                 if not s.copy_in_place(doc):
-                    s.origin = None  # (another part than the file's from now on)
+                    s.origin = s.at = None  # (another part than the file's from now on)
                     s._changed()
                 s.part = {**part, "name": doc.stands_for["name"]}
                 doc.name = doc.stands_for["name"]

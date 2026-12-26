@@ -641,6 +641,7 @@ def test_two_files_of_one_name_and_a_part_left_out_of_the_bom(tmp_path):
 
 def test_two_files_of_one_name_without_a_body_are_two_parts(tmp_path):
     path = _same_named(tmp_path, ("", ""))
+    _part(tmp_path / "b", "plate", {0: "", 1: ""})  # (another file: two of the same content count as one)
     _part(tmp_path, "tool", {0: "cut_thru"})
     S.call("open_part", {"path": path})
     assert _bom() == [("plate", 2), ("plate (2)", 1)]
@@ -666,6 +667,70 @@ def test_a_virtual_part_counts_with_itself_and_not_with_a_file_of_its_name(tmp_p
     assert [c.source.origin for c in S.APP.asm.components] == origins
     _kept(tmp_path)
     assert _bom() == [("pin", 2), ("pin (2)", 1)]
+
+
+def _insert(path) -> None:
+    S.call("insert_component", {"source": str(path)})
+
+
+def _project(folder: Path) -> Path:
+    """proj/rig.oswasm of proj/block.SLDPRT."""
+    folder.mkdir()
+    _part(folder, "block", {0: "cut_thru"})
+    S.call("new_assembly", {"name": "rig"})
+    _insert(folder / "block.SLDPRT")
+    S.call("save_part", {"path": str(folder / "rig.oswasm")})
+    S.call("close_document", {})
+    return folder
+
+
+def test_a_solidworks_part_is_known_after_the_project_moved(tmp_path):
+    moved = _project(tmp_path / "proj").rename(tmp_path / "proj_moved")
+    S.call("open_part", {"path": str(moved / "rig.oswasm")})
+    _insert(moved / "block.SLDPRT")
+    assert _bom() == [("block", 2)]
+
+
+def test_a_solidworks_part_changed_since_is_known_by_its_place(tmp_path):
+    moved = _project(tmp_path / "proj").rename(tmp_path / "proj_moved")
+    _part(moved, "block", {0: "cut_blind8"})
+    (moved / "sub").mkdir()
+    _part(moved / "sub", "block", {0: "", 1: "cut_thru"})
+    S.call("open_part", {"path": str(moved / "rig.oswasm")})
+    _insert(moved / "block.SLDPRT")
+    assert _bom() == [("block", 2)]
+    _part(moved / "sub", "block", {0: "cut_thru", 1: "cut_blind8"})
+    _insert(moved / "sub" / "block.SLDPRT")
+    assert _bom() == [("block", 2), ("block (2)", 1)]
+
+
+def test_an_assembly_file_does_not_say_where_a_part_outside_its_folder_was(tmp_path):
+    """Nor lets a guess be checked: the digest is of what the part file holds."""
+    import hashlib
+    _part(tmp_path, "block", {0: "cut_thru"})
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    S.call("new_assembly", {"name": "rig"})
+    _insert(tmp_path / "block.SLDPRT")
+    S.call("save_part", {"path": str(folder / "rig.oswasm")})
+    kept = json.loads((folder / "rig.oswasm").read_text(encoding="utf-8"))["components"][0]
+    assert kept["origin"] == hashlib.sha256((tmp_path / "block.SLDPRT").read_bytes()).hexdigest()[:32]
+    assert "origin_at" not in kept and str(tmp_path.name) not in json.dumps({k: v for k, v in kept.items() if k != "part"})
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_the_parts_of_a_subassembly_left_out_of_the_bom_are_left_out(tmp_path, listed):
+    """Also when the outer file does not list them and the group's own file is read."""
+    _part(tmp_path, "block", {0: "cut_thru"})
+    inside = [_ref("block", "part"), _ref("block", "part", 2, at=(0, 0, 50))]
+    _write(tmp_path / "group.SLDASM", _xml({"g": "group.SLDASM", "p": "block.SLDPRT"}, [("part", "p", {}, []), ("group", "g", {}, inside)]))
+    path = _write(tmp_path / "asm.SLDASM", _xml({"t": "asm.SLDASM", "g": "group.SLDASM", "p": "block.SLDPRT"}, [
+        ("part", "p", {}, []), ("group", "g", {}, inside if listed else []),
+        ("top", "t", {}, [_ref("group", "group", swExcludeFromBOM="YES"), _ref("block", "part", 2, at=(0, 0, 100))])]))
+    S.call("open_part", {"path": path})
+    assert len(S.APP.asm.components) == 3 and _bom() == [("block", 1)]
+    _kept(tmp_path)
+    assert _bom() == [("block", 1)]
 
 
 def test_two_configurations_of_one_part_are_one_row(tmp_path, monkeypatch):

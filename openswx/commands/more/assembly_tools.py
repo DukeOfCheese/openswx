@@ -341,6 +341,8 @@ def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str |
                     files.append((cd["file"], f if same else cd["part"]))
             else:
                 cd.pop("file", None)
+            if "bom_for" in cd:
+                cd["bom_for"] = sources.mark_of(cd["part"], cd.get("file"))
     files = [(name, what if isinstance(what, Path) else text(name, what)) for name, what in [(own, data), *files]]
     ready = {name for name, what in files if (out / name).is_file() and there(out / name, what)}
     taken = [name for name, _ in files if {sources.path_key(out / name), sources.path_key(shares.real(out / name, doc))} & its_own

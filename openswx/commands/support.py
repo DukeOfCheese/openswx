@@ -140,7 +140,7 @@ def _assemble(p: Path, tree: dict, embedded):
     asm.live_docs = APP.documents
     if tree["configuration"] and tree["configuration"] not in asm.configurations:
         asm.add_configuration(tree["configuration"])
-    parts, placed, failed, hidden = {}, {}, [], []
+    parts, origins, placed, failed, hidden = {}, {}, {}, [], []
     marked: dict[str, list[str]] = {k: [] for k in _IMPORT_ISSUES}
     comps = [c for c in tree["components"] if not c["suppressed"]]
     cuts, not_cut = _assembly_cuts(p, tree, embedded)
@@ -156,6 +156,8 @@ def _assemble(p: Path, tree: dict, embedded):
         if key not in parts:
             try:
                 parts[key] = _component_part(c, embedded, cut)
+                if (c["path"], c["virtual"]) not in origins:  # (not of the file its body was unpacked to)
+                    origins[c["path"], c["virtual"]] = sources.origin_of(c["path"], c["virtual"])
             except jobs.Cancelled:
                 raise
             except Exception as exc:
@@ -171,7 +173,7 @@ def _assemble(p: Path, tree: dict, embedded):
         own = copy.deepcopy(data, {id(item): item for item in data["appearance"]["faces"]})
         comp = Component(name, own, None, [*Rotation.from_matrix(c["rotation"]).as_rotvec(), *c["translation"]], True)
         comp.source.holder = weakref.ref(asm)
-        comp.source.origin = sources.origin_of(c["path"], c["virtual"])  # (not of the file its body was unpacked to)
+        comp.source.origin, comp.source.at = origins[c["path"], c["virtual"]]
         if c["exclude_from_bom"]:
             comp.raw["exclude_from_bom"] = True
         if c["configuration"]:
@@ -892,8 +894,10 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None, surfac
         params["notes"] = notes
     if warning:
         params["missing_files"] = warning
-    if ext == ".sldprt" and not doc.features and not recent._uploaded(p):
+    if ext == ".sldprt" and not doc.features:
         doc.origin = sources.origin_of(p)  # (whichever of its configurations: see sources.Source)
+        if recent._uploaded(p):  # (a copy the browser sent: where it is says nothing)
+            doc.origin = (doc.origin[0], None)
     return doc.add_feature("import", params)
 
 

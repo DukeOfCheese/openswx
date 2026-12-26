@@ -549,8 +549,7 @@ def drawing_edit_bom(part: str, part_number: str | None = None, description: str
                 parts = [r["part"] for r in rows]
                 if part not in parts:
                     raise DocumentError(f"no part {part!r} in the BOM (parts: {', '.join(parts)})")
-                o = {**partnames.table_of(APP.active_doc, tb)[1][part]}  # (it may be there under a name the part had)
-                tb.setdefault("rows", {})[part] = o
+                o = partnames.row_to_edit(APP.active_doc, tb, part)
                 for k, val in (("part_number", part_number), ("description", description)):
                     if val is not None:
                         if val:
@@ -561,6 +560,8 @@ def drawing_edit_bom(part: str, part_number: str | None = None, description: str
                     parts.remove(part)
                     parts.insert(max(0, min(int(item) - 1, len(parts))), part)
                     tb["order"] = parts
+                    for name in parts if not APP.active_doc.cloud else ():  # (the order too is of the parts, whatever they are called later)
+                        partnames.row_to_edit(APP.active_doc, tb, name)
                 return {"bom": DS.bom_rows(APP.active_doc, tb)}
         raise DocumentError("this drawing has no bill of materials (drawings of assemblies have one)")
     return _views_edit(f)

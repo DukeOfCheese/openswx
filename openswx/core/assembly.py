@@ -140,8 +140,6 @@ def valid_ref(r) -> bool:
 
 # a component's keys that openswx reads; others are kept in `raw` and written back as they came
 _COMPONENT_KEYS = {"id", "name", "part", "link", "x", "fixed", "derived", "envelope", "file", "speedpak", "ref"}
-# more of them in a local assembly: what its Source has of these names
-_SOURCE_KEYS = {"bom_name": "called", "bom_before": "before", "origin": "origin"}
 # in the cloud form, these come as they were given and go back the same while nothing local changed them
 _GIVEN_KEYS = (("fixed", False), ("envelope", False), ("speedpak", False), ("derived", None))
 _ABSENT = object()  # (a kept field that was not there: written back absent)
@@ -712,7 +710,7 @@ class AssemblyDocument(sources.HasPath):
         else:
             out = {"name": c.name, "part": c.part, "link": c.link, "x": c.x.tolist(), "fixed": c.fixed, **extra,
                    **({"file": c.file} if c.file else {}),
-                   **({k: v for k, a in _SOURCE_KEYS.items() if (v := getattr(c.source, a))} if c.ref is None else {}), **({"speedpak": True} if c.speedpak else {}),
+                   **(c.source.saved() if c.ref is None else {}), **({"speedpak": True} if c.speedpak else {}),
                    "id": c.id, **({"ref": ref} if ref is not None else {})}
         return {**out, **c.raw}
 
@@ -843,10 +841,7 @@ class AssemblyDocument(sources.HasPath):
         ph = cd.get("~placeholder")  # (put there by asmform.fill; never written)
         c.placeholder = ph if ph in ("no_access", "not_here") else None
         c.deleted = cd.get("~deleted") is True
-        ours = set() if cloud or c.ref is not None else set(_SOURCE_KEYS)
-        for k in ours:
-            if isinstance(cd.get(k), str) and 0 < len(cd[k]) <= MAX_FILE_NAME:
-                setattr(c.source, _SOURCE_KEYS[k], cd[k])
+        ours = () if cloud or c.ref is not None else sources.SAVED_KEYS  # (read by _take_sources)
         c.raw = {k: v for k, v in cd.items() if k not in _COMPONENT_KEYS and k not in ours and not k.startswith("~")}
         if pose is None and "x" in cd:  # (placed at the origin; the value is written back as it came)
             c.raw["x"] = cd["x"]
@@ -897,7 +892,7 @@ class AssemblyDocument(sources.HasPath):
                 if c.id in met:
                     c.id = new_id()
                 met.add(c.id)
-        self._take_sources(from_ or {})
+        self._take_sources(from_ or {}, d.get("components", []))
         self.alternate_positions = d.get("alternate_positions", {})
         aap = d.get("active_alternate_position")
         self.active_alternate_position = aap if isinstance(aap, str) else None
@@ -942,9 +937,9 @@ class AssemblyDocument(sources.HasPath):
             self._made_configs["Default"] = _json(default["Default"])
         self.configurations = good or default
 
-    def _take_sources(self, given: dict) -> None:
+    def _take_sources(self, given: dict, saved: list[dict]) -> None:
         base, me, seeds = Path(self.path).parent if self.path else self.folder, weakref.ref(self), {}
-        for c in self.components:
+        for c, cd in zip(self.components, saved):
             if c.ref is not None:
                 continue
             seed = seeds.get(c.derived.get("seed")) if c.derived and c.derived.get("mirror") else None
@@ -954,6 +949,8 @@ class AssemblyDocument(sources.HasPath):
                 c.source = seed.source
             else:
                 c.source.base, c.source.holder = base, me
+                if not self.cloud:
+                    c.source.read_saved(cd)
             seeds[c.name] = c
 
     def _share_source(self, c: Component, met: dict[str, list[Source]]) -> None:
@@ -977,7 +974,7 @@ class AssemblyDocument(sources.HasPath):
         if file is None and link is not None:
             s.doc = part
         elif file is None:
-            s.origin = getattr(part, "origin", None)
+            s.origin, s.at = getattr(part, "origin", None) or (None, None)
         if file is not None:
             from openswx.session import agent_workspace
             with shares.allowing(self.shares_once):
@@ -1101,9 +1098,13 @@ class AssemblyDocument(sources.HasPath):
         data = {**self.to_dict(), "name": p.stem}  # (the name it has from now on, not the one it had)
         # Component paths are resolved. Use the same base even when the save folder is a symlink.
         base = p.parent.resolve()
-        for cd in data["components"]:
+        for cd, c in zip(data["components"], self._all_components()):
             if cd.get("file"):
                 cd["file"] = _relative(cd["file"], base)
+            if "bom_for" in cd:
+                cd["bom_for"] = sources.mark_of(cd["part"], cd.get("file"))
+            if c.ref is None and (at := c.source.at_from(p.parent, base)):
+                cd["origin_at"] = at
         safefile.write_text(p, json.dumps(data, indent=1))
         _note_saved(p)
 

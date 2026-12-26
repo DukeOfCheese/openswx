@@ -206,6 +206,138 @@ def test_a_drawing_with_its_own_file_finds_the_rows_of_a_renamed_part(plates, tm
     assert [(r["part"], r["part_number"]) for r in rows] == [("plate", "plate"), ("lid", "P-LARGE")]
 
 
+def rows():
+    return [(r["part"], r["part_number"]) for r in S.drawing_info()["sheets"][0]["tables"][0]["rows"]]
+
+
+def numbered(path):
+    """The plates with part numbers, saved."""
+    S.drawing_new()
+    S.drawing_edit_bom("plate", part_number="P-A")
+    S.drawing_edit_bom("plate (2)", part_number="P-B")
+    return S.save_part(str(path))["saved"]
+
+
+NUMBERED = [("plate", "P-A"), ("plate (2)", "P-B")]
+
+
+def test_a_part_another_version_put_in_place_does_not_get_the_name_of_the_one_before(plates, tmp_path):
+    """0.8.0 writes the keys it does not know back as they came, also on a component that has another part now."""
+    part("bolt", 40)
+    bolt = S.save_part(str(tmp_path / "bolt.oswprt"))["saved"]
+    S.activate_document("Asm")
+    path = tmp_path / "rig.oswasm"
+    numbered(path)
+    close_all()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["components"][1].update(file="bolt.oswprt", part=json.loads((tmp_path / "bolt.oswprt").read_text(encoding="utf-8")))
+    path.write_text(json.dumps(data), encoding="utf-8")
+    S.open_part(str(path))
+    assert rows() == [("plate", "P-A"), ("bolt", "bolt")] and bolt
+
+
+def test_names_stay_when_another_version_saves_the_assembly(plates, tmp_path):
+    """0.8.0 saves in the same folder, and in another one: only the paths to the parts change."""
+    path = tmp_path / "rig.oswasm"
+    numbered(path)
+    S.delete_component("plate-1")
+    S.save_part()
+    close_all()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    (tmp_path / "deep").mkdir()
+    for c in data["components"]:
+        c["file"] = "../" + c["file"]
+    other = tmp_path / "deep" / "rig.oswasm"
+    other.write_text(json.dumps(data), encoding="utf-8")
+    for p in (path, other):
+        S.open_part(str(p))
+        assert rows() == [("plate (2)", "P-B")]
+        close_all()
+
+
+@pytest.mark.parametrize("how", ["delete", "replace"])
+@pytest.mark.parametrize("reopened", [False, True])
+def test_another_part_of_the_same_name_does_not_get_the_part_number(plates, tmp_path, how, reopened):
+    (tmp_path / "c").mkdir()
+    part("Partc", 30)
+    other = S.save_part(str(tmp_path / "c" / "plate.oswprt"))["saved"]
+    S.close_document("plate")
+    path = numbered(tmp_path / "rig.oswasm")
+    if how == "delete":
+        S.delete_component("plate-1")
+        if reopened:
+            S.save_part()
+            close_all()
+            S.open_part(path)
+        S.insert_component(other)
+    else:
+        S.replace_component("plate-1", other)
+        if reopened:
+            S.save_part()
+            close_all()
+            S.open_part(path)
+    assert sorted(rows()) == [("plate", "plate"), ("plate (2)", "P-B")]
+    if how == "delete" and not reopened:  # (the part itself has its number again)
+        S.delete_component(S.APP.asm.components[-1].name)
+        S.insert_component(plates[0])
+        assert sorted(rows()) == NUMBERED
+
+
+def test_the_order_of_a_drawing_with_its_own_file_follows_a_renamed_part(plates, tmp_path):
+    S.save_part(str(tmp_path / "asm.oswasm"))
+    S.drawing_new()
+    S.drawing_edit_bom("plate (2)", item=1)
+    drawing = S.save_drawing_document(str(tmp_path / "asm.oswdrw"))["saved"]
+    S.APP.asm.drawing, S.APP.asm.drawing_path = {}, None
+    old = tmp_path / "b" / "plate.oswprt"
+    old.rename(tmp_path / "b" / "lid.oswprt")
+    sources.moved(old, tmp_path / "b" / "lid.oswprt")
+    from openswx.commands.document import _shown_again
+    _shown_again()
+    S.save_part()
+    close_all()
+    S.open_part(drawing)
+    assert [r for r, _ in rows()] == ["lid", "plate"]
+
+
+def test_the_cloud_form_has_rows_by_name_and_a_recovered_copy_all_of_it(plates, tmp_path):
+    from openswx.collab import asmform
+    from openswx.core.assembly import AssemblyDocument
+    numbered(tmp_path / "rig.oswasm")
+    data = S.APP.asm.current_dict()
+    cloud = asmform.cloud_form(data, lambda i, c: {"document": f"{i}" * 32, "seq": 1})
+    assert cloud["drawing"]["sheets"][0]["tables"][0]["rows"] == {"plate": {"part_number": "P-A"}, "plate (2)": {"part_number": "P-B"}}
+    assert not set(sources.SAVED_KEYS) & {k for c in cloud["components"] for k in c}
+    again = AssemblyDocument("rig")
+    again.load_dict(json.loads(json.dumps(data)))
+    assert [c.source.called for c in again.components] == ["plate", "plate (2)"]
+
+
+def test_packed_parts_keep_their_numbers(plates, tmp_path):
+    numbered(tmp_path / "rig.oswasm")
+    S.delete_component("plate-1")
+    S.pack_and_go(str(tmp_path / "out"))
+    close_all()
+    S.open_part(str(tmp_path / "out" / "rig.oswasm"))
+    assert rows() == [("plate (2)", "P-B")]
+
+
+def test_saving_does_not_read_unchanged_parts_again(tmp_path, monkeypatch):
+    S.new_assembly("Asm")
+    for width in (10, 20):
+        export_step(Box(width, 10, 5), str(tmp_path / "rail.step"))
+        S.insert_component(str(tmp_path / "rail.step"))
+    S.save_part(str(tmp_path / "rig.oswasm"))
+    asked = []
+    real = sources.print_of
+    monkeypatch.setattr(sources, "print_of", lambda part: asked.append(1) or real(part))
+    S.move_component("rail-2", position=[50, 0, 0])
+    S.save_part()
+    S.undo()
+    S.save_part()
+    assert not asked and [(p, q) for p, _, q in bom()] == [("rail", 1), ("rail (2)", 1)]
+
+
 def test_a_changed_copy_of_a_missing_part_keeps_its_row(plates, tmp_path):
     rig = S.save_part(str(tmp_path / "rig.oswasm"))["saved"]
     close_all()
@@ -275,7 +407,7 @@ def test_a_copy_edited_in_the_assembly_is_another_part(tmp_path):
     assert [(p, q) for p, _, q in bom()] == [("rail", 2), ("rail (2)", 1)]
 
 
-def test_the_configurations_of_a_solidworks_part_count_together():
+def test_the_configurations_of_a_solidworks_part_count_together(tmp_path):
     """Its bodies differ, and the part they were read from is one."""
     def stored(width, origin):
         doc = PartDocument("Bar")
@@ -283,7 +415,10 @@ def test_the_configurations_of_a_solidworks_part_count_together():
         doc.add_feature("import", {"brep": encode_shape(Box(width, 10, 5)), "source": "Bar.sldprt"})
         doc.origin = origin
         return doc
-    a, b = sources.origin_of("a/Bar.sldprt"), sources.origin_of("b/Bar.sldprt")
+    for sub in "ab":
+        (tmp_path / sub).mkdir()
+        (tmp_path / sub / "Bar.sldprt").write_text(sub, encoding="utf-8")
+    a, b = (sources.origin_of(tmp_path / sub / "Bar.sldprt") for sub in "ab")
     S.new_assembly("Asm")
     for width, origin in ((10, a), (20, a), (10, b)):
         S.APP.asm.insert(stored(width, origin), None)

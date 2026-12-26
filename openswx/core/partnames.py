@@ -5,8 +5,9 @@ What a component is of decides, never a name: its file, the open document it fol
 that only the assembly has, what that part holds. Two parts of one name in different folders are two rows, `plate` and
 `plate (2)`, numbered as tabs are. A name once given stays with its part (`Source.called`, saved with the assembly), so the
 part number and description a drawing gives a row stay with the part they were made for. Only a new name of the part
-itself (its first save, a rename of its file) changes it, and the drawing's rows follow; in a drawing saved as its own file
-they are found by the names the part had (`Source.before`).
+itself (its first save, a rename of its file) changes it, and the drawing's rows follow. A row says which part it is of
+(`for`: the part's `Source.tag`), so it is found under a name the part had, and never given to another part of that name. A
+row without that (openswx 0.8.0 and older) goes by its name.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ class Group:
     """The components of one part. `name`: see above; `was`: the names its rows in a drawing can still have."""
 
     def __init__(self, first):
-        self.components, self.name, self.was = [first], "", set()
+        self.components, self.name, self.was, self.tag = [first], "", set(), ""
 
 
 def _as_loaded(c, docs) -> str | None:
@@ -46,8 +47,8 @@ def _as_loaded(c, docs) -> str | None:
 
 def _same_held(a, b, docs) -> bool:
     """Whether two components whose parts only the assembly has, of one name, hold the same part."""
-    if a.source.origin and b.source.origin:
-        return a.source.origin == b.source.origin
+    if a.source.origin and b.source.origin:  # (one file, or the file that is there now in place of the one read before)
+        return a.source.origin == b.source.origin or a.source.at is not None and a.source.at == b.source.at
     if a.source.print_now(docs) == b.source.print_now(docs):
         return True
     one = _as_loaded(a, docs)
@@ -57,7 +58,7 @@ def _same_held(a, b, docs) -> bool:
 def _grouped(asm) -> list[Group]:
     docs, out = asm.live_docs, []
     known: dict[tuple, Group] = {}
-    held: dict[str, list[Group]] = {}
+    held: dict[str, list[tuple]] = {}  # name -> [(a component, its group)], one for each different key
     of: dict[int, tuple] = {}  # (asked once for each source: a copy being edited is compared whole)
     for c in asm._all_components():  # (suppressed ones and envelopes too: no configuration changes a name)
         if c.ref is not None:
@@ -68,16 +69,17 @@ def _grouped(asm) -> list[Group]:
             key = of.get(id(c.source)) or of.setdefault(id(c.source), c.source.identity(docs))
         group = known.get(key)
         if group is None and key[0] == "held":
-            group = next((g for g in held.get(key[1], ()) if _same_held(g.components[0], c, docs)), None)
+            group = next((g for x, g in held.get(key[1], ()) if _same_held(x, c, docs)), None)
             if group is not None:
                 known[key] = group
+                held[key[1]].append((c, group))
         if group is not None:
             group.components.append(c)
             continue
         known[key] = group = Group(c)
         out.append(group)
         if key[0] == "held":
-            held.setdefault(key[1], []).append(group)
+            held.setdefault(key[1], []).append((c, group))
     return out
 
 
@@ -89,7 +91,7 @@ def groups(asm) -> list[Group]:
         own = [c.source for c in g.components if c.ref is None]
         called = [s.called for s in own if s.called]
         renamed = next((n for s in own if (n := s.renamed(asm.live_docs))), None)
-        g.was.update(called, *((s.before or "").split("/") for s in own))
+        g.was.update(called)
         if called and renamed is None and called[0] not in taken:
             g.name = called[0]
             taken.add(g.name)
@@ -107,6 +109,16 @@ def groups(asm) -> list[Group]:
         if g.name in {plain(s) for s in spelled}:  # (not of a part with a number: that name was another one's)
             g.was |= spelled
         g.was -= taken
+    tags = set()
+    for g in sorted(out, key=lambda g: not any(c.source.tag for c in g.components if c.ref is None)):  # (those that have one first)
+        c = g.components[0]
+        had = next((x.source.tag for x in g.components if x.ref is None and x.source.tag), None)
+        g.tag = wanted = had or (sources.first_id(c.part) if c.ref is None else "")  # (rows go by name in a cloud assembly)
+        n = 1
+        while g.tag and g.tag in tags:  # (a copy of a part has the same ids)
+            n += 1
+            g.tag = f"{wanted} ({n})"
+        tags.add(g.tag)
     return out
 
 
@@ -126,8 +138,7 @@ def settle(asm) -> None:
                 continue  # (a preview's copy of the assembly)
             if s.called and s.called != g.name and s.renamed(asm.live_docs):
                 new[s.called] = g.name
-                s.before = "/".join(dict.fromkeys([*(s.before or "").split("/"), s.called])).strip("/")
-            s.called, s.called_for = g.name, s.own_name(asm.live_docs) or s.called_for
+            s.tag, s.called, s.called_for = g.tag or None, g.name, s.own_name(asm.live_docs) or s.called_for
     rename_rows(asm.drawing, new)
 
 
@@ -139,8 +150,18 @@ def restored(asm, had: list) -> None:
 
 
 def _tables(drawing) -> list[dict]:
-    sheets = drawing.get("sheets") if isinstance(drawing, dict) else None
-    return [t for sh in sheets or [] for t in sh.get("tables", []) if t.get("type") == "bom"]
+    def maps(v):
+        return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+    sheets = maps(drawing.get("sheets")) if isinstance(drawing, dict) else []
+    return [t for sh in sheets for t in maps(sh.get("tables")) if t.get("type") == "bom" and isinstance(t.get("rows") or {}, dict)]
+
+
+def by_name(drawing) -> None:
+    """Make the rows of a local assembly's drawing go by name, as a cloud assembly's do."""
+    for tb in _tables(drawing):
+        for row in (tb.get("rows") or {}).values():
+            if isinstance(row, dict):
+                row.pop("for", None)
 
 
 def rename_rows(drawing, new: dict[str, str]) -> None:
@@ -155,17 +176,32 @@ def rename_rows(drawing, new: dict[str, str]) -> None:
             tb["order"] = [new.get(k, k) for k in order]
 
 
+def _key_in(rows: dict, g: Group) -> str | None:
+    """The key in a table's `rows` of what it says about the part `g`."""
+    def tag(k):
+        return rows[k].get("for") if isinstance(rows[k], dict) else None
+    return next((k for k in rows if g.tag and tag(k) == g.tag), None) \
+        or next((k for k in (g.name, *sorted(g.was)) if k in rows and not tag(k)), None)
+
+
 def table_of(asm, tb: dict) -> tuple[list[Group], dict[str, dict]]:
     """(the parts to list in the BOM `tb`, in its order, {name: what the user changed in its row})."""
     shown = {c for c in asm.components if c.in_bom}
     listed = [g for g in groups(asm) if not shown.isdisjoint(g.components)]
     order, rows = tb.get("order") or [], tb.get("rows") or {}
     place = {name: i for i, name in reversed(list(enumerate(order)))}
+    keys = {g.name: _key_in(rows, g) for g in listed}
 
     def at(g):
-        return min((place[n] for n in (g.name, *g.was) if n in place), default=len(order))
-    changed = {}
-    for g in listed:
-        key = next((n for n in (g.name, *sorted(g.was)) if n in rows), None)
-        changed[g.name] = rows[key] if key is not None else {}
-    return sorted(listed, key=at), changed
+        return min((place[n] for n in (keys[g.name], g.name, *g.was) if n in place), default=len(order))
+    return sorted(listed, key=at), {name: rows[k] if k is not None else {} for name, k in keys.items()}
+
+
+def row_to_edit(asm, tb: dict, part: str) -> dict:
+    """What the BOM `tb` says about the part, to be changed: under the name it has now, and said to be of it."""
+    g = next(g for g in table_of(asm, tb)[0] if g.name == part)
+    rows = tb.setdefault("rows", {})
+    key = _key_in(rows, g)
+    row = {**(rows.pop(key) if key is not None else {}), **({"for": g.tag} if g.tag else {})}
+    rows[part] = row
+    return row
