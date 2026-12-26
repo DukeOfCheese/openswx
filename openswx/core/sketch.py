@@ -42,6 +42,31 @@ class SketchError(ValueError):
     pass
 
 
+class SizeError(SketchError):
+    """A dimension that cannot be a size, or sketch geometry with no size left."""
+
+
+_TOO_SHORT = 1.05e-7  # mm: a line this short has no curve in the geometry kernel (its smallest is 1e-7)
+
+
+def size_problem(dim: dict, value) -> str | None:
+    """Why `value` cannot be the size of a sketch dimension, or None. Lengths, radii and diameters are above 0; a
+    distance between two items may be 0 (they touch) and is never negative: the solver keeps the side they are on;
+    an angle is 0 to 180 degrees, all that two lines can be measured at."""
+    v, kind = float(value), dim["type"]
+    if kind == "distance" and len(dim["refs"]) == 1:
+        kind = "length"  # (one line's)
+    if not math.isfinite(v):
+        return f"{dim_name(dim)} must be a finite number, not {v:g}"
+    if kind in ("length", "radius", "diameter"):
+        rule = None if v > 0 else f"a {kind} must be greater than 0"
+    elif kind == "angle":  # (1e-6: what the solver takes as met, so rounding in an equation is no fault)
+        rule = None if -1e-6 <= v <= 180 + 1e-6 else "an angle must be between 0 and 180 degrees"
+    else:
+        rule = None if v >= -1e-6 else "a distance cannot be negative"
+    return rule and f"{dim_name(dim)} cannot be {v:g}: {rule}"
+
+
 def shown_points(data: dict) -> dict[str, list[float]]:
     """A stored sketch's points as shown: solved ("~solved") where there is an answer, else as placed."""
     solved = (data.get("~solved") or {}).get("points") or {}
@@ -1083,6 +1108,8 @@ class Sketch:
         if supplement and kind == "angle":
             dim["supplement"] = True
         dim["value"] = float(value) if value is not None else self.measure(dim)
+        if problem := size_problem(dim, dim["value"]):
+            raise SizeError(problem)
         dof_before = self.solve()["dof"]
         self.dimensions.append(dim)
         st = self.solve()
@@ -1108,9 +1135,43 @@ class Sketch:
             if d["id"] == dim_id:
                 if d["driven"]:
                     raise SketchError(f"{dim_name(d)} is a driven (reference) dimension")
+                if problem := size_problem(d, value):
+                    raise SizeError(problem)
                 d["value"] = float(value)
                 return
         raise SketchError(f"no dimension {dim_id!r}")
+
+    def check_sizes(self) -> None:
+        """Raise SizeError for a driving dimension whose value cannot be a size (an equation's, or a file's)."""
+        for d in self.dimensions:
+            if not d.get("driven") and d.get("value") is not None and (problem := size_problem(d, d["value"])):
+                raise SizeError(problem)
+
+    def collapsed(self) -> dict[str, str]:
+        """The entities with no curve left in the current geometry: id -> what is wrong with it."""
+        out = {}
+        for eid, e in self.entities.items():
+            t = e["type"]
+            if t == "line":
+                if math.dist(self.coords(e["p1"]), self.coords(e["p2"])) <= _TOO_SHORT:
+                    out[eid] = f"{self.label(eid)} has no length: its two ends are in one place"
+            elif t == "circle":
+                gone = e["r"] < 0  # (a circle of radius 0 can be drawn; imported sketches may hold one)
+            elif t == "arc":
+                gone = math.dist(self.coords(e["c"]), self.coords(e["s"])) <= 1e-9
+            elif t == "ellipse":
+                gone = math.dist(self.coords(e["c"]), self.coords(e["m"])) <= 1e-9 or e["b"] < 0
+            elif t == "spline" and not e.get("bspline"):  # (the kernel decides: points too close together, ...)
+                try:
+                    _entity_edge(self, e, Plane.XY)
+                    gone = False
+                except Exception:  # (OpenCASCADE's own exception types share no narrower base)
+                    gone = True
+            else:
+                gone = False
+            if t != "line" and gone:
+                out[eid] = f"{self.label(eid)} has no size left"
+        return out
 
     def _snapshot(self, ref: str):
         if ref == ORIGIN:

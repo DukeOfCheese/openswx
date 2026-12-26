@@ -7,7 +7,7 @@ from build123d import Axis, Compound, Kind, Location, Plane, Shape, Solid, Vecto
 from build123d import offset as b3d_offset
 
 from openswx.core.geom import STD_AXES, resolve_face, vec
-from openswx.core.sketch import Sketch
+from openswx.core.sketch import SizeError, Sketch
 
 from ._base import Ctx, FeatureError, _compound, _path_wire, _sketch, _solids, _through_length, apply_op, end_condition_name, resolve_axis, resolve_plane
 
@@ -28,7 +28,12 @@ def _ext_alive(body, ref: dict) -> bool:
 def build_sketch(ctx: Ctx, p: dict, name: str) -> None:
     plane = resolve_plane(ctx, p.get("plane", "Front"))
     sk = Sketch(p.get("sketch"))
+    ctx.broken[name] = (sk, plane)  # (until it is known to be sound)
+    sk.check_sizes()
     st = sk.solve()
+    if gone := sk.collapsed():
+        raise SizeError(next(iter(gone.values())))
+    del ctx.broken[name]
     # dangling: converted geometry whose model edge has gone (SOLIDWORKS draws it brown)
     ext = [eid for eid, e in sk.entities.items() if e.get("ext")]
     dangling = [eid for eid in ext if ctx.body is None or not _ext_alive(ctx.body, sk.entities[eid]["ext"])]
