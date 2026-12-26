@@ -110,6 +110,17 @@ def test_a_preload_is_not_a_load_on_the_study(mesh, contact):
     assert r["reaction"] == pytest.approx([0, 0, 1000], abs=0.01)
 
 
+def test_the_report_and_the_result_name_a_part_that_only_just_balances(tmp_path):
+    """Pushed from both sides with 100.5 and 100.4 N, on a contact without friction."""
+    block_on_base(S.simulation_add_contact)
+    sides = {round(f["normal"][0]): f["id"] for f in S.get_topology()["faces"] if f["id"].startswith("Block") and abs(f["normal"][0]) > 0.99}
+    S.simulation_add_force(sides[-1], force=[100.5, 0, 0])
+    S.simulation_add_force(sides[1], force=[-100.4, 0, 0])
+    r = S.simulation_run(element_size=5, mesh="voxel")
+    S.simulation_report(str(tmp_path / "r"))
+    assert "Block-1 (0.1 N)" in r["warning"] and "Block-1 (0.1 N)" in (tmp_path / "r.html").read_text(encoding="utf-8")
+
+
 def test_convergence_study():
     cantilever()
     E, inertia = S.APP.doc.material["elastic_modulus"], 10 ** 4 / 12

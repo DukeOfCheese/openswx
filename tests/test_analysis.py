@@ -184,32 +184,6 @@ def test_no_penetration_contact():
     assert ux == pytest.approx(0.05 + 2 * 1000 * 10 / (200e3 * 100), rel=0.01)  # close the gap, then compress both
 
 
-def test_a_contact_study_warns_that_tipping_is_not_checked(tmp_path):
-    def study(contact):
-        S.new_part(f"Two {contact}")
-        S.create_sketch("Top")
-        S.sketch_rectangle("Sketch1", [-10, -10], [10, 10])
-        S.extrude("Sketch1", depth=5)
-        S.reference_plane("Top", offset=5)
-        S.create_sketch("Plane1")
-        S.sketch_rectangle("Sketch2", [-10, -10], [10, 10])
-        S.extrude("Sketch2", depth=5, merge=False)
-        S.set_material("AISI 1020")
-        faces = sorted((f for f in S.get_topology()["faces"] if abs(f["normal"][1]) > 0.99), key=lambda f: (f["point"][1], -f["normal"][1]))
-        bottom, lower, upper, top = [f["id"] for f in faces]
-        S.simulation_add_fixture(bottom)
-        S.simulation_add_force(top, force=[0, -100, 0])
-        if contact:
-            S.simulation_add_contact(lower, upper)
-        r = S.simulation_run(element_size=2.5, mesh="voxel")
-        S.simulation_report(str(tmp_path / "r.html"))
-        return r, (tmp_path / "r.html").read_text(encoding="utf-8")
-    r, page = study(True)
-    assert "tip over" in r["warning"] and "tip over" in page
-    r, page = study(False)
-    assert "warning" not in r and "tip over" not in page
-
-
 def test_simulation_curved_boundary_accuracy():
     # round cantilever: the finite-cell method integrates cut voxels over their inside part only
     S.new_part("Rod")

@@ -328,13 +328,16 @@ STUDY = """async () => { const block = async (name, side) => {
     const faces = (await T.run('get_topology')).result.faces;
     const face = (part, z) => faces.find((f) => f.id.startsWith(part) && Math.round(f.normal[2]) === z).id;
     await T.run('simulation_add_fixture', {face: face('Base', -1)}); await T.run('simulation_add_pressure', {face: face('Block', 1), pressure: 5});
+    for (const [x, push] of [[-1, 100.5], [1, -100.4]]) {
+        const id = faces.find((f) => f.id.startsWith('Block') && Math.round(f.normal[0]) === x).id;
+        await T.run('simulation_add_force', {face: id, force: [push, 0, 0]}); }
     await T.run('simulation_add_contact', {face1: face('Base', 1), face2: face('Block', -1)}); await app.refresh(); setTimeout(() => app.simRun()); }"""
 
 
-def test_the_warning_of_a_contact_study_can_be_read(page):
+def test_the_warning_of_a_part_that_only_just_balances_can_be_read(page):
     """Its icon had no size and took the whole width of the dialog, 479 px, with the words below out of sight."""
     page.evaluate(STUDY)
-    warning = page.get_by_role("alert").filter(has_text="tip over")
+    warning = page.get_by_role("alert").filter(has_text="Block-1 (0.1 N)")
     warning.wait_for(timeout=90000)
     for size in ({"width": 1024, "height": 600}, {"width": 1600, "height": 960}):
         page.set_viewport_size(size)
