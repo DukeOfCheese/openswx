@@ -14,8 +14,6 @@ import math
 import numpy as np
 from scipy.sparse import coo_matrix
 
-from openswx.core import integrals
-
 _CORNERS = np.array([(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
                      (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)], float)
 
@@ -744,6 +742,7 @@ def body_names(body: np.ndarray, node_region, yields: list | None) -> list[str]:
 def _build_structural_separate(body, E: float, nu: float, element_size, target_elements, regions):
     """Mesh every solid on its own grid (no shared nodes, so bodies interact only through connectors or
     contact) and merge the systems block-diagonally."""
+    from openswx.core import integrals
     from scipy.sparse import block_diag
     h = float(element_size) if element_size else (abs(integrals.volume(body)) / target_elements) ** (1 / 3)
     subs = [_build_structural(sol, E, nu, h, target_elements, _region_of(sol, regions)) for sol in body.solids()]
@@ -815,6 +814,7 @@ def _build_structural(body, E: float, nu: float, element_size, target_elements, 
     """Finite-cell voxel mesh + assembled stiffness. regions: [(solid, E factor[, density factor[, Poisson ratio]])];
     what a region leaves out is as the study's material. keep: also
     return the element matrices (Kall) and their global rows / cols, to reassemble with per-element factors."""
+    from openswx.core import integrals
     h = float(element_size) if element_size else (abs(integrals.volume(body)) / target_elements) ** (1 / 3)
     frac, flags, origin, n = voxelize(body, h)
     mask = frac > 0.0  # finite-cell method: cut cells are integrated over their inside part only
@@ -1275,6 +1275,7 @@ def _thermal_point_matrices(h, sub):
 
 def _thermal_system(body, conductivity, temperatures, heat, convection, element_size, target_elements):
     """Conduction matrix (W/K), load vector (W), convection diagonal and node data on the voxel mesh."""
+    from openswx.core import integrals
     if not conductivity:
         raise ValueError("assign a library material (with thermal conductivity) first")
     k = conductivity / 1000.0  # W/(mm K)

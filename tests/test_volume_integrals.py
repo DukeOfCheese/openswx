@@ -518,6 +518,40 @@ def test_every_missing_side_is_noticed(turn):
             assert mass_properties(open_one)["volume"] is None, (gone, turn)
 
 
+def test_half_a_ball_without_its_flat_side():
+    """Its two or three corners say nothing about how wide it is; a whole ball has its poles only."""
+    half = Sphere(10).solids()[0].intersect(Pos(0, 0, 10) * Box(40, 40, 20)).solids()[0]
+    assert mass_properties(half)["volume"] == pytest.approx(2 / 3 * math.pi * 1000)
+    for turn in ((0, 0, 0), (20, 35, 50)):
+        assert mass_properties(_faces_without(half, lambda f: f.geom_type.name == "PLANE").moved(Location((5, 6, 7), turn)))["volume"] is None
+
+
+@pytest.mark.parametrize("bent_end", [0, 1])
+def test_a_face_that_is_flat_where_it_starts(bent_end):
+    """Waves that die away towards one end: how many points a line across needs is not seen at that end. The area against
+    Gauss points between the knots all over the face, on the kernel's own derivatives."""
+    n, m, degree = 14, 3, 8
+    poles = NCollection_Array2__gp_Pnt(1, n, 1, m)
+    for i in range(n):
+        for j in range(m):
+            z = 14.0 * (-1) ** i if j == (m - 1 if bent_end else 0) else 0.0
+            poles.SetValue(i + 1, j + 1, gp_Pnt(40 * i / (n - 1), 30 * j / (m - 1), z))
+    spans = n - degree
+    surface = Geom_BSplineSurface(
+        poles, _array(NCollection_Array1__double, [float(k) for k in range(spans + 1)]), _array(NCollection_Array1__double, [0.0, 1.0]),
+        _array(NCollection_Array1__int, [degree + 1] + [1] * (spans - 1) + [degree + 1]), _array(NCollection_Array1__int, [m, m]),
+        degree, m - 1, False, False)
+    x, w = np.polynomial.legendre.leggauss(30)
+    x, w = (1 + x) / 2, w / 2
+    area = 0.0
+    for u, wu in ((k / 2 + a / 2, b / 2) for k in range(2 * spans) for a, b in zip(x, w)):
+        for v, wv in ((k / 2 + a / 2, b / 2) for k in range(2) for a, b in zip(x, w)):
+            p, du, dv = gp_Pnt(), gp_Vec(), gp_Vec()
+            surface.D1(float(u), float(v), p, du, dv)
+            area += wu * wv * du.Crossed(dv).Magnitude()
+    assert integrals.area(Face(BRepBuilderAPI_MakeFace(surface, 1e-7).Face())) == pytest.approx(area, rel=1e-6)
+
+
 def test_facets_that_share_no_edges():
     """A box and a pyramid as loose triangles: closed all the same, and exact."""
     def loose(points, triangles):

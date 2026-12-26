@@ -9,8 +9,6 @@ import math
 
 import numpy as np
 
-from openswx.core import integrals
-
 FLUIDS = {"air": {"density": 1.204, "viscosity": 1.81e-5}, "water": {"density": 998.0, "viscosity": 1.0e-3}}
 
 
@@ -20,6 +18,7 @@ def flow_study(body, direction, speed: float, fluid: str = "air", cells_across: 
     at the domain's boundary), the surface pressure coefficient Cp = 1 - (v / U)^2, the net pressure force
     (lift / side force; ideal flow gives no pressure drag) and a flat-plate skin-friction drag estimate on the
     wetted area. An estimate for a first look, not Navier-Stokes CFD."""
+    from openswx.core import integrals
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import cg
     from openswx.analysis.fea import voxelize

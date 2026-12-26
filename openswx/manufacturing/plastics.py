@@ -22,8 +22,6 @@ import math
 
 import numpy as np
 
-from openswx.core import integrals
-
 # rho (kg/m3, melt), k (W/m K), cp (J/kg K), n (power law), eta (Pa s at 1000 1/s and the reference melt
 # temperature), melt / mold / ejection / no-flow temperatures (C), b (1/K: eta ~ exp(-b (T - T_ref)))
 MATERIALS = {
@@ -118,6 +116,7 @@ def fill(body, gates: list, mat: dict, fill_time: float | None = None, max_press
          element_size: float | None = None, max_cells: int = 60000, clamp_axis: str = "Z", steps: int = 120) -> dict:
     """Fill the cavity `body` from gates ([x, y, z] points or faces). Returns the summary, the injection
     pressure history and (private) per-cell fields for plotting."""
+    from openswx.core import integrals
     from scipy.ndimage import label
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import cg, spsolve
