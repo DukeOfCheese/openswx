@@ -11,7 +11,7 @@ import os
 from build123d import Compound, Edge, Face, Location, Plane, Shape, Solid, Vector, Wire
 
 from openswx.core.features import Ctx, FeatureError, _add_surface, _compound, _material, _valid, apply_op, resolve_plane
-from openswx.core.geom import face_normal, geom_name, resolve_edge, resolve_face, vec
+from openswx.core.geom import face_normal, geom_name, own_copy, resolve_edge, resolve_face, vec
 
 AXES = {"X": Vector(1, 0, 0), "Y": Vector(0, 1, 0), "Z": Vector(0, 0, 1)}
 
@@ -482,7 +482,7 @@ def _load_part(path: str) -> tuple:
 def build_insert_part(ctx: Ctx, p: dict, name: str) -> None:
     """Insert Part (a derived part): another part file's body, placed by position / rotation (degrees about
     X, Y, Z) and optionally mirrored about a plane (Mirror Part); it follows changes to that file on rebuild."""
-    shape = _load_part_body(p["path"], ctx, name)
+    shape = own_copy(_load_part_body(p["path"], ctx, name))  # (that one is kept for the next rebuild)
     if p.get("mirror"):
         shape = shape.mirror(resolve_plane(ctx, p["mirror"]))
     rx, ry, rz = (float(v) for v in (p.get("rotation") or [0, 0, 0]))
@@ -642,7 +642,9 @@ def build_untrim_surface(ctx: Ctx, p: dict, name: str) -> None:
     out = []
     for f in _surface_source(ctx, p):
         if mode == "internal":
-            out.append(Face(f.outer_wire()))
+            whole = Face(f.outer_wire())
+            at = whole.center()  # (on a flat face, the kernel picks a side by itself: it stays the one the face has)
+            out.append(-whole if whole.normal_at(at).dot(f.normal_at(at)) < 0 else whole)
             continue
         surf = BRep_Tool.Surface_s(f.wrapped)
         u0, u1, v0, v1 = surf.Bounds()
