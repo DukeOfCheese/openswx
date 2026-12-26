@@ -129,8 +129,10 @@ corrected, large assemblies are much faster, and openswx starts with less memory
 - openswx sets much less memory aside when it starts, about 750 MB less on a computer with 16 processor threads.
   `OPENBLAS_NUM_THREADS` sets the number of maths threads yourself; the default is at most 4.
 - Large assemblies are much faster to open, mate, solve, move and undo.
+- Large assemblies draw faces and edges together per component to reduce draw calls.
 - Interference checks skip components that are too far apart to touch.
 - Selecting many faces in a large assembly is faster.
+- Picking skips distant assembly components and checks edge occlusion once per pick.
 - The degrees of freedom shown for a mated component are right also when solving turned it by one or more full turns.
 - A command is recorded in the document it changed, also when another client switches documents as it ends, and a command
   that worked is no longer reported as failed when it cannot be recorded in a macro or script.
