@@ -191,8 +191,9 @@ def compare_documents(a: str, b: str | None = None) -> dict:
             from openswx.core.geom import own_copy
             try:
                 added, removed = (own_copy(x) - own_copy(y) for x, y in ((db.body, da.body), (da.body, db.body)))
-                out["material_added_mm3"] = _solid_volume(added)
-                out["material_removed_mm3"] = _solid_volume(removed)
+                known = integrals.of(da.body).known and integrals.of(db.body).known  # (else what they differ by is not either)
+                out["material_added_mm3"] = _solid_volume(added) if known else None
+                out["material_removed_mm3"] = _solid_volume(removed) if known else None
             except Exception:  # noqa: BLE001 - a boolean the kernel cannot do: the totals below still tell
                 pass
     ma, mb = _measure(da), _measure(db)

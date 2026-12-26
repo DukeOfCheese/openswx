@@ -21,8 +21,9 @@ formats or commands; files are migrated automatically and the change is listed h
 ### Fixed
 
 - The volume, mass, surface area, centre of mass and inertia of imported solids with uneven or offset spline faces, such as
-  tubes, elbows and blends, are right. One imported tube was shown with a quarter of its volume. This also corrects weights
-  in the bill of materials, costs and simulations. Parts made of planes, cylinders and the like keep their numbers.
+  tubes, elbows and blends, are right. One imported tube was shown with a quarter of its volume. Cost estimates, the
+  sustainability report, requirements and design studies work with the right mass. Parts made of planes, cylinders and the
+  like keep their numbers.
 - When the faces of an imported body do not fit together, openswx says that its volume and mass are not known, and does
   not show a number. When they do not quite meet, it says by how much the volume can be out. The total of an assembly
   names the parts that it only holds an estimate for.

@@ -7,11 +7,14 @@ quarters of the volume, and asking it for a tolerance makes some of these worse.
 here instead, piece by piece between the knots, with the points added where they are needed.
 
 The boundary of a closed solid has two properties that cost nothing extra to check: its area vectors add up to nothing, and
-the volume is the same seen along X, Y and Z. A solid that fails has a gap, or a face that covers the wrong area, and
-its volume is not known, whatever the integrals say."""
+the volume is the same seen along X, Y and Z. A solid that fails either has a gap, or a face that covers the wrong area, and
+its volume is not known, whatever the integrals say. (Gaps that lie the same way round in every direction, such as the same
+hole in all six sides of a box, pass both.)"""
 from __future__ import annotations
 
+import hashlib
 import math
+import threading
 
 import numpy as np
 from build123d import Shape
@@ -19,21 +22,23 @@ from nanocct import TopoDS
 from nanocct.BRep import BRep_Tool
 from nanocct.BRepGProp import BRepGProp
 from nanocct.BRepTools import BRepTools
-from nanocct.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_ElementarySurface, Geom_OffsetSurface,
+from nanocct.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_ElementarySurface, Geom_OffsetSurface, Geom_Plane,
                           Geom_RectangularTrimmedSurface, Geom_SurfaceOfLinearExtrusion, Geom_SurfaceOfRevolution)
+from nanocct.Geom2d import Geom2d_BSplineCurve, Geom2d_Line, Geom2d_TrimmedCurve
 from nanocct.GProp import GProp_GProps
 from nanocct.gp import gp_Pnt, gp_Pnt2d, gp_Vec, gp_Vec2d
 from nanocct.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID
 from nanocct.TopExp import TopExp_Explorer
 from nanocct.TopLoc import TopLoc_Location
 
+SMOOTH = 1e-7  # of the same: how small the fourth and fifth waves along a piece must be to take its six points as enough
 TOLERANCE = 1e-8  # of a face's own area (times its distance, for the volume): when a piece is fine enough
 EXACT, KNOWN = 0.001, 0.01  # how far the volumes seen along X, Y and Z may lie apart, as a part of the volume, before
 #                             that is said, and before the volume counts as not known
-ORDERS = (4, 6, 9, 13, 19, 28)  # Gauss points across one span of the surface: the first that agrees with the next
+ORDERS = (3, 4, 6, 9, 13, 19, 28)  # Gauss points across one span of the surface: the first that agrees with the next
 ALONG = 6  # Gauss points along one piece of the boundary
 DEEPEST = 12  # times a piece of the boundary is halved
-BUDGET = 3_000_000  # surface points for one face
+BUDGET = 3_000_000  # surface points for one face, or three times those of the first go
 CHUNK = 256  # spans worked out in one go: more of them no longer fit in the processor's cache
 _PAIRS = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
 
@@ -143,19 +148,41 @@ def area(shape: Shape) -> float:
     return sum((face_area(f) for f in _explore(shape.wrapped, TopAbs_FACE)), 0.0)
 
 
-_KEPT: dict = {}  # hash -> (solid where it was made, its integrals): the last ones worked out piece by piece
+class _Kept:
+    """The last `most` things worked out piece by piece, by key. For several threads."""
+
+    def __init__(self, most: int):
+        self.most, self.items, self.lock = most, {}, threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            return self.items.get(key)
+
+    def put(self, key, value) -> None:
+        with self.lock:
+            self.items.pop(key, None)
+            while len(self.items) >= self.most:
+                self.items.pop(next(iter(self.items)))
+            self.items[key] = value
+
+    def clear(self) -> None:
+        with self.lock:
+            self.items.clear()
+
+
+_KEPT = _Kept(64)  # hash -> (solid where it was made, its integrals)
+_FACES = _Kept(256)  # `_same_face` -> what `_pieced` said: an edit elsewhere on the part leaves a dense face as it was
 
 
 def of_solid(solid, kept: dict | None = None) -> Integrals:
     """The integrals of one TopoDS solid."""
     home = solid.Located(TopLoc_Location())
     key, out = hash(home), None
-    for store in (_KEPT, kept or {}):
-        if key in store and store[key][0].IsSame(home):
-            was, out = store[key]
-            if was.Orientation() != home.Orientation():  # (kept from the same solid turned inside out)
-                out = Integrals(-out.volume, out.area, -out.first, -out.second, out.apart)
-            break
+    hit = next((h for h in (_KEPT.get(key), (kept or {}).get(key)) if h is not None and h[0].IsSame(home)), None)
+    if hit is not None:
+        was, out = hit
+        if was.Orientation() != home.Orientation():  # (kept from the same solid turned inside out)
+            out = Integrals(-out.volume, out.area, -out.first, -out.second, out.apart)
     if out is None:
         plain = _all_plain(home)
         if plain and kept is None:
@@ -164,9 +191,7 @@ def of_solid(solid, kept: dict | None = None) -> Integrals:
         if kept is not None:
             kept[key] = home, out
         if not plain:
-            while len(_KEPT) >= 64:
-                _KEPT.pop(next(iter(_KEPT)), None)
-            _KEPT[key] = home, out
+            _KEPT.put(key, (home, out))
     return out.placed(solid.Location())
 
 
@@ -183,7 +208,7 @@ def _by_kernel(solid) -> Integrals:
 
 def _by_pieces(solid) -> Integrals:
     box = _corner_box(solid)
-    ref = box.mean(axis=0)
+    size, ref = float(np.linalg.norm(np.ptp(box, axis=0))), _middle(box)
     total, unfinished = np.zeros(16), 0.0
     for f in _explore(solid, TopAbs_FACE):
         got, left = _face(TopoDS.Face(f), ref)
@@ -195,8 +220,9 @@ def _by_pieces(solid) -> Integrals:
     for k, (i, j) in enumerate(_PAIRS):
         second[i, j] = second[j, i] = total[10 + k]
     cross = np.outer(first, ref)
+    gap = float(np.linalg.norm(total[1:4])) * size / 6  # (the volume between the middle and a hole of that area at the outside)
     return Integrals(v, float(total[0]), first + v * ref, second + cross + cross.T + v * np.outer(ref, ref),
-                     float(np.ptp(total[4:7])) + unfinished * float(np.linalg.norm(np.ptp(box, axis=0))))
+                     max(float(np.ptp(total[4:7])), gap) + unfinished * size)
 
 
 def face_area(face) -> float:
@@ -206,7 +232,7 @@ def face_area(face) -> float:
         a = GProp_GProps()
         BRepGProp.SurfaceProperties_s(face, a)
         return a.Mass()
-    return float(_face(face, _corner_box(face).mean(axis=0))[0][0])
+    return float(_face(face, _middle(_corner_box(face)))[0][0])
 
 
 def _corner_box(shape) -> np.ndarray:
@@ -218,6 +244,13 @@ def _corner_box(shape) -> np.ndarray:
         return np.zeros((2, 3))
     lo, hi = box.CornerMin(), box.CornerMax()
     return np.array([[lo.X(), lo.Y(), lo.Z()], [hi.X(), hi.Y(), hi.Z()]])
+
+
+def _middle(box) -> np.ndarray:
+    """A point near the middle of a box, the same one after most edits (see _FACES)."""
+    size = float(np.linalg.norm(np.ptp(box, axis=0)))
+    step = 2.0 ** math.floor(math.log2(size / 8)) if size > 0 else 1.0
+    return np.round(box.mean(axis=0) / step) * step
 
 
 def _explore(shape, kind, *avoid):
@@ -262,14 +295,13 @@ def _bare(surface):
     return surface
 
 
-def _knots(curve) -> tuple[np.ndarray, np.ndarray, float | None]:
-    """(knots, which of them are corners, period) of a 2D or 3D curve; no knots when it is all one piece."""
+def _knots(curve) -> tuple[np.ndarray, float | None]:
+    """(knots, period) of a 2D or 3D curve; no knots when it is all one piece."""
     while hasattr(curve, "BasisCurve"):  # (trimmed and offset curves)
         curve = curve.BasisCurve()
     if not hasattr(curve, "Multiplicities"):
-        return np.zeros(0), np.zeros(0, bool), None
-    return (np.array(curve.Knots(), float), np.array(curve.Multiplicities()) >= curve.Degree(),
-            curve.Period() if curve.IsPeriodic() else None)
+        return np.zeros(0), None
+    return np.array(curve.Knots(), float), curve.Period() if curve.IsPeriodic() else None
 
 
 def _surface_knots(surface) -> tuple[tuple, tuple]:
@@ -281,9 +313,9 @@ def _surface_knots(surface) -> tuple[tuple, tuple]:
         return ((np.array(surface.UKnots(), float), surface.UPeriod() if surface.IsUPeriodic() else None),
                 (np.array(surface.VKnots(), float), surface.VPeriod() if surface.IsVPeriodic() else None))
     if isinstance(surface, Geom_SurfaceOfLinearExtrusion):
-        return _knots(surface.BasisCurve())[::2], none
+        return _knots(surface.BasisCurve()), none
     if isinstance(surface, Geom_SurfaceOfRevolution):
-        return none, _knots(surface.BasisCurve())[::2]
+        return none, _knots(surface.BasisCurve())
     return none, none
 
 
@@ -320,19 +352,101 @@ def _gauss(n: int):
     return _GAUSS[n]
 
 
+def _flat(face, ref) -> np.ndarray | None:
+    """`_face` of a flat face with straight edges, exactly: triangles from its first corner to each edge."""
+    location = TopLoc_Location()
+    surface = _bare(BRep_Tool.Surface_s(face, location))
+    if not isinstance(surface, Geom_Plane):
+        return None
+    ends = []
+    for curve, a, b, sign in _boundary(face):
+        while isinstance(curve, Geom2d_TrimmedCurve):
+            curve = curve.BasisCurve()
+        if not isinstance(curve, Geom2d_Line):
+            return None
+        p, q = curve.Value(a), curve.Value(b)
+        ends.append((p.X(), p.Y(), q.X(), q.Y()) if sign > 0 else (q.X(), q.Y(), p.X(), p.Y()))
+    if not ends:
+        return None
+    m, t = _matrix(location)
+    at = surface.Position()
+    o, x, y = (np.array([p.X(), p.Y(), p.Z()]) for p in (at.Location(), at.XDirection(), at.YDirection()))
+    axes = np.array([x, y]) @ m.T
+    n = np.cross(*axes) * (1 if np.linalg.det(m) > 0 else -1)
+    ends = np.array(ends)
+    a, b = ends[:, :2] - ends[0, :2], ends[:, 2:] - ends[0, :2]
+    areas = (a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]) / 2
+    corner = m @ o + t - ref + ends[0, :2] @ axes
+    corners = np.stack([np.broadcast_to(corner, (len(a), 3)), corner + a @ axes, corner + b @ axes], axis=1)
+    middle = corners.sum(axis=1)
+    out, flux = np.empty(16), corner @ n
+    out[0], out[1:4] = areas.sum() * np.linalg.norm(n), areas.sum() * n
+    first = areas @ middle / 3
+    second = (np.einsum("t,tki,tkj->ij", areas, corners, corners) + np.einsum("t,ti,tj->ij", areas, middle, middle)) / 12
+    out[4:7], out[7:10] = first * n, first * flux / 4
+    out[10:] = [second[i, j] * flux / 5 for i, j in _PAIRS]
+    if face.Orientation() == TopAbs_REVERSED:
+        out[1:] = -out[1:]
+    return out
+
+
 def _face(face, ref) -> tuple[np.ndarray, float]:
+    """`_pieced`, by a shorter way where there is one."""
+    flat = _flat(face, ref)
+    if flat is not None:
+        return flat, 0.0
+    key = _same_face(face, ref)
+    hit = _FACES.get(key) if key else None
+    if hit is None:
+        hit = _pieced(face, ref)
+        if key:
+            _FACES.put(key, hit)
+    return hit
+
+
+def _same_face(face, ref) -> bytes | None:
+    """What a dense spline face is made of, as a digest: a boolean makes a new face of one it leaves alone. None for the
+    others, which take no time."""
+    location = TopLoc_Location()
+    surface, offset = _bare(BRep_Tool.Surface_s(face, location)), 0.0
+    if isinstance(surface, Geom_OffsetSurface):
+        surface, offset = _bare(surface.BasisSurface()), surface.Offset()
+    if not isinstance(surface, Geom_BSplineSurface) or surface.NbUKnots() * surface.NbVKnots() < 1000:
+        return None
+    edges = []
+    for curve, a, b, sign in _boundary(face):
+        while isinstance(curve, Geom2d_TrimmedCurve):
+            curve = curve.BasisCurve()
+        if isinstance(curve, Geom2d_BSplineCurve):
+            poles = [curve.Pole(i) for i in range(1, curve.NbPoles() + 1)]
+            made = [curve.Degree(), curve.IsPeriodic(), *curve.Knots(), *curve.Multiplicities(), *(p.X() for p in poles),
+                    *(p.Y() for p in poles), *(curve.Weight(i) for i in range(1, len(poles) + 1))]
+        elif isinstance(curve, Geom2d_Line):
+            made = [c for p in (curve.Value(a), curve.Value(b)) for c in (p.X(), p.Y())]
+        else:
+            return None
+        edges.append(np.array([len(made), a, b, sign, *made], float).tobytes())
+    h = hashlib.sha256(b"".join(sorted(edges)))
+    for part in (*_matrix(location), ref, [offset, face.Orientation() == TopAbs_REVERSED, *surface.Bounds(), surface.UDegree(),
+                 surface.VDegree(), surface.IsUPeriodic(), surface.IsVPeriodic()], surface.UKnots(), surface.VKnots(),
+                 surface.UMultiplicities(), surface.VMultiplicities(), surface.Poles(),
+                 surface.WeightsArray() if surface.IsURational() or surface.IsVRational() else []):
+        h.update(np.array(part, float).tobytes() + b"|")
+    return h.digest()
+
+
+def _pieced(face, ref) -> tuple[np.ndarray, float]:
     """A face's share, about `ref`: [area, area vector (3), volume seen along x, y, z (3), first moments (3), second
     moments (6)], and the area that was still in doubt when the points ran out.
 
     By Green's theorem: the integral over the face is that along its boundary of G dv, where G(u, v) is the integral of the
-    surface from u0 to u. Across, the points lie between the surface's knots; along, a piece of the boundary is halved until
-    its halves add up to it."""
+    surface from u0 to u. Across, the points lie between the surface's knots; along, a piece of the boundary, which holds no
+    knot, is halved until it is smooth or its halves add up to it."""
     location = TopLoc_Location()
     surface = BRep_Tool.Surface_s(face, location)
     edges = _boundary(face)
     u0, u1, v0, v1 = ends = BRepTools.UVBounds_s(face)
     if not edges:  # a whole closed surface, stored without edges
-        from nanocct.Geom2d import Geom2d_Line
         from nanocct.gp import gp_Dir2d
         edges = [(Geom2d_Line(gp_Pnt2d(u1, 0.0), gp_Dir2d(0.0, 1.0)), v0, v1, 1)]
     lines = [_between(knots, period, *ends[2 * i:2 * i + 2]) for i, (knots, period) in enumerate(_surface_knots(surface))]
@@ -342,23 +456,33 @@ def _face(face, ref) -> tuple[np.ndarray, float]:
     pieces = [(k, a, b) for k, e in enumerate(edges) for a, b in _pieces(e, lines, (u1 - u0, v1 - v0), turned)]
     out, left = np.zeros(16), 0.0
     if pieces:
-        whole = sampler.along(edges, pieces, start=True)
+        whole, waves = sampler.along(edges, pieces, start=True)
+        budget = max(BUDGET, 3 * sampler.used)
         size = max(float(np.abs(whole[:, 0]).sum()), 1e-300)
         scale = size * _powers(max(sampler.reach, 1e-300))
         for depth in range(DEEPEST + 1):
+            rough = (waves / scale).max(axis=1) > SMOOTH
+            out += whole[~rough].sum(axis=0)
+            if not rough.any():
+                break
+            if sampler.used > budget:
+                left = float((waves[rough] / scale).max(axis=1).sum()) * size
+                out += whole[rough].sum(axis=0)
+                break
+            pieces, whole = [p for p, r in zip(pieces, rough) if r], whole[rough]
             halves = [(k, *ab) for k, a, b in pieces for ab in ((a, (a + b) / 2), ((a + b) / 2, b))]
-            got = sampler.along(edges, halves)
+            got, waves = sampler.along(edges, halves)
             both = got[::2] + got[1::2]
             off = (np.abs(both - whole) / scale).max(axis=1)
             rough = off > TOLERANCE
-            if depth == DEEPEST or sampler.used > BUDGET:
+            if depth == DEEPEST:
                 left = float(off[rough].sum()) * size
                 rough[:] = False
             out += both[~rough].sum(axis=0)
             if not rough.any():
                 break
             again = np.repeat(rough, 2)
-            pieces, whole = [h for h, r in zip(halves, again) if r], got[again]
+            pieces, whole, waves = [h for h, r in zip(halves, again) if r], got[again], waves[again]
     if turned:  # (the boundary then runs the other way round, and so does the normal: only the area sees one of the two)
         out[0] = -out[0]
     if face.Orientation() == TopAbs_REVERSED:
@@ -371,11 +495,9 @@ def _powers(reach: float) -> np.ndarray:
 
 
 def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
-    """An edge cut at its corners and where it crosses the surface's knots; none for one that runs straight across."""
+    """An edge cut at its knots and where it crosses the surface's; none for one that runs straight across."""
     curve, a, b, _ = edge
-    knots, corners, period = _knots(curve)
-    if len(knots) > 40:  # (a finely fitted curve: its other knots are too smooth to matter)
-        knots = knots[corners]
+    knots, period = _knots(curve)
     cuts = np.concatenate([[a], _between(knots, period, a, b), [b]])
     ts = np.unique((cuts[:-1, None] + np.diff(cuts)[:, None] * np.linspace(0, 1, max(9, 200 // len(cuts)))).ravel())
     p = gp_Pnt2d()
@@ -399,6 +521,8 @@ def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
                 else:
                     hi = mid
             found.append((lo + hi) / 2)
+        on = np.pad(side == 0, ((1, 1), (0, 0)), constant_values=True)  # (a point that lies on a knot shows no change of side)
+        found += ts[(on[1:-1] & ~(on[:-2] & on[2:])).any(axis=1)].tolist()
     cuts = np.unique(np.concatenate([cuts, found]))
     cuts = cuts[np.concatenate([[True], np.diff(cuts) > 1e-12 * (b - a)])]
     return list(zip(cuts[:-1].tolist(), cuts[1:].tolist()))
@@ -416,8 +540,9 @@ class _Sampler:
         self.limits = [(-np.inf, np.inf) if turns else ends
                        for turns, ends in ((surface.IsUPeriodic(), (a, b)), (surface.IsVPeriodic(), (c, d)))]
 
-    def along(self, edges, pieces, start=False) -> np.ndarray:
-        """The integral of G dv along each piece."""
+    def along(self, edges, pieces, start=False) -> tuple[np.ndarray, np.ndarray]:
+        """The integral of G dv along each piece, and the size of G's fourth and fifth Legendre waves in it (the points are
+        exact far beyond them)."""
         x, w = _gauss(ALONG)
         p, d = gp_Pnt2d(), gp_Vec2d()
         nodes = []
@@ -431,7 +556,9 @@ class _Sampler:
             np.clip(nodes[:, axis], lo, hi, out=nodes[:, axis])
         if start:
             self._choose(nodes)
-        return self._across(nodes[:, 0], nodes[:, 1], nodes[:, 2], self.order).reshape(len(pieces), ALONG, 16).sum(axis=1)
+        got = self._across(nodes[:, 0], nodes[:, 1], nodes[:, 2], self.order).reshape(len(pieces), ALONG, 16)
+        waves = [np.abs(np.einsum("pkc,k->pc", got, np.polynomial.legendre.Legendre.basis(k)(x))) for k in (4, 5)]
+        return got.sum(axis=1), np.maximum(*waves)
 
     def _choose(self, nodes):
         """How many points a span needs, from the two nodes that reach furthest."""
@@ -447,8 +574,36 @@ class _Sampler:
         self.order = ORDERS[-1]
 
     def _across(self, u, v, weight, order) -> np.ndarray:
+        """The integral of the integrands from the first break to each u, at v, times `weight`."""
+        full = np.maximum(np.searchsorted(self.breaks, u, side="right") - 1, 0)  # spans that lie before u as a whole
+        if self.spline is None or full.max(initial=0) < 4:
+            return self._spans(u, v, weight, order, self.breaks)
+        # the points in whole spans are the same for every v, so the spline's poles are summed along v once for each line
         x, w = _gauss(order)
-        lo = np.broadcast_to(self.breaks, (len(u), len(self.breaks)))
+        lo, half = self.breaks[:-1], np.diff(self.breaks) / 2
+        us = lo[:, None] + half[:, None] * (1 + x)
+        out = np.zeros((len(u), 16))
+        lines = np.argsort(-full, kind="stable")
+        lines = lines[full[lines] > 0]
+        while len(lines):
+            spans = int(full[lines[0]])
+            part, lines = np.split(lines, [max(1, CHUNK // spans)])
+            rows = self.spline.lines(us[:spans], v[part])
+            if rows is None:
+                return self._spans(u, v, weight, order, self.breaks)
+            self.used += len(rows)
+            got = self._integrands(rows).reshape(len(part), spans, order, 16)
+            got = np.einsum("lsoc,o->lsc", got, w) * half[:spans, None]
+            got[np.arange(spans) >= full[part][:, None]] = 0.0
+            out[part] = got.sum(axis=1) * weight[part][:, None]
+        for k in np.unique(full):  # (and the rest, up to u)
+            at = np.nonzero(full == k)[0]
+            out[at] += self._spans(u[at], v[at], weight[at], order, self.breaks[k:k + 1])
+        return out
+
+    def _spans(self, u, v, weight, order, breaks) -> np.ndarray:
+        x, w = _gauss(order)
+        lo = np.broadcast_to(breaks, (len(u), len(breaks)))
         hi = np.concatenate([lo[:, 1:], np.full((len(u), 1), np.inf)], axis=1)
         hi = np.minimum(hi, u[:, None])
         hi[:, 1:] = np.maximum(hi[:, 1:], lo[:, 1:])  # (the first span may run backwards: a boundary just before u0)
@@ -480,6 +635,9 @@ class _Sampler:
                     d1(u, v, p, a, b)
                 rows.append((p.X(), p.Y(), p.Z(), a.X(), a.Y(), a.Z(), b.X(), b.Y(), b.Z()))
             rows = np.array(rows)
+        return self._integrands(rows)
+
+    def _integrands(self, rows) -> np.ndarray:
         at = rows[:, :3] @ self.m.T + self.shift
         n = np.cross(rows[:, 3:6] @ self.m.T, rows[:, 6:] @ self.m.T)
         if np.linalg.det(self.m) < 0:
@@ -560,9 +718,20 @@ class _Spline:
         iv, bv = self._basis(1, vs[:, None], most)
         poles = self.poles[(iu[:, None] + np.arange(bu[0].shape[2]))[:, :, None], (iv[:, None] + np.arange(bv[0].shape[2]))[:, None]]
         rows = [np.einsum("rpqc,rq->rpc", poles, b[:, 0]) for b in bv]
+        return self._points(lambda a, b: (bu[a] @ rows[b]).reshape(-1, 4))
 
-        def at(a, b):
-            return (bu[a] @ rows[b]).reshape(-1, 4)
+    def lines(self, us, vs) -> np.ndarray | None:
+        """`d1` at every point of `us` (each row in one span) for each of `vs`: by v, then by row."""
+        most = 2 if self.offset else 1
+        iu, bu = self._basis(0, us, most)
+        iv, bv = self._basis(1, vs[:, None], most)
+        first, last = iu.min(), iu.max() + bu[0].shape[2]
+        poles = self.poles[first:last][:, iv[:, None] + np.arange(bv[0].shape[2])]
+        rows = [np.einsum("plqc,lq->lpc", poles, b[:, 0])[:, (iu - first)[:, None] + np.arange(bu[0].shape[2])] for b in bv]
+        return self._points(lambda a, b: (bu[a] @ rows[b]).reshape(-1, 4))
+
+    def _points(self, at) -> np.ndarray | None:
+        """From the sums over the poles, `at(derivatives along u, along v)`."""
         h, hu, hv = at(0, 0), at(1, 0), at(0, 1)
         w = h[:, 3:]
         s = h[:, :3] / w

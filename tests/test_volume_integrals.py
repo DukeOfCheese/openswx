@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 import pytest
-from build123d import Box, Cylinder, Edge, Face, Location, Shape, Solid, Vector, Wire
+from build123d import Box, Cylinder, Edge, Face, Location, Pos, Rot, Shape, Solid, Sphere, Vector, Wire
 from nanocct import TopoDS
 from nanocct.BRep import BRep_Builder
 from nanocct.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid,
@@ -14,6 +14,7 @@ from nanocct.Geom import Geom_BSplineCurve, Geom_BSplineSurface, Geom_Circle, Ge
 from nanocct.GeomAbs import GeomAbs_C2
 from nanocct.GeomConvert import GeomConvert
 from nanocct.GeomFill import GeomFill_Pipe
+from nanocct.BRepPrimAPI import BRepPrimAPI_MakePrism
 from nanocct.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
 from nanocct.NCollection import (NCollection_Array1__double, NCollection_Array1__gp_Pnt, NCollection_Array1__int,
                                  NCollection_Array2__double, NCollection_Array2__gp_Pnt)
@@ -283,6 +284,7 @@ def test_two_models_with_unknown_volumes_are_not_called_the_same():
     got = S.compare_documents("One", "One")
     assert got["identical"] and got["measures"]["volume"] == {"a": None, "b": None}
     assert "not known" in got["measures"]["warning"]["a"]
+    assert got.get("material_added_mm3") is got.get("material_removed_mm3") is None
 
 
 def test_the_window_opens_an_assembly_without_waiting_for_its_volume(monkeypatch):
@@ -339,3 +341,119 @@ def test_only_a_blend_between_closed_edges_is_made_longer(fins, rings):
         for k, fin in enumerate(loop):
             nodes[fin] = (17, {"forward": loop[(k + 1) % len(loop)], "edge": 30})
     assert _Builder._between_rings(SimpleNamespace(nodes=nodes, node=nodes.get), 5) is rings
+
+
+@pytest.mark.parametrize("at", [15.3, 28.2, 50.0, 85.7])
+def test_a_notch_in_an_outline_of_many_pieces(at):
+    """The top edge of a 100 x 20 x 5 block is one spline of 99 pieces, with a notch 8 wide and 4 deep in one place. Its
+    corners are knots of full multiplicity, the others are not."""
+    across, deep = 8.0, 4.0
+    corners = [(100.0, 20.0), (at + across / 2, 20.0), (at + across / 2, 20 - deep), (at - across / 2, 20 - deep), (at - across / 2, 20.0), (0.0, 20.0)]
+    poles, knots, mults = [corners[0]], [0.0], [4]
+    for (x0, y0), (x1, y1), pieces in zip(corners, corners[1:], (47, 1, 3, 1, 47)):
+        for k in range(pieces):
+            poles += [(x0 + (x1 - x0) * (k + t / 3) / pieces, y0 + (y1 - y0) * (k + t / 3) / pieces) for t in (1, 2, 3)]
+            knots.append(knots[-1] + 1)
+            mults.append(3 if k == pieces - 1 else 2)
+            if k < pieces - 1:  # (C1 there: the pole at the knot is the middle of its neighbours, and falls out)
+                poles.pop()
+    mults[-1] = 4
+    curve = Geom_BSplineCurve(_array(NCollection_Array1__gp_Pnt, [gp_Pnt(x, y, 0.0) for x, y in poles]),
+                              _array(NCollection_Array1__double, knots), _array(NCollection_Array1__int, mults), 3)
+    top = Edge(BRepBuilderAPI_MakeEdge(curve).Edge())
+    front = Face(Wire([top, Edge.make_line((0, 20), (0, 0)), Edge.make_line((0, 0), (100, 0)), Edge.make_line((100, 0), (100, 20))]))
+    solid = Solid.extrude(front, Vector(0, 0, 5))
+    got = mass_properties(solid)
+    assert got["volume"] == pytest.approx(5 * (2000 - across * deep), rel=1e-9) and "warning" not in got
+    assert integrals.area(front) == pytest.approx(2000 - across * deep, rel=1e-9)  # (what face_info and measure show)
+
+
+def _faces_without(solid, left_out):
+    b, shell, out = BRep_Builder(), TopoDS_Shell(), TopoDS_Solid()
+    b.MakeShell(shell)
+    for f in solid.faces():
+        if not left_out(f):
+            b.Add(shell, f.wrapped)
+    b.MakeSolid(out)
+    b.Add(out, shell)
+    return Solid(out)
+
+
+def test_a_gap_that_looks_the_same_along_x_y_and_z():
+    """The volumes seen along the three axes agree with each other for these, and are wrong."""
+    cube = Solid.make_box(10, 10, 10)
+    corner = _faces_without(cube, lambda f: max(tuple(f.center())) > 9.9)
+    octant = (Sphere(10) & Pos(5, 5, 5) * Box(10, 10, 10)).solids()[0]
+    ball = _faces_without(octant, lambda f: min(tuple(f.center())) > 1)
+    big = Solid.make_box(20, 20, 20)
+    cut = Solid.extrude(Face(Wire.make_polygon([(20, 20, 14), (20, 14, 20), (14, 20, 20)])), Vector(10, 10, 10))
+    chamfered = _faces_without((big - cut).solids()[0], lambda f: min(tuple(f.normal_at())) > 0.5)
+    for solid, faces in ((corner, 3), (ball, 3), (chamfered, 6)):
+        assert len(solid.faces()) == faces
+        got = mass_properties(solid)
+        assert got["volume"] is None and "not known" in got["warning"]
+
+
+def test_facets_that_share_no_edges():
+    """A box and a pyramid as loose triangles: closed all the same, and exact."""
+    def loose(points, triangles):
+        b, shell, out = BRep_Builder(), TopoDS_Shell(), TopoDS_Solid()
+        b.MakeShell(shell)
+        for t in triangles:
+            b.Add(shell, Face(Wire.make_polygon([points[i] for i in t])).wrapped)
+        b.MakeSolid(out)
+        b.Add(out, shell)
+        return Solid(out)
+    base = [(3, 4, 5), (9, 4, 5), (9, 10, 5), (3, 10, 5), (6, 7, 14)]
+    got = mass_properties(loose(base, [(0, 2, 1), (0, 3, 2), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)]), 1e6)
+    m = 6 * 6 * 9 / 3
+    assert got["volume"] == pytest.approx(m, rel=1e-12) and "warning" not in got
+    assert got["surface_area"] == pytest.approx(36 + 4 * 6 * math.hypot(9, 3) / 2, rel=1e-12)
+    assert got["center_of_mass"] == pytest.approx([6, 7, 5 + 9 / 4], rel=1e-12)
+    side = m * (6 * 6 / 20 + 3 * 81 / 80)
+    assert np.array(got["inertia_at_com"]) == pytest.approx(np.diag([side, side, m * 36 / 10]), rel=1e-9, abs=1e-7)
+
+
+def _wavy(n, length=100.0, height=20.0, deep=1.5):
+    """A block whose top is a dense surface: a wave along X, straight along Y. Its volume is a sum over the spline itself."""
+    knots = [0.0] * 3 + np.linspace(0, 1, n - 2).tolist() + [1.0] * 3
+    middle = [sum(knots[i + 1:i + 4]) / 3 for i in range(n)]
+    z = [height + deep * math.sin(25 * m) for m in middle]
+    poles = NCollection_Array2__gp_Pnt(1, n, 1, n)
+    for i in range(n):
+        for j in range(n):
+            poles.SetValue(i + 1, j + 1, gp_Pnt(length * middle[i], length * middle[j], z[i]))
+    k, m = _array(NCollection_Array1__double, sorted(set(knots))), _array(NCollection_Array1__int, [4] + [1] * (n - 4) + [4])
+    top = BRepBuilderAPI_MakeFace(Geom_BSplineSurface(poles, k, k, m, m, 3, 3, False, False), 1e-6).Face()
+    thick = 15.0
+    solid = Shape.cast(BRepPrimAPI_MakePrism(top, gp_Vec(0, 0, -thick)).Shape()).solids()[0]
+    return solid, length * length * thick
+
+
+def test_a_dense_face_is_worked_out_once(monkeypatch):
+    solid, want = _wavy(60)
+    integrals._FACES.clear()
+    assert abs(integrals.volume(solid)) == pytest.approx(want, rel=1e-9)
+    real, dense = integrals._pieced, []
+
+    def counted(face, ref):
+        dense.append(integrals._same_face(face, ref) is not None)
+        return real(face, ref)
+    monkeypatch.setattr(integrals, "_pieced", counted)
+    drilled = (solid - Pos(50, 0, 10) * Rot(90, 0, 0) * Cylinder(2, 20)).solids()[0]
+    assert abs(integrals.volume(drilled)) == pytest.approx(want - math.pi * 4 * 10, rel=1e-7)
+    assert dense and not any(dense)
+    moved = (Pos(0, 0, 500) * solid).solids()[0]
+    assert abs(integrals.volume(moved)) == pytest.approx(want, rel=1e-9)
+
+
+def test_several_threads_at_once():
+    from concurrent.futures import ThreadPoolExecutor
+    kept = integrals._Kept(3)
+
+    def use(i):
+        kept.put(i % 7, i)
+        got = kept.get(i % 5)
+        return got is None or got % 7 == i % 5
+    with ThreadPoolExecutor(8) as pool:
+        assert all(pool.map(use, range(20_000))) and len(kept.items) == 3
