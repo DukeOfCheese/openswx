@@ -25,7 +25,8 @@ import tempfile
 
 import numpy as np
 
-from openswx.core import integrals
+# The mesher's process imports this module and then Netgen, which has an OpenCASCADE of its own: importing openswx's
+# here (openswx.core) crashes Netgen on macOS.
 
 # Netgen's node order: tetrahedron corners 0-3, then the edges (0,1) (0,2) (0,3) (1,2) (1,3) (2,3);
 # 6-node triangles: corners 0-2, then the edges (1,2) (0,2) (0,1).
@@ -140,6 +141,7 @@ def mesh_body(body, element_size: float | None = None, target_elements: int = 12
         raise ValueError("the tetrahedral mesher is not installed (pip install netgen-mesher)")
     from build123d import export_step
 
+    from openswx.core import integrals
     from openswx.exchange.file_check import readable
     vol = abs(integrals.volume(body))  # (it only sets a size: near enough also where it is not known)
     # a regular tetrahedron of edge h has volume h^3 / (6 sqrt 2); Netgen's graded meshes run about twice as fine
@@ -281,6 +283,7 @@ class Model:
         solids = body.solids() if separate else []
         self.solids = solids if len(solids) > 1 else []
         if len(solids) > 1:  # each body meshed on its own: touching faces keep their own nodes (contact, bolts)
+            from openswx.core import integrals
             h = float(element_size) if element_size else (abs(integrals.volume(body)) * 2.0 / (target_elements * 0.1179)) ** (1 / 3)
             parts = [mesh_body(s, h) for s in solids]
             off = np.cumsum([0] + [len(p["points"]) for p in parts[:-1]])
