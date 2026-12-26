@@ -18,6 +18,9 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
+  This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
+  way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.
 - An agent's files get an ending that belongs to their format, and an agent cannot change a file's ending when it
   renames it. G-code can end in .nc, .ngc, .gcode, .tap, .cnc, .txt and a few others. Your own exports are not limited.
 - Agent permissions and the agent workspace cover commands, batches, jobs and the files documents name. An open
@@ -115,7 +118,6 @@ formats or commands; files are migrated automatically and the change is listed h
 - Interference checks, section views, drawings, comparing documents, assembly cuts and inserted parts no longer change the
   parts they use. After an interference check of two nearly coinciding parts, the next feature could lose most of a part,
   and a second check could give another answer.
-- Untrim Surface keeps the side the face had. It sometimes turned the surface over, so a Thicken went the other way.
 - More SOLIDWORKS parts keep their editable features when they open, and some open in seconds instead of minutes.
 - openswx sets much less memory aside when it starts, about 750 MB less on a computer with 16 processor threads.
   `OPENBLAS_NUM_THREADS` sets the number of maths threads yourself; the default is at most 4.
