@@ -67,6 +67,8 @@ def build_windows(ver: str, zip_too: bool) -> None:
     app = DIST / "openswx"
     if not (app / "openswx.exe").exists():
         raise SystemExit(f"no app build at {app}")
+    for name in ("LICENSE", "NOTICE"):  # (for the zip; openswx.iss leaves these copies out and installs its own)
+        shutil.copy(ROOT / name, app / f"{name}.txt")
     iscc = next((p for p in ISCC if p.exists()), None)
     if iscc:
         build_launchers(ver)

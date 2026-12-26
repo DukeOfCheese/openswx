@@ -8,47 +8,15 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
-- **Files on network shares.** When a file uses parts on a network share you have not allowed, openswx asks first: open
-  it without them, load them once, or always allow the share. When an AI agent asks for such a file, a notice in the
-  openswx window waits for your answer. User Settings lists the shares you have used or allowed, and removes them.
-- An agent that wants to read or write on a network share you have not used or allowed waits for your answer too.
-  What you refuse stays refused until you allow it or restart openswx.
-- `S.run_as_user()` marks a Python script as your own and can answer for network shares (see docs/scripts.md).
-- `openswx token --page` prints the whole link to the openswx page.
 - A SOLIDWORKS part opens with the material, the density and the colours saved in it, also inside an assembly. Its mass
   is worked out with that density.
 
 ### Changed
 
-- An agent's files get an ending that belongs to their format, and an agent cannot change a file's ending when it
-  renames it. G-code can end in .nc, .ngc, .gcode, .tap, .cnc, .txt and a few others. Your own exports are not limited.
-- Agent permissions and the agent workspace cover commands, batches, jobs and the files documents name. An open
-  document is shared with the agent, with the parts it uses once you have opened or edited it yourself.
-- Exported scripts hold only openswx commands and their values.
-- A STEP assembly made of several files is read with the part files in its own folder or below. It opens without those
-  that are missing, and a warning lists them. A file that names parts anywhere else is refused.
-- An agent's script does not replace a Python file that openswx did not write.
-- Assemblies more than 100 deep inside each other are refused with a message that says so.
-- The link to the openswx page has a key of its own. Open openswx as usual, or with the full link it prints; a script
-  that only sends the token counts as an agent.
-- Very large compressed files, and SOLIDWORKS assemblies with more than 100,000 components or that contain themselves,
-  are refused with a message that says why. An assembly with more than 100,000 mates opens without them.
-- Drawing exports and inspection reports refuse a format they do not know.
-- Replacing a component with an assembly's or a drawing's file says what to do instead.
+- A SOLIDWORKS assembly with more than 100,000 mates opens without them.
 
 ### Fixed
 
-- Typed sketch dimensions work again. A value typed for a dimension, a sketch fillet or chamfer or a conic turned the box
-  red and changed nothing, in 0.7.3 too. The box still takes sums and units, such as 25.4*2, (10+2)/3 or 1in.
-- A number typed over a dimension driven by an equation now replaces the equation, as one Undo step. Before, it was
-  ignored without a message. The box shows the equation when it opens, and a notice says when an equation or the
-  value of another configuration was removed. An equation can also be typed for one configuration.
-- Pressing Enter in a box without typing keeps the exact size. The box shows rounded numbers and used to write them
-  back: in an inch document 40 mm became 40.005 mm.
-- Clearing an equation keeps the size it gave. The dimension used to go back to the number typed before the equation.
-- A sketch dimension driven by an equation, or with a value of its own in a configuration, shows the value it has.
-- The report of a contact study on a voxel mesh gives the load you applied. It said 0 N and a force balance far off. The
-  reaction is also right when a gap closes on a face that is held, on both kinds of mesh.
 - A SOLIDWORKS assembly opens in the configuration it was saved in, and each part in the configuration the assembly uses.
   Parts and subassemblies stored inside the assembly file open too. Hidden and suppressed subassemblies stay that way.
   (Thanks to @gsibley, also for the material, mates and cuts of SOLIDWORKS files.)
@@ -66,6 +34,63 @@ formats or commands; files are migrated automatically and the change is listed h
   word. Where only solids can be used (Parasolid and 3MF files, Interference Detection, Section View, drawings, Defeature),
   a message names the components that are left out.
 - A part that SOLIDWORKS leaves out of the bill of materials gets no balloon and no line in the build guide either.
+
+## 0.8.0 (2026-12-26)
+
+Typed sketch dimensions work again, open documents and the parts of assemblies are kept when names, tabs or files clash,
+and openswx asks before it reads files on a network share. Study results, toolpaths, cut lists and tolerances are
+corrected, large assemblies are much faster, and openswx starts with less memory.
+
+### Added
+
+- **Files on network shares.** When a file uses parts on a network share you have not allowed, openswx asks first: open
+  it without them, load them once, or always allow the share. When an AI agent asks for such a file, a notice in the
+  openswx window waits for your answer. User Settings lists the shares you have used or allowed, and removes them.
+- An agent that wants to read or write on a network share you have not used or allowed waits for your answer too.
+  What you refuse stays refused until you allow it or restart openswx.
+- `S.run_as_user()` marks a Python script as your own and can answer for network shares (see docs/scripts.md).
+- `openswx token --page` prints the whole link to the openswx page.
+
+### Changed
+
+- An agent's files get an ending that belongs to their format, and an agent cannot change a file's ending when it
+  renames it. G-code can end in .nc, .ngc, .gcode, .tap, .cnc, .txt and a few others. Your own exports are not limited.
+- Agent permissions and the agent workspace cover commands, batches, jobs and the files documents name. An open
+  document is shared with the agent, with the parts it uses once you have opened or edited it yourself.
+- Exported scripts hold only openswx commands and their values.
+- A STEP assembly made of several files is read with the part files in its own folder or below. It opens without those
+  that are missing, and a warning lists them. A file that names parts anywhere else is refused.
+- An agent's script does not replace a Python file that openswx did not write.
+- Assemblies more than 100 deep inside each other are refused with a message that says so.
+- The link to the openswx page has a key of its own. Open openswx as usual, or with the full link it prints; a script
+  that only sends the token counts as an agent.
+- Very large compressed files, and SOLIDWORKS assemblies with more than 100,000 components or that contain themselves,
+  are refused with a message that says why.
+- Drawing exports and inspection reports refuse a format they do not know.
+- Replacing a component with an assembly's or a drawing's file says what to do instead.
+
+### Fixed
+
+- A dimension that cannot be a size is refused with a message, and the part stays as it was. A length, radius or diameter
+  must be above 0, a distance 0 or more, and an angle 0 to 180 degrees. Before, -5 wrecked the part without a word, and 0
+  stopped the view. This also holds for equations, global variables, configuration values and design tables. A batch of
+  commands is judged by its end result.
+- A file saved with such a dimension opens with the error in the tree and can be corrected there. It used to fail to show,
+  with the previous document still on screen.
+- Parts whose sketches hold a line with no length, such as some imported from SOLIDWORKS, show again. Repeated points in
+  a DXF polyline are left out.
+- The Windows portable zip includes the LICENSE and NOTICE files.
+- Typed sketch dimensions work again. A value typed for a dimension, a sketch fillet or chamfer or a conic turned the box
+  red and changed nothing, in 0.7.3 too. The box still takes sums and units, such as 25.4*2, (10+2)/3 or 1in.
+- A number typed over a dimension driven by an equation now replaces the equation, as one Undo step. Before, it was
+  ignored without a message. The box shows the equation when it opens, and a notice says when an equation or the
+  value of another configuration was removed. An equation can also be typed for one configuration.
+- Pressing Enter in a box without typing keeps the exact size. The box shows rounded numbers and used to write them
+  back: in an inch document 40 mm became 40.005 mm.
+- Clearing an equation keeps the size it gave. The dimension used to go back to the number typed before the equation.
+- A sketch dimension driven by an equation, or with a value of its own in a configuration, shows the value it has.
+- The report of a contact study on a voxel mesh gives the load you applied. It said 0 N and a force balance far off. The
+  reaction is also right when a gap closes on a face that is held, on both kinds of mesh.
 - A document no longer takes the place of another open one of the same name. Defeature used twice, New Assembly, opening
   a file named like an open document and Save As under such a name now give the document a name with a number.
 - Edit Part (in context) keeps the link to the part's file. Your changes are saved to that file. When it is missing or
@@ -79,7 +104,8 @@ formats or commands; files are migrated automatically and the change is listed h
   since. They take back the assembly's own steps only.
 - A recovered assembly keeps the changes its parts' files do not have: saving puts them in a new file beside the assembly
   and names it.
-- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. It replaces no file that is a
+- Pack and Go packs the parts as the assembly shows them, two parts of the same name both. A part changed inside a
+  subassembly is packed as the subassembly's file has it: save the subassembly first. It replaces no file that is a
   part's own, is open or holds something else: it names those files and writes nothing. It packs openswx files only.
 - Closing the tab of a part that has no file of its own yet leaves the open assembly that uses it as it is, and the
   question on closing says so. A damaged part file no longer takes the place of the copy an assembly has. When an assembly
@@ -192,6 +218,14 @@ formats or commands; files are migrated automatically and the change is listed h
   number and print it unrounded (0.005 where it used to print 0.01), and inspection reads them as millimetres.
 - Unknown units and negative tolerances are refused.
 - Exported drawings always use the document's own unit, for dimensions and tolerances.
+- In the desktop window, the drawing editor's tools no longer lie under the minimize, maximize and close buttons, and
+  they all stay in reach in a narrow window. A title row above them drags the window.
+- Save Drawing saves the drawing that Make Drawing shows. It said the document had no drawing yet. Opening a drawing
+  file now shows the drawing.
+- Help > About gives the version you are running. It said 0.1.
+- A size typed in a feature panel is read as in a sketch dimension: sums and units work, and anything else turns the box
+  red and changes nothing. 12,5 used to be read as 125. The number boxes of the drawing dialogs are read the same way.
+- In a narrow desktop window the search box no longer lies under the window buttons.
 
 ## 0.7.3 (2026-12-24)
 

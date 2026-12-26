@@ -38,7 +38,7 @@ def test_arithmetic(typed):
 
 
 def test_what_is_no_value_is_refused(typed):
-    wrong = ["", " ", "abc", "80+", "*2", "2 3", "1..2", "1.2.3", ".", "()", "(1", "1)", "(1)(2)", "2(3)", "1,5", "1e3", "0x10", "2^3", "5%2",
+    wrong = ["", " ", "abc", "80+", "*2", "2 3", "1..2", "1.2.3", ".", "()", "(1", "1)", "(1)(2)", "2(3)", "1,5", "1e", "e3", "1e+", "1 e3", "1e999", "1e3.5", "0x10", "2^3", "5%2",
              "1/0", "0/0", "1/(2/0)", "9**9**9", "(-8)**(1/3)", "-2**2", "2* *3", "2***3", "5--3", "++5", "5//2", "5/**/", "1);(2", "1)+(2", "x=1", "alert(1)",
              "this", "[1]", "`1`", "1;2", "mm", "in", "°", "5 miles", "1in+1mm", "constructor", "1" * 400, "1" * 400 + "*1",
              "(" * 5000 + "1" + ")" * 5000, "-+" * 200 + "1", "2**" * 200 + "1", "(" * 200000, "1" + " " * 100000 + "x"]
@@ -53,6 +53,19 @@ def test_units(typed):
              ('2"', False, 1): 50.8, ("1ft", False, 1): 304.8, ("(1+1)/4 in", False, 1): 12.7, ("3", False, inch): 3, ("3in", False, inch): 3,
              ("50.8mm", False, inch): 2, ("1 ft", False, inch): 12, ("90/2", True, inch): 45, ("30°", True, inch): 30, ("30 deg", True, 1): 30}
     assert dict(zip(cases, typed(*map(list, cases)), strict=True)) == {k: pytest.approx(v, rel=1e-14) for k, v in cases.items()}
+
+
+def test_exponents(typed):
+    want = {"1e3": 1000, "1e-3": 0.001, "2.5E+2": 250, ".5e1": 5, "5.e1": 50, "1e2*2": 200, "-1e1": -10, "1e-3m": 1}
+    assert dict(zip(want, typed(*want), strict=True)) == {k: pytest.approx(v, rel=1e-15) for k, v in want.items()}
+
+
+def test_a_unit_of_the_wrong_kind_is_refused(typed):
+    """A length in an angle box, an angle in a length box, and any unit where a plain number is asked for (None)."""
+    wrong = [("30deg", False, 25.4), ("30°", False, 1), ("30mm", True, 1), ('2"', True, 1), ("1in", True, 25.4),
+             ("0.3deg", None, 1), ("2mm", None, 25.4)]
+    assert typed(*map(list, wrong)) == [None] * len(wrong)
+    assert typed(["0.3+0.1", None, 25.4]) == [pytest.approx(0.4)]
 
 
 def test_against_python(typed):

@@ -28,7 +28,10 @@ def _ext_alive(body, ref: dict) -> bool:
 def build_sketch(ctx: Ctx, p: dict, name: str) -> None:
     plane = resolve_plane(ctx, p.get("plane", "Front"))
     sk = Sketch(p.get("sketch"))
+    ctx.broken[name] = (sk, plane)  # (until its dimensions are known to be sizes)
+    sk.check_sizes()
     st = sk.solve()
+    del ctx.broken[name]
     # dangling: converted geometry whose model edge has gone (SOLIDWORKS draws it brown)
     ext = [eid for eid, e in sk.entities.items() if e.get("ext")]
     dangling = [eid for eid in ext if ctx.body is None or not _ext_alive(ctx.body, sk.entities[eid]["ext"])]
@@ -38,6 +41,8 @@ def build_sketch(ctx: Ctx, p: dict, name: str) -> None:
     ctx.sketches[name] = (sk, plane)
     ctx.info[name] = {"sketch_state": st["state"], "dof": st["dof"], "plane_origin": list(plane.origin),
                       "plane_x": list(plane.x_dir), "plane_z": list(plane.z_dir)}
+    if gone := sk.collapsed(construction=False):  # (no fault: features that use the sketch may still build)
+        ctx.info[name]["collapsed"] = gone
 
 
 def _extrude_dir(ctx, p, which, plane, cut):
