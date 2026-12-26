@@ -233,7 +233,7 @@ def test_a_file_saved_with_no_size_opens_with_the_fault_shown(tmp_path, value):
         mesh = c.get("/api/mesh").json()
     assert not mesh["faces"]  # (not the other part's)
     shown = S.APP.doc.summary()
-    assert shown["path"] and shown["name"].startswith("Plate")
+    assert shown["path"] and shown["name"] == "held"  # (the file's name)
     assert "length must be greater than 0" in shown["errors"]["Sketch1"]
     assert "Sketch1 has an error" in shown["errors"]["Boss-Extrude1"]
     assert next(s for s in mesh["sketches"] if s["name"] == "Sketch1")["entities"]  # (what is left can be seen)
