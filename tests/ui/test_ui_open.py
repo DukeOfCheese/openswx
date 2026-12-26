@@ -134,26 +134,28 @@ def test_an_assembly_with_a_missing_component_shows_a_warning(page, files):
     assert len(r["warn"]) == 1 and r["warn"][0].startswith("1 of 2 components could not be opened") and "Gone-1" in r["warn"][0]
 
 
-def test_component_selection_in_tree_and_view(page, tmp_path):
-    """A pick identifies one occurrence even when all the blocks share a part and a leaf name."""
+@pytest.mark.parametrize("count", [2, 60])
+def test_component_selection_in_tree_and_view(page, tmp_path, count):
+    """Repeated blocks with nested names, both individual meshes and large assembly batches."""
     from build123d import Box
     from openswx.core.document import PartDocument
     from openswx.core.features import encode_shape
 
-    count = 40  # The last occurrence starts below the visible part of the tree.
     part = PartDocument("Block")
     part.add_feature("import", {"brep": encode_shape(Box(10, 10, 10))})
     components = [{"name": f"Row-{i}/Block-1", "part": part.to_dict(), "fixed": True,
                    "x": [0, 0, 0, 20 * (i % 10), 20 * (i // 10), 0]} for i in range(count)]
-    path = tmp_path / "Blocks.oswasm"
+    path = tmp_path / f"Blocks{count}.oswasm"
     path.write_text(json.dumps({"format": "openswx-assembly", "version": 1, "name": path.stem, "components": components}))
     assert page.evaluate("p => T.open(p)", str(path))["ok"]
     page.evaluate("""() => {
         const v = app.vp;
         v._setView("front", false);
         v.zoomFit(false);
-        T.colors = name => [...v.faces.values()].filter(f => f.userData.id.startsWith(name + "/"))
-            .map(f => f.material.color.getHex());
+        T.colors = name => [...v.faces.values()].filter(f => f.userData.id.startsWith(name + "/")).map(f => {
+            const range = f.batchRange;
+            return range ? range.colors.getX(range.offset) : f.material.color.r;
+        });
     }""")
     first, last = components[0]["name"], components[-1]["name"]
     base = page.evaluate("T.colors", first)

@@ -1,0 +1,169 @@
+"""Exercise the viewport's geometry and picking without a browser or GPU."""
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from openswx import session as S
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_assembly_picking(tmp_path):
+    from build123d import Box
+    from openswx.core.features import encode_shape
+
+    S.call("new_part", {"name": "Block"})
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Box(2, 2, 2))})
+    S.call("new_assembly", {"name": "Pair"})
+    S.call("insert_component", {"source": "Block"})
+    S.call("insert_component", {"source": "Block", "position": [0, 0, 4]})
+    frames = {"original": S.get_mesh()}
+    S.call("move_component", {"name": "Block-2", "position": [5, 0, 4]})
+    frames["moved"] = S.get_mesh()
+    S.call("explode_step", {"components": ["Block-2"], "direction": [-1, 0, 0], "distance": 10})
+    frames["exploded"] = S.get_mesh()
+    S.call("set_exploded", {"exploded": False})
+    frames["collapsed"] = S.get_mesh()
+    (tmp_path / "frames.json").write_text(json.dumps(frames))
+
+    web = Path(__file__).resolve().parents[1] / "openswx" / "web"
+    # Resolve the page's import map against the same vendored Three.js.
+    shutil.copytree(web / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    three = tmp_path / "node_modules" / "three"
+    three.mkdir(parents=True)
+    (three / "package.json").write_text('{"type":"module","main":"index.js"}')
+    shutil.copyfile(web / "vendor" / "three.module.min.js", three / "index.js")
+    script = """
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import * as THREE from "three";
+import { Viewport } from "./js/viewport.js";
+
+const vp = Object.create(Viewport.prototype);
+Object.assign(vp, {
+  w: 200, h: 200, viewHeight: 20, groups: {}, listeners: {}, style: "shaded_edges",
+  camera: new THREE.OrthographicCamera(-10, 10, 10, -10, -100, 100),
+  selection: [], sketchEnts: [], faces: new Map(), edges: new Map(), planeObjs: new Map(), refObjs: new Map(),
+  hiddenComponents: new Set(), selectedParts: new Set(),
+  selFaces: new Set(), hoverFaces: new Set(),
+});
+vp.camera.position.z = 20;
+vp.camera.updateMatrixWorld();
+for (const name of ["body", "edges", "sketch", "planes", "refs"]) vp.groups[name] = new THREE.Group();
+
+const { original, moved, exploded, collapsed } = JSON.parse(readFileSync("frames.json"));
+const moving = "Block-2";
+
+// Exhaustive search in original mesh order, independent of the bounds index.
+const exhaustive = Object.create(vp);
+exhaustive._candidates = function* (kind) {
+  for (const obj of this[kind].values()) if (obj.visible) yield obj;
+};
+function compare() {
+  for (const x of [35, 40, 44, 50, 60, 90, 100, 110, 140, 150, 156, 160, 165]) {
+    for (const y of [90, 100, 104, 110]) {
+      for (const kinds of [null, ["face"], ["vertex"], ["edge"]]) {
+        assert.deepEqual(vp.pick(x, y, {kinds}), exhaustive.pick(x, y, {kinds}));
+      }
+      assert.deepEqual(vp.pickAll(x, y), exhaustive.pickAll(x, y));
+    }
+  }
+}
+
+vp.setMesh(original);
+assert.ok(vp.pick(100, 100).id.startsWith("Block-2/"));
+compare();
+vp.setMesh(moved);
+assert.ok(vp.pick(100, 100).id.startsWith("Block-1/"));
+assert.ok(vp.pick(150, 100).id.startsWith("Block-2/"));
+compare();
+vp.setHiddenComponents([moving]);
+assert.equal(vp.pick(150, 100), null);
+assert.equal(vp.pick(160, 100), null);
+assert.equal(vp.pick(160, 110, {kinds: ["vertex"]}), null);
+compare();
+vp.setHiddenComponents([]);
+vp.setMesh(exploded);
+assert.equal(vp.pick(150, 100), null);
+assert.ok(vp.pick(50, 100).id.startsWith("Block-2/"));
+compare();
+vp.setMesh(collapsed);
+assert.ok(vp.pick(150, 100).id.startsWith("Block-2/"));
+compare();
+
+// At a corner several projected edges coincide. Cast once and skip the other block.
+let queries = 0;
+const faceHits = vp._faceHits.bind(vp);
+vp._faceHits = ray => { queries++; return faceHits(ray); };
+assert.equal(vp.pick(160, 110).kind, "edge");
+assert.equal(queries, 1);
+assert.equal([...vp._candidates("faces", vp.ray(150, 100).ray)].length, 6);
+assert.equal([...vp._candidates("edges", vp._edgeAperture(160, 110, 5))].length, 12);
+delete vp._faceHits;
+
+// During playback the mesh itself stays put and only the object transform changes.
+vp.setComponentPoses({[moving]: [0,0,0,-5,0,4]}, {[moving]: [0,0,0,5,0,4]});
+assert.equal(vp.pick(150, 100), null);
+assert.equal(vp.pick(50, 100).kind, "face");
+assert.equal(vp.pick(60, 100).kind, "edge");
+compare();
+vp.setComponentPoses(null, {});
+// All three edges are behind the same face. The last occurrence segment
+// distinguishes nested instances with a common parent.
+const front = "Frame-1/Rail-2", back = "Frame-1/Rail-3";
+const face = {id: front + "/Face0", v: [-5,-5,1, 5,-5,1, 0,5,1], t: [0,1,2]};
+const edges = [0, 1, 2].map(i => ({id: back + "/Edge" + i, p: [-1,0,0, 1,0,0]}));
+vp.setMesh({faces: [face], edges});
+assert.equal(vp.pick(100, 100).id, face.id);
+assert.equal(vp.pickAll(100, 100).length, 4);
+vp.setHiddenComponents([front]);
+assert.equal(vp.pick(100, 104).id, edges[0].id);
+assert.equal(vp.pick(100, 106), null);
+vp.setHiddenComponents([]);
+vp.setDeformation({[face.id]: [[10,0,0], [10,0,0], [10,0,0]]});
+assert.equal(vp.pick(195, 100).id, face.id);
+vp.setDeformation(null);
+assert.equal(vp.pick(100, 100).id, face.id);
+
+vp.setMesh(collapsed);
+vp.camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+vp.camera.position.z = 20;
+vp.camera.updateMatrixWorld();
+compare();
+
+function checkBatches() {
+  const front = "Frame-1/Rail-2", back = "Frame-1/Rail-3";
+  const faces = [{ component: front, id: front + "/Face0", v: [-5,-5,1, 5,-5,1, 0,5,1], t: [0,1,2] }];
+  const edges = Array.from({length: 1001}, (_, i) => ({
+    id: back + "/Edge" + i, p: [-1,0,0, 0,0,0, 1,0,0],
+  }));
+  vp.setMesh({faces, edges});
+  assert.equal(vp.groups.edges.children.length, 1);
+  assert.equal(vp.groups.edges.children[0].geometry.index.count, 4 * edges.length);
+  const surface = vp.batches.get(front).body.geometry.attributes.color;
+  const lines = vp.batches.get(back).lines.geometry.attributes.color;
+  const base = surface.getX(0), lineVersion = lines.version;
+  vp.setSelection([{kind: "component", id: front}]);
+  assert.notEqual(surface.getX(0), base);
+  assert.equal(lines.version, lineVersion);
+  vp.setSelection([{kind: "edge", id: back + "/Edge0"}]);
+  assert.equal(surface.getX(0), base);
+  assert.notEqual(lines.getZ(0), lines.getZ(3)); // The picked edge stands out from the rest of its component.
+  vp.setSelection([]);
+  assert.equal(lines.getZ(0), lines.getZ(3));
+  vp.setHiddenComponents([front]);
+  assert.equal(vp.batches.get(front).body.visible, false);
+  assert.equal(vp.pick(100, 104).id, back + "/Edge0");
+  vp.setHiddenComponents([]);
+  vp.setAnalysis({[front + "/Face0"]: 0x123456});
+  assert.equal(vp.groups.body.children[0].material.color.getHex(), 0x123456);
+  assert.equal(vp.groups.edges.children.length, edges.length);
+  assert.equal(vp.pick(100, 100).id, front + "/Face0");
+}
+checkBatches();
+"""
+    result = subprocess.run(["node", "--input-type=module"], input=script, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

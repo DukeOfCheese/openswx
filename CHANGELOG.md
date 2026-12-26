@@ -13,6 +13,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Large assemblies orbit, highlight and select much faster, and use less graphics memory.
+- Hidden components can no longer be highlighted or selected through their edges and corners.
 - **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
   This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
   way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.
