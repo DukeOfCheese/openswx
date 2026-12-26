@@ -2322,7 +2322,8 @@ class AssemblyDocument(sources.HasPath):
         from openswx.core.features._base import assembly_mass_properties
         return assembly_mass_properties(self._mass_shapes())
 
-    def summary(self) -> dict:
+    def summary(self, *, include_volume: bool = True) -> dict:
+        # (the volume of spline bodies takes seconds and the window does not show it: left out for it, unless it is known already)
         # mass properties integrate every component: reuse them while nothing has moved or changed
         key = (self.revision, tuple(tuple(np.round(c.x, 9)) for c in self.components),
                tuple(id(c.part) for c in self.components),
@@ -2338,13 +2339,15 @@ class AssemblyDocument(sources.HasPath):
                 if body is None:
                     continue
                 hit = volumes.get(id(body)) or before.get(id(body))
-                if hit is None or hit[0] is not body:
-                    hit = (body, integrals.of(body), len(body.solids()))
+                if hit is None or hit[0] is not body or hit[1] is None and include_volume:
+                    hit = (body, integrals.of(body) if include_volume or integrals.quick(body) else None, len(body.solids()))
                 volumes[id(body)] = hit
-                total, nb = total + hit[1], nb + hit[2]
+                total, nb = None if total is None or hit[1] is None else total + hit[1], nb + hit[2]
             self._volumes = volumes
-            mp = {"volume": total.volume if total.known else None, "bodies": nb, "warning": total.warning}
-            self._mp_cache = (key, mp)
+            mp = {"bodies": nb}
+            if total is not None:
+                mp |= {"volume": total.volume if total.known else None, "warning": total.warning}
+                self._mp_cache = (key, mp)
         coll = getattr(self, "_collab", None) if self.cloud else None
         marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
@@ -2370,7 +2373,7 @@ class AssemblyDocument(sources.HasPath):
                 + [{"id": m.get("id") if isinstance(m, dict) else None, "name": self.bad_mate_name(i, m),
                     "type": m.get("type") if isinstance(m, dict) and isinstance(m.get("type"), str) else None,
                     "error": True, "malformed": True} for i, m in getattr(self, "_bad_mates", [])],
-                "state": self.status.get("state"), **integrals.summary(mp), "bodies": mp["bodies"],
+                "state": self.status.get("state"), **(integrals.summary(mp) if "volume" in mp else {}), "bodies": mp["bodies"],
                 "errors": {m: "mate not satisfied" for m in self.status.get("failing", [])},
                 "features": [], "material": {"name": None, "density": 1000.0}, "units": "mm", "rollback": None,
                 "configurations": list(self.configurations), "active_config": self.active_config,

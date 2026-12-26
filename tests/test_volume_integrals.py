@@ -221,6 +221,23 @@ def test_whoever_reads_an_unknown_volume_says_so():
     assert got["mass"] is None and "Gap-1" in got["warning"]
 
 
+def test_the_window_opens_an_assembly_without_waiting_for_its_volume(monkeypatch):
+    S.new_part("Pin")
+    S.APP.doc.add_feature("import", {"brep": encode_shape(solid_of(uneven_cylinder(7.0, 40.0)))})
+    S.APP.doc.rebuild()
+    S.new_assembly("Pins")
+    S.insert_component("Pin")
+    S.APP.asm.__dict__.pop("_volumes", None)
+    S.APP.asm.__dict__.pop("_mp_cache", None)
+    with monkeypatch.context() as m:
+        m.setattr(integrals, "of", None)  # (working one out now is an error)
+        shown = S.call("activate_document", {"name": "Pins", "include_volume": False})
+    assert "volume_mm3" not in shown and shown["bodies"] == 1
+    want = pytest.approx(math.pi * 49 * 40, rel=1e-7)
+    assert S.get_model()["volume_mm3"] == want
+    assert S.get_model(include_volume=False)["volume_mm3"] == want  # (known by now)
+
+
 @pytest.mark.parametrize("outside", [True, False])
 def test_a_blend_round_a_closed_edge_covers_its_quarter_turn(outside):
     """The face between the two contact circles of a ball rolled round a ring, on either side of them. ShapeFix, which adds

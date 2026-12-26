@@ -141,8 +141,7 @@ def of_solid(solid, kept: dict | None = None) -> Integrals:
                 out = Integrals(-out.volume, out.area, -out.first, -out.second, out.apart)
             break
     if out is None:
-        plain = (all(map(_plain, _explore(home, TopAbs_FACE)))
-                 and all(BRep_Tool.IsClosed_s(s) for s in _explore(home, TopAbs_SHELL)))
+        plain = _all_plain(home)
         if plain and kept is None:
             return _by_kernel(solid)
         out = _by_kernel(home) if plain else _by_pieces(home)
@@ -219,6 +218,16 @@ def _matrix(location) -> tuple[np.ndarray, np.ndarray]:
 
 
 # which faces the kernel gets right
+
+def quick(shape: Shape) -> bool:
+    """Whether the integrals of a shape are the kernel's, and so take no time."""
+    return _all_plain(shape.wrapped)
+
+
+def _all_plain(shape) -> bool:
+    return (all(map(_plain, _explore(shape, TopAbs_FACE)))
+            and all(BRep_Tool.IsClosed_s(s) for s in _explore(shape, TopAbs_SHELL)))
+
 
 def _plain(face) -> bool:
     """Whether the surface and its boundary each run in one piece, so one set of points is enough."""
