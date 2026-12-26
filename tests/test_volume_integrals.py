@@ -11,12 +11,13 @@ from nanocct.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_Make
                                     BRepBuilderAPI_MakeWire, BRepBuilderAPI_Sewing)
 from nanocct.BRepLib import BRepLib
 from nanocct.Geom import Geom_BSplineCurve, Geom_BSplineSurface, Geom_Circle, Geom_OffsetSurface
+from nanocct.Geom2d import Geom2d_BSplineCurve
 from nanocct.GeomAbs import GeomAbs_C2
 from nanocct.GeomConvert import GeomConvert
 from nanocct.GeomFill import GeomFill_Pipe
 from nanocct.BRepPrimAPI import BRepPrimAPI_MakePrism
-from nanocct.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
-from nanocct.NCollection import (NCollection_Array1__double, NCollection_Array1__gp_Pnt, NCollection_Array1__int,
+from nanocct.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Pnt2d, gp_Vec
+from nanocct.NCollection import (NCollection_Array1__double, NCollection_Array1__gp_Pnt, NCollection_Array1__gp_Pnt2d, NCollection_Array1__int,
                                  NCollection_Array2__double, NCollection_Array2__gp_Pnt)
 from nanocct.ShapeFix import ShapeFix_Face
 from nanocct.TopoDS import TopoDS_Face, TopoDS_Shell, TopoDS_Solid
@@ -380,6 +381,20 @@ def test_spans_are_joined_only_where_one_polynomial_goes_through_them():
     assert keep == sorted(set(keep)) and keep[0] == 0 and keep[-1] == 200
     assert {70, 71} <= set(keep) and len(keep) < 25
     assert integrals._needed(cuts, ts, np.stack([ts, ts * (1 - ts)], axis=1)) == [0, 200]
+
+
+@pytest.mark.parametrize("weights", [None, [1.0, 2.0, 0.5, 1.5, 1.0, 3.0, 1.0]])
+def test_points_along_a_spline_at_once(weights):
+    """The same points as the kernel's, one at a time; also at the knots and beyond the ends."""
+    at = NCollection_Array1__gp_Pnt2d(1, 7)
+    for i, (x, y) in enumerate([(0, 0), (1, 3), (2, -1), (4, 2), (5, 5), (7, 1), (8, 0)], 1):
+        at.SetValue(i, gp_Pnt2d(x, y))
+    knots, mults = _array(NCollection_Array1__double, [0.0, 1.0, 2.5, 4.0]), _array(NCollection_Array1__int, [4, 1, 2, 4])
+    curve = (Geom2d_BSplineCurve(at, knots, mults, 3) if weights is None
+             else Geom2d_BSplineCurve(at, _array(NCollection_Array1__double, weights), knots, mults, 3))
+    ts = np.array([-0.1, 0.0, 0.3, 1.0, 1.7, 2.5, 3.9, 4.0, 4.1])
+    want = [(p.X(), p.Y()) for p in map(curve.Value, ts.tolist())]
+    assert integrals._along_spline(curve, ts) == pytest.approx(np.array(want), abs=1e-12)
 
 
 def _faces_without(solid, left_out):

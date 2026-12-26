@@ -513,7 +513,9 @@ def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
     def at(t):
         curve.D0(t, p)
         return p.X(), p.Y()
-    uv = np.array([at(t) for t in ts.tolist()])
+    uv = _along_spline(curve, ts) if len(cuts) > 40 else None
+    if uv is None:
+        uv = np.array([at(t) for t in ts.tolist()])
     if np.ptp(uv[:, 0 if turned else 1]) <= 1e-12 * max(sizes[0 if turned else 1], 1e-300):
         return []
     if len(cuts) > 40:
@@ -536,6 +538,27 @@ def _pieces(edge, lines, sizes, turned) -> list[tuple[float, float]]:
     cuts = np.unique(np.concatenate([cuts, found]))
     cuts = cuts[np.concatenate([[True], np.diff(cuts) > 1e-12 * (b - a)])]
     return list(zip(cuts[:-1].tolist(), cuts[1:].tolist()))
+
+
+def _along_spline(curve, ts) -> np.ndarray | None:
+    """[u, v] of a 2D spline at each of `ts`, all at once (de Boor's way); None for another curve or a periodic one."""
+    while isinstance(curve, Geom2d_TrimmedCurve):
+        curve = curve.BasisCurve()
+    if not isinstance(curve, Geom2d_BSplineCurve) or curve.IsPeriodic():
+        return None
+    n, degree = curve.NbPoles(), curve.Degree()
+    poles = np.array([(p.X(), p.Y(), 1.0) for p in map(curve.Pole, range(1, n + 1))])
+    if curve.IsRational():
+        poles *= np.array([curve.Weight(i) for i in range(1, n + 1)])[:, None]
+    knots = np.repeat(np.array(curve.Knots(), float), np.array(curve.Multiplicities()))
+    span = np.clip(np.searchsorted(knots, ts, side="right") - 1, degree, n - 1)
+    d = [poles[span - degree + k] for k in range(degree + 1)]
+    for level in range(1, degree + 1):
+        for k in range(degree, level - 1, -1):
+            lo, hi = knots[span - degree + k], knots[span + 1 + k - level]
+            a = ((ts - lo) / (hi - lo))[:, None]
+            d[k] = (1 - a) * d[k - 1] + a * d[k]
+    return d[degree][:, :2] / d[degree][:, 2:]
 
 
 def _needed(cuts, ts, uv) -> list[int]:
