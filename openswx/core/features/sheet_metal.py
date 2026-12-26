@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from build123d import Axis, Compound, Location, Plane, Solid, Vector, extrude
+from build123d import Axis, Compound, Face, Location, Plane, Solid, Vector, Wire, extrude
 
 from openswx.core.geom import plane_for_normal, resolve_edge, resolve_face, vec
 
@@ -19,6 +19,9 @@ def build_base_flange(ctx: Ctx, p: dict, name: str) -> None:
         raise FeatureError("thickness must be positive")
     build_extrude(ctx, {"sketch": p["sketch"], "depth": t, "reverse": p.get("reverse", False)}, name)
     _, base_plane = _sketch(ctx, p["sketch"])
+    # Panel coordinates lie on the face with the sketch normal, with material at depths -t .. 0.
+    origin = base_plane.origin if p.get("reverse") else base_plane.origin + base_plane.z_dir * t
+    ctx.panels[name] = Plane(origin, x_dir=base_plane.x_dir, z_dir=base_plane.z_dir)
     nrm = base_plane.z_dir * (-1 if p.get("reverse") else 1)
     ctx.sheet = {"thickness": t, "radius": float(p.get("bend_radius", t)), "k": float(p.get("k_factor", 0.5)),
                  "bends": [], "normal": list(nrm), "bottom": base_plane.origin.dot(nrm)}
@@ -29,6 +32,8 @@ def build_edge_flange(ctx: Ctx, p: dict, name: str) -> None:
     `angle`, then a straight flange of `length`. Flattened: an equivalent strip of length BA + length."""
     if ctx.sheet is None or ctx.body is None:
         raise FeatureError("insert a Base Flange first")
+    if "bend_line" in p:
+        return _sketched_flange(ctx, p, name)
     t, r, k = ctx.sheet["thickness"], float(p.get("bend_radius", ctx.sheet["radius"])), ctx.sheet["k"]
     L, phi = float(p.get("length", 20.0)), math.radians(float(p.get("angle", 90.0)))
     if not 0 < phi <= math.pi or L < 0:
@@ -78,6 +83,73 @@ def build_edge_flange(ctx: Ctx, p: dict, name: str) -> None:
     ctx.tools[name] = [("add", tool)]
 
 
+def _sketched_flange(ctx: Ctx, p: dict, name: str) -> None:
+    """Develop the bend or revolve its thickness section. Carry the tangent frame with the panel."""
+    parent = ctx.panels.get(p["reference"])
+    if parent is None:
+        raise FeatureError("reference must name a base flange or a sketched flange")
+    start, end = (parent.from_local_coords(Vector(x, y, 0)) for x, y in p["bend_line"])
+    width = (end - start).length
+    if not math.isfinite(width) or width < 1e-7:
+        raise FeatureError("the bend line needs two distinct endpoints")
+    t = ctx.sheet["thickness"]
+    r = float(p.get("bend_radius", ctx.sheet["radius"]))
+    k = float(p.get("k_factor", ctx.sheet["k"]))
+    phi = math.radians(float(p["angle"]))
+    if not (math.isfinite(r) and r > 0 and 0 < phi <= math.pi and 0 <= k <= 1):
+        raise FeatureError("use a positive radius, angle in (0, 180] and K-factor in [0, 1]")
+
+    axis, n = (end - start).normalized(), parent.z_dir
+    outward, middle = n.cross(axis), (start + end) / 2
+    section = Face(Wire.make_polygon([start, end, end - n * t, start - n * t]))
+    # The entire bend must start on the exposed thickness face, pointing out of the sheet.
+    for side in ctx.body.faces():
+        if side.geom_type.name != "PLANE" or side.normal_at().dot(outward) < 1 - 1e-8:
+            continue
+        common = side.intersect(section)
+        if common and math.isclose(sum(f.area for f in common.faces()), width * t, rel_tol=1e-7):
+            break
+    else:
+        raise FeatureError("place the bend line on the panel boundary with the outside to its left")
+
+    sign = -1 if p.get("flip") else 1
+    radius = r if sign > 0 else r + t
+    ba = phi * (r + k * t)
+    flat = ctx.flat or name in ctx.unfold
+    if flat:
+        panel = Plane(middle + outward * ba, x_dir=axis, z_dir=n)
+        bend = Solid.extrude(section, outward * ba)
+    else:
+        normal = n * math.cos(phi) - outward * (sign * math.sin(phi))
+        panel = Plane(middle + (n - normal) * (sign * radius), x_dir=axis, z_dir=normal)
+        bend = Solid.revolve(section, math.degrees(phi), Axis(start + n * (sign * radius), axis * sign))
+
+    sketch, _ = _sketch(ctx, p["sketch"])
+    faces = sketch.profiles(panel)
+    if len(faces) != 1:
+        raise FeatureError("a flange needs one closed profile")
+    bounds = panel.to_local_coords(faces[0]).bounding_box()
+    if abs(bounds.min.Y) > 1e-6:
+        raise FeatureError("the flange profile must start at the outgoing tangent (Y = 0)")
+    leg = Solid.extrude(faces[0], -panel.z_dir * t)
+    tool = bend.fuse(leg).clean()
+    if len(tool.solids()) != 1 or not tool.is_valid:
+        raise FeatureError("the flange profile must meet the bend")
+    apply_op(ctx, "add", tool)
+    ctx.tools[name] = [("add", tool)]
+    ctx.panels[name] = panel
+    ctx.sketches[p["sketch"]] = (sketch, panel)
+    record = {"feature": name, "angle": p["angle"], "radius": r, "k_factor": k, "allowance": ba,
+              "length": bounds.max.Y}
+    if flat:
+        mid = outward * (ba / 2)
+        record.update(flat_line=[list(start + mid), list(end + mid)], toward=list(n * sign))
+        if not ctx.flat:
+            # _bend uses u cross n as the moving direction.
+            _keep_unfolded(ctx, name, middle + mid, -axis, n, outward, phi, r, sign, k)
+    ctx.sheet["bends"].append(record)
+
+
 def build_hem(ctx: Ctx, p: dict, name: str) -> None:
     """Sheet metal Hem on a straight edge: the sheet folded back 180 deg. closed = tight (gap ~ 0), open =
     `gap` between the faces; `length` of the folded-back leg."""
@@ -90,12 +162,13 @@ def build_hem(ctx: Ctx, p: dict, name: str) -> None:
     ctx.sheet["bends"][-1]["hem"] = p.get("type", "closed")
 
 
-def _bend(ctx: Ctx, a: Vector, u: Vector, n: Vector, m: Vector, phi: float, r: float, up: float):
+def _bend(ctx: Ctx, a: Vector, u: Vector, n: Vector, m: Vector, phi: float, r: float, up: float, k_factor: float | None = None):
     """Bend the sheet about the line through `a` (on the sheet face whose outward normal is `n`) with
     direction `u`; `m` points across the line towards the side that moves; up = +1 bends towards +n.
     Volume-conserving for K = 0.5 (bend allowance BA = phi (r + K t)). Returns (BA, point map, vector map)
     taking the moving side's flat geometry to its bent position."""
-    t, k = ctx.sheet["thickness"], ctx.sheet["k"]
+    t = ctx.sheet["thickness"]
+    k = ctx.sheet["k"] if k_factor is None else k_factor
     BA = phi * (r + k * t)
     body = ctx.body
     bb = body.bounding_box()
@@ -224,11 +297,14 @@ def _bend_line(ctx: Ctx, p: dict):
     return a, u, n, m
 
 
-def _keep_unfolded(ctx: Ctx, key: str, a, u, n, m, phi: float, r: float, up: float) -> None:
+def _keep_unfolded(ctx: Ctx, key: str, a, u, n, m, phi: float, r: float, up: float,
+                   k_factor: float | None = None) -> None:
     """A bend an Unfold has laid flat: its line (through `a` on the face with normal `n`, along `u`, the
     moving side towards `m`), angle and radius, kept until a Fold bends it back (sheet_more.build_fold)."""
     pend = dict(ctx.sheet.get("unfolded", {}))
     pend[key] = {"a": list(a), "u": list(u), "n": list(n), "m": list(m), "phi": phi, "r": r, "up": up}
+    if k_factor is not None:
+        pend[key]["k_factor"] = k_factor
     ctx.sheet["unfolded"] = pend
 
 

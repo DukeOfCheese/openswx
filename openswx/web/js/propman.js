@@ -196,6 +196,16 @@ const SHEET_SPECS = {
     fromParams: (p) => ({ ...p, edge: [{ kind: "edge", label: "Edge<1>", value: p.edge }] }),
     message: "Select a straight edge of the sheet's top or bottom face.",
   },
+  sketched_flange: {
+    title: "Edge-Flange", icon: "edge_flange", command: "edge_flange",
+    groups: [{ title: "Flange Parameters", fields: [
+      { key: "angle", type: "number", label: "Angle (°)", icon: "draft", step: 5 },
+      { key: "flip", type: "check", label: "Bend from the other face", value: false }] }],
+    args: (v) => ({ sketch: v.sketch, reference: v.reference, bend_line: v.bend_line,
+      angle: v.angle, flip: !!v.flip, bend_radius: v.bend_radius, k_factor: v.k_factor }),
+    fromParams: (p) => ({ ...p }),
+    message: "Edit the flange sketch to change its length and outline.",
+  },
   vertex_chamfer: {
     title: "Chamfer (Vertex)", icon: "vertex_chamfer", command: "vertex_chamfer",
     groups: [{ title: "Items to Chamfer", fields: [{ key: "vertex", type: "selection", accepts: ["vertex"], single: true, label: "Corner vertex" }] },

@@ -43,7 +43,7 @@ _FEATURE_TYPES = {"name": str, "type": str, "params": dict}
 
 DEFAULT_TREE = ["History", "Sensors", "Annotations", "Material", "Front Plane", "Top Plane", "Right Plane", "Origin"]
 CONSUMES_SKETCH = {"extrude", "cut_extrude", "revolve", "cut_revolve", "sweep", "cut_sweep", "loft", "cut_loft",
-                   "base_flange", "structural_member", "sketched_bend", "revolved_surface", "swept_surface",
+                   "base_flange", "edge_flange", "structural_member", "sketched_bend", "revolved_surface", "swept_surface",
                    "lofted_surface", "planar_surface", "filled_surface", "wrap", "jog", "miter_flange"}
 
 

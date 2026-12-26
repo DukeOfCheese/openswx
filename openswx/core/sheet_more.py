@@ -155,7 +155,17 @@ def build_fold(ctx: Ctx, p: dict, name: str) -> None:
     for k in keys:
         e = pend.pop(k)
         a, u, n, m = (Vector(*e[x]) for x in ("a", "u", "n", "m"))
-        BA, arc, pt, vv = _bend(ctx, a, u, n, m, e["phi"], e["r"], e["up"])
+        BA, arc, pt, vv = _bend(ctx, a, u, n, m, e["phi"], e["r"], e["up"], e.get("k_factor"))
+        # Move the tangent frames with the sheet, including any further returns on the moving side.
+        for bend in ctx.sheet["bends"]:
+            panel = bend["feature"]
+            plane = ctx.panels.get(panel)
+            if plane is not None and (panel == k or (plane.origin - a).dot(m) > BA / 2):
+                moved = Plane(pt(plane.origin), x_dir=vv(plane.x_dir), z_dir=vv(plane.z_dir))
+                ctx.panels[panel] = moved
+                for sketch, (profile, frame) in ctx.sketches.items():
+                    if frame is plane:
+                        ctx.sketches[sketch] = (profile, moved)
         arcs.append(arc)
         for j, o in list(pend.items()):  # bends on the side that moved move with it
             if (Vector(*o["a"]) - a).dot(m) > BA / 2:

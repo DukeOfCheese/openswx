@@ -8,6 +8,9 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
+- Edge Flange can take a sketched outline and a bend line. Sketches on the new flange follow it through
+  bend edits and into the flat pattern.
+
 - A SOLIDWORKS part opens with the material, the density and the colours saved in it, also inside an assembly. Its mass
   is worked out with that density.
 

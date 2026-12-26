@@ -58,6 +58,7 @@ class Ctx:
     flat: bool = False  # sheet metal: rebuild as the flat pattern
     surfaces: dict = field(default_factory=dict)  # surface bodies by feature name
     sheet: dict | None = None  # sheet metal parameters set by the base flange
+    panels: dict = field(default_factory=dict)  # local frames of sheet panels, including in the flat pattern
     body: Shape | None = None
     planes: dict = field(default_factory=lambda: dict(STD_PLANES))
     sketches: dict = field(default_factory=dict)  # name -> (Sketch, Plane)
@@ -91,6 +92,8 @@ def end_condition_name(v) -> str:
 
 def resolve_plane(ctx: Ctx, spec) -> Plane:
     if isinstance(spec, str):
+        if spec in ctx.panels:
+            return ctx.panels[spec]
         key = spec.replace(" Plane", "").strip()
         if key in ctx.planes:
             return ctx.planes[key]
