@@ -125,7 +125,7 @@ Import a STEP (.step/.stp), IGES, BREP, Parasolid (.x_t/.x_b), SOLIDWORKS part (
 export_file(path: str, format: str | None = None)
 ```
 
-Export the active part's (or assembly's) bodies to a file. format: "step", "iges" (solids), "stl", "3mf" (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export); without format it is inferred from the path's extension. Returns {"exported": path, "format": id, "warning": names an assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids}.
+Export the active part's (or assembly's) bodies to a file. format: "step", "iges" (solids), "stl", "3mf" (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export); without format it is inferred from the path's extension. Returns {"exported": path, "format": id, "warning": names an assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids; also says that a .step has no solid or that its volume reads back different}. A .step that would not hold the model's solid when it is read back is not written, nor is a .3mf whose mesh is not closed: the command fails.
 
 ### `list_file_formats` *(read-only)*
 
@@ -3525,7 +3525,7 @@ How to build the active part or assembly for real. parts: each different part wi
 build_files(folder: str, bed: list[float] | None = None)
 ```
 
-Write what is needed to build the active part or assembly into `folder` (made if it is not there): for each part to make a .3mf already turned the best way up on the print bed and a .step; for a sheet-metal part or a subassembly a .step; parts.csv with everything to make and buy; and BUILD.md with the parts and the steps. Files of those names are replaced. bed: as for build_guide. Returns the files and anything that could not be written.
+Write what is needed to build the active part or assembly into `folder` (made if it is not there): for each part to make a .3mf already turned the best way up on the print bed and a .step; for a sheet-metal part or a subassembly a .step; parts.csv with everything to make and buy; and BUILD.md with the parts and the steps. Files of those names are replaced. bed: as for build_guide. Returns the files, anything that could not be written and warnings. Each .step is read back: one that would not hold the part's solid is not written but listed in failed (a file of that name from an earlier run stays as it was), and a volume that reads back different is warned of. A .3mf whose mesh would not be closed is in failed too.
 
 
 ## PDM
