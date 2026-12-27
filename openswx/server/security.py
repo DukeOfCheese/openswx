@@ -10,6 +10,8 @@ page or from an agent the user connected:
   other route, also takes exactly application/octet-stream (the file as the body). A page of another site can send
   neither that type nor the X-Openswx-* headers that go with it unless the browser's preflight is granted first, and
   the server grants none: it sends no Access-Control-Allow-* header. A request with no content type is refused.
+- Repeated headers: a request that repeats Content-Type, Host, Origin or Authorization is refused, so what is
+  checked here is what the routes read.
 - Token: /api/ and /mcp need the user's token - the cookie the page gets when it is opened through the link
   openswx prints (/?token=...), or an `Authorization: Bearer` header (agents).
 
@@ -40,6 +42,7 @@ VIEW_GET = ("/api/state", "/api/mesh", "/api/mesh.bin", "/api/events", "/api/ima
             "/api/drawing", "/api/health")
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 UPLOAD_PATH, RAW_UPLOAD_TYPE = "/api/upload", "application/octet-stream"
+ONCE = (b"content-type", b"host", b"origin", b"authorization")  # (headers a request may carry one of)
 OPEN_PATHS = {"/api/health"}  # (liveness only: says whether a command is running)
 
 
@@ -153,6 +156,9 @@ class Guard:
                                     (b"cache-control", b"no-store"), *extra]})
             await send({"type": "http.response.body", "body": body})
 
+        names = [k.lower() for k, _ in scope.get("headers", [])]
+        if any(names.count(n) > 1 for n in ONCE):
+            return await refuse(400, "a request header is repeated")
         if self.loopback_only and not is_loopback(_hostname(host)):
             return await refuse(403, "openswx only answers requests addressed to this computer (bad Host header)")
         origin = headers.get("origin")

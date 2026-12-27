@@ -193,6 +193,8 @@ def test_the_type_is_taken_on_the_upload_route_only(staging, web, path, ctype):
 def answered(app, headers, path="/api/upload"):
     """The status the server gives a POST without ever asking for its body."""
     sent = []
+    if isinstance(headers, dict):
+        headers = list({"Host": "127.0.0.1:8765", **headers}.items())
 
     async def receive():
         raise AssertionError("the body was read")
@@ -202,7 +204,7 @@ def answered(app, headers, path="/api/upload"):
 
     scope = {"type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": path, "raw_path": path.encode(),
              "query_string": b"", "root_path": "", "client": ("127.0.0.1", 5), "server": ("127.0.0.1", 8765),
-             "headers": [(k.lower().encode(), v.encode()) for k, v in {"Host": "127.0.0.1:8765", **headers}.items()]}
+             "headers": [(k.lower().encode(), v.encode()) for k, v in headers]}
     asyncio.run(app(scope, receive, send))
     return sent[0]["status"]
 
@@ -275,6 +277,20 @@ def test_without_a_workspace_an_agent_uploads(staging, monkeypatch):
     agent, _ = as_agent_or_user()
     for form in forms("stage"):
         assert agent.post("/api/upload", **form).json()["ok"]
+
+
+@pytest.mark.parametrize("name, values", [
+    ("Content-Type", [RAW, "application/json"]), ("Content-Type", ["application/json", "application/json"]),
+    ("Host", ["127.0.0.1:8765", "127.0.0.1:8765"]), ("Origin", [BASE, "https://evil.example"]),
+    ("Authorization", [f"Bearer {TOKEN}", "Bearer other"]),
+])
+def test_a_repeated_header_is_refused(staging, name, values):
+    app = create_app(mount_mcp=False, token=TOKEN)
+    headers = head(**{"Authorization": f"Bearer {TOKEN}", "Host": "127.0.0.1:8765"})
+    headers.pop(name, None)
+    sent = [*headers.items(), *((name, v) for v in values)]
+    assert answered(app, sent) == 400
+    assert left(staging) == []
 
 
 # --- when it does not arrive, or cannot be written ----------------------------------------------------------------
