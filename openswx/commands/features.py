@@ -744,7 +744,9 @@ def edge_flange(edge: str | None = None, length: float | None = None, angle: flo
     on its boundary in panel coordinates (mm). Order the ends so the outside is to the left. The points
     stay where they are when the reference's size changes, so update bend_line then too. Sketch
     X runs along the line, Y out from the bend, with zero at the outgoing tangent's midpoint. Use the
-    returned feature name as a sketch plane for cuts that follow the flange. Angle in degrees, inside
+    returned feature name as a sketch plane for cuts that follow the flange. A flange's plane follows the
+    part of the sheet holding its origin (for the base: the point of its face nearest the origin); for the
+    other half of a base split by a bend, sketch on a face of it instead. Angle in degrees, inside
     bend_radius in mm and k_factor (0 to 1, sketched form) default to 90 and the base's settings."""
     doc = APP.doc
     p = {"angle": angle, "flip": flip}

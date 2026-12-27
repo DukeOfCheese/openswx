@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from build123d import Axis, Compound, Face, Location, Plane, Solid, Vector, Wire, extrude
+from build123d import Axis, Compound, Face, Location, Plane, Solid, Vector, Vertex, Wire, extrude
 
 from openswx.core.geom import plane_for_normal, resolve_edge, resolve_face, vec
 
@@ -22,6 +22,9 @@ def build_base_flange(ctx: Ctx, p: dict, name: str) -> None:
     # Panel coordinates lie on the face with the sketch normal, with material at depths -t .. 0.
     origin = base_plane.origin if p.get("reverse") else base_plane.origin + base_plane.z_dir * t
     ctx.panels[name] = Plane(origin, x_dir=base_plane.x_dir, z_dir=base_plane.z_dir)
+    # (the sketch origin need not lie on the sheet: the panel goes by the point of its face nearest to it)
+    ctx.anchors[name] = min((s.distance_to_with_closest_points(Vertex(*origin)) for _, s in ctx.tools[name]),
+                            key=lambda hit: hit[0])[1]
     nrm = base_plane.z_dir * (-1 if p.get("reverse") else 1)
     ctx.sheet = {"thickness": t, "radius": float(p.get("bend_radius", t)), "k": float(p.get("k_factor", 0.5)),
                  "bends": [], "normal": list(nrm), "bottom": base_plane.origin.dot(nrm)}
@@ -143,7 +146,7 @@ def _sketched_flange(ctx: Ctx, p: dict, name: str) -> None:
         raise FeatureError("the flange profile must meet the bend")
     apply_op(ctx, "add", tool)
     ctx.tools[name] = [("add", tool)]
-    ctx.panels[name] = panel
+    ctx.panels[name], ctx.anchors[name] = panel, panel.origin
     ctx.sketches[p["sketch"]] = (sketch, panel)
     record = {"feature": name, "angle": math.degrees(phi), "radius": r, "k_factor": k, "allowance": ba,
               "length": bounds.max.Y}
@@ -212,8 +215,9 @@ def _bend(ctx: Ctx, a: Vector, u: Vector, n: Vector, m: Vector, phi: float, r: f
 
 def _move_panels(ctx: Ctx, a: Vector, m: Vector, BA: float, pt, vv) -> None:
     """The panel frames on the side a bend moves, and the sketches on them, go with the material."""
-    for panel, plane in ctx.panels.items():
-        if (plane.origin - a).dot(m) > BA / 2 - 1e-6:  # (a flange being folded starts where the bend zone ends)
+    for panel, anchor in ctx.anchors.items():
+        if (anchor - a).dot(m) > BA / 2 - 1e-6:  # (a flange being folded starts where the bend zone ends)
+            plane, ctx.anchors[panel] = ctx.panels[panel], pt(anchor)
             moved = Plane(pt(plane.origin), x_dir=vv(plane.x_dir), z_dir=vv(plane.z_dir))
             ctx.panels[panel] = moved
             for sketch, (profile, frame) in ctx.sketches.items():

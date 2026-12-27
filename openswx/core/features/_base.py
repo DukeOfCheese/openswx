@@ -59,6 +59,7 @@ class Ctx:
     surfaces: dict = field(default_factory=dict)  # surface bodies by feature name
     sheet: dict | None = None  # sheet metal parameters set by the base flange
     panels: dict = field(default_factory=dict)  # local frames of sheet panels, including in the flat pattern
+    anchors: dict = field(default_factory=dict)  # panel name -> a point of its material: a bend moves both or neither
     body: Shape | None = None
     planes: dict = field(default_factory=lambda: dict(STD_PLANES))
     sketches: dict = field(default_factory=dict)  # name -> (Sketch, Plane)

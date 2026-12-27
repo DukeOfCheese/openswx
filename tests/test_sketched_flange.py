@@ -252,3 +252,67 @@ def test_adding_a_bend_line_to_an_edge_flange_says_what_is_missing():
             continue
     with pytest.raises(S.CommandError, match="a sketch, a reference flange and a bend_line"):
         S.call("edit_feature", {"name": name, "params": {"bend_line": [[100, 50], [100, 0]]}})
+
+
+def _off_origin(x0):
+    """The bracket's 100 x 50 x 2 base drawn from x = x0, so the sketch origin is not on the sheet."""
+    S.call("new_part", {"name": "Offset"})
+    base = S.call("create_sketch")["sketch"]
+    S.call("sketch_rectangle", {"sketch": base, "corner1": [x0, 0], "corner2": [x0 + 100, 50]})
+    return S.call("base_flange", {"sketch": base, "thickness": 2, "bend_radius": 3, "k_factor": 0.25})["feature"]
+
+
+def _flange(base, form, x, outwards):
+    """A 30 mm return, 90 degrees up, on the base's end at x. `outwards` is +1 on the far end, -1 on the near one."""
+    if form == "edge":
+        edge = next(e["id"] for e in S.call("get_topology")["edges"]
+                    if e["type"].lower() == "line" and e["point"] == pytest.approx([x, 25, 2], abs=1e-6))
+        return S.call("edge_flange", {"edge": edge, "length": 30})["feature"]
+    sketch = S.call("create_sketch")["sketch"]
+    S.call("sketch_rectangle", {"sketch": sketch, "corner1": [-25, 0], "corner2": [25, 30]})
+    line = [[x, 50], [x, 0]] if outwards > 0 else [[x, 0], [x, 50]]
+    return S.call("edge_flange", {"sketch": sketch, "reference": base, "bend_line": line})["feature"]
+
+
+def _refold(bend):
+    S.call("unfold", {"bends": [bend]})
+    S.call("fold", {"bends": [bend]})
+
+
+@pytest.mark.parametrize("form", ["sketched", "edge"])
+@pytest.mark.parametrize("x, outwards", [(200, 1), (100, -1)])
+def test_folding_a_return_leaves_an_off_origin_base_panel_in_place(form, x, outwards):
+    base = _off_origin(100)
+    _refold(_flange(base, form, x, outwards))
+    assert tuple(S.APP.doc.ctx.panels[base].origin) == pytest.approx((0, 0, 2))
+    _hole(base, [150, 25])
+    # Base 100 x 50 x 2, a 30 x 50 x 2 leg, one formed quarter bend (200 pi) and the hole.
+    _check_hole((150, 25, 1), 13000 + 200 * math.pi - 8 * math.pi)
+    S.call("flatten", {"flat": True})
+    _check_hole((150, 25, 1), 13000 + 100 * BA - 8 * math.pi)
+
+
+@pytest.mark.parametrize("form", ["sketched", "edge"])
+def test_a_second_return_on_the_far_end_of_an_off_origin_base(form):
+    base = _off_origin(10)
+    _refold(_flange(base, form, 10, -1))
+    _flange(base, form, 110, 1)
+    assert S.APP.doc.body.is_valid
+    assert S.APP.doc.body.volume == pytest.approx(16000 + 400 * math.pi, rel=1e-6)
+
+
+@pytest.mark.parametrize("form", ["sketched", "edge"])
+@pytest.mark.parametrize("move_near_side", [True, False])
+def test_a_later_bend_on_an_off_origin_base(form, move_near_side):
+    base = _off_origin(100)
+    _refold(_flange(base, form, 200, 1))
+    sketch = S.call("create_sketch", {"plane": base})["sketch"]
+    ends = [[150, 60], [150, -10]] if move_near_side else [[150, -10], [150, 60]]
+    S.call("sketch_line", {"sketch": sketch, "start": ends[0], "end": ends[1]})
+    S.call("sketched_bend", {"sketch": sketch})
+    _hole(base, [120, 25])
+    # Moving the near side mirrors the bend at x = 50 above, 100 further on; else the hole's side stays put.
+    centre = (146 + BA / 2, 25, 35 - BA / 2) if move_near_side else (120, 25, 1)
+    _check_hole(centre, 13000 - 100 * BA + 400 * math.pi - 8 * math.pi)
+    S.call("flatten", {"flat": True})
+    _check_hole((120, 25, 1), 13000 + 100 * BA - 8 * math.pi)
