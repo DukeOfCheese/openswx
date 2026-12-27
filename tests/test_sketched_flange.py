@@ -116,3 +116,84 @@ def test_a_renamed_base_flange_does_not_take_over_a_standard_plane(name, normal)
     sketch = S.call("create_sketch", {"plane": name})["sketch"]
     plane = S.APP.doc.ctx.sketches[sketch][1]
     assert tuple(plane.z_dir) == pytest.approx(normal) and tuple(plane.origin) == pytest.approx((0, 0, 0))
+
+
+# The allowance of a 90 degree bend with r = 3, K = 0.25 and t = 2.
+BA = math.pi / 2 * 3.5
+
+
+def _hole(plane, center):
+    sketch = S.call("create_sketch", {"plane": plane})["sketch"]
+    S.call("sketch_circle", {"sketch": sketch, "center": center, "radius": 2})
+    S.call("cut_extrude", {"sketch": sketch, "depth": 5})
+
+
+def _bend_at_50(base, kind, move_origin):
+    """A bend line at x = 50 on the base's face. The line's direction picks the side that moves."""
+    sketch = S.call("create_sketch", {"plane": base})["sketch"]
+    ends = [[50, 60], [50, -10]] if move_origin else [[50, -10], [50, 60]]
+    S.call("sketch_line", {"sketch": sketch, "start": ends[0], "end": ends[1]})
+    command = "jog" if "jog" in kind else "sketched_bend"
+    args = {"sketch": sketch, **({"distance": 20} if command == "jog" else {})}
+    bend = S.call(command, args)["feature"]
+    if kind.startswith("fold"):
+        S.call("unfold", {"bends": [bend]})
+        S.call("fold", {"bends": [bend]})
+
+
+def _holes():
+    return [tuple(f.bounding_box().center()) for f in S.APP.doc.body.faces()
+            if f.geom_type == GeomType.CYLINDER and math.isclose(f.radius, 2)]
+
+
+def _check_hole(centre, volume):
+    body = S.APP.doc.body
+    assert body.is_valid and body.volume == pytest.approx(volume, rel=1e-6)
+    hole, = _holes()
+    assert hole == pytest.approx(centre, abs=1e-6)
+
+
+KINDS = ["sketched_bend", "jog", "fold", "fold_jog"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_later_bend_carries_the_return_and_its_sketches(kind):
+    args = _bracket()
+    bend = S.call("edge_flange", args)["feature"]
+    _bend_at_50(args["reference"], kind, move_origin=False)
+    _hole(bend, [0, 10])
+    # Base 100 x 50 x 2, a 50 x 30 x 2 leg and a hole. Each formed quarter bend is pi / 4 * (25 - 9) * 50.
+    bends = 2 if "jog" in kind else 1
+    # The hole starts at (104, 25, 15). A bend turns the far side up about the axis at (50 - BA / 2, z = 5);
+    # a jog turns it level again, 8 across and 8 + 20 - BA up from where the zone of 20 + BA began.
+    centre = (92 - BA, 25, 43 - BA) if "jog" in kind else (40 - BA / 2, 25, 59 - BA / 2)
+    _check_hole(centre, 13000 - 100 * BA * bends + 200 * math.pi * (bends + 1) - 8 * math.pi)
+    S.call("flatten", {"flat": True})
+    _check_hole((110 + BA, 25, 1), 13000 + 100 * BA - 8 * math.pi)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_later_bend_carries_the_base_panel_on_its_moving_side(kind):
+    base = _bracket()["reference"]
+    _bend_at_50(base, kind, move_origin=True)
+    _hole(base, [10, 25])
+    bends = 2 if "jog" in kind else 1
+    centre = (22 + BA, 25, 29 - BA) if "jog" in kind else (46 + BA / 2, 25, 45 - BA / 2)
+    _check_hole(centre, 10000 - 100 * BA * bends + 200 * math.pi * bends - 8 * math.pi)
+    S.call("flatten", {"flat": True})
+    _check_hole((10, 25, 1), 10000 - 8 * math.pi)
+
+
+def test_a_second_return_on_a_moved_flange():
+    args = _bracket()
+    bend = S.call("edge_flange", args)["feature"]
+    _bend_at_50(args["reference"], "sketched_bend", move_origin=False)
+    sketch = S.call("create_sketch")["sketch"]
+    S.call("sketch_rectangle", {"sketch": sketch, "corner1": [-25, 0], "corner2": [25, 10]})
+    second = S.call("edge_flange", {"sketch": sketch, "reference": bend, "flip": True,
+                                    "bend_line": [[-25, 30], [25, 30]]})["feature"]
+    _hole(second, [0, 5])
+    # Before the base bend the hole is at (113, 25, 39); the bend takes (x, z) to (55 - BA/2 - z, x - 45 - BA/2).
+    _check_hole((16 - BA / 2, 25, 68 - BA / 2), 14000 - 100 * BA + 600 * math.pi - 8 * math.pi)
+    S.call("flatten", {"flat": True})
+    _check_hole((135 + 2 * BA, 25, 1), 14000 + 200 * BA - 8 * math.pi)

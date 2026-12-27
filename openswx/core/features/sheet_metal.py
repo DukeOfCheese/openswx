@@ -200,7 +200,19 @@ def _bend(ctx: Ctx, a: Vector, u: Vector, n: Vector, m: Vector, phi: float, r: f
     ctx.body = A.fuse(arc).fuse(B).clean()
     pt = lambda q: C + _rot(q - m * BA - C, ax, deg)  # noqa: E731
     vv = lambda v: _rot(v, ax, deg)  # noqa: E731
+    _move_panels(ctx, a, m, BA, pt, vv)
     return BA, arc, pt, vv
+
+
+def _move_panels(ctx: Ctx, a: Vector, m: Vector, BA: float, pt, vv) -> None:
+    """The panel frames on the side a bend moves, and the sketches on them, go with the material."""
+    for panel, plane in ctx.panels.items():
+        if (plane.origin - a).dot(m) > BA / 2 - 1e-6:  # (a flange being folded starts where the bend zone ends)
+            moved = Plane(pt(plane.origin), x_dir=vv(plane.x_dir), z_dir=vv(plane.z_dir))
+            ctx.panels[panel] = moved
+            for sketch, (profile, frame) in ctx.sketches.items():
+                if frame is plane:
+                    ctx.sketches[sketch] = (profile, moved)
 
 
 def _bend_zone_cuts(ctx: Ctx, body, a, u, n, m, phi, r, up, BA, C, u0, u1) -> list:
