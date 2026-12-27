@@ -316,3 +316,15 @@ def test_a_later_bend_on_an_off_origin_base(form, move_near_side):
     _check_hole(centre, 13000 - 100 * BA + 400 * math.pi - 8 * math.pi)
     S.call("flatten", {"flat": True})
     _check_hole((120, 25, 1), 13000 + 100 * BA - 8 * math.pi)
+
+
+def test_the_summary_gives_a_moved_sketch_its_new_plane():
+    args = _bracket()
+    bend = S.call("edge_flange", args)["feature"]
+    sketch = S.call("create_sketch", {"plane": bend})["sketch"]
+    _bend_at_50(args["reference"], "sketched_bend", move_origin=False)
+    # The panel's origin (103, 25, 5) after the bend about (50 - BA / 2, z = 5): (50 - BA / 2, 25, 58 - BA / 2).
+    # The panel faced -X before the bend, which turns -X to -Z.
+    state = S.call("get_feature", {"name": sketch})["state"]
+    assert state["plane_origin"] == pytest.approx([50 - BA / 2, 25, 58 - BA / 2])
+    assert state["plane_z"] == pytest.approx([0, 0, -1], abs=1e-9)

@@ -1252,6 +1252,9 @@ class PartDocument(sources.HasPath):
                 solved = copy.deepcopy(params["sketch"]) if built else None
                 cache[key] = (_ctx_copy(ctx), dict(state[f["name"]]), dict(ev.values), solved)
             bodies.append((f["name"], ctx.body))
+        for name, (_, plane) in ctx.sketches.items():  # (a later bend may have moved a sketch's plane)
+            if "plane_origin" in state.get(name, {}):
+                state[name].update(plane_origin=list(plane.origin), plane_x=list(plane.x_dir), plane_z=list(plane.z_dir))
         self.ctx, self.state, self.dim_values = ctx, state, dict(ev.values)
         self._feature_bodies, self._face_owner = bodies, None
         self.revision += 1
