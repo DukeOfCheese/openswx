@@ -260,6 +260,20 @@ def test_the_mesh_is_where_the_placed_bodies_are():
         return np.vstack([np.reshape(f["v"], (-1, 3)) for f in mesh["faces"] if f["component"] == "Block-2"]).min(axis=0)
     assert not np.allclose(corner(moved), corner(shown), atol=1)
 
+    def seen_from_outside(mesh, name):  # the volume inside the triangles: negative when they face inwards
+        total = 0.0
+        for f in (f for f in mesh["faces"] if f["component"] == name):
+            v, t = np.reshape(f["v"], (-1, 3)), np.reshape(f["t"], (-1, 3))
+            total += np.einsum("ij,ij->i", v[t[:, 0]], np.cross(v[t[:, 1]], v[t[:, 2]])).sum() / 6
+        return total
+    assert seen_from_outside(shown, "Block-2") == pytest.approx(volume("Block"), rel=0.02)
+    assert seen_from_outside(shown, "Bar-3") == pytest.approx(volume("Bar"), rel=0.02)  # (the mirrored one)
+    S.set_speedpak("Block-2", True)
+    asm.active_alternate_position = None
+    simple = asm.mesh()  # (the hole is too large to be left out: the same block, in the same place)
+    assert seen_from_outside(simple, "Block-2") == pytest.approx(volume("Block"), rel=0.02)
+    np.testing.assert_allclose(corner(simple), corner(moved), atol=1e-4)
+
 
 def test_large_assembly_mode_makes_no_edges():
     asm = assembly(3)

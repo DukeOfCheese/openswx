@@ -287,7 +287,7 @@ def edge_info(i: int, e: Edge) -> dict:
 
 
 _TESS_CACHE: dict = {}  # least recently used first: key -> (shape, mesh, how many numbers the mesh holds)
-_TESS_NUMBERS = 4_000_000  # the meshes kept, in coordinates and indices together (about 32 bytes each)
+_TESS_NUMBERS = 4_000_000  # the meshes kept, in coordinates (8 bytes each) and indices (about 32) together
 _NODES: dict = {}  # id(triangulation) -> (triangulation, its nodes, its triangles), oldest first
 _NODES_NUMBERS = 4_000_000  # the most kept, in coordinates and indices together (8 bytes each)
 _nodes_held = 0  # how many are kept now
@@ -299,7 +299,8 @@ def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2, *, plac
     """Triangles of every face ("Face<i>" in shape.faces() order) and a polyline per edge ("Edge<i>"), as flat
     coordinate lists rounded to 1e-5 mm. placement: (rotation matrix, translation) to give the coordinates in, applied
     before rounding. The mesh is cached per shape without it, so the same mesh serves every place of a part (shapes
-    never change; a rebuild makes new ones). edges=False leaves the edges out. Callers get their own dicts and lists."""
+    never change; a rebuild makes new ones). edges=False leaves the edges out. Callers get their own dicts and coordinates;
+    the index lists ("t") are the cached ones, to read only."""
     if shape is None:
         return {"faces": [], "edges": []}
     key = (hash(shape), str(shape.wrapped.Location().Transformation().TranslationPart().Coord()), tol, ang, edges)
