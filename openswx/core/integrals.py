@@ -212,31 +212,38 @@ def _by_kernel(solid) -> Integrals:
 
 def _by_pieces(solid) -> Integrals:
     ref = _middle(_corner_box(solid))
-    total, unfinished = np.zeros(TERMS), 0.0
-    for f in _explore(solid, TopAbs_FACE):
-        got, left = _face(TopoDS.Face(f), ref)
-        total += got
-        unfinished += left
-    seen = np.diag(total[4:7])  # (the sum of place times area vector: the volume times the unit matrix for a closed solid)
-    for k, (i, j) in enumerate(_MIXED):
-        seen[i, j] = total[16 + k]
-    size, vector = _size(solid, total[0]), total[1:4]
-    apart = max(_spread(seen), float(np.linalg.norm(vector)) * size / 6)
-    v = float(np.trace(seen)) / 3
-    if apart > EXACT / 10 * abs(v):  # (else it does not matter how far)
-        at = _points_on(solid) - ref
-        middle = (at.min(axis=0) + at.max(axis=0)) / 2
-        seen = seen - np.outer(middle, vector)
-        v = float(np.trace(seen)) / 3
+    total, seen, unfinished = _about(solid, ref)
+    size, away = _size(solid, total[0], ref)
+    apart = max(_spread(seen), float(np.linalg.norm(total[1:4])) * size / 6)
+    # What a gap costs depends on the point the integrals are taken about: the volume on how far that is, the moments on the
+    # square of it. That box goes round the poles, so its middle can lie far off the body.
+    if apart * (1 + (away / size) ** 2 if size else 1) > EXACT / 10 * abs(np.trace(seen)) / 3:
+        at = _points_on(solid)
+        ref = (at.min(axis=0) + at.max(axis=0)) / 2
+        total, seen, unfinished = _about(solid, ref)  # (all of it again: moved there, the moments would need more terms)
         # the volume between the middle and a hole with that area vector, as far out as the body goes that way
-        apart = max(_spread(seen), float(np.ptp(at @ vector)) / 6)
-    first = total[7:10]
+        apart = max(_spread(seen), float(np.ptp(at @ total[1:4])) / 6)
+    v, first = float(np.trace(seen)) / 3, total[7:10]
     second = np.empty((3, 3))
     for k, (i, j) in enumerate(_PAIRS):
         second[i, j] = second[j, i] = total[10 + k]
     cross = np.outer(first, ref)
     return Integrals(v, float(total[0]), first + v * ref, second + cross + cross.T + v * np.outer(ref, ref),
                      apart + unfinished * size)
+
+
+def _about(solid, ref) -> tuple[np.ndarray, np.ndarray, float]:
+    """The sum of `_face` over a solid, and the sum of place times area vector as a matrix (the volume times the unit matrix
+    for a closed solid); all about `ref`. And the area that is still in doubt."""
+    total, unfinished = np.zeros(TERMS), 0.0
+    for f in _explore(solid, TopAbs_FACE):
+        got, left = _face(TopoDS.Face(f), ref)
+        total += got
+        unfinished += left
+    seen = np.diag(total[4:7])
+    for k, (i, j) in enumerate(_MIXED):
+        seen[i, j] = total[16 + k]
+    return total, seen, unfinished
 
 
 def _spread(seen) -> float:
@@ -288,11 +295,13 @@ def _corner_box(shape) -> np.ndarray:
     return np.array([[lo.X(), lo.Y(), lo.Z()], [hi.X(), hi.Y(), hi.Z()]])
 
 
-def _size(shape, area) -> float:
-    """About how far a body reaches. (Not from its box: that goes around the poles, and can be a thousand times too big.)"""
+def _size(shape, area, ref) -> tuple[float, float]:
+    """About how far a body reaches, and how far its middle is from `ref`. (Not from its box: that goes around the poles, and can be a thousand times too big.)"""
     at = [BRep_Tool.Pnt_s(TopoDS.Vertex(v)) for v in _explore(shape, TopAbs_VERTEX)]
     points = np.array([(p.X(), p.Y(), p.Z()) for p in at]) if at else np.zeros((1, 3))
-    return float(np.linalg.norm(np.ptp(points, axis=0))) + math.sqrt(abs(area))  # (a ball has its vertices at the poles)
+    middle = (points.min(axis=0) + points.max(axis=0)) / 2
+    size = float(np.linalg.norm(np.ptp(points, axis=0))) + math.sqrt(abs(area))  # (a ball has its vertices at the poles)
+    return size, float(np.linalg.norm(middle - ref))
 
 
 def _middle(box) -> np.ndarray:

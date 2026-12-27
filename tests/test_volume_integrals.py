@@ -527,6 +527,55 @@ def test_every_missing_side_is_noticed(turn):
             assert mass_properties(open_one)["volume"] is None, (gone, turn)
 
 
+def _box_under_a_sheet(reach, side, short, at):
+    """A 40x30x60 box about `at`, cut off 20 below its top by a flat spline sheet that goes on to `reach`, far to one side
+    (so the box round the poles is far off the body). The face on the side `side` ends `short` below the sheet."""
+    x, y, z = at
+    ends = [-0.1 * reach, 1.9 * reach]
+    poles = NCollection_Array2__gp_Pnt(1, 2, 1, 2)
+    for i in (0, 1):
+        for j in (0, 1):
+            poles.SetValue(i + 1, j + 1, gp_Pnt(x + ends[i], y + ends[j], z + 10))
+    k, m = _array(NCollection_Array1__double, [0.0, 1.0]), _array(NCollection_Array1__int, [2, 2])
+    sheet = Geom_BSplineSurface(poles, k, k, m, m, 1, 1, False, False)
+    below = Shape.cast(BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(sheet, 1e-7).Face(), gp_Vec(0, 0, -100)).Shape()).solids()[0]
+    solid = (Pos(*at) * Box(40, 30, 60)).solids()[0].intersect(below).solids()[0]
+    faces = solid.faces()
+    whole = max(faces, key=lambda f: f.normal_at().dot(Vector(*side)))
+    if not short:
+        return solid
+    points = [Vector(*p) for p in {(round(v.X, 6), round(v.Y, 6), round(v.Z, 6)) for v in whole.vertices()}]
+    points = [Vector(p.X, p.Y, p.Z - (short if p.Z > z else 0)) for p in points]
+    points.sort(key=lambda p: (p.Z, p.X + p.Y))
+    a, b, c, d = points
+    less = Face(Wire.make_polygon([a, b, d, c], close=True))
+    if less.normal_at().dot(Vector(*side)) < 0:
+        less = Face(less.wrapped.Reversed())
+    builder, shell, out = BRep_Builder(), TopoDS_Shell(), TopoDS_Solid()
+    builder.MakeShell(shell)
+    for f in faces:
+        builder.Add(shell, (less if f.is_same(whole) else f).wrapped)
+    builder.MakeSolid(out)
+    builder.Add(out, shell)
+    return Solid(out)
+
+
+@pytest.mark.parametrize("at", [(0, 0, 0), (500, -300, 200)])
+@pytest.mark.parametrize("side, short", [((1, 0, 0), 0.01), ((-1, 0, 0), 0.01), ((0, 1, 0), 0.01), ((0, 1, 0), 0.001), ((1, 0, 0), 0)])
+@pytest.mark.parametrize("reach", [1000, 3000])
+def test_centre_and_inertia_with_a_hairs_gap(reach, side, short, at):
+    """All about one point near the body: a strip of 0.01 mm costs its centre and inertia as little as its volume."""
+    a, b, c = 40, 30, 40  # (what is left of the box, from z = -30 to 10)
+    got = integrals.of(_box_under_a_sheet(reach, side, short, at))
+    volume, missing = a * b * c, short * max(a, b) * max(a, b) / 2  # (the strip's area times how far it lies from the middle)
+    assert got.known and got.warning is None
+    assert got.volume == pytest.approx(volume, abs=missing + 1e-6 * volume)
+    want = np.diag([b * b + c * c, a * a + c * c, a * a + b * b]) * volume / 12
+    out = missing / volume + 1e-6
+    np.testing.assert_allclose(got.centre, np.array(at) + (0, 0, -10), atol=out * 50, rtol=0)
+    np.testing.assert_allclose(got.inertia, want, atol=out * volume * 50 ** 2 + 3e-4 * want.max(), rtol=0)
+
+
 def test_half_a_ball_without_its_flat_side():
     """Its two or three corners say nothing about how wide it is; a whole ball has its poles only."""
     half = Sphere(10).solids()[0].intersect(Pos(0, 0, 10) * Box(40, 40, 20)).solids()[0]
