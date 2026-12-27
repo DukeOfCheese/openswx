@@ -1757,7 +1757,7 @@ Sheet Metal > Base Flange/Tab from a closed sketch; sets thickness, default bend
 edge_flange(edge: str | None = None, length: float | None = None, angle: float = 90.0, bend_radius: float | None = None, flip: bool = False, sketch: str | None = None, bend_line: list[Vec2] | None = None, reference: str | None = None, k_factor: float | None = None)
 ```
 
-Sheet Metal > Edge Flange. Give a straight sheet edge ('Edge#') and length past the bend in mm, or a closed sketch, a reference (base or sketched flange name) and a bend_line [[x1,y1],[x2,y2]] on its boundary in panel coordinates (mm). Order the ends so the outside is to the left. Sketch X runs along the line, Y out from the bend, with zero at the outgoing tangent's midpoint. Use the returned feature name as a sketch plane for cuts that follow the flange. Angle in degrees, inside bend_radius in mm and k_factor (0 to 1, sketched form) default to 90 and the base's settings.
+Sheet Metal > Edge Flange. Give a straight sheet edge ('Edge#') and length past the bend in mm, or a closed sketch, a reference (base or sketched flange name) and a bend_line [[x1,y1],[x2,y2]] on its boundary in panel coordinates (mm). Order the ends so the outside is to the left. The points stay where they are when the reference's size changes, so update bend_line then too. Sketch X runs along the line, Y out from the bend, with zero at the outgoing tangent's midpoint. Use the returned feature name as a sketch plane for cuts that follow the flange. Angle in degrees, inside bend_radius in mm and k_factor (0 to 1, sketched form) default to 90 and the base's settings.
 
 ### `flatten`
 

@@ -85,17 +85,23 @@ def build_edge_flange(ctx: Ctx, p: dict, name: str) -> None:
 
 def _sketched_flange(ctx: Ctx, p: dict, name: str) -> None:
     """Develop the bend or revolve its thickness section. Carry the tangent frame with the panel."""
+    line = p.get("bend_line")
+    if not all(isinstance(p.get(key), str) and p[key] for key in ("sketch", "reference")):
+        raise FeatureError("a sketched flange needs a sketch, a reference flange and a bend_line")
+    if not (isinstance(line, (list, tuple)) and len(line) == 2 and all(
+            isinstance(q, (list, tuple)) and len(q) == 2 and all(isinstance(x, (int, float)) for x in q) for q in line)):
+        raise FeatureError("bend_line needs two endpoints [x, y] in mm")
     parent = ctx.panels.get(p["reference"])
     if parent is None:
         raise FeatureError("reference must name a base flange or a sketched flange")
-    start, end = (parent.from_local_coords(Vector(x, y, 0)) for x, y in p["bend_line"])
+    start, end = (parent.from_local_coords(Vector(x, y, 0)) for x, y in line)
     width = (end - start).length
     if not math.isfinite(width) or width < 1e-7:
         raise FeatureError("the bend line needs two distinct endpoints")
     t = ctx.sheet["thickness"]
     r = float(p.get("bend_radius", ctx.sheet["radius"]))
     k = float(p.get("k_factor", ctx.sheet["k"]))
-    phi = math.radians(float(p["angle"]))
+    phi = math.radians(float(p.get("angle", 90.0)))
     if not (math.isfinite(r) and r > 0 and 0 < phi <= math.pi and 0 <= k <= 1):
         raise FeatureError("use a positive radius, angle in (0, 180] and K-factor in [0, 1]")
 

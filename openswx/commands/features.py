@@ -741,7 +741,8 @@ def edge_flange(edge: str | None = None, length: float | None = None, angle: flo
                 bend_line: list[Vec2] | None = None, reference: str | None = None, k_factor: float | None = None) -> dict:
     """Sheet Metal > Edge Flange. Give a straight sheet edge ('Edge#') and length past the bend in mm,
     or a closed sketch, a reference (base or sketched flange name) and a bend_line [[x1,y1],[x2,y2]]
-    on its boundary in panel coordinates (mm). Order the ends so the outside is to the left. Sketch
+    on its boundary in panel coordinates (mm). Order the ends so the outside is to the left. The points
+    stay where they are when the reference's size changes, so update bend_line then too. Sketch
     X runs along the line, Y out from the bend, with zero at the outgoing tangent's midpoint. Use the
     returned feature name as a sketch plane for cuts that follow the flange. Angle in degrees, inside
     bend_radius in mm and k_factor (0 to 1, sketched form) default to 90 and the base's settings."""
@@ -756,7 +757,10 @@ def edge_flange(edge: str | None = None, length: float | None = None, angle: flo
         if k_factor is not None:
             p["k_factor"] = k_factor
     else:
-        if edge is None or length is None or k_factor is not None:
+        if k_factor is not None:
+            raise DocumentError("k_factor is only for a sketched flange (sketch, reference and bend_line); an edge "
+                                "flange uses the base flange's K-factor")
+        if edge is None or length is None:
             raise DocumentError("give an edge and length, or a sketched flange")
         p.update(edge=_edge(doc, edge), length=length)
     if bend_radius is not None:

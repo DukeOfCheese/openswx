@@ -227,3 +227,28 @@ def test_consumed_sketches_takes_only_names_from_any_feature(ftype):
               "profiles": None, "absorbs": 7}
     assert consumed_sketches({"type": ftype, "params": params}) == []
     assert consumed_sketches({"type": ftype, "params": {"absorbs": ["Sketch1", None, ["x"]]}}) == ["Sketch1"]
+
+
+def test_messages_for_the_two_forms():
+    args = _bracket()
+    S.call("edge_flange", args)
+    edge = next(e["id"] for e in S.call("get_topology")["edges"] if e["type"].lower() == "line")
+    with pytest.raises(S.CommandError, match="k_factor is only for a sketched flange"):
+        S.call("edge_flange", {"edge": edge, "length": 10, "k_factor": 0.4})
+    feat = S.APP.doc.features[-1]
+    for line, reason in [([[100, 50]], "two endpoints"), ([1, 2], "two endpoints"),
+                         ([["a", 0], [0, 1]], "two endpoints"), ([[100, 50, 0], [100, 0, 0]], "two endpoints")]:
+        with pytest.raises(S.CommandError, match=reason):
+            S.call("edit_feature", {"name": feat["name"], "params": {"bend_line": line}})
+
+
+def test_adding_a_bend_line_to_an_edge_flange_says_what_is_missing():
+    _bracket()
+    for edge in S.call("get_topology")["edges"]:
+        try:
+            name = S.call("edge_flange", {"edge": edge["id"], "length": 10})["feature"]
+            break
+        except S.CommandError:
+            continue
+    with pytest.raises(S.CommandError, match="a sketch, a reference flange and a bend_line"):
+        S.call("edit_feature", {"name": name, "params": {"bend_line": [[100, 50], [100, 0]]}})
