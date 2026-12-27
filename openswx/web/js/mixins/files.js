@@ -26,11 +26,19 @@ const MIXIN = {
     this.loadFileFormats();
     fi.onchange = async () => {
       const f = fi.files[0], doc = this.fileDoc ?? this.docId(); this.fileDoc = null; if (!f) return; // (the box can stay open for long)
-      const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+      const size = f.size; // (asked now: of a file deleted before anyone asked, the browser says 0)
       // Open: the file is staged on the server, then opened as a job (a SOLIDWORKS history rebuild shows its progress)
       const open = this.fileMode !== "import";
-      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode, document: doc });
+      // The File itself is the body, so it is not read into the page's memory. The type is set: fetch would send the File's own.
+      const headers = { "Content-Type": "application/octet-stream", "X-Openswx-Filename": encodeURIComponent(f.name), "X-Openswx-Mode": open ? "stage" : this.fileMode };
+      if (doc) headers["X-Openswx-Document"] = doc;
+      const res = await this.api("/api/upload", f, headers);
       fi.value = "";
+      // A file moved, deleted or written again since it was picked cannot be sent. Reading one byte of it then fails, or, of a
+      // file that is gone, gives nothing.
+      if (res.unsent && (await f.slice(0, 1).arrayBuffer().then((b) => b.byteLength, () => -1)) !== Math.min(size, 1)) {
+        return this.toast(`${f.name} was moved, deleted or changed after you picked it. Pick it again.`, "err");
+      }
       if (!res.ok) return this.toast(res.error, "err");
       if (open) return this.openPath(res.result.path);
       if (res.result?.warning) this.toast(res.result.warning, "warn");

@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -168,6 +169,78 @@ def test_a_part_read_without_some_of_its_files_says_so(page, how):
         page.locator("#fileinput").set_input_files({"name": "main.stp", "mimeType": "", "buffer": b"x"})
     page.locator("#toasts .toast.warn", has_text=said).first.wait_for()
     page.unroute("**/api/command")
+    page.unroute("**/api/upload")
+
+
+def test_a_picked_file_is_sent_as_it_is_and_opens(page, tmp_path):
+    file = tmp_path / "Rond \u00e9t\u00e9 100%.oswprt"
+    file.write_text(json.dumps({**page.evaluate("fetch('/api/download?format=oswprt').then((r) => r.json())"),
+                                "name": "Sent"}), encoding="utf-8")
+    page.evaluate("app.fileMode = 'open'")
+    with page.expect_request(lambda r: r.url.endswith("/api/upload")) as sent:
+        page.locator("#fileinput").set_input_files(str(file))
+    headers = sent.value.all_headers()
+    assert headers["content-type"] == "application/octet-stream" and headers["x-openswx-mode"] == "stage"
+    assert headers["x-openswx-filename"] == quote(file.name, safe="!'()*") and int(headers["content-length"]) == file.stat().st_size
+    page.wait_for_function("app.model.name.startsWith('Rond') && !app.refreshing && !app.opening?.size")
+
+
+def command(page, name, args=None, document=None):
+    r = page.evaluate("([name, args, document]) => app.api('/api/command', {name, args, document})", [name, args or {}, document])
+    assert r["ok"], r
+    return r["result"]
+
+
+def test_an_import_goes_to_the_part_it_was_picked_for(page, tmp_path):
+    step = tmp_path / "box.step"
+    command(page, "new_part", {"name": "Source"})
+    sk = command(page, "create_sketch", {"plane": "Top"})["sketch"]
+    command(page, "sketch_rectangle", {"sketch": sk, "corner1": [0, 0], "corner2": [30, 20]})
+    command(page, "extrude", {"sketch": sk, "depth": 5})
+    command(page, "export_file", {"path": str(step), "format": "step"})
+    command(page, "new_part", {"name": "Target"})
+    page.evaluate("app.refresh()")
+    target = page.evaluate("app.docId()")
+    with page.expect_file_chooser() as chooser:
+        page.evaluate("() => { app.openFile('import'); }")
+    command(page, "new_part", {"name": "Other"})  # (the box stays open: meanwhile an agent makes another one active)
+    page.evaluate("app.refresh()")
+    assert page.evaluate("app.docId()") != target
+    with page.expect_response("**/api/upload") as answer:
+        chooser.value.set_files(str(step))
+    assert answer.value.request.all_headers().get("x-openswx-document") == target
+    assert answer.value.status == 200
+    assert command(page, "get_mass_properties", document=target)["volume"] == pytest.approx(30 * 20 * 5, rel=1e-6)
+
+
+@pytest.mark.parametrize("how", ["deleted", "changed"])
+def test_a_file_that_is_gone_or_changed_since_it_was_picked_is_said(page, tmp_path, how):
+    file = tmp_path / f"{how}.step"
+    file.write_bytes(b"x" * 100_000)
+    # holds the upload back until the file has been taken away
+    page.evaluate("""() => { const real = window.fetch; window.release = null; window.fetch = async (url, options) => {
+        if (url === '/api/upload') { window.fetch = real; await new Promise((r) => { window.release = r; }); }
+        return real(url, options); }; }""")
+    page.evaluate("app.fileMode = 'open'")
+    page.locator("#fileinput").set_input_files(str(file))
+    page.wait_for_function("!!window.release")
+    if how == "deleted":
+        file.unlink()
+    else:
+        was = file.stat().st_mtime
+        file.write_bytes(b"y" * 100_001)
+        os.utime(file, (was + 60, was + 60))
+    page.evaluate("window.release()")
+    page.locator("#toasts .toast.err", has_text=f"{how}.step").filter(has_text="Pick it again").wait_for()
+
+
+def test_no_answer_for_a_file_that_is_still_there_is_said_as_before(page, tmp_path):
+    file = tmp_path / "there.step"
+    file.write_bytes(b"x" * 100)
+    page.route("**/api/upload", lambda route: route.abort())
+    page.evaluate("app.fileMode = 'open'")
+    page.locator("#fileinput").set_input_files(str(file))
+    page.locator("#toasts .toast.err", has_text="openswx is not answering").first.wait_for()
     page.unroute("**/api/upload")
 
 

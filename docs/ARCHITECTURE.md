@@ -190,7 +190,7 @@ touching the real document, the undo stack or the journal.
   started with `--no-token`, checks origins, confines remote access unless `--allow-remote`, and supports a
   view-only share token that the server rejects non-query commands for. `OPENSWX_WORKSPACE` additionally
   confines agent file arguments (`session._check_workspace`), also in batches and jobs, and the files that documents
-  name (`shares.may_insert`). An open document is shared with the agent: parts used
+  name (`shares.may_insert`). While it is set, `/api/upload` takes files from the user's page only. An open document is shared with the agent: parts used
   in one that the user opened, put them into or edited are available to it.
 
 ## Collaboration

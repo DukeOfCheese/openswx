@@ -223,7 +223,7 @@ What an agent sees and can do:
 - **Tool hints.** Each tool carries MCP annotations (read-only, destructive) so clients can ask before
   saving over or deleting something.
 - **Limits you can set.** `--workspace DIR` (or `OPENSWX_WORKSPACE`) confines agents' file reads and writes to
-  one folder (the Home file browser's Local files and Sync issue files included). `--share` prints a separate view-only link for people watching. The rules are in
+  one folder (the Home file browser's Local files and Sync issue files included); while it is set, agents cannot send files to `/api/upload`. `--share` prints a separate view-only link for people watching. The rules are in
   [`openswx/server/security.py`](https://github.com/DukeOfCheese/openswx/blob/main/openswx/server/security.py).
 - **Your own tools.** A Python package can add commands and file formats through the `openswx.plugins` entry
   point: commands become MCP tools in the `plugins` toolset, and a format opens and exports everywhere the built-in

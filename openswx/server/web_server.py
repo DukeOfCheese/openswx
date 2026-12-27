@@ -9,14 +9,17 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 
 from openswx import __version__
 from openswx import session as S
@@ -46,6 +49,8 @@ CSP = (
 # the page and every static file, vendored libraries included, are revalidated on each load (a 304 when
 # unchanged): their names carry no version, so a long-lived cache would serve an old copy after an upgrade
 UI_CACHE = "no-cache"
+_NOT_WHOLE = "the file did not arrive whole; try again"
+_WRITE_AT_ONCE = 1 << 20  # bytes of an uploaded file held before they are written
 _INLINE_SCRIPT = re.compile(r'<script(?=[\s>])(?![^>]*\bsrc=)(?![^>]*\bnonce=)', re.I)
 
 
@@ -328,28 +333,60 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                     task.add_done_callback(gone_tasks.discard)
         return StreamingResponse(stream(), media_type="text/event-stream")
 
+    def refused(status: int, message: str) -> JSONResponse:
+        return JSONResponse({"ok": False, "error": message}, status_code=status)
+
     @app.post("/api/upload")
     async def upload(req: Request):
-        """Open/import a file sent by the browser: {"filename": ..., "data": base64, "mode": "open" | "import" |
-        "stage", "document": the open_id of the part to import into}. "stage" only stores it and returns {"path": ...}: the page then opens it as a job, so a long open
-        (a SOLIDWORKS history rebuild) shows its progress."""
-        body = await req.json()
+        """Open/import a file sent by the browser, in one of two forms.
+
+        The file as the body (Content-Type exactly application/octet-stream), which goes to disk as it arrives, with
+        headers X-Openswx-Filename (percent-encoded UTF-8), X-Openswx-Mode and X-Openswx-Document.
+        Or JSON: {"filename": ..., "data": base64, "mode": ..., "document": ...}.
+
+        mode: "open" (the default), "import" or "stage". document: the open_id of the part to import into. "stage" only
+        stores the file and returns {"path": ...}: the page then opens it as a job, so a long open (a SOLIDWORKS
+        history rebuild) shows its progress.
+
+        While an agent workspace is set, only the user's page may upload."""
+        if _origin(req) == "agent" and S.workspace() is not None:
+            return refused(403, "uploads are not available to agents while an agent workspace is set")
+        raw = req.headers.get("content-type") == security.RAW_UPLOAD_TYPE
+        if raw:
+            mode = req.headers.get("x-openswx-mode") or "open"
+            document = req.headers.get("x-openswx-document") or None
+            if mode not in ("open", "import", "stage"):
+                return refused(400, "the upload mode must be open, import or stage")
+            try:
+                sent = req.headers.get("x-openswx-filename", "")
+                if not sent.isascii():
+                    raise ValueError("not percent-encoded")
+                filename = unquote(sent, errors="strict")
+            except ValueError:
+                return refused(400, "that file name cannot be read; rename the file and try again")
+        else:
+            body = await req.json()
         try:
-            content = base64.b64decode(body["data"])
-            tmp = _temp_path(str(body.get("filename") or ""), "upload")
-            tmp.write_bytes(content)
-        except (KeyError, TypeError, ValueError):
-            return JSONResponse({"ok": False, "error": "the file did not arrive whole; try again"}, status_code=400)
+            if raw:
+                tmp = _temp_path(filename, "upload")
+                await _receive_file(req, tmp)
+            else:
+                content = base64.b64decode(body["data"])
+                mode, document = body.get("mode"), _document(body)
+                tmp = _temp_path(str(body.get("filename") or ""), "upload")
+                tmp.write_bytes(content)
+        except (ClientDisconnect, KeyError, TypeError, ValueError):
+            return refused(400, _NOT_WHOLE)
         except OSError as exc:  # (a full disk, say)
             from openswx.system import safefile
-            return JSONResponse({"ok": False, "error": safefile.why(exc)}, status_code=500)
-        if body.get("mode") == "stage":
+            return refused(500, safefile.why(exc))
+        if mode == "stage":
             return {"ok": True, "result": {"path": str(tmp)}}
-        cmd = "import_file" if body.get("mode") == "import" else "open_part"
+        cmd = "import_file" if mode == "import" else "open_part"
         try:
-            result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, _origin(req), _document(body))
+            result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, _origin(req), document)
         except S.CommandError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return refused(400, str(exc))
         return {"ok": True, "result": result}
 
     @app.get("/api/download")
@@ -447,6 +484,7 @@ def _presence_problem(args: dict, allowed: dict[str, type]) -> str | None:
 
 
 _SAFE_CHARS = re.compile(r"[^\w .()+-]")  # letters and digits of any script survive
+_DEVICE = re.compile(r"con|prn|aux|nul|(com|lpt)[0-9¹²³]", re.I)  # Windows: a device, with any ending
 
 
 def _origin(req: Request) -> str:
@@ -454,12 +492,57 @@ def _origin(req: Request) -> str:
     return "ui" if req.scope.get("openswx.user", True) else "agent"
 
 
+async def _receive_file(req: Request, path: Path) -> None:
+    """Write the request's body to `path` as it arrives: about _WRITE_AT_ONCE of it is held, and the disk is written
+    in a thread. Raises ClientDisconnect or ValueError when it did not arrive whole and OSError when it cannot be
+    written. Then, and when the request is cancelled, path's folder goes with all in it."""
+    using = threading.Lock()  # (a write goes on in its thread when the request is cancelled: close only after it)
+    fh = None
+
+    def write(data: bytearray) -> None:
+        with using:
+            fh.write(data)
+
+    def close() -> None:
+        with using:
+            fh.close()
+
+    try:
+        fh = path.open("wb")
+        size, held = 0, bytearray()
+        async for chunk in req.stream():
+            size += len(chunk)
+            held += chunk
+            if len(held) >= _WRITE_AT_ONCE:
+                await asyncio.to_thread(write, held)
+                held = bytearray()
+        if int(req.headers.get("content-length", size)) != size:
+            raise ValueError("cut short")
+        await asyncio.to_thread(write, held)
+        await asyncio.to_thread(close)  # (what is still buffered is written here, and can fail too)
+    except BaseException:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                close()
+        shutil.rmtree(path.parent, ignore_errors=True)
+        raise
+
+
 def _temp_path(filename: str, fallback: str) -> Path:
     """A path for `filename` in a new private temporary folder. Only the name's last part is kept and odd
-    characters become "_", so a name sent by a client (or a document name) cannot point anywhere else."""
+    characters become "_", so a name sent by a client (or a document name) cannot point anywhere else. A name of a
+    Windows device gets a "_" in front, and a very long one is cut before its ending."""
     name = _SAFE_CHARS.sub("_", os.path.basename(filename.replace("\\", "/"))).strip(" .") or fallback
+    if _DEVICE.fullmatch(name.split(".")[0].rstrip()):
+        name = f"_{name}"
+    stem, ending = os.path.splitext(name)
+    if len(ending) > 16:  # (not a file ending)
+        stem, ending = name, ""
+    stem = stem[:180 - len(ending)]  # (at once: a name can be millions of characters long)
+    while len((stem + ending).encode()) > 200:  # (a file name takes 255 bytes on Linux)
+        stem = stem[:-1]
     folder = os.path.realpath(tempfile.mkdtemp(prefix="openswx_"))
-    full = os.path.normpath(os.path.join(folder, name[:180]))
+    full = os.path.normpath(os.path.join(folder, (stem + ending).rstrip(" .")))
     if not full.startswith(folder + os.sep):
         raise HTTPException(400, "bad file name")
     return Path(full)

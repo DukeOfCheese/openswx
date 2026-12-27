@@ -16,6 +16,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- A file opened or imported in the browser is sent as it is and written to disk as it arrives, so a large file takes much less memory.
+- While an agent workspace is set, agents cannot send files to `/api/upload`.
 - Large assemblies orbit, highlight and select much faster, and use less graphics memory. Dragging a component, motion,
   zebra stripes, analysis colours and the section view are faster in them too.
 - The copies of a part in an assembly share one display mesh, also after they are moved or turned, so an assembly with
