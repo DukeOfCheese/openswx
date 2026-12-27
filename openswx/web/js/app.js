@@ -104,15 +104,16 @@ class App {
 
   // What was asked for by a command, a preview or an upload always comes back as { ok, ... }: with no answer, or one
   // that cannot be read, ok is false and `error` says so, for whoever asked to show. Other requests throw.
-  async api(path, body) {
+  // `body` goes as JSON; with `headers` given it goes as it is (a File).
+  async api(path, body, headers) {
     let error;
     try {
-      const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+      const r = await fetch(path, body ? { method: "POST", headers: headers || { "Content-Type": "application/json" }, body: headers ? body : JSON.stringify(body) } : {});
       error = `openswx could not answer that (error ${r.status}). Details are in the log.`;
       if (r.status === 503) throw new Error("busy"); // (a command has held openswx for long: no answer, as above)
       return await r.json();
     } catch (err) {
-      console.error(path, body?.name || "", err);
+      console.error(path, (!headers && body?.name) || "", err);
       error ||= "openswx is not answering. Check that it is still running, then try again.";
       if (["/api/command", "/api/preview", "/api/upload"].includes(path)) return { ok: false, error };
       throw Object.assign(new Error(error), { unseen: true });

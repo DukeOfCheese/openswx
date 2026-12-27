@@ -26,10 +26,12 @@ const MIXIN = {
     this.loadFileFormats();
     fi.onchange = async () => {
       const f = fi.files[0], doc = this.fileDoc ?? this.docId(); this.fileDoc = null; if (!f) return; // (the box can stay open for long)
-      const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
       // Open: the file is staged on the server, then opened as a job (a SOLIDWORKS history rebuild shows its progress)
       const open = this.fileMode !== "import";
-      const res = await this.api("/api/upload", { filename: f.name, data: btoa(bin), mode: open ? "stage" : this.fileMode, document: doc });
+      // The File itself is the body, so it is not read into the page's memory. The type is set: fetch would send the File's own.
+      const headers = { "Content-Type": "application/octet-stream", "X-Openswx-Filename": encodeURIComponent(f.name), "X-Openswx-Mode": open ? "stage" : this.fileMode };
+      if (doc) headers["X-Openswx-Document"] = doc;
+      const res = await this.api("/api/upload", f, headers);
       fi.value = "";
       if (!res.ok) return this.toast(res.error, "err");
       if (open) return this.openPath(res.result.path);

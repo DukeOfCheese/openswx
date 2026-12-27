@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -169,6 +170,19 @@ def test_a_part_read_without_some_of_its_files_says_so(page, how):
     page.locator("#toasts .toast.warn", has_text=said).first.wait_for()
     page.unroute("**/api/command")
     page.unroute("**/api/upload")
+
+
+def test_a_picked_file_is_sent_as_it_is_and_opens(page, tmp_path):
+    file = tmp_path / "Rond \u00e9t\u00e9 100%.oswprt"
+    file.write_text(json.dumps({**page.evaluate("fetch('/api/download?format=oswprt').then((r) => r.json())"),
+                                "name": "Sent"}), encoding="utf-8")
+    page.evaluate("app.fileMode = 'open'")
+    with page.expect_request(lambda r: r.url.endswith("/api/upload")) as sent:
+        page.locator("#fileinput").set_input_files(str(file))
+    headers = sent.value.all_headers()
+    assert headers["content-type"] == "application/octet-stream" and headers["x-openswx-mode"] == "stage"
+    assert headers["x-openswx-filename"] == quote(file.name, safe="!'()*") and int(headers["content-length"]) == file.stat().st_size
+    page.wait_for_function("app.model.name.startsWith('Rond') && !app.refreshing && !app.opening?.size")
 
 
 def test_recovery_closes_while_busy_and_keeps_unchecked_copies_on_failure(page, server):
