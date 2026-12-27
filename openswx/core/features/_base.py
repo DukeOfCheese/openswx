@@ -92,13 +92,13 @@ def end_condition_name(v) -> str:
 
 def resolve_plane(ctx: Ctx, spec) -> Plane:
     if isinstance(spec, str):
-        if spec in ctx.panels:
-            return ctx.panels[spec]
         key = spec.replace(" Plane", "").strip()
         if key in ctx.planes:
             return ctx.planes[key]
         if spec in ctx.planes:
             return ctx.planes[spec]
+        if spec in ctx.panels:  # (after the planes: a feature renamed "Top" must not take over the standard one)
+            return ctx.panels[spec]
         raise FeatureError(f"unknown plane {spec!r}")
     if isinstance(spec, dict) and spec.get("kind") == "face":
         if ctx.body is None:

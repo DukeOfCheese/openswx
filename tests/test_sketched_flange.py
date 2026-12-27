@@ -107,3 +107,12 @@ def test_second_return_tracks_its_parent_panel():
         # In the formed part the two quarter-annuli have mean radius 4, in the blank K gives 3.5.
         length = 140 + math.pi * (3.5 if flat else 4)
         assert S.APP.doc.body.volume == pytest.approx(length * 50 * 2)
+
+
+@pytest.mark.parametrize("name, normal", [("Top", (0, 1, 0)), ("Front", (0, 0, 1)), ("Front Plane", (0, 0, 1))])
+def test_a_renamed_base_flange_does_not_take_over_a_standard_plane(name, normal):
+    args = _bracket()
+    S.call("rename_feature", {"name": args["reference"], "new_name": name})
+    sketch = S.call("create_sketch", {"plane": name})["sketch"]
+    plane = S.APP.doc.ctx.sketches[sketch][1]
+    assert tuple(plane.z_dir) == pytest.approx(normal) and tuple(plane.origin) == pytest.approx((0, 0, 0))
