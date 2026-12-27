@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from typing import Literal
 
 from openswx import session as _S
@@ -24,6 +23,7 @@ from openswx.commands.support import (
     _measure_item,
     _open_sldasm_native,
     _recreate_drawing,
+    _rebuilt_history,
     _surfaces_left_out,
     _sw_properties,
     _warned,
@@ -74,9 +74,10 @@ def open_part(path: str, history: bool = True, include_volume: bool = True, netw
     were imported or left out. When not even the first solid feature can be rebuilt, the stored body is imported
     as one feature. For sheet metal with a saved flat pattern, feature_history.flat_pattern gives the
     blank comparison and sheet_parameters says whether the bends use resolved parameters or measured geometry.
-    .sldasm: components (each part read natively) at their
-    saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS,
-    installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's
+    .sldasm: components at their saved positions, with the common mates. With history=True, supported
+    sheet metal components keep their verified flanges and cuts. With history=False, use stored bodies.
+    Everything is read natively: openswx never uses SOLIDWORKS, installed or not.
+    Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's
     progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the
     stored body as an imported part instead; reading the stored body or an assembly's components (component N
     of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open
@@ -284,7 +285,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         if ext == ".sldasm":
             streams = {}  # (its files are read one by one: they need not all be in memory)
             try:
-                asm, notes, failed = _open_sldasm_native(p)
+                asm, notes, failed = _open_sldasm_native(p, history=history)
             except jobs.Cancelled:
                 raise
             except Exception as exc:  # (said in the error below)
@@ -295,28 +296,9 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 return {**res, **({"warning": res["model"]["import_warning"]} if "import_warning" in res["model"] else {})}
         history_error = None
         if ext == ".sldprt" and history:
-            from openswx.system import cache
-            from openswx.exchange.sw_rebuild import RebuildError, rebuild_isolated
             doc = None
-            ck = cache.key(str(p), "sldprt-history")
-            try:  # in a child process: a kernel crash while trying candidates must not take openswx down
-                hit = cache.get_json("history", ck)  # (rebuilt before: the result, or why it was not rebuilt)
-                if hit is not None and not hit.get("ok"):
-                    raise RebuildError(hit["error"])
-                if hit is not None:
-                    jobs.progress(None, "loading the history rebuilt before")
-                    data, report = hit["data"], hit["report"]
-                else:
-                    def _progress(fraction, message):
-                        jobs.progress(fraction, f"rebuilding {message}" if message and fraction is not None else message)
-                    try:
-                        with _S.unlocked():  # (it reads only the file: the application keeps answering meanwhile)
-                            data, report = rebuild_isolated(str(p), progress=_progress)
-                    except RebuildError as exc:  # (not when it ran out of time or crashed: that can go otherwise)
-                        if not re.search(r"took longer|crashed", str(exc)):
-                            cache.put_json("history", ck, {"ok": False, "error": str(exc)})
-                        raise
-                    cache.put_json("history", ck, {"ok": True, "data": data, "report": report})
+            try:
+                data, report = _rebuilt_history(str(p))
                 doc = APP.new_document(p.stem)
                 data["name"] = doc.name
                 doc.load_dict(data)

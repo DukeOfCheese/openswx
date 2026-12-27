@@ -8,6 +8,9 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
+- Opening a SOLIDWORKS assembly keeps verified sheet metal features on its components. Open Part
+  shows the flanges and cuts after saving and reopening the assembly.
+
 - SOLIDWORKS sheet metal parts with a matching flat pattern can open with editable flanges and cuts.
   The rebuilt part is checked against both the folded body and the saved blank.
 

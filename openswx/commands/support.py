@@ -106,7 +106,51 @@ def _sw_properties(doc, info: dict, streams: dict, config: int | None = None) ->
     doc.dirty = False
 
 
-def _open_sldasm_native(p: Path):
+def _rebuilt_history(path: str, config: int | None = None):
+    """Share the isolated rebuild and its content cache across part and assembly imports."""
+    from openswx import session as S
+    from openswx.exchange.sw_rebuild import RebuildError, rebuild_isolated
+    from openswx.system import cache, jobs
+
+    key = cache.key(path, "sldprt-history", config)
+    hit = cache.get_json("history", key)
+    if hit is not None:
+        if not hit.get("ok"):
+            raise RebuildError(hit["error"])
+        jobs.progress(None, "loading the history rebuilt before")
+        return hit["data"], hit["report"]
+
+    def progress(fraction, message):
+        jobs.progress(fraction, f"rebuilding {message}" if message and fraction is not None else message)
+
+    try:
+        with S.unlocked():
+            data, report = rebuild_isolated(path, config=config, progress=progress)
+    except RebuildError as exc:
+        if not re.search(r"took longer|crashed", str(exc)):
+            cache.put_json("history", key, {"ok": False, "error": str(exc)})
+        raise
+    cache.put_json("history", key, {"ok": True, "data": data, "report": report})
+    return data, report
+
+
+def _sheet_component(part: PartDocument, path: str, config: int | None) -> PartDocument:
+    """Import sheet features only when they match the component's saved configuration."""
+    from openswx.exchange.sw_rebuild.sheet import check_body
+
+    data, report = _rebuilt_history(path, config)
+    if not report.get("flat_pattern"):
+        raise DocumentError("could not verify editable bends against both the folded part and its flat pattern")
+    doc = PartDocument()
+    doc.load_dict(data)
+    if any(state.get("status") == "error" for state in doc.state.values()):
+        raise DocumentError("the sheet metal component does not regenerate")
+    check_body(doc.body, part.body)
+    doc.name, doc.origin = part.name, part.origin
+    return doc
+
+
+def _open_sldasm_native(p: Path, *, history: bool = True):
     """A SOLIDWORKS assembly as an openswx assembly without SOLIDWORKS, in the configuration it was saved in: the
     component tree from the file's XML summary, each part's B-rep from its embedded Parasolid data (the component's
     configuration), placed at its saved position, then the mates. Returns (assembly, notes, failed): failed lists
@@ -116,7 +160,7 @@ def _open_sldasm_native(p: Path):
     from openswx.session import agent_workspace
     tree = shareask.tree_of(p) or assembly_tree(str(p), within=agent_workspace())
     with tempfile.TemporaryDirectory(prefix="openswx-assembly-") as scratch:  # (for the documents stored inside others)
-        asm, notes, failed = _assemble(p, tree, Embedded(Path(scratch)))
+        asm, notes, failed = _assemble(p, tree, Embedded(Path(scratch)), history)
     asm.name = APP.free_name(asm.name)
     APP.documents[asm.name] = asm
     APP.active = asm.name
@@ -132,7 +176,7 @@ _IMPORT_ISSUES = {"no_body": (NO_BODY, "without a stored body"),
                   "cut": ("An assembly cut is missing", "shown whole, because a cut made in the assembly could not be read")}
 
 
-def _assemble(p: Path, tree: dict, embedded):
+def _assemble(p: Path, tree: dict, embedded, history: bool):
     """The assembly `tree` (see sldprt.assembly_tree) of the file `p`; `embedded` unpacks its virtual components."""
     from scipy.spatial.transform import Rotation
     from openswx.core import partnames, sources
@@ -143,6 +187,7 @@ def _assemble(p: Path, tree: dict, embedded):
     if tree["configuration"] and tree["configuration"] not in asm.configurations:
         asm.add_configuration(tree["configuration"])
     parts, origins, placed, failed, hidden = {}, {}, {}, [], []
+    sheet_notes = []
     marked: dict[str, list[str]] = {k: [] for k in _IMPORT_ISSUES}
     comps = [c for c in tree["components"] if not c["suppressed"]]
     cuts, not_cut = _assembly_cuts(p, tree, embedded)
@@ -157,7 +202,7 @@ def _assemble(p: Path, tree: dict, embedded):
         key = (c["path"], c["virtual"], c["configuration"], c["configuration_id"], c["linked_configuration"], cut and cut[:2])
         if key not in parts:
             try:
-                parts[key] = _component_part(c, embedded, cut)
+                parts[key] = _component_part(c, embedded, cut, history, sheet_notes)
                 if (c["path"], c["virtual"]) not in origins:  # (not of the file its body was unpacked to)
                     origins[c["path"], c["virtual"]] = sources.origin_of(c["path"], c["virtual"])
             except jobs.Cancelled:
@@ -209,7 +254,7 @@ def _assemble(p: Path, tree: dict, embedded):
         said.append(_said_of(held, "kept fixed, because solving the mates would move parts"))
     if said:
         asm._extra = {**getattr(asm, "_extra", {}), "import_warning": ". ".join(said)}
-    return asm, tree["notes"] + not_cut + notes, failed
+    return asm, tree["notes"] + not_cut + sheet_notes + notes, failed
 
 
 def _said_of(names: list[str], what: str) -> str:
@@ -287,7 +332,8 @@ def _assembly_cuts(p: Path, tree: dict, embedded) -> tuple[dict, list[str]]:
     return out, notes[:5] + ([f"and in {len(notes) - 5} more"] if len(notes) > 5 else [])
 
 
-def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, int | None, dict, list[str], str | None]:
+def _component_part(c: dict, embedded, cut: tuple | None, history: bool,
+                    sheet_notes: list[str]) -> tuple[str, int | None, dict, list[str], str | None]:
     """(the file its faces are named in, the configuration shown, what an assembly keeps of the part, what is not as in the
     file: keys of _IMPORT_ISSUES, the name of its size) for the component `c` of `sldprt.assembly_tree`. cut: what a cut in
     an assembly leaves of it (`_assembly_cuts`); where that cannot be read, the part is shown as its own file has it."""
@@ -314,6 +360,18 @@ def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, i
             issues.append("surfaces")
         elif not part.body.is_valid:
             issues.append("invalid")
+    # A cut body belongs to its occurrence. The part's own history would put the removed material back.
+    if history and cut is None and not issues:
+        from openswx.exchange.sldprt import configurations
+        from openswx.exchange.sw_rebuild.sheet import flat_pattern
+        from openswx.system import jobs
+        if flat_pattern(configurations(source, streams), config) is not None:
+            try:
+                part = _sheet_component(part, source, config)
+            except jobs.Cancelled:
+                raise
+            except Exception as exc:
+                sheet_notes.append(f"{c['name']}: using the stored sheet metal body ({exc})")
     _sw_properties(part, {"properties": file_properties(streams)}, streams, config)
     return body or source, config, part.to_dict(), issues, size_name(streams, wanted)
 
