@@ -5,6 +5,7 @@ import pytest
 from build123d import GeomType
 
 from core_helpers import S
+from openswx.core.document import CONSUMES_SKETCH, consumed_sketches
 
 
 def _bracket(reverse=False, gap=0):
@@ -205,3 +206,24 @@ def test_an_angle_given_as_text_still_exports_its_note(tmp_path):
     assert S.call("sheet_metal_info")["bends"][0]["angle"] == pytest.approx(90)
     notes = S.call("export_flat_pattern_dxf", {"path": str(tmp_path / "flat.dxf")})["notes"]
     assert notes[0]["text"] == "UP 90° R3"
+
+
+@pytest.mark.parametrize("key, value", [("sketch", 5), ("sketch", ["a"]), ("sketch", {"a": 1}), ("path", [1]),
+                                        ("profile", [1]), ("boundary", {"a": 1}), ("profiles", None),
+                                        ("profiles", 3), ("profiles", [["a"]]), ("absorbs", 5),
+                                        ("absorbs", [{"a": 1}])])
+def test_a_damaged_file_shows_the_feature_instead_of_failing(key, value):
+    S.call("edge_flange", _bracket())
+    feat = S.APP.doc.features[-1]
+    feat["params"][key] = value
+    S.APP.doc.rebuild()
+    row = next(f for f in S.APP.doc.summary()["features"] if f["name"] == feat["name"])
+    assert row["status"] == ("error" if key == "sketch" else "ok")
+
+
+@pytest.mark.parametrize("ftype", sorted(CONSUMES_SKETCH) + ["fillet"])
+def test_consumed_sketches_takes_only_names_from_any_feature(ftype):
+    params = {"sketch": 5, "path": ["a"], "profile": {"a": 1}, "profile_sketch": [2], "boundary": True,
+              "profiles": None, "absorbs": 7}
+    assert consumed_sketches({"type": ftype, "params": params}) == []
+    assert consumed_sketches({"type": ftype, "params": {"absorbs": ["Sketch1", None, ["x"]]}}) == ["Sketch1"]

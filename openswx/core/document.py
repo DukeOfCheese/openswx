@@ -75,12 +75,17 @@ def consumed_sketches(f: dict) -> list[str]:
     its geometry is built from, a feature can name sketches it absorbs in `absorbs` (a feature imported from a
     SOLIDWORKS part's stored body keeps the sketch SOLIDWORKS made it from that way)."""
     p = f["params"]
-    extra = [s for s in p.get("absorbs") or [] if s]
+    extra = _names(p.get("absorbs"))
     if f["type"] not in CONSUMES_SKETCH:
         return extra
     profile = p.get("profile_sketch") if f["type"] == "structural_member" else p.get("profile")  # (there: the kind)
-    own = [s for s in [p.get("sketch"), p.get("path"), profile, p.get("boundary"), *p.get("profiles", [])] if s]
+    own = _names([p.get("sketch"), p.get("path"), profile, p.get("boundary")]) + _names(p.get("profiles"))
     return own + [s for s in extra if s not in own]
+
+
+def _names(values) -> list[str]:
+    """The names in a parameter's list. Anything else, as a damaged file can hold, names nothing."""
+    return [v for v in values if isinstance(v, str) and v] if isinstance(values, (list, tuple)) else []
 
 
 # params that name another feature (a sketch, a plane, an axis...): what renaming a feature rewrites, and what a
