@@ -14,7 +14,7 @@ from pathlib import Path
 from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, feature_param_path, get_path, is_expr, parse_target, set_path
 from openswx.core import naming, sources
 from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, build, end_condition_name, mass_properties
-from openswx.core.geom import edge_info, face_info, tessellate
+from openswx.core.geom import STD_PLANES, edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
 from openswx.core.sketch import SizeError, Sketch, SketchError, dim_name, size_text
 
@@ -116,9 +116,17 @@ def feature_refs(f: dict) -> list[str]:
     return [n for n in dict.fromkeys(x for x in out if isinstance(x, str) and x)]
 
 
-def rename_refs(features: list, folders: list, old: str, new: str) -> None:
-    """References to feature `old` renamed to `new`, in place: in `features`' params and in `folders`' member
-    lists (the feature itself is renamed by the caller). Plain data: also used on documents as they travel."""
+def _standard_plane(name: str) -> bool:
+    return name.replace(" Plane", "").strip() in STD_PLANES  # (as resolve_plane reads a name)
+
+
+def rename_refs(features: list, folders: list, old: str, new: str, ftype: str | None = None) -> None:
+    """References to feature `old` (of type `ftype`) renamed to `new`, in place: in `features`' params and in
+    `folders`' member lists (the feature itself is renamed by the caller). Plain data: also used on documents as
+    they travel."""
+    # A part may hold a flange or a boss called "Top" while its sketches on "Top" mean the standard plane: those
+    # stay. Reference geometry is found by its own name, and so is the panel a sketched flange refers to.
+    standard = _standard_plane(old) and ftype not in ("plane", "csys", "ref_axis", "ref_point")
     for fd in folders or []:
         if isinstance(fd, dict) and isinstance(fd.get("features"), list):
             fd["features"] = [new if n == old else n for n in fd["features"]]
@@ -127,7 +135,8 @@ def rename_refs(features: list, folders: list, old: str, new: str) -> None:
         if not isinstance(p, dict):
             continue
         for key in REF_KEYS:
-            if p.get(key) == old:
+            means_plane = key in ("plane", "neutral") or key == "reference" and f.get("type") != "edge_flange"
+            if p.get(key) == old and not (standard and means_plane):
                 p[key] = new
         if _profile_is_ref(f) and p.get("profile") == old:
             p["profile"] = new
@@ -640,10 +649,13 @@ class PartDocument(sources.HasPath):
         if any(f["name"] == new_name for f in self.features):
             raise DocumentError(f"{new_name} already exists")
         feat = self.find(name)
+        if feat["type"] in ("base_flange", "edge_flange") and _standard_plane(new_name):
+            raise DocumentError(f"{new_name!r} is the name of a standard plane: give the flange another name, "
+                                "so that sketches on it and on the plane stay apart")
         self._checkpoint()
         old = feat["name"]
         feat["name"] = new_name
-        rename_refs(self.features, getattr(self, "folders", []), old, new_name)  # (keep references working)
+        rename_refs(self.features, getattr(self, "folders", []), old, new_name, feat["type"])  # (keep references working)
         self.rebuild()
 
     def set_suppressed(self, name: str, suppressed: bool, config: str | None = None) -> None:

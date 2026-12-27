@@ -463,3 +463,20 @@ def test_edit_flange_angle_keeps_the_profile(page):  # noqa: F811
     assert stored(page, "sketch", name) == "Sketch2"
     assert stored(page, "k_factor", name) == 0.25
     assert stored(page, "bend_line", name) == [[100, 50], [100, 0]]
+
+
+def test_renaming_a_flange_to_a_standard_plane_says_why_not(page):  # noqa: F811
+    name = page.evaluate("""async () => {
+        await T.run("create_sketch", {});
+        await T.run("sketch_rectangle", {sketch: "Sketch1", corner1: [0, 0], corner2: [100, 50]});
+        const base = await T.run("base_flange", {sketch: "Sketch1", thickness: 2});
+        await app.refresh();
+        return base.result.feature;
+    }""")
+    page.evaluate("(name) => app.renameFeature(name)", name)
+    page.locator("#rn").fill("Top")
+    page.locator("#modal .btn.primary").click()
+    page.get_by_text("is the name of a standard plane").wait_for()
+    assert page.locator("#rn").input_value() == "Top"  # (the dialog stays for another name)
+    assert page.evaluate("(name) => app.model.features.some((f) => f.name === name)", name)
+    assert len(page.said) == 1 and "400" in page.said.pop()  # (the browser notes the refused request)

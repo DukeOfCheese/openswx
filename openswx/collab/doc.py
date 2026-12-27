@@ -1394,7 +1394,7 @@ class DocClient:
         new = _next_free(name, {f.get("name") for f in feats} | {f.get("name") for f in theirs.values()})
         mine[-1]["name"] = new
         folders = d.get("folders") if d.get("folders") != live.get("folders") else []  # (ours only if we wrote them)
-        rename_refs(changed, folders, name, new)
+        rename_refs(changed, folders, name, new, mine[-1].get("type"))
         return d
 
     def _ops_between(self, a: dict, b: dict) -> list[dict]:

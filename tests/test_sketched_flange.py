@@ -1,11 +1,14 @@
 """The return of a generated bracket and a hole located from its outgoing tangent."""
 import math
+from types import SimpleNamespace
 
 import pytest
 from build123d import GeomType
 
 from core_helpers import S
+from openswx.collab.doc import DocClient
 from openswx.core.document import CONSUMES_SKETCH, consumed_sketches
+from openswx.core.geom import STD_PLANES
 
 
 def _bracket(reverse=False, gap=0):
@@ -113,7 +116,8 @@ def test_second_return_tracks_its_parent_panel():
 @pytest.mark.parametrize("name, normal", [("Top", (0, 1, 0)), ("Front", (0, 0, 1)), ("Front Plane", (0, 0, 1))])
 def test_a_renamed_base_flange_does_not_take_over_a_standard_plane(name, normal):
     args = _bracket()
-    S.call("rename_feature", {"name": args["reference"], "new_name": name})
+    S.APP.doc.find(args["reference"])["name"] = name  # (a part saved before rename_feature refused these names)
+    S.APP.doc.rebuild()
     sketch = S.call("create_sketch", {"plane": name})["sketch"]
     plane = S.APP.doc.ctx.sketches[sketch][1]
     assert tuple(plane.z_dir) == pytest.approx(normal) and tuple(plane.origin) == pytest.approx((0, 0, 0))
@@ -328,3 +332,65 @@ def test_the_summary_gives_a_moved_sketch_its_new_plane():
     state = S.call("get_feature", {"name": sketch})["state"]
     assert state["plane_origin"] == pytest.approx([50 - BA / 2, 25, 58 - BA / 2])
     assert state["plane_z"] == pytest.approx([0, 0, -1], abs=1e-9)
+
+
+STANDARD_NAMES = ["Front", "Top", "Right", "Top Plane"]
+
+
+@pytest.mark.parametrize("name", STANDARD_NAMES)
+@pytest.mark.parametrize("which", ["base", "flange"])
+def test_a_flange_cannot_take_a_standard_plane_name(name, which):
+    args = _bracket()
+    bend = S.call("edge_flange", args)["feature"]
+    old = args["reference"] if which == "base" else bend
+    _hole(old, [50, 25] if which == "base" else [0, 10])
+    before = _holes()
+    with pytest.raises(S.CommandError, match="standard plane"):
+        S.call("rename_feature", {"name": old, "new_name": name})
+    assert S.APP.doc.find(old)["name"] == old and _holes() == before
+
+
+@pytest.mark.parametrize("name", STANDARD_NAMES)
+def test_renaming_an_old_flange_away_from_a_standard_name_keeps_the_plane_references(name):
+    """A part saved before the names were refused: its base flange carries a standard plane's name."""
+    args = _bracket()
+    bend = S.call("edge_flange", args)["feature"]
+    S.APP.doc.find(args["reference"])["name"] = name
+    S.APP.doc.find(bend)["params"]["reference"] = name
+    S.APP.doc.rebuild()
+    S.call("add_folder", {"name": "Sheet metal", "features": [name, bend]})
+    plane = name.removesuffix(" Plane")
+    sketch = S.call("create_sketch", {"plane": name})["sketch"]
+    offset = S.call("reference_plane", {"reference": name, "offset": 5})["feature"]
+    normal = tuple(S.APP.doc.ctx.sketches[sketch][1].z_dir)
+
+    S.call("rename_feature", {"name": name, "new_name": "Sheet"})
+
+    doc = S.APP.doc
+    assert not doc.summary()["errors"]
+    assert doc.find(sketch)["params"]["plane"] == name and doc.find(offset)["params"]["reference"] == name
+    assert tuple(doc.ctx.sketches[sketch][1].z_dir) == pytest.approx(normal)
+    assert tuple(doc.ctx.planes[offset].origin) == pytest.approx(tuple(5 * v for v in STD_PLANES[plane].z_dir))
+    assert doc.find(bend)["params"]["reference"] == "Sheet" and doc.folders[0]["features"] == ["Sheet", bend]
+
+
+def test_renaming_a_reference_plane_named_top_still_takes_its_sketches_along():
+    S.call("new_part", {"name": "Planes"})
+    plane = S.call("reference_plane", {"reference": "Front", "offset": 7})["feature"]
+    S.call("rename_feature", {"name": plane, "new_name": "Top"})
+    sketch = S.call("create_sketch", {"plane": "Top"})["sketch"]
+    S.call("rename_feature", {"name": "Top", "new_name": "Raised"})
+    assert S.APP.doc.find(sketch)["params"]["plane"] == "Raised"
+    assert S.APP.doc.ctx.sketches[sketch][1].origin.Z == pytest.approx(7)
+
+
+def test_a_clash_renamed_in_a_shared_document_keeps_the_plane_references():
+    features = [{"id": "c.1", "name": "Top", "type": "base_flange", "params": {"sketch": "Sketch1"}},
+                {"id": "c.2", "name": "Sketch2", "type": "sketch", "params": {"plane": "Top"}},
+                {"id": "c.3", "name": "Draft1", "type": "draft", "params": {"neutral": "Top"}},
+                {"id": "c.4", "name": "Edge-Flange1", "type": "edge_flange", "params": {"reference": "Top"}}]
+    live = {"features": [{"id": "other.1", "name": "Top", "type": "extrude", "params": {}}]}
+    mine = SimpleNamespace(engine=SimpleNamespace(client_id="c"))
+    renamed = DocClient._renamed(mine, {"features": features}, "features", "Top", live)["features"]
+    assert renamed[0]["name"] == "Top2"
+    assert [f["params"] for f in renamed[1:]] == [{"plane": "Top"}, {"neutral": "Top"}, {"reference": "Top2"}]
