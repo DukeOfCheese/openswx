@@ -929,7 +929,8 @@ class _Builder:
                     while f and f not in fins and len(fins) < 1000:
                         fins.append(f)
                         f = self.node(f)[1]["forward"]
-                    if fins and all(self.node(f)[1]["edge"] for f in fins) and (len(fins) == 1 or self._goes_round(fins, s)):
+                    closed = fins and f == fins[0] and all(self.node(f)[1]["edge"] for f in fins)
+                    if closed and (len(fins) == 1 or self._goes_round(fins, s)):
                         return True
                     loop = lr["next"]
         return False
@@ -956,9 +957,10 @@ class _Builder:
         None for another curve."""
         t, r = self.node(er["curve"]) if er["curve"] else (None, None)
         start, end = self._edge_vertices(er)
-        if t != 38 or not start or not end:
+        chart = self.node(r["chart"])[1] if t == 38 else None
+        if not chart or not start or not end:
             return None
-        points = [self._pnt(h) for h in self.node(r["chart"])[1]["hvec"] if h]
+        points = [self._pnt(h) for h in chart["hvec"] if h]
         if len(points) < 2:
             return None
         ends = [self._pnt(self.node(self.node(v)[1]["point"])[1]["pvec"]) for v in (start, end)]

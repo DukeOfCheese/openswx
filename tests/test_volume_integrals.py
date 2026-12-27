@@ -395,6 +395,15 @@ def test_rings_of_several_edges(edges, whole):
     if edges > 1:
         nodes = {}
         assert not reader(ring(23.0, 0.0, False, True))._between_rings(5, pipe.Surface())
+        nodes = {}
+        made = reader(ring(23.0, 0.0, False, False))
+        for i in [i for i, (kind, _) in nodes.items() if kind == 40]:
+            del nodes[i]  # (a damaged file: no points)
+        assert not made._between_rings(5, pipe.Surface())
+    nodes = {}
+    first = ring(23.0, 0.0, False, False)
+    nodes[first][1]["forward"] = 0  # (and one whose loop does not close)
+    assert not reader(first)._between_rings(5, pipe.Surface())
 
 
 @pytest.mark.parametrize("at", [15.3, 28.2, 50.0, 85.7])
