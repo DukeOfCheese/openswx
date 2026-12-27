@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 import pytest
-from build123d import Box, Cylinder, Edge, Face, Location, Pos, Rot, Shape, Solid, Sphere, Vector, Wire
+from build123d import Box, Cylinder, Edge, Face, Location, Pos, Rot, Shape, Solid, Sphere, Torus, Vector, Wire
 from nanocct import TopoDS
 from nanocct.BRep import BRep_Builder
 from nanocct.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid,
@@ -527,9 +527,21 @@ def test_every_missing_side_is_noticed(turn):
             assert mass_properties(open_one)["volume"] is None, (gone, turn)
 
 
-def _box_under_a_sheet(reach, side, short, at):
+def _solid_of(faces):
+    """A solid of these faces as they are, whether they meet or not."""
+    builder, shell, out = BRep_Builder(), TopoDS_Shell(), TopoDS_Solid()
+    builder.MakeShell(shell)
+    for f in faces:
+        builder.Add(shell, f.wrapped)
+    builder.MakeSolid(out)
+    builder.Add(out, shell)
+    return Solid(out)
+
+
+def _box_under_a_sheet(reach, side, short, at, slid=(0, 0, 0)):
     """A 40x30x60 box about `at`, cut off 20 below its top by a flat spline sheet that goes on to `reach`, far to one side
-    (so the box round the poles is far off the body). The face on the side `side` ends `short` below the sheet."""
+    (so the box round the poles is far off the body). The face on the side `side` ends `short` below the sheet, or has
+    `slid` along itself."""
     x, y, z = at
     ends = [-0.1 * reach, 1.9 * reach]
     poles = NCollection_Array2__gp_Pnt(1, 2, 1, 2)
@@ -542,6 +554,8 @@ def _box_under_a_sheet(reach, side, short, at):
     solid = (Pos(*at) * Box(40, 30, 60)).solids()[0].intersect(below).solids()[0]
     faces = solid.faces()
     whole = max(faces, key=lambda f: f.normal_at().dot(Vector(*side)))
+    if any(slid):
+        return _solid_of([f.moved(Location(slid)) if f.is_same(whole) else f for f in faces])
     if not short:
         return solid
     points = [Vector(*p) for p in {(round(v.X, 6), round(v.Y, 6), round(v.Z, 6)) for v in whole.vertices()}]
@@ -551,13 +565,7 @@ def _box_under_a_sheet(reach, side, short, at):
     less = Face(Wire.make_polygon([a, b, d, c], close=True))
     if less.normal_at().dot(Vector(*side)) < 0:
         less = Face(less.wrapped.Reversed())
-    builder, shell, out = BRep_Builder(), TopoDS_Shell(), TopoDS_Solid()
-    builder.MakeShell(shell)
-    for f in faces:
-        builder.Add(shell, (less if f.is_same(whole) else f).wrapped)
-    builder.MakeSolid(out)
-    builder.Add(out, shell)
-    return Solid(out)
+    return _solid_of([less if f.is_same(whole) else f for f in faces])
 
 
 @pytest.mark.parametrize("at", [(0, 0, 0), (500, -300, 200)])
@@ -573,7 +581,33 @@ def test_centre_and_inertia_with_a_hairs_gap(reach, side, short, at):
     want = np.diag([b * b + c * c, a * a + c * c, a * a + b * b]) * volume / 12
     out = missing / volume + 1e-6
     np.testing.assert_allclose(got.centre, np.array(at) + (0, 0, -10), atol=out * 50, rtol=0)
-    np.testing.assert_allclose(got.inertia, want, atol=out * volume * 50 ** 2 + 3e-4 * want.max(), rtol=0)
+    np.testing.assert_allclose(got.inertia, want, atol=out * volume * 50 ** 2 + 1e-6 * want.max(), rtol=0)
+
+
+@pytest.mark.parametrize("at", [(0, 0, 0), (500, -300, 200)])
+@pytest.mark.parametrize("side, slid", [((1, 0, 0), (0, 0.01, 0)), ((0, 1, 0), (0.01, 0, 0)), ((-1, 0, 0), (0, 0, 0.01))])
+@pytest.mark.parametrize("reach", [1000, 3000])
+def test_centre_and_inertia_with_a_face_that_slid_along_itself(reach, side, slid, at):
+    """It leaves as much gap on one side as it sticks out on the other: nothing in the volume shows that."""
+    a, b, c = 40, 30, 40
+    got, volume = integrals.of(_box_under_a_sheet(reach, side, 0, at, slid)), a * b * c
+    assert got.warning is None and got.volume == pytest.approx(volume)
+    out = 0.01 * (b if side[0] else a) * c / volume  # (the face's area times how far it slid)
+    np.testing.assert_allclose(got.centre, np.array(at) + (0, 0, -10), atol=out * 50, rtol=0)
+    want = np.diag([b * b + c * c, a * a + c * c, a * a + b * b]) * volume / 12
+    np.testing.assert_allclose(got.inertia, want, atol=out * volume * 50 ** 2, rtol=0)
+
+
+@pytest.mark.parametrize("at", [(0, 0, 0), (500, -300, 200)])
+def test_bodies_of_one_closed_face(at):
+    """They have a corner or two at most, or none, and no edge but the seam."""
+    ball, ring = 4 / 3 * math.pi * 1000, 2 * math.pi ** 2 * 30 * 25
+    flat = ring * (30 ** 2 / 2 + 5 / 8 * 25)
+    for solid, volume, inertia in ((Sphere(10), ball, [ball * 40] * 3), (Torus(30, 5), ring, [flat, flat, ring * (900 + 0.75 * 25)])):
+        got = integrals._by_pieces(solid.solids()[0].moved(Location(at)).wrapped)
+        assert got.volume == pytest.approx(volume) and got.warning is None
+        np.testing.assert_allclose(got.centre, at, atol=1e-6)
+        np.testing.assert_allclose(got.inertia, np.diag(inertia), atol=1e-6 * max(inertia))
 
 
 def test_half_a_ball_without_its_flat_side():
