@@ -14,7 +14,7 @@ from pathlib import Path
 from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, feature_param_path, get_path, is_expr, parse_target, set_path
 from openswx.core import integrals, naming, sources
 from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, build, end_condition_name, mass_properties
-from openswx.core.geom import edge_info, face_info, tessellate
+from openswx.core.geom import STD_PLANES, edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
 from openswx.core.sketch import SizeError, Sketch, SketchError, dim_name, size_text
 
@@ -43,7 +43,7 @@ _FEATURE_TYPES = {"name": str, "type": str, "params": dict}
 
 DEFAULT_TREE = ["History", "Sensors", "Annotations", "Material", "Front Plane", "Top Plane", "Right Plane", "Origin"]
 CONSUMES_SKETCH = {"extrude", "cut_extrude", "revolve", "cut_revolve", "sweep", "cut_sweep", "loft", "cut_loft",
-                   "base_flange", "structural_member", "sketched_bend", "revolved_surface", "swept_surface",
+                   "base_flange", "edge_flange", "structural_member", "sketched_bend", "revolved_surface", "swept_surface",
                    "lofted_surface", "planar_surface", "filled_surface", "wrap", "jog", "miter_flange"}
 
 
@@ -75,12 +75,17 @@ def consumed_sketches(f: dict) -> list[str]:
     its geometry is built from, a feature can name sketches it absorbs in `absorbs` (a feature imported from a
     SOLIDWORKS part's stored body keeps the sketch SOLIDWORKS made it from that way)."""
     p = f["params"]
-    extra = [s for s in p.get("absorbs") or [] if s]
+    extra = _names(p.get("absorbs"))
     if f["type"] not in CONSUMES_SKETCH:
         return extra
     profile = p.get("profile_sketch") if f["type"] == "structural_member" else p.get("profile")  # (there: the kind)
-    own = [s for s in [p.get("sketch"), p.get("path"), profile, p.get("boundary"), *p.get("profiles", [])] if s]
+    own = _names([p.get("sketch"), p.get("path"), profile, p.get("boundary")]) + _names(p.get("profiles"))
     return own + [s for s in extra if s not in own]
+
+
+def _names(values) -> list[str]:
+    """The names in a parameter's list. Anything else, as a damaged file can hold, names nothing."""
+    return [v for v in values if isinstance(v, str) and v] if isinstance(values, (list, tuple)) else []
 
 
 # params that name another feature (a sketch, a plane, an axis...): what renaming a feature rewrites, and what a
@@ -111,9 +116,17 @@ def feature_refs(f: dict) -> list[str]:
     return [n for n in dict.fromkeys(x for x in out if isinstance(x, str) and x)]
 
 
-def rename_refs(features: list, folders: list, old: str, new: str) -> None:
-    """References to feature `old` renamed to `new`, in place: in `features`' params and in `folders`' member
-    lists (the feature itself is renamed by the caller). Plain data: also used on documents as they travel."""
+def _standard_plane(name: str) -> bool:
+    return name.replace(" Plane", "").strip() in STD_PLANES  # (as resolve_plane reads a name)
+
+
+def rename_refs(features: list, folders: list, old: str, new: str, ftype: str | None = None) -> None:
+    """References to feature `old` (of type `ftype`) renamed to `new`, in place: in `features`' params and in
+    `folders`' member lists (the feature itself is renamed by the caller). Plain data: also used on documents as
+    they travel."""
+    # A part may hold a flange or a boss called "Top" while its sketches on "Top" mean the standard plane: those
+    # stay. Reference geometry is found by its own name, and so is the panel a sketched flange refers to.
+    standard = _standard_plane(old) and ftype not in ("plane", "csys", "ref_axis", "ref_point")
     for fd in folders or []:
         if isinstance(fd, dict) and isinstance(fd.get("features"), list):
             fd["features"] = [new if n == old else n for n in fd["features"]]
@@ -122,7 +135,8 @@ def rename_refs(features: list, folders: list, old: str, new: str) -> None:
         if not isinstance(p, dict):
             continue
         for key in REF_KEYS:
-            if p.get(key) == old:
+            means_plane = key in ("plane", "neutral") or key == "reference" and f.get("type") != "edge_flange"
+            if p.get(key) == old and not (standard and means_plane):
                 p[key] = new
         if _profile_is_ref(f) and p.get("profile") == old:
             p["profile"] = new
@@ -635,10 +649,13 @@ class PartDocument(sources.HasPath):
         if any(f["name"] == new_name for f in self.features):
             raise DocumentError(f"{new_name} already exists")
         feat = self.find(name)
+        if feat["type"] in ("base_flange", "edge_flange") and _standard_plane(new_name):
+            raise DocumentError(f"{new_name!r} is the name of a standard plane: give the flange another name, "
+                                "so that sketches on it and on the plane stay apart")
         self._checkpoint()
         old = feat["name"]
         feat["name"] = new_name
-        rename_refs(self.features, getattr(self, "folders", []), old, new_name)  # (keep references working)
+        rename_refs(self.features, getattr(self, "folders", []), old, new_name, feat["type"])  # (keep references working)
         self.rebuild()
 
     def set_suppressed(self, name: str, suppressed: bool, config: str | None = None) -> None:
@@ -1247,6 +1264,9 @@ class PartDocument(sources.HasPath):
                 solved = copy.deepcopy(params["sketch"]) if built else None
                 cache[key] = (_ctx_copy(ctx), dict(state[f["name"]]), dict(ev.values), solved)
             bodies.append((f["name"], ctx.body))
+        for name, (_, plane) in ctx.sketches.items():  # (a later bend may have moved a sketch's plane)
+            if "plane_origin" in state.get(name, {}):
+                state[name].update(plane_origin=list(plane.origin), plane_x=list(plane.x_dir), plane_z=list(plane.z_dir))
         self.ctx, self.state, self.dim_values = ctx, state, dict(ev.values)
         self._feature_bodies, self._face_owner = bodies, None
         self.revision += 1

@@ -441,3 +441,42 @@ def test_the_dimension_box_refuses_a_unit_of_the_wrong_kind(page, made, where, w
     page.wait_for_timeout(200)
     assert field.count() == 1 and "red" in field.get_attribute("style")
     field.press("Escape")
+
+
+def test_edit_flange_angle_keeps_the_profile(page):  # noqa: F811
+    name = page.evaluate("""async () => {
+        await T.run("create_sketch", {});
+        await T.run("sketch_rectangle", {sketch: "Sketch1", corner1: [0, 0], corner2: [100, 50]});
+        const base = await T.run("base_flange", {sketch: "Sketch1", thickness: 2});
+        await T.run("create_sketch", {});
+        await T.run("sketch_rectangle", {sketch: "Sketch2", corner1: [-25, 0], corner2: [25, 30]});
+        const bend = await T.run("edge_flange", {reference: base.result.feature, sketch: "Sketch2",
+            bend_line: [[100, 50], [100, 0]], bend_radius: 3, k_factor: 0.25});
+        await app.refresh();
+        return bend.result.feature;
+    }""")
+    panel(page, name)
+    box(page, "angle").fill("60")
+    ok(page)
+    page.wait_for_function("!app.pm.active && !app.refreshing")
+    assert stored(page, "angle", name) == 60
+    assert stored(page, "sketch", name) == "Sketch2"
+    assert stored(page, "k_factor", name) == 0.25
+    assert stored(page, "bend_line", name) == [[100, 50], [100, 0]]
+
+
+def test_renaming_a_flange_to_a_standard_plane_says_why_not(page):  # noqa: F811
+    name = page.evaluate("""async () => {
+        await T.run("create_sketch", {});
+        await T.run("sketch_rectangle", {sketch: "Sketch1", corner1: [0, 0], corner2: [100, 50]});
+        const base = await T.run("base_flange", {sketch: "Sketch1", thickness: 2});
+        await app.refresh();
+        return base.result.feature;
+    }""")
+    page.evaluate("(name) => app.renameFeature(name)", name)
+    page.locator("#rn").fill("Top")
+    page.locator("#modal .btn.primary").click()
+    page.get_by_text("is the name of a standard plane").wait_for()
+    assert page.locator("#rn").input_value() == "Top"  # (the dialog stays for another name)
+    assert page.evaluate("(name) => app.model.features.some((f) => f.name === name)", name)
+    assert len(page.said) == 1 and "400" in page.said.pop()  # (the browser notes the refused request)

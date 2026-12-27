@@ -155,7 +155,7 @@ def build_fold(ctx: Ctx, p: dict, name: str) -> None:
     for k in keys:
         e = pend.pop(k)
         a, u, n, m = (Vector(*e[x]) for x in ("a", "u", "n", "m"))
-        BA, arc, pt, vv = _bend(ctx, a, u, n, m, e["phi"], e["r"], e["up"])
+        BA, arc, pt, vv = _bend(ctx, a, u, n, m, e["phi"], e["r"], e["up"], e.get("k_factor"))
         arcs.append(arc)
         for j, o in list(pend.items()):  # bends on the side that moved move with it
             if (Vector(*o["a"]) - a).dot(m) > BA / 2:

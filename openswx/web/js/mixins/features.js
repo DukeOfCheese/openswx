@@ -136,8 +136,9 @@ const MIXIN = {
       return;
     }
     if (!res.ok) { this.collabRelease("pm"); return this.toast(res.error, "err"); }
-    const spec = SPECS[key];
-    this.openPM(spec, { initial: spec.fromParams(res.result.params), edit: name });
+    const params = res.result.params;
+    const spec = key === "edge_flange" && params.bend_line ? SPECS.sketched_flange : SPECS[key];
+    this.openPM(spec, { initial: spec.fromParams(params), edit: name });
   },
 
   cancelAll() {

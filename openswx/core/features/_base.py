@@ -57,6 +57,8 @@ class Ctx:
     flat: bool = False  # sheet metal: rebuild as the flat pattern
     surfaces: dict = field(default_factory=dict)  # surface bodies by feature name
     sheet: dict | None = None  # sheet metal parameters set by the base flange
+    panels: dict = field(default_factory=dict)  # local frames of sheet panels, including in the flat pattern
+    anchors: dict = field(default_factory=dict)  # panel name -> a point of its material: a bend moves both or neither
     body: Shape | None = None
     planes: dict = field(default_factory=lambda: dict(STD_PLANES))
     sketches: dict = field(default_factory=dict)  # name -> (Sketch, Plane)
@@ -95,6 +97,8 @@ def resolve_plane(ctx: Ctx, spec) -> Plane:
             return ctx.planes[key]
         if spec in ctx.planes:
             return ctx.planes[spec]
+        if spec in ctx.panels:  # (after the planes: a feature renamed "Top" must not take over the standard one)
+            return ctx.panels[spec]
         raise FeatureError(f"unknown plane {spec!r}")
     if isinstance(spec, dict) and spec.get("kind") == "face":
         if ctx.body is None:

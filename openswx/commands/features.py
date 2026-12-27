@@ -736,12 +736,35 @@ def base_flange(sketch: str, thickness: float, bend_radius: float | None = None,
 
 
 @command(category="sheet_metal")
-def edge_flange(edge: str, length: float, angle: float = 90.0, bend_radius: float | None = None,
-                flip: bool = False) -> dict:
-    """Sheet Metal > Edge Flange on a straight edge of the sheet's face (id 'Edge#'): bend through `angle`
-    (deg) with inside `bend_radius` (default from the base flange), then a straight flange of `length` mm."""
+def edge_flange(edge: str | None = None, length: float | None = None, angle: float = 90.0,
+                bend_radius: float | None = None, flip: bool = False, sketch: str | None = None,
+                bend_line: list[Vec2] | None = None, reference: str | None = None, k_factor: float | None = None) -> dict:
+    """Sheet Metal > Edge Flange. Give a straight sheet edge ('Edge#') and length past the bend in mm,
+    or a closed sketch, a reference (base or sketched flange name) and a bend_line [[x1,y1],[x2,y2]]
+    on its boundary in panel coordinates (mm). Order the ends so the outside is to the left. The points
+    stay where they are when the reference's size changes, so update bend_line then too. Sketch
+    X runs along the line, Y out from the bend, with zero at the outgoing tangent's midpoint. Use the
+    returned feature name as a sketch plane for cuts that follow the flange. A flange's plane follows the
+    part of the sheet holding its origin (for the base: the point of its face nearest the origin); for the
+    other half of a base split by a bend, sketch on a face of it instead. Angle in degrees, inside
+    bend_radius in mm and k_factor (0 to 1, sketched form) default to 90 and the base's settings."""
     doc = APP.doc
-    p = {"edge": _edge(doc, edge), "length": length, "angle": angle, "flip": flip}
+    p = {"angle": angle, "flip": flip}
+    if sketch is not None or bend_line is not None or reference is not None:
+        if not sketch or not reference or not bend_line or len(bend_line) != 2 or any(len(pt) != 2 for pt in bend_line):
+            raise DocumentError("give a sketch, a reference flange and a bend_line with two endpoints [x, y]")
+        if edge is not None or length is not None:
+            raise DocumentError("choose either edge and length or a sketched flange")
+        p.update(sketch=sketch, reference=reference, bend_line=bend_line)
+        if k_factor is not None:
+            p["k_factor"] = k_factor
+    else:
+        if k_factor is not None:
+            raise DocumentError("k_factor is only for a sketched flange (sketch, reference and bend_line); an edge "
+                                "flange uses the base flange's K-factor")
+        if edge is None or length is None:
+            raise DocumentError("give an edge and length, or a sketched flange")
+        p.update(edge=_edge(doc, edge), length=length)
     if bend_radius is not None:
         p["bend_radius"] = bend_radius
     feat = doc.add_feature("edge_flange", p)
