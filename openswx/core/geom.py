@@ -10,6 +10,8 @@ from nanocct.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
 from nanocct.BRepExtrema import BRepExtrema_DistShapeShape
 from nanocct.gp import gp_Pnt
 
+from openswx.core import integrals
+
 X, Y, Z = Vector(1, 0, 0), Vector(0, 1, 0), Vector(0, 0, 1)
 
 
@@ -103,9 +105,10 @@ def own_copy(value):
     return twin(value)
 
 
-def shared_volume(a: Shape, b: Shape) -> float:
-    """The volume (mm3) the solids of two shapes have in common, solid by solid. Both shapes stay as they are, without a
-    copy of each (see own_copy): an assembly has hundreds of pairs, and in this mode the kernel copies what it changes."""
+def shared_volume(a: Shape, b: Shape) -> integrals.Integrals:
+    """The integrals (`volume` in mm3, `known`) of what the solids of two shapes have in common, solid by solid. Both shapes
+    stay as they are, without a copy of each (see own_copy): an assembly has hundreds of pairs, and in this mode the kernel
+    copies what it changes."""
     from nanocct.BRepAlgoAPI import BRepAlgoAPI_Common
     from nanocct.NCollection import NCollection_List__TopoDS_Shape
 
@@ -113,7 +116,7 @@ def shared_volume(a: Shape, b: Shape) -> float:
         out = NCollection_List__TopoDS_Shape()
         out.Append(s.wrapped)
         return out
-    total = 0.0
+    total = integrals.Integrals()
     for x in a.solids():
         for y in b.solids():
             op = BRepAlgoAPI_Common()
@@ -123,7 +126,7 @@ def shared_volume(a: Shape, b: Shape) -> float:
             op.SetRunParallel(True)
             op.Build()
             if op.IsDone():
-                total += sum(s.volume for s in Shape.cast(op.Shape()).solids())
+                total = total + integrals.of(Shape.cast(op.Shape()))
     return total
 
 
@@ -273,7 +276,7 @@ def geom_name(s: Shape) -> str:
 
 def face_info(i: int, f: Face) -> dict:
     p, _ = closest_point(f, f.center())
-    info = {"id": f"Face{i}", "type": geom_name(f), "point": tup(p), "area": round(f.area, 6)}
+    info = {"id": f"Face{i}", "type": geom_name(f), "point": tup(p), "area": round(integrals.area(f), 6)}
     info["normal"] = tup(face_normal(f, p))
     return info
 

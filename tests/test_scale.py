@@ -348,7 +348,7 @@ def test_assembled_shapes_are_kept_beside_the_exploded_ones():
 
 
 def test_summary_integrates_each_part_once(monkeypatch):
-    from nanocct import BRepGProp as module
+    from openswx.core import integrals as module
     real, calls = module.BRepGProp, []
 
     class Counted:
@@ -356,6 +356,8 @@ def test_summary_integrates_each_part_once(monkeypatch):
         def VolumeProperties_s(*args):
             calls.append(args)
             return real.VolumeProperties_s(*args)
+
+        SurfaceProperties_s = real.SurfaceProperties_s
 
     asm = assembly(12)
     monkeypatch.setattr(module, "BRepGProp", Counted)

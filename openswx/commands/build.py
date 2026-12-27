@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 from openswx.commands.support import OTHER_SHOWN
-from openswx.core import partnames
+from openswx.core import integrals, partnames
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
@@ -58,7 +58,7 @@ def _row(p: dict, bed: list[float]) -> dict:
     elif row["how"] == "make":
         best = orientations(body, bed=bed)[0]
         row["print"] = {"up": best["up"], "height": best["height"], "fits_bed": best["fits"],
-                        "needs_supports": best["support_volume"] > 0.01 * body.volume, "bed_contact_area": best["bed_contact_area"]}
+                        "needs_supports": best["support_volume"] > 0.01 * integrals.volume(body), "bed_contact_area": best["bed_contact_area"]}
     return row
 
 
@@ -124,7 +124,7 @@ def _steps(asm, parts: list[dict]) -> tuple[list[dict], str, list[str]]:
         return steps, "exploded view", []
 
     def biggest(names):
-        vol = {p["part"]: (p["doc"].body.volume if p["doc"].body is not None else 0.0) for p in parts}
+        vol = {p["part"]: (integrals.volume(p["doc"].body) if p["doc"].body is not None else 0.0) for p in parts}
         return max(names, key=lambda n: (len(near[n]), vol[part_of[n]]))
 
     own = [n for n in order if n not in bought] or order

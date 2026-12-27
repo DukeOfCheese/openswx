@@ -1,6 +1,9 @@
 """Static stress on the curvature-based tetrahedral mesh (fea_tet), checked against closed-form results.
 Needs the optional Netgen mesher (installed with the dev extra); skipped without it."""
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 from build123d import Box, Cylinder
@@ -107,6 +110,13 @@ def test_frequency_buckling_and_thermal_match_closed_forms():
     t = fea_tet.solve_thermal(bar, 50.0, [(e0, 100.0)], [], [(e1, 500.0, 20.0)])
     series = 80 / (0.1 / (50 * 1e-4) + 1 / (500 * 1e-4))  # conduction then convection, in series
     assert t["heat_in_per_temperature_boundary"][0] == pytest.approx(series, rel=1e-6)
+
+
+def test_the_mesher_process_has_one_opencascade():
+    """Netgen brings its own; with openswx's loaded beside it, bodies that touch crash it on macOS."""
+    code = "import sys, openswx.analysis.fea_tet; print([m for m in ('nanocct', 'build123d') if m in sys.modules])"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.stdout.strip() == "[]", done.stdout + done.stderr
 
 
 def test_bonded_bodies_of_two_materials():

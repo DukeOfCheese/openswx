@@ -130,7 +130,8 @@ def check_geometry() -> dict:
 
 @command(mutates=False, category="evaluate")
 def body_interference() -> dict:
-    """Interference between the solid bodies of a multibody part (pairs and overlap volume)."""
+    """Interference between the solid bodies of a multibody part (pairs and overlap volume, mm3). `estimate` is true beside a
+    volume that is not known, because some faces of the overlap do not fit together."""
     from openswx.analysis.evaluate import body_interference as bi
     return bi(_eval_body())
 

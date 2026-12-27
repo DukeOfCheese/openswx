@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, feature_param_path, get_path, is_expr, parse_target, set_path
-from openswx.core import naming, sources
+from openswx.core import integrals, naming, sources
 from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, build, end_condition_name, mass_properties
 from openswx.core.geom import STD_PLANES, edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
@@ -1322,7 +1322,7 @@ class PartDocument(sources.HasPath):
         # needs the body count, but never uses the volume.
         mp = mass_properties(self.body, self.material["density"], cached_only=not include_volume)
         if mp is not None:
-            geometry = {"bodies": mp["bodies"], "volume_mm3": round(mp["volume"], 6)}
+            geometry = {"bodies": mp["bodies"], **integrals.summary(mp)}
         else:
             geometry = {"bodies": len(self.body.solids()) if self.body is not None else 0}
         return {

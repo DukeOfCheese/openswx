@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 
+from openswx.core import integrals
 from openswx.session import APP, command, create_sketch, extrude, sketch_circle, sketch_spline
 
 __all__ = ["spur_gear"]
@@ -93,7 +94,7 @@ def spur_gear(module: float, teeth: int, width: float, bore: float = 0.0,
 
     return {
         "feature": feature,
-        "volume_mm3": float(APP.doc.body.volume),
+        "volume_mm3": integrals.known_volume(APP.doc.body),
         "module": module,
         "teeth": teeth,
         "width": width,

@@ -116,12 +116,16 @@ def fill(body, gates: list, mat: dict, fill_time: float | None = None, max_press
          element_size: float | None = None, max_cells: int = 60000, clamp_axis: str = "Z", steps: int = 120) -> dict:
     """Fill the cavity `body` from gates ([x, y, z] points or faces). Returns the summary, the injection
     pressure history and (private) per-cell fields for plotting."""
+    from openswx.core import integrals
     from scipy.ndimage import label
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import cg, spsolve
 
     from openswx.analysis.fea import voxelize
-    V_mm3, A_mm2 = body.volume, body.area
+    whole = integrals.of(body)
+    if not whole.known:
+        raise ValueError(whole.warning)
+    V_mm3, A_mm2 = whole.volume, whole.area
     nominal = 2 * V_mm3 / A_mm2  # thin-walled parts: V / A ~ t / 2
     h = float(element_size) if element_size else max(nominal / 2, (V_mm3 / max_cells) ** (1 / 3))
     frac, _flags, origin, n = voxelize(body, h, sub=2)

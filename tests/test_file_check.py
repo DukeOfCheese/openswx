@@ -305,3 +305,43 @@ def test_a_download_carries_the_warning_of_the_export(monkeypatch):
         monkeypatch.setattr(file_check, "_read", lambda path: Solid.make_box(10, 20, 6) if real(path) else None)
         said = c.get("/api/download?format=step").headers["x-openswx-warning"]
     assert unquote(said).startswith("its volume reads back as 1200 mm3")
+
+
+@pytest.mark.parametrize("wall", [0.25, 1.5])
+def test_a_tube_whose_file_is_right_is_not_warned_of(tmp_path, wall):
+    """The kernel's own volume of such a tube, whose bore is an offset, is off by a tenth and more. The same tube made of
+    cylinders and a quarter torus stands for the file."""
+    from build123d import Axis, Face, Location, Plane, Solid, Vector, Wire, import_step
+    from nanocct.Geom import Geom_OffsetSurface
+    from test_volume_integrals import _outward, bent, solid_of
+
+    from openswx.exchange import file_check
+    outer = bent(5.0, 60.0, 30.0)
+    model = solid_of(outer, Geom_OffsetSurface(outer, -wall * _outward(outer)))
+    path = tmp_path / "tube.step"
+    leg, end = (Face(Wire.make_circle(5, at), [Wire.make_circle(5 - wall, at)]) for at in
+                (Plane.XY, Plane((30, 0, 90), z_dir=(1, 0, 0))))
+    turn = Solid.revolve(Location((0, 0, 60)) * leg, 90, Axis((30, 0, 60), (0, 1, 0)))
+    legs = [Solid.extrude(leg, Vector(0, 0, 60)), Solid.extrude(end, Vector(60, 0, 0))]
+    assert file_check.write_step(turn.fuse(*legs).solid(), path) is None
+    back = import_step(str(path))
+    want = math.pi * (25 - (5 - wall) ** 2) * (120 + 15 * math.pi)  # (Pappus)
+    assert abs(volume(model) - volume(back)) > 0.01 * volume(model)  # (so it was warned of)
+    assert file_check._volume(model.solids()) == pytest.approx(want, rel=1e-6)
+    assert file_check._volume(back.solids()) == pytest.approx(want, rel=1e-6)
+    assert file_check._compare(model, back) == (None, None)
+
+
+def test_a_volume_that_is_not_known_is_not_compared(monkeypatch):
+    from build123d import Solid
+    from test_volume_integrals import _without_a_side
+
+    from openswx.exchange import file_check
+    box = Solid.make_box(10, 20, 5)
+    gap = _without_a_side(box, 0)
+    assert file_check._compare(gap, gap) == (None, None)
+    # (the file's alone: the model's faces fit together, so something went wrong on the way)
+    lost = Solid.make_box(10, 20, 5)
+    monkeypatch.setattr(file_check, "_volume", lambda solids: 1000.0 if solids[0].is_same(box) else None)
+    problem, said = file_check._compare(box, lost)
+    assert problem is None and "cannot be worked out" in said and "1000 mm3" in said

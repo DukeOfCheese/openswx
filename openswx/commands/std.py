@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from openswx.core import integrals
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
 
@@ -119,5 +120,5 @@ def standard_part(kind: Literal["ball_bearing", "parallel_key", "o_ring", "t_slo
     doc = APP.doc
     doc.properties.update(props)
     doc.journal = None  # (built by this one command, not by a recorded sequence: no script to export)
-    return {"part": doc.name, "kind": kind, "size": size, "volume": doc.body.volume if doc.body is not None else 0.0,
+    return {"part": doc.name, "kind": kind, "size": size, "volume": integrals.known_volume(doc.body) if doc.body is not None else 0.0,
             "properties": props, "model": doc.summary()}

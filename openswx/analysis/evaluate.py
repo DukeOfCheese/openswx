@@ -10,6 +10,7 @@ import math
 
 from build123d import Plane, Shape, Vector
 
+from openswx.core import integrals
 from openswx.core.geom import face_normal, own_copy, shared_volume, tessellate
 
 
@@ -83,7 +84,7 @@ def section_view(body: Shape, plane: Plane, flip: bool = False) -> dict:
                 cap_faces.append(f)
     cap = tessellate(Compound(cap_faces)) if cap_faces else {"faces": [], "edges": []}
     return {"origin": list(plane.origin), "normal": list(n), "cap": cap["faces"], "cap_edges": cap["edges"],
-            "area": round(sum(f.area for f in cap_faces), 6)}
+            "area": round(sum(integrals.area(f) for f in cap_faces), 6)}
 
 
 def check_geometry(body: Shape) -> dict:
@@ -115,9 +116,9 @@ def body_interference(body: Shape) -> dict:
     pairs = []
     for i in range(len(solids)):
         for j in range(i + 1, len(solids)):
-            vol = shared_volume(solids[i], solids[j])
-            if vol > 1e-9:
-                pairs.append({"bodies": [i, j], "volume": round(vol, 6)})
+            shared = shared_volume(solids[i], solids[j])
+            if shared.volume > 1e-9:
+                pairs.append({"bodies": [i, j], "volume": round(shared.volume, 6), **({} if shared.known else {"estimate": True})})
     return {"bodies": len(solids), "interferences": pairs}
 
 

@@ -30,6 +30,15 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- The volume, mass, surface area, centre of mass and inertia of imported solids with uneven or offset spline faces, such as
+  tubes, elbows and blends, are right. One imported tube was shown with a quarter of its volume. Cost estimates, the
+  sustainability report, requirements and design studies work with the right mass. Parts made of planes, cylinders and the
+  like keep their numbers.
+- When the faces of an imported body do not fit together, openswx says that its volume and mass are not known, and does
+  not show a number. When they do not quite meet, it says by how much the volume can be out. The total of an assembly
+  names the parts that it only holds an estimate for. Interference Detection says so of an overlap.
+- Exporting an imported tube to STEP no longer warns that the volume reads back different when the file is right.
+- A blend round a closed edge in a SOLIDWORKS or Parasolid file has its full width. It could come in too narrow.
 - A STEP file of some imported parts, such as a reducer in the SOLIDWORKS piping samples, read back as loose surfaces
   with no volume, and nothing said so. Build files and Export now write such walls so that the part stays a solid. Both
   read the STEP file back (of one over 10 MB only the offset walls): when a face or the solid is missing, the file is not
