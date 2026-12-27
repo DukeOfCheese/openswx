@@ -2239,7 +2239,7 @@ class AssemblyDocument(sources.HasPath):
 
     def _placed_shapes(self, use: str, shown: bool, exploded: bool, components: list) -> list:
         """[(component, its body placed)]. A component whose body and place did not change since the last call for
-        the same `use` gives the same shape object again, so what is kept per shape (its display mesh) is still found."""
+        the same `use` gives the same shape object again, so what is kept per shape (its box, its volume) is still found."""
         kept = self.__dict__.setdefault("_placed", {})
         out, placed, before = [], {}, kept.get(use, {})
         for c in components:
@@ -2470,17 +2470,24 @@ class AssemblyDocument(sources.HasPath):
         lam = getattr(self, "large_assembly_mode", False)
         out = {"faces": [], "edges": [], "sketches": [], "planes": [], "revision": self.revision, "components": [],
                "large_assembly_mode": lam}
-        for c, shape in self.world_shapes():
-            if c.speedpak:  # the simplified (defeatured) body stands in for the part on screen
-                shape = self.speedpak_body(c, shown=True).moved(c.location(self.shown_pose(c)))
+        for c in self.components:
+            body = self._local_body(c, shown=True)
+            if body is None:
+                continue
+            rotation, translation = c.matrix(self.shown_pose(c))
+            if c.speedpak:
+                body = self.speedpak_body(c, shown=True)
+            else:
+                translation = translation + self._explode_offset(c.name)
             # Large Assembly Mode: a coarser tessellation and no edges, for speed
-            m = tessellate(shape, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2)
+            m = tessellate(body, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2, placement=(rotation, translation),
+                           edges=not lam)
             doc = c.doc(self.live_docs)
             if c.speedpak:
                 base = None if c.is_subassembly else doc.appearance.get("part") or doc.material.get("color")
                 colors = [base] * len(m["faces"])
             else:
-                colors = _display_colors(doc, self._local_body(c, shown=True))
+                colors = _display_colors(doc, body)
             for i, f in enumerate(m["faces"]):
                 if len(colors) == len(m["faces"]) and colors[i]:
                     f["color"] = colors[i]
@@ -2491,8 +2498,7 @@ class AssemblyDocument(sources.HasPath):
             for e in m["edges"]:
                 e["id"] = f"{c.name}/{e['id']}"
             out["faces"] += m["faces"]
-            if not lam:
-                out["edges"] += m["edges"]
+            out["edges"] += m["edges"]
         return out
 
     def speedpak_body(self, c, shown: bool = False):
