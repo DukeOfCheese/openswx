@@ -534,7 +534,8 @@ def _temp_path(filename: str, fallback: str) -> Path:
     stem, ending = os.path.splitext(name)
     if len(ending) > 16:  # (not a file ending)
         stem, ending = name, ""
-    while len(stem + ending) > 180 or len((stem + ending).encode()) > 200:  # (a file name takes 255 bytes on Linux)
+    stem = stem[:180 - len(ending)]  # (at once: a name can be millions of characters long)
+    while len((stem + ending).encode()) > 200:  # (a file name takes 255 bytes on Linux)
         stem = stem[:-1]
     folder = os.path.realpath(tempfile.mkdtemp(prefix="openswx_"))
     full = os.path.normpath(os.path.join(folder, (stem + ending).rstrip(" .")))

@@ -166,6 +166,13 @@ def test_a_json_body_without_the_file_is_still_refused(staging, web, body):
     assert r.status_code == 400 and r.json() == {"ok": False, "error": NOT_WHOLE}, r.text
 
 
+def test_a_name_of_millions_of_characters_is_cut_at_once(staging):
+    start = time.perf_counter()
+    got = _temp_path("x" * 5_000_000 + ".step", "upload").name
+    assert time.perf_counter() - start < 1
+    assert len(got) <= 180 and got.startswith("x") and got.endswith(".step")
+
+
 # --- who may send it ----------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path, ctype", [
