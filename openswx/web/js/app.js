@@ -114,8 +114,9 @@ class App {
       return await r.json();
     } catch (err) {
       console.error(path, (!headers && body?.name) || "", err);
+      const unsent = !error; // (no answer at all)
       error ||= "openswx is not answering. Check that it is still running, then try again.";
-      if (["/api/command", "/api/preview", "/api/upload"].includes(path)) return { ok: false, error };
+      if (["/api/command", "/api/preview", "/api/upload"].includes(path)) return { ok: false, error, unsent };
       throw Object.assign(new Error(error), { unseen: true });
     }
   }
