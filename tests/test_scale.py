@@ -176,8 +176,8 @@ def fresh(asm: AssemblyDocument) -> dict:
 
 
 def same_mesh(a: dict, b: dict) -> None:
-    """The same faces and edges in the same places. (Which triangles fill a face is the kernel's choice: it meshes a
-    part again when a turned copy asks for another tolerance.)"""
+    """The same faces and edges in the same places. (Which triangles fill a face is the kernel's choice: the box of a
+    turned body differs, and so does the tolerance it is meshed with.)"""
     for kind in ("faces", "edges"):
         assert [x["id"] for x in a[kind]] == [x["id"] for x in b[kind]]
     for x, y in zip(a["edges"], b["edges"]):
@@ -220,6 +220,56 @@ def test_moving_one_component_reuses_its_local_mesh(count):
     S.redo()
     same_mesh(S.get_mesh(), moved)
     same_mesh(moved, fresh(asm))
+
+
+def test_the_mesh_is_where_the_placed_bodies_are():
+    """The mesh places a part's own mesh itself. Compared with the bodies as the kernel places them, for every way a
+    component can be shown."""
+    asm = assembly(6, "Inner")
+    S.explode_step(["Bar-1"], [0, 1, 0], 25)  # (its own picture: not seen in the assembly it is inserted in)
+    assembly(8, "Outer")
+    S.insert_component("Inner", position=[0, 100, 0], rotation_deg=[40, -30, 70])
+    S.mirror_components(["Bar-2", "Inner-1"], plane="Right")
+    S.assembly_cut_extrude([[0, 40, -60], [5, 40, -60], [5, 40, 5], [0, 40, 5]], components=["Plate-1"])
+    S.set_envelope("Block-1", True)
+    asm = S.APP.asm
+
+    def check():
+        got = asm.mesh()
+        want = {"faces": [], "edges": []}
+        for c, shape in asm.world_shapes():
+            m = geom.tessellate(shape)
+            for kind in want:
+                want[kind] += [dict(x, id=f"{c.name}/{x['id']}") for x in m[kind]]
+        assert {f["component"] for f in got["faces"]} == {c.name for c in asm.components}
+        same_mesh(got, want)
+        same_mesh(got, fresh(asm))
+        return got
+
+    check()
+    S.explode_step(["Plate-1", "Bar-3"], [0, 0.6, 0.8], 35)
+    S.explode_step(["Bar-3", "Inner-1"], [1, 0, 0], 12)
+    check()
+    S.save_alternate_position("Out")
+    S.move_component("Block-2", position=[7, 90, -4], rotation_deg=[0, 80, 15])
+    moved = check()
+    asm.active_alternate_position = "Out"  # (as a cloud assembly shows it: nothing is moved)
+    shown = check()
+
+    def corner(mesh):
+        return np.vstack([np.reshape(f["v"], (-1, 3)) for f in mesh["faces"] if f["component"] == "Block-2"]).min(axis=0)
+    assert not np.allclose(corner(moved), corner(shown), atol=1)
+
+
+def test_large_assembly_mode_makes_no_edges():
+    asm = assembly(3)
+    edges = asm.mesh()["edges"]
+    asm.large_assembly_mode = True
+    geom._TESS_CACHE.clear()
+    assert asm.mesh()["edges"] == []
+    assert all(not made["edges"] for _, made, _ in geom._TESS_CACHE.values())
+    asm.large_assembly_mode = False
+    assert [e["id"] for e in asm.mesh()["edges"]] == [e["id"] for e in edges]
 
 
 def test_occurrences_share_the_read_triangulation():

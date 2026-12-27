@@ -15,6 +15,8 @@ formats or commands; files are migrated automatically and the change is listed h
 
 - Large assemblies orbit, highlight and select much faster, and use less graphics memory. Dragging a component, motion,
   zebra stripes, analysis colours and the section view are faster in them too.
+- The copies of a part in an assembly share one display mesh, also after they are moved or turned, so an assembly with
+  many equal parts shows sooner.
 - Zebra stripes stay black and white when the mouse moves over the model or something is selected. They used to take on
   the colours of the parts. What is selected is still highlighted.
 - Hidden components can no longer be highlighted or selected through their edges and corners.
@@ -133,7 +135,6 @@ corrected, large assemblies are much faster, and openswx starts with less memory
 
 ### Changed
 
-- Repeated parts share a display mesh across assembly placements, including after a rigid move.
 - An agent's files get an ending that belongs to their format, and an agent cannot change a file's ending when it
   renames it. G-code can end in .nc, .ngc, .gcode, .tap, .cnc, .txt and a few others. Your own exports are not limited.
 - Agent permissions and the agent workspace cover commands, batches, jobs and the files documents name. An open

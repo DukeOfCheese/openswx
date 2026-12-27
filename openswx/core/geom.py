@@ -294,20 +294,22 @@ _nodes_held = 0  # how many are kept now
 _NODES_MU = threading.Lock()  # for the two above; nothing else is taken while it is held
 
 
-def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2, *, placement: tuple | None = None) -> dict:
+def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2, *, placement: tuple | None = None,
+               edges: bool = True) -> dict:
     """Triangles of every face ("Face<i>" in shape.faces() order) and a polyline per edge ("Edge<i>"), as flat
-    coordinate lists rounded to 1e-5 mm. Cache in the shape's own frame. Apply an occurrence's optional
-    (rotation matrix, translation) before rounding, so the same mesh serves every placement."""
+    coordinate lists rounded to 1e-5 mm. placement: (rotation matrix, translation) to give the coordinates in, applied
+    before rounding. The mesh is cached per shape without it, so the same mesh serves every place of a part (shapes
+    never change; a rebuild makes new ones). edges=False leaves the edges out. Callers get their own dicts and lists."""
     if shape is None:
         return {"faces": [], "edges": []}
-    key = (hash(shape), str(shape.wrapped.Location().Transformation().TranslationPart().Coord()), tol, ang)
+    key = (hash(shape), str(shape.wrapped.Location().Transformation().TranslationPart().Coord()), tol, ang, edges)
     hit = _TESS_CACHE.pop(key, None)
     if hit is None or not hit[0].IsEqual(shape.wrapped):
-        made = _tessellate(shape, tol, ang)
+        made = _tessellate(shape, tol, ang, edges)
         size = sum(f["v"].size + len(f["t"]) for f in made["faces"]) + sum(e["p"].size for e in made["edges"])
         hit = (shape.wrapped, made, size)
         total = size + sum(h[2] for h in list(_TESS_CACHE.values()))
-        for old in list(_TESS_CACHE):  # (by size, not number: an assembly has a mesh for each of its components)
+        for old in list(_TESS_CACHE):  # (by size, not number: parts differ in size a thousandfold)
             if total <= _TESS_NUMBERS:
                 break
             total -= _TESS_CACHE.pop(old, (None, None, 0))[2]
@@ -350,7 +352,7 @@ def _nodes(poly) -> tuple:
     return v, t
 
 
-def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
+def _tessellate(shape: Shape, tol: float, ang: float, edges: bool = True) -> dict:
     import numpy as np
     from nanocct.Bnd import Bnd_Box
     from nanocct.BRep import BRep_Tool
@@ -394,7 +396,7 @@ def _tessellate(shape: Shape, tol: float, ang: float) -> dict:
                 t = t[:, [0, 2, 1]]
         out["faces"].append({"id": f"Face{i}", "type": geom_name(f), "v": v, "t": t.ravel().tolist()})
     defl = max(diag * 5e-4, 1e-4)
-    for i, e in enumerate(shape.edges()):
+    for i, e in enumerate(shape.edges() if edges else ()):
         if geom_name(e) == "line":
             a, b = e.position_at(0), e.position_at(1)
             pts = np.array([(a.X, a.Y, a.Z), (b.X, b.Y, b.Z)])

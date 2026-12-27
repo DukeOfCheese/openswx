@@ -2239,7 +2239,7 @@ class AssemblyDocument(sources.HasPath):
 
     def _placed_shapes(self, use: str, shown: bool, exploded: bool, components: list) -> list:
         """[(component, its body placed)]. A component whose body and place did not change since the last call for
-        the same `use` gives the same shape object again, so what is kept per shape (its display mesh) is still found."""
+        the same `use` gives the same shape object again, so what is kept per shape (its box, its volume) is still found."""
         kept = self.__dict__.setdefault("_placed", {})
         out, placed, before = [], {}, kept.get(use, {})
         for c in components:
@@ -2480,7 +2480,8 @@ class AssemblyDocument(sources.HasPath):
             else:
                 translation = translation + self._explode_offset(c.name)
             # Large Assembly Mode: a coarser tessellation and no edges, for speed
-            m = tessellate(body, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2, placement=(rotation, translation))
+            m = tessellate(body, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2, placement=(rotation, translation),
+                           edges=not lam)
             doc = c.doc(self.live_docs)
             if c.speedpak:
                 base = None if c.is_subassembly else doc.appearance.get("part") or doc.material.get("color")
@@ -2497,8 +2498,7 @@ class AssemblyDocument(sources.HasPath):
             for e in m["edges"]:
                 e["id"] = f"{c.name}/{e['id']}"
             out["faces"] += m["faces"]
-            if not lam:
-                out["edges"] += m["edges"]
+            out["edges"] += m["edges"]
         return out
 
     def speedpak_body(self, c, shown: bool = False):
