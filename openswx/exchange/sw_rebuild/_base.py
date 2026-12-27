@@ -446,7 +446,7 @@ def _trial(doc: PartDocument, ftype: str, params: dict, name: str):
     """The build state after adding one feature to the end of the part, without touching the document."""
     from openswx.core.features import build
     ctx = copy.copy(doc.ctx)
-    for fld in ("surfaces", "planes", "sketches", "tools", "info", "axes", "points", "csys", "curves"):
+    for fld in ("surfaces", "planes", "panels", "anchors", "sketches", "tools", "info", "axes", "points", "csys", "curves"):
         setattr(ctx, fld, dict(getattr(ctx, fld)))
     if ctx.sheet is not None:
         ctx.sheet = dict(ctx.sheet)

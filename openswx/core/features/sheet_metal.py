@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from build123d import Axis, Compound, Face, Location, Plane, Solid, Vector, Vertex, Wire, extrude
+from build123d import Axis, Compound, Edge, Face, Location, Plane, Shell, Solid, Vector, Vertex, Wire, extrude
 
 from openswx.core.geom import plane_for_normal, resolve_edge, resolve_face, vec
 
@@ -86,6 +86,33 @@ def build_edge_flange(ctx: Ctx, p: dict, name: str) -> None:
     ctx.tools[name] = [("add", tool)]
 
 
+def panel_plane(hinge: Plane, sign: int, radius: float, angle: float, allowance: float | None) -> Plane:
+    """Frame at the outgoing tangent. The sketch face spans depths 0 to -thickness."""
+    a, u, m, n = hinge.origin, hinge.x_dir, hinge.y_dir, hinge.z_dir
+    if allowance is not None:
+        return Plane(a + m * allowance, x_dir=u, z_dir=n)
+    normal = n * math.cos(angle) - m * (sign * math.sin(angle))
+    return Plane(a + (n - normal) * (sign * radius), x_dir=u, z_dir=normal)
+
+
+def _relieved_bend(hinge, sign, radius, angle, allowance, thickness, offsets):
+    """Relief rails are axial positions at equal fractions of the bend. Rule between corresponding
+    stations across the sheet and through its thickness, preserving the tangency sections exactly."""
+    if not 2 <= len(offsets) <= 65 or any(left >= right for left, right in offsets):
+        raise FeatureError("invalid bend relief")
+    rails = []
+    stations = [i / (len(offsets) - 1) for i in range(len(offsets))]
+    frames = [panel_plane(hinge, sign, radius, angle * f, None if allowance is None else allowance * f)
+              for f in stations]
+    for side, depth in [(0, 0), (1, 0), (1, thickness), (0, thickness)]:
+        points = [frame.origin + frame.x_dir * row[side] - frame.z_dir * depth
+                  for frame, row in zip(frames, offsets)]
+        rails.append(Edge.make_spline(points, parameters=stations))
+    faces = [Face.make_surface_from_curves(a, b) for a, b in zip(rails, rails[1:] + rails[:1])]
+    faces.extend(Face(Wire.make_polygon([rail.position_at(end) for rail in rails])) for end in (0, 1))
+    return Solid(Shell(faces))
+
+
 def _sketched_flange(ctx: Ctx, p: dict, name: str) -> None:
     """Develop the bend or revolve its thickness section. Carry the tangent frame with the panel."""
     line = p.get("bend_line")
@@ -125,12 +152,15 @@ def _sketched_flange(ctx: Ctx, p: dict, name: str) -> None:
     radius = r if sign > 0 else r + t
     ba = phi * (r + k * t)
     flat = ctx.flat or name in ctx.unfold
-    if flat:
-        panel = Plane(middle + outward * ba, x_dir=axis, z_dir=n)
+    hinge = Plane(middle, x_dir=axis, z_dir=n)
+    allowance = ba if flat else None
+    panel = panel_plane(hinge, sign, radius, phi, allowance)
+    if "relief" in p:
+        offsets = p["relief"]["flat" if flat else "folded"]
+        bend = _relieved_bend(hinge, sign, radius, phi, allowance, t, offsets)
+    elif flat:
         bend = Solid.extrude(section, outward * ba)
     else:
-        normal = n * math.cos(phi) - outward * (sign * math.sin(phi))
-        panel = Plane(middle + (n - normal) * (sign * radius), x_dir=axis, z_dir=normal)
         bend = Solid.revolve(section, math.degrees(phi), Axis(start + n * (sign * radius), axis * sign))
 
     sketch, _ = _sketch(ctx, p["sketch"])

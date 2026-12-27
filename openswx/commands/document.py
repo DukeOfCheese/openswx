@@ -72,7 +72,9 @@ def open_part(path: str, history: bool = True, include_volume: bool = True, netw
     (partial open): the features before it stay editable and the stored body comes in as one imported feature for
     the rest; feature_history.partial says where it stopped and why, and feature_history.notes why other features
     were imported or left out. When not even the first solid feature can be rebuilt, the stored body is imported
-    as one feature. .sldasm: components (each part read natively) at their
+    as one feature. For sheet metal with a saved flat pattern, feature_history.flat_pattern gives the
+    blank comparison and sheet_parameters says whether the bends use resolved parameters or measured geometry.
+    .sldasm: components (each part read natively) at their
     saved positions, with the common mates. Everything is read natively: openswx never uses SOLIDWORKS,
     installed or not. Rebuilding a .sldprt history can take a minute or two: started with start_job, the job's
     progress names the feature being rebuilt (feature N of M), and cancel_job stops the rebuild and opens the
@@ -344,6 +346,8 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                                             **_history_volumes(model, report),
                                             "not_rebuilt": report["skipped"],
                                             "imported_geometry": report.get("imported", []),
+                                            **({"sheet_parameters": report["sheet_parameters"],
+                                                "flat_pattern": report["flat_pattern"]} if "flat_pattern" in report else {}),
                                             # partial open: where the editable history stops and why (the stored
                                             # body stands in for the rest); why features are imported or left out
                                             **({"partial": report["partial"]} if report.get("partial") else {}),
@@ -1064,6 +1068,13 @@ def _redefine(doc, target: dict, name: str, command_name: str, args: dict) -> di
         APP.documents[key] = doc
     if target["type"] == "sketch":
         raise DocumentError("use the sketch tools to edit a sketch")
+    if command_name == target["type"] == "edge_flange" and "bend_line" in new_params:
+        # Edit Feature rebuilds the visible parameters. Keep the imported end profiles on the same bend.
+        old = target["params"]
+        if all(old.get(key) == new_params[key] for key in ("reference", "sketch", "bend_line")):
+            for key in ("relief", "solidworks"):
+                if key in old:
+                    new_params[key] = old[key]
     doc.edit_feature(name, new_params, replace=True)
     return {**doc.summary(), **_warned(doc.find(name))}
 

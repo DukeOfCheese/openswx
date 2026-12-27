@@ -91,7 +91,43 @@ def scan(buf: bytes) -> list[dict]:
             o["cls"] = by_ref.setdefault(o["ref"], "moProfileFeature_c") if o["ref"] is not None else "moProfileFeature_c"
         elif i and out[i - 1]["cls"] == "moProfileFeature_c" and _end_spec(buf, o["name_end"], end)[0] is not None:
             o["cls"] = "moICE_c"
+    if b"moTemplateSheetMetal_c" in buf:
+        _sheet_classes(out)
     return out
+
+
+def _sheet_classes(objects: list[dict]) -> None:
+    """Resolve class words locally. D4 is an angle on a bend but can be a length on another feature."""
+    for i, obj in enumerate(objects):
+        if obj["cls"] == "moTemplateSheetMetal_c" and i + 2 < len(objects):
+            scalar = objects[i + 2]
+            if scalar["name"] == "D2" and scalar["cls"] in ("moScalerParameter_c", "moLengthParameter_c"):
+                scalar["cls"] = "moScalerParameter_c"
+        # A named flange can have only a class word. Its children identify the group.
+        if obj["cls"] in (None, "moEdgeFlange_c"):
+            j = i + 1
+            while j < len(objects) and objects[j]["cls"] == "moProfileFeature_c":
+                j += 1
+                while j < len(objects) and objects[j]["cls"] in PARAM_CLASSES:
+                    j += 1
+            if j > i + 1 and j < len(objects) and (objects[j]["cls"] == "moOneBend_c"
+                                                    or re.fullmatch(r"EdgeBend\d+", objects[j]["name"])):
+                obj["cls"] = "moEdgeFlange_c"
+        if obj["cls"] == "moOneBend_c" or re.fullmatch(r"EdgeBend\d+", obj["name"]):
+            if [o["name"] for o in objects[i + 1:i + 4]] == ["D1", "D4", "D5"]:
+                obj["cls"] = "moOneBend_c"
+                objects[i + 2]["cls"] = "moAngleParameter_c"
+                objects[i + 3]["cls"] = "moIntegerParameter_c"
+
+
+def _template_thickness(buf: bytes, start: int, end: int) -> float | None:
+    """Thickness in metres, in the dimension record between template D3 and D6."""
+    pos = start + 959
+    if pos + 8 <= end and buf[pos - 12:pos] == b"\x02" + bytes(11):
+        value = struct.unpack_from("<d", buf, pos)[0]
+        if 0 < value < 1:
+            return value
+    return None
 
 
 _POINT = re.compile(rb"\x00\x00\xf0\x3f\x00{8}[\x10-\x1f]\x00")
@@ -127,10 +163,18 @@ def read_tree(path: str, config: int | None = None) -> list[dict]:
     feats: list[dict] = []
     objs = scan(buf)
     for i, o in enumerate(objs):
-        if o["cls"] in PARAM_CLASSES:
+        if o["cls"] in PARAM_CLASSES or (o["cls"] == "moScalerParameter_c" and feats
+                                         and feats[-1]["cls"] == "moTemplateSheetMetal_c"):
             if feats and o["name_end"] + 30 <= len(buf):
                 v = struct.unpack_from("<d", buf, o["name_end"] + 22)[0]
                 kind = "angle" if o["cls"] == "moAngleParameter_c" else "length"
+                if o["cls"] == "moScalerParameter_c":
+                    kind = "scalar"
+                if (feats[-1]["cls"] == "moTemplateSheetMetal_c" and o["name"] == "D3"
+                        and i + 1 < len(objs) and objs[i + 1]["name"] == "D6"):
+                    thickness = _template_thickness(buf, o["name_end"], objs[i + 1]["offset"])
+                    if thickness is not None:
+                        feats[-1]["thickness"] = thickness
                 if o["cls"] == "moIntegerParameter_c" or (v != 0 and abs(v) < 1e-30):  # a u32 count, not a double
                     v, kind = struct.unpack_from("<I", buf, o["name_end"] + 22)[0], "integer"
                 feats[-1]["params"].append({"name": o["name"], "value": v, "kind": kind})

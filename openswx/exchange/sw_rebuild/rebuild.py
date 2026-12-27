@@ -273,7 +273,10 @@ def _open_partial(doc: PartDocument, fb: dict, exc: RebuildError) -> dict:
 def _record(doc: PartDocument, report: dict) -> dict:
     """Keep on the document why features are not editable (imported, left out) and where a partial open
     stopped, for `sldinfo`, `check` and the feature tree."""
-    if report.get("partial") or report.get("notes") or report.get("neutral"):
+    if "sheet_parameters" in report:
+        doc.history_report = {"source": "SOLIDWORKS", "sheet_parameters": report["sheet_parameters"],
+                              "sheet_profiles": "reconstructed from stored faces"}
+    elif report.get("partial") or report.get("notes") or report.get("neutral"):
         doc.history_report = {"source": "SOLIDWORKS", "partial": report.get("partial"),
                               "neutral": list(report.get("neutral") or []), "notes": dict(report.get("notes") or {})}
     return report
@@ -376,6 +379,12 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
             raise
         from build123d import Compound
         shape = Compound([])
+    classes = {f.get("cls") for f in tree}
+    if not (trust_built or import_after_base) and {"moSMBaseFlange_c", "moEdgeFlange_c"} <= classes:
+        from .sheet import rebuild_sheet
+        report = rebuild_sheet(path, config, shape, doc, tree=tree, sketches=sketches)
+        if report is not None:
+            return report
     if _RUN.get("key") != (path, config):  # (the oracle keeps the scores of bodies tried already)
         _RUN.clear()
         _RUN.update(key=(path, config), oracle=_Oracle(shape), faces={})

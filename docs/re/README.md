@@ -471,6 +471,25 @@ SOLIDWORKS' own mass properties as ground truth):
   - Older sheet metal: the thickness is a parameter of `moSheetMetal_c` (before the base flange), the bend
     radius and depth parameters of the `moSketchBend_c` (BaseBend) after it; the base flange's sketch can
     be an open chain (a thin wall with the bend radius at its corners).
+  - In parts with a base flange and edge flanges the first length on `moSMBaseFlange_c` can be the bend
+    radius. Sheet thickness is also measurable between the two faces of the saved flat blank and between
+    concentric tangent bend cylinders in the folded body. A configuration ending in `SM-FLAT-PATTERN`
+    can store the developed blank with the fixed panel in place, though some contain a folded body.
+    Distances between corresponding landmarks (corners or hole centres) on successive panels in the
+    blank give the bend allowance after subtracting the straight runs. Bends of equal angle and radius
+    can have different allowances in one part. Relief edges can be splines in both states.
+  - In the resolved sheet templates examined, `moTemplateSheetMetal_c` has D1 (default inside radius
+    in metres), D2 (`moScalerParameter_c`, dimensionless K), D3 and D6. Between D3 and D6 the thickness
+    in metres is a double 959 bytes past the end of D3's name, immediately after a little-endian 2
+    and eight zero bytes. It agrees with the separation of the two skins. The base flange can repeat
+    the default radius even when an individual bend overrides it.
+  - An edge flange group is the flange, one profile per edge, then one `moOneBend_c` per profile in
+    the same order. Further groups can use class-reference words even when the author renamed the
+    flange. Each bend's first D1 is the inside radius, D4 the angle in radians and D5 a 32-bit
+    integer. The last bend is followed by the flange's parameters, starting over at D1. Its D2
+    can supply a local K shared by the group, or the sheet's K can govern. Compare the resulting
+    allowance with the saved development. FACE_ID_2001 records identify the flange on the planar
+    panel and the individual bend on the cylindrical faces, including pairs made by one flange.
   - Weldment structural members (`moWeldMemberFeat_c`): which path lines a member uses and its profile are
     not decoded; members are separate bodies, mitred on the bisector plane where two members meet.
     A path can hold arcs (curved members); several members can run along one path sketch.

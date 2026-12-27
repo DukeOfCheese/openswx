@@ -8,6 +8,9 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
+- SOLIDWORKS sheet metal parts with a matching flat pattern can open with editable flanges and cuts.
+  The rebuilt part is checked against both the folded body and the saved blank.
+
 - Edge Flange can take a sketched outline and a bend line. This form is available through commands and agents;
   the window edits its angle and direction. Sketches on the new flange follow it through later bends and into
   the flat pattern.
