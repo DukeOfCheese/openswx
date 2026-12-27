@@ -346,7 +346,11 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
 
         mode: "open" (the default), "import" or "stage". document: the open_id of the part to import into. "stage" only
         stores the file and returns {"path": ...}: the page then opens it as a job, so a long open (a SOLIDWORKS
-        history rebuild) shows its progress."""
+        history rebuild) shows its progress.
+
+        While an agent workspace is set, only the user's page may upload."""
+        if _origin(req) == "agent" and S.workspace() is not None:
+            return refused(403, "uploads are not available to agents while an agent workspace is set")
         raw = req.headers.get("content-type") == security.RAW_UPLOAD_TYPE
         if raw:
             mode = req.headers.get("x-openswx-mode") or "open"

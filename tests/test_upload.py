@@ -231,6 +231,52 @@ def test_a_preflight_is_not_granted(web):
         assert not [h for h in r.headers if h.lower().startswith("access-control-")]
 
 
+NO_AGENTS = "uploads are not available to agents while an agent workspace is set"
+
+
+def forms(mode):
+    """The same upload in both forms, as arguments of a POST."""
+    return [{"content": b"abc", "headers": head("a.step", mode)},
+            {"json": {"filename": "a.step", "data": "YWJj", "mode": mode}}]
+
+
+def as_agent_or_user():
+    """(a client that sends the token alone, as an agent does; the headers that make a request the user's)"""
+    key = os.environ["OPENSWX_PAGE_KEY"]
+    app = create_app(mount_mcp=False, token=TOKEN, page_key=key)
+    agent = TestClient(app, base_url=BASE, headers={"Authorization": f"Bearer {TOKEN}"})
+    return agent, {"Cookie": f"{security.PAGE_COOKIE}={key}"}
+
+
+@pytest.mark.parametrize("mode", ["open", "import", "stage"])
+def test_an_agent_does_not_upload_while_a_workspace_is_set(tmp_path, staging, monkeypatch, mode):
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(tmp_path))
+    agent, user = as_agent_or_user()
+    steps = len(S.APP.log)
+    for form in forms(mode):
+        r = agent.post("/api/upload", **form)
+        assert r.status_code == 403 and r.json() == {"ok": False, "error": NO_AGENTS}, r.text
+    assert left(staging) == [] and len(S.APP.log) == steps and not S.APP.documents
+    r = agent.post("/api/upload", content=b"abc", headers={**head("a.step"), **user})  # the user's own page
+    assert r.status_code == 200 and Path(r.json()["result"]["path"]).read_bytes() == b"abc", r.text
+
+
+def test_the_refusal_to_an_agent_does_not_wait_for_the_body(tmp_path, staging, monkeypatch):
+    monkeypatch.setenv("OPENSWX_WORKSPACE", str(tmp_path))
+    app = create_app(mount_mcp=False, token=TOKEN, page_key=os.environ["OPENSWX_PAGE_KEY"])
+    bearer = {"Authorization": f"Bearer {TOKEN}"}
+    assert answered(app, head(**bearer)) == 403
+    assert answered(app, {"Content-Type": "application/json", **bearer}) == 403
+    assert left(staging) == []
+
+
+def test_without_a_workspace_an_agent_uploads(staging, monkeypatch):
+    monkeypatch.delenv("OPENSWX_WORKSPACE", raising=False)
+    agent, _ = as_agent_or_user()
+    for form in forms("stage"):
+        assert agent.post("/api/upload", **form).json()["ok"]
+
+
 # --- when it does not arrive, or cannot be written ----------------------------------------------------------------
 
 @contextlib.contextmanager
