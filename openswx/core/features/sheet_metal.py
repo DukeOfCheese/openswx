@@ -139,7 +139,7 @@ def _sketched_flange(ctx: Ctx, p: dict, name: str) -> None:
     ctx.tools[name] = [("add", tool)]
     ctx.panels[name] = panel
     ctx.sketches[p["sketch"]] = (sketch, panel)
-    record = {"feature": name, "angle": p["angle"], "radius": r, "k_factor": k, "allowance": ba,
+    record = {"feature": name, "angle": math.degrees(phi), "radius": r, "k_factor": k, "allowance": ba,
               "length": bounds.max.Y}
     if flat:
         mid = outward * (ba / 2)

@@ -197,3 +197,11 @@ def test_a_second_return_on_a_moved_flange():
     _check_hole((16 - BA / 2, 25, 68 - BA / 2), 14000 - 100 * BA + 600 * math.pi - 8 * math.pi)
     S.call("flatten", {"flat": True})
     _check_hole((135 + 2 * BA, 25, 1), 14000 + 200 * BA - 8 * math.pi)
+
+
+def test_an_angle_given_as_text_still_exports_its_note(tmp_path):
+    bend = S.call("edge_flange", _bracket())["feature"]
+    S.call("edit_feature", {"name": bend, "params": {"angle": "90"}})
+    assert S.call("sheet_metal_info")["bends"][0]["angle"] == pytest.approx(90)
+    notes = S.call("export_flat_pattern_dxf", {"path": str(tmp_path / "flat.dxf")})["notes"]
+    assert notes[0]["text"] == "UP 90° R3"
