@@ -18,6 +18,7 @@ def flow_study(body, direction, speed: float, fluid: str = "air", cells_across: 
     at the domain's boundary), the surface pressure coefficient Cp = 1 - (v / U)^2, the net pressure force
     (lift / side force; ideal flow gives no pressure drag) and a flat-plate skin-friction drag estimate on the
     wetted area. An estimate for a first look, not Navier-Stokes CFD."""
+    from openswx.core import integrals
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import cg
     from openswx.analysis.fea import voxelize
@@ -99,7 +100,7 @@ def flow_study(body, direction, speed: float, fluid: str = "air", cells_across: 
     nu = props["viscosity"] / props["density"]
     Re = speed * (L * 1e-3) / nu
     cf = 0.074 * Re ** -0.2 if Re > 5e5 else 1.328 / math.sqrt(max(Re, 1.0))
-    drag_f = cf * q * body.area * 1e-6
+    drag_f = cf * q * integrals.area(body) * 1e-6
     lift = force - d * (force @ d)
     cpn = cp[near] if near.any() else np.zeros(1)
     return {"speed": speed, "fluid": fluid, "direction": d.tolist(), "reynolds": Re, "cells": int(len(fluid_cells)),
@@ -206,13 +207,13 @@ def cost_estimate(doc, method: str = "machining", quantity: int = 1, rate_per_ho
     machining (stock = bounding box + 2 mm a side, removal rate by material, holes and faces add time),
     sheet_metal (blank from the volume and thickness, cutting length, bends), additive (volume and print time)
     or casting (metal and pattern / tooling shared over the quantity)."""
-    from openswx.core.features import mass_properties
+    from openswx.core.features import known_mass_properties
     body = doc.body
     if body is None:
         raise ValueError("the part has no body")
     mat, cat, density = _material(doc)
     price = float(price_per_kg if price_per_kg is not None else PRICE_PER_KG.get(cat, 2.0))
-    mp = mass_properties(body, density)
+    mp = known_mass_properties(body, density)
     vol_cm3, mass_kg = mp["volume"] / 1000, mp["mass"] / 1000
     rate_min = rate_per_hour / 60
     batch = max(1, int(quantity))
@@ -268,14 +269,14 @@ def sustainability(doc, region: str = "Oceania", process: str = "machining", tra
     material (recycled content at 30% of the virgin impact), manufacturing (machining: the removed stock's
     energy; others: process energy per kg) on the region's grid, truck transport, and end of life (half
     recycled, credited)."""
-    from openswx.core.features import mass_properties
+    from openswx.core.features import known_mass_properties
     body = doc.body
     if body is None:
         raise ValueError("the part has no body")
     if process not in ("machining", *PROCESS_KWH_PER_KG):
         raise ValueError(f"unknown process {process!r}: machining, casting, sheet_metal or additive")
     mat, cat, density = _material(doc)
-    mass = mass_properties(body, density)["mass"] / 1000
+    mass = known_mass_properties(body, density)["mass"] / 1000
     co2, mj, water = IMPACT.get(cat, IMPACT["Other"])
     grid = GRID_KG_CO2_PER_KWH.get(region, 0.45)
     r = max(0.0, min(1.0, recycled_fraction))

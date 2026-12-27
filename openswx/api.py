@@ -194,12 +194,25 @@ class Part:
         return self.run("get_mass_properties")
 
     @property
-    def volume(self) -> float:
-        return self.properties["volume"]
+    def volume(self) -> float | None:
+        """mm3, or None (and warnings.warn says why) when it is not known: see `properties`."""
+        return self._measured("volume")
 
     @property
-    def mass(self) -> float:
-        return self.properties["mass"]
+    def area(self) -> float | None:
+        """The surface area in mm2, or None like `volume`."""
+        return self._measured("surface_area")
+
+    @property
+    def mass(self) -> float | None:
+        """Grams, or None like `volume`."""
+        return self._measured("mass")
+
+    def _measured(self, name: str) -> float | None:
+        got = self.properties
+        if got.get("warning"):
+            warnings.warn(got["warning"], stacklevel=3)
+        return got[name]
 
     @property
     def bounding_box(self) -> dict:

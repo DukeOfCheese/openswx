@@ -9,6 +9,7 @@ import operator
 from pathlib import Path
 from typing import Literal
 
+from openswx.core import integrals
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
 from openswx.system import safefile, scriptfile
@@ -121,12 +122,32 @@ def _measure(doc) -> dict:
     if _kind(doc) == "assembly":
         m = doc.mass_properties()
         return {"volume": m["volume"], "mass": m["mass"], "surface_area": m["surface_area"],
-                "components": len(doc.components), "mates": len(doc.mates)}
+                "components": len(doc.components), "mates": len(doc.mates), **_said(m)}
     if doc.body is None:
         return {"volume": 0.0, "mass": 0.0, "surface_area": 0.0, "faces": 0}
     m = mass_properties(doc.body, doc.material.get("density", 1000.0))
     return {"volume": m["volume"], "mass": m["mass"], "surface_area": m["surface_area"], "faces": m.get("faces"),
-            "bounding_box": m.get("bounding_box")}
+            "bounding_box": m.get("bounding_box"), **_said(m)}
+
+
+def _solid_volume(shape) -> float | None:
+    """mm3, or None when it is not known."""
+    v = integrals.known_volume(shape) if getattr(shape, "wrapped", None) is not None else 0.0
+    return None if v is None else round(v, 6)
+
+
+class _NotKnown(DocumentError):
+    """A quantity that the model has and that cannot be worked out."""
+
+
+def _quick(doc) -> list[float]:
+    """The kernel's volume of every solid, right or not: it tells two models apart whose volume is not known."""
+    shapes = [s for s, *_ in doc._mass_shapes()] if _kind(doc) == "assembly" else [doc.body]
+    return [s.volume for shape in shapes for s in shape.solids()]
+
+
+def _said(m: dict) -> dict:
+    return {"warning": m["warning"]} if "warning" in m else {}
 
 
 @command(mutates=False, category="evaluate")
@@ -135,7 +156,8 @@ def compare_documents(a: str, b: str | None = None) -> dict:
     files (b defaults to the active document, so compare_documents('old.oswprt') compares a saved file with
     what is open). Reports features (or components and mates) added, removed and changed - with the
     parameters that differ - plus the change in volume, mass and surface area (and a part's bounding box). For
-    parts it also gives the volume of material added and removed. identical: none of these differ."""
+    parts it also gives the volume of material added and removed. A volume or mass that is not known is null, with a
+    warning in measures. identical: none of these differ."""
     da = _load(a)
     db = _load(b) if b else APP.active_doc
     if _kind(da) != _kind(db):
@@ -169,8 +191,9 @@ def compare_documents(a: str, b: str | None = None) -> dict:
             from openswx.core.geom import own_copy
             try:
                 added, removed = (own_copy(x) - own_copy(y) for x, y in ((db.body, da.body), (da.body, db.body)))
-                out["material_added_mm3"] = round(float(getattr(added, "volume", 0.0) or 0.0), 6)
-                out["material_removed_mm3"] = round(float(getattr(removed, "volume", 0.0) or 0.0), 6)
+                known = integrals.of(da.body).known and integrals.of(db.body).known  # (else what they differ by is not either)
+                out["material_added_mm3"] = _solid_volume(added) if known else None
+                out["material_removed_mm3"] = _solid_volume(removed) if known else None
             except Exception:  # noqa: BLE001 - a boolean the kernel cannot do: the totals below still tell
                 pass
     ma, mb = _measure(da), _measure(db)
@@ -183,7 +206,7 @@ def compare_documents(a: str, b: str | None = None) -> dict:
                             or c.get("added") or c.get("removed") or c.get("moved")
                             or (out.get("mates") or {}).get("added") or (out.get("mates") or {}).get("removed")
                             or (out.get("mates") or {}).get("changed") or out.get("global_variables") or out.get("material")
-                            or not _same(ma, mb))  # (a part inside an assembly, or a material's density, changed)
+                            or not _same(ma, mb) or ma["volume"] is None and not _same(_quick(da), _quick(db)))  # (a part inside an assembly, or a material's density, changed)
     return out
 
 
@@ -213,7 +236,10 @@ def _quantity(doc, quantity: str, target: str | None, cache: dict):
         return float(doc.dim_values[target])
     if asm:
         if quantity == "volume":
-            return float(doc.summary().get("volume_mm3") or 0.0)
+            got = doc.summary()
+            if got.get("volume_mm3") is None:
+                raise _NotKnown(got.get("volume_warning") or "the volume is not known")
+            return float(got["volume_mm3"])
         raise DocumentError(f"{quantity!r} is a part quantity (assemblies: volume, components, interferences, errors)")
     if doc.body is None:
         raise DocumentError("the part has no body")
@@ -222,6 +248,8 @@ def _quantity(doc, quantity: str, target: str | None, cache: dict):
         cache["mp"] = mass_properties(doc.body, doc.material.get("density", 1000.0))
     mp = cache["mp"]
     if quantity in ("mass", "volume", "surface_area", "bodies"):
+        if mp[quantity] is None:
+            raise _NotKnown(mp["warning"])
         return float(mp[quantity])
     bb = mp["bounding_box"]
     size = [bb["max"][i] - bb["min"][i] for i in range(3)]
@@ -586,9 +614,11 @@ def design_study(variables: dict[str, list[float]], measures: list[str] | None =
             try:
                 apply(combo)
                 cache: dict = {}
-                row.update({q: round(_quantity(doc, q, None, cache), 6) for q in measures})
-                if objective and objective["quantity"] not in row:
-                    row[objective["quantity"]] = round(_quantity(doc, objective["quantity"], None, cache), 6)
+                for q in dict.fromkeys(measures + ([objective["quantity"]] if objective else [])):
+                    try:
+                        row[q] = round(_quantity(doc, q, None, cache), 6)
+                    except _NotKnown as exc:  # (the part is made all the same)
+                        row[q], row["warning"] = None, str(exc)
                 failed = [r["name"] for r in check_requirements.__wrapped__()["requirements"] if not r["passes"]]
                 row["rebuilds"] = _quantity(doc, "errors", None, {}) == 0
                 row["requirements_failed"] = failed
@@ -597,7 +627,7 @@ def design_study(variables: dict[str, list[float]], measures: list[str] | None =
                 row.update(rebuilds=False, feasible=False, error=str(exc))
             runs.append(row)
         if objective:
-            ok = [r for r in runs if r.get("feasible") and objective["quantity"] in r]
+            ok = [r for r in runs if r.get("feasible") and r.get(objective["quantity"]) is not None]
             if ok:
                 best = (min if objective["goal"] == "min" else max)(ok, key=lambda r: r[objective["quantity"]])
     finally:

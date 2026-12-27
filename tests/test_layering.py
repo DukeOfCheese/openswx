@@ -1,5 +1,7 @@
 """Layering: core must not import commands, and command modules take helpers from commands.support."""
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent / "openswx"
@@ -64,3 +66,12 @@ def test_command_modules_take_helpers_from_commands_support():
             if isinstance(node, ast.ImportFrom) and node.module == "openswx.session":
                 stray = sorted(a.name for a in node.names if a.name.startswith("_") and a.name != "_TL")
                 assert not stray, f"{path.name} imports {stray} from session; they belong in commands.support"
+
+
+def test_studies_load_the_geometry_kernel_only_when_they_run():
+    """The mesher's process loads its own OpenCASCADE beside Netgen's if one of these brings it in: that crashes on macOS."""
+    names = ["openswx.system.isolated", "openswx.analysis.fea_tet", "openswx.analysis.fea_more", "openswx.analysis.analysis_more",
+             "openswx.manufacturing.plastics"]
+    code = f"import sys, {', '.join(names)}; print([m for m in ('nanocct', 'build123d') if m in sys.modules])"
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT.parent, capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout.strip()) == (0, "[]"), done.stderr

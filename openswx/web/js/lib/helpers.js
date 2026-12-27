@@ -1,6 +1,6 @@
 // Small helpers shared by app.js and the mixins: labels, hit tests, sketch-plane frames and mass-property HTML.
 
-import { UNITS } from "../propman.js";
+import { UNITS, escapeHtml } from "../propman.js";
 
 export function cap(s) { return s ? s[0].toUpperCase() + s.slice(1).replace(/_/g, " ") : s; }
 export function segHitsRect(a, b, x0, y0, x1, y1) { // does the screen segment a-b cross the rectangle's edges?
@@ -53,8 +53,10 @@ export function massHtml(mp, full = false) {
   const f = (x, d = 3) => (+x).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
   if (!mp.bodies) return "<p>No solid bodies.</p>";
   const u = UNITS.name, L = (x) => x / UNITS.f, M = (g) => g / UNITS.mf; // display in document units
+  const said = mp.warning ? `<p>${escapeHtml(mp.warning)}</p>` : "";
+  if (mp.volume == null) return `${said}<div class="kv"><div>Bodies / faces / edges</div><div>${mp.bodies} / ${mp.faces} / ${mp.edges}</div></div>`;
   const c = mp.center_of_mass, I = mp.inertia_at_com;
-  return `<div class="kv">
+  return `${said}<div class="kv">
     <div>Density</div><div>${f(M(mp.density / 1e6) * UNITS.f ** 3, 5)} ${UNITS.mass}/${u}³</div>
     <div>Mass</div><div><b>${f(M(mp.mass), 4)} ${UNITS.mass}</b></div>
     <div>Volume</div><div>${f(mp.volume / UNITS.f ** 3, 4)} ${u}³</div>

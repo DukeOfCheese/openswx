@@ -85,7 +85,7 @@ def open_part(path: str, history: bool = True, include_volume: bool = True, netw
     already and has unsaved changes is not read again: its document is made active as it is, and the result has
     `already_open` (true) and a `note` that says so. To go back to the saved file, close_document (which gives the
     changes up, unless local parts are saved automatically) and open it again. For display, set include_volume
-    to false to omit an uncached volume_mm3 from a part summary. A file that uses others on a network share the user
+    to false to omit an uncached volume_mm3. A file that uses others on a network share the user
     has not allowed is not opened: the result has `needs` ("network_shares"), the shares, and for an agent a message;
     the user is asked in the openswx window, and once they have answered the same call opens the file. network_shares
     is the user's answer ({share: "once", "always" or "skip"}): refused from an agent."""
@@ -233,7 +233,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         if getattr(doc, "kind", "part") == "assembly":
             partnames.settle(doc)  # (which of its rows are of which part)
         _drawing_file(doc, str(p.resolve()))
-        return {**doc.summary(), "open_drawing": True, "open_id": _S.open_id(doc)}
+        return {**doc.summary(include_volume=include_volume), "open_drawing": True, "open_id": _S.open_id(doc)}
     if ext == ".oswasm":
         from openswx.core.assembly import AssemblyDocument, read_json
         from openswx.exchange import migrate
@@ -255,12 +255,12 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             asm.view_only = {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
         _put(asm, was)
         if missing and not _S.by_agent():
-            return {**asm.summary(), "missing_files": missing, "warning": _not_loaded(missing, asm.not_loaded)}
+            return {**asm.summary(include_volume=include_volume), "missing_files": missing, "warning": _not_loaded(missing, asm.not_loaded)}
         if missing:
             why = "".join(f"; {n}: {w}" for n, w in list(asm.not_loaded.items())[:5])
-            return {**asm.summary(), "missing_files": missing,
+            return {**asm.summary(include_volume=include_volume), "missing_files": missing,
                     "warning": "these components' part files were not found; the copies stored in the assembly are used" + why}
-        return asm.summary()
+        return asm.summary(include_volume=include_volume)
     if ext == ".slddrw":  # a SOLIDWORKS drawing: open its model natively and recreate the sheets and views
         from openswx.exchange.sw_drawing import find_model, read_drawing
         drw = read_drawing(str(p))
@@ -270,7 +270,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                                 "is not beside the drawing; put the part / assembly file next to it")
         res = _S.open_part(str(model), history)
         APP.active_doc.show_drawing = True  # the UI opens the drawing editor on the next refresh
-        return {**_recreate_drawing(drw), "model_file": str(model), "open_drawing": True, "open_id": _S.open_id(APP.active_doc), "model": APP.active_doc.summary(),
+        return {**_recreate_drawing(drw), "model_file": str(model), "open_drawing": True, "open_id": _S.open_id(APP.active_doc), "model": APP.active_doc.summary(include_volume=include_volume),
                 "note": "sheets and views recreated from the SOLIDWORKS drawing (sheet size, view orientations, positions and scales), "
                         "dimensions placed by value on what measures them; notes and other annotations are not imported yet", "model_open": {k: v for k, v in res.items() if k != "model"}}
     if ext in (".sldprt", ".sldasm"):
@@ -288,7 +288,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             except Exception as exc:  # (said in the error below)
                 native_error = str(exc)
             else:
-                res = {"model": asm.summary(), "geometry": "read natively (component tree + embedded Parasolid data)",
+                res = {"model": asm.summary(include_volume=include_volume), "geometry": "read natively (component tree + embedded Parasolid data)",
                        "notes": failed + notes, "solidworks_file": {k: v for k, v in info.items() if k != "streams"}}
                 return {**res, **({"warning": res["model"]["import_warning"]} if "import_warning" in res["model"] else {})}
         history_error = None
@@ -320,6 +320,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 doc.load_dict(data)
                 if any(v.get("status") == "error" for v in doc.state.values()):
                     raise DocumentError("the rebuilt history does not regenerate")
+                # (both by the kernel's quick volume: the same body gives the same number, right or not)
                 if "regenerated_volume" in report and abs((doc.body.volume if doc.body is not None else 0.0)
                                                           - report["regenerated_volume"]) > 1e-6 * max(1.0, report["regenerated_volume"]):
                     raise DocumentError("the rebuilt history regenerates to a different body")
@@ -334,14 +335,13 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
                 doc._undo.clear()
                 doc.path, doc.dirty = None, False
                 _sw_properties(doc, info, streams)
-                return {"model": doc.summary(include_volume=include_volume),
+                return {"model": (model := doc.summary(include_volume=include_volume)),
                         "geometry": "feature history rebuilt from the file (editable)" + (
                             f" up to {report['partial']['feature']}; the stored body stands in for the rest"
                             if (report.get("partial") or {}).get("feature") else
                             "; the stored body corrects the result" if report.get("partial") else ""),
                         "feature_history": {"features": report["features"],
-                                            "volume_mm3": round(report["volume"], 6),
-                                            "stored_volume_mm3": round(report["stored_volume"], 6),
+                                            **_history_volumes(model, report),
                                             "not_rebuilt": report["skipped"],
                                             "imported_geometry": report.get("imported", []),
                                             # partial open: where the editable history stops and why (the stored
@@ -628,15 +628,25 @@ def list_documents() -> dict:
         for n, d in APP.documents.items()]}
 
 
+def _history_volumes(model: dict, report: dict) -> dict:
+    """The volumes of the rebuilt body and of the one stored in the file, mm3. The rebuild compares the two by the kernel's
+    quick volume, which is off by as much for both: the difference it finds is taken from the model's own volume. None where
+    that is not known; left out where the model's summary leaves it out."""
+    if "volume_mm3" not in model:
+        return {}
+    v = model["volume_mm3"]
+    return {"volume_mm3": v, "stored_volume_mm3": None if v is None else round(v + report["stored_volume"] - report["volume"], 6)}
+
+
 def _summary(doc, include_volume: bool) -> dict:
-    return doc.summary(include_volume=include_volume) if isinstance(doc, PartDocument) else doc.summary()
+    return doc.summary(include_volume=include_volume)
 
 
 @command(category="document")
 def activate_document(name: str, include_volume: bool = True) -> dict:
     """Make an open document the active one (its tab in the window): the one later commands act on. `name` is a
     document name from list_documents, e.g. a part to edit, then the assembly it is in. Returns its summary.
-    Set include_volume to false for display to omit an uncached part volume_mm3."""
+    Set include_volume to false for display to omit an uncached volume_mm3."""
     if name not in APP.documents:
         raise DocumentError(f"no open document {name!r}")
     d = APP.documents[name]
@@ -770,7 +780,7 @@ def get_model(include_volume: bool = True) -> dict:
     | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them.
     open_marks: spots the user circled for you that are not dealt with yet (see list_marks).
     reference_photos: ids of the photos to model from (list_reference_photos).
-    Set include_volume to false for display to omit an uncached part volume_mm3."""
+    Set include_volume to false for display to omit an uncached volume_mm3."""
     out = _summary(APP.active_doc, include_volume)
     out["open_id"] = _S.open_id(APP.active_doc)
     out["view_only"] = _S.view_only(APP.active_doc)
@@ -816,7 +826,10 @@ def get_topology() -> dict:
 @command(mutates=False, category="query")
 def get_mass_properties() -> dict:
     """Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass,
-    inertia tensor at the centre of mass, bounding box and topology counts."""
+    inertia tensor at the centre of mass, bounding box and topology counts. When faces of an imported body do not fit
+    together its volume cannot be told: volume, mass, surface area, centre and inertia are then null, and "warning" says
+    why. A "warning" beside a number says by how much it can be out, or which components of an assembly it only holds an
+    estimate for."""
     d = APP.active_doc
     if getattr(d, "kind", "part") == "assembly":
         return d.mass_properties()

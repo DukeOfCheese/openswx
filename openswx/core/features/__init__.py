@@ -32,6 +32,7 @@ from ._base import (  # noqa: F401
     encode_shape,
     _MP_CACHE,
     mass_properties,
+    known_mass_properties,
     _mass_properties,
 )
 from .solids import (  # noqa: F401

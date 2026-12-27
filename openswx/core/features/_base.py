@@ -8,9 +8,8 @@ import math
 
 from build123d import Axis, Compound, Plane, Shape, Solid, Vector, import_brep
 from build123d import export_brep
-from nanocct.BRepGProp import BRepGProp
-from nanocct.GProp import GProp_GProps
 
+from openswx.core import integrals
 from openswx.core.geom import STD_AXES, STD_PLANES, plane_for_normal, resolve_edge, resolve_face, vec
 
 
@@ -311,7 +310,7 @@ def body_key(body) -> list[float]:
     from nanocct.BRepBndLib import BRepBndLib
     from nanocct.BRepGProp import BRepGProp
     from nanocct.GProp import GProp_GProps
-    g = GProp_GProps()
+    g = GProp_GProps()  # (the kernel's quick volume, right or not: files hold it, and it only tells bodies apart)
     BRepGProp.VolumeProperties_s(body.wrapped, g)
     box = Bnd_Box()
     BRepBndLib.Add_s(body.wrapped, box, False)
@@ -347,64 +346,58 @@ def mass_properties(shape: Shape | None, density_kg_m3: float = 1000.0, *, cache
     return dict(out)
 
 
-def _integrals(shape: Shape):
-    # OCC's default fixed-order Gauss rule is exact on analytic and swept faces but can be off by tenths of a
-    # percent on B-spline faces; those get adaptive integration instead
-    from build123d import GeomType
-    freeform = any(f.geom_type in (GeomType.BSPLINE, GeomType.BEZIER, GeomType.OFFSET, GeomType.OTHER)
-                   for f in shape.faces())
-    props, aprops = GProp_GProps(), GProp_GProps()
-    # volume (and centre of mass / inertia) come from the solids only: an open sheet has no volume
-    solids = shape.solids()
-    vol_shape = (solids[0] if len(solids) == 1 else Compound(list(solids))).wrapped if solids else None
-    if freeform:
-        if vol_shape is not None:
-            BRepGProp.VolumeProperties_s(vol_shape, props, 1e-6)
-        BRepGProp.SurfaceProperties_s(shape.wrapped, aprops, 1e-6)
-    else:
-        if vol_shape is not None:
-            BRepGProp.VolumeProperties_s(vol_shape, props)
-        BRepGProp.SurfaceProperties_s(shape.wrapped, aprops)
-    return props, aprops.Mass()
+def known_mass_properties(shape: Shape | None, density_kg_m3: float = 1000.0) -> dict:
+    """The mass properties, for whoever goes on to work with them: an error that says why where they are not known."""
+    out = mass_properties(shape, density_kg_m3)
+    if out["volume"] is None:
+        raise ValueError(out["warning"])
+    return out
 
 
 def _mass_properties(shape: Shape, density_kg_m3: float) -> dict:
-    props, area = _integrals(shape)
-    return _properties(shape, props, props.Mass(), area, density_kg_m3, density_kg_m3 * 1e-6)
+    got = integrals.of(shape)
+    return _properties(shape, got, got.times(density_kg_m3), density_kg_m3)
 
 
 def assembly_mass_properties(components) -> dict:
-    """Combine placed solids in world coordinates. GProps.Add shifts each inertia to the common centre."""
-    solids = []
-    weighted = GProp_GProps()
-    volume = area = 0.0
-    for shape, density in components:
+    """Combine placed solids in world coordinates: (shape, density, name) of each component."""
+    solids, kept, worst, unknown = [], {}, (0.0, ""), []
+    total, weighted = integrals.Integrals(), integrals.Integrals()
+    for shape, density, name in components:
         placed = list(shape.solids())
         if not placed:
             continue
         solids.extend(placed)
-        props, surface = _integrals(Compound(placed))
-        volume += props.Mass()
-        area += surface
-        if props.Mass() and density > 0:
-            weighted.Add(props, density)
+        got = integrals.of(Compound(placed), kept)
+        total = total + got
+        worst = max(worst, (got.apart, name))
+        if not got.known:
+            unknown.append(name)
+        if density > 0:
+            weighted = weighted + got.times(density)
     if not solids:
         return mass_properties(None)
-    density = weighted.Mass() / volume if volume else 0.0
-    return _properties(Compound(solids), weighted, volume, area, density, 1e-6)
+    density = weighted.volume / total.volume if total.volume else 0.0
+    out = _properties(Compound(solids), total, weighted, density if total.known else None)
+    if "warning" in out:
+        out["warning"] += f" Most of it comes from {worst[1]}."
+    if total.known and unknown:
+        out["warning"] = integrals.with_unknown(out.get("warning"), unknown)
+    return out
 
 
-def _properties(shape, props, vol, area, density_kg_m3, scale):
-    com = props.CentreOfMass()
-    m = props.MatrixOfInertia()
+def _properties(shape, got: integrals.Integrals, weighted: integrals.Integrals, density_kg_m3) -> dict:
+    """The answer of get_mass_properties. What is not known is None, and "warning" says why."""
     bb = shape.bounding_box()
+    known = got.known
     return {
-        "volume": vol,  # mm^3
-        "surface_area": area,  # mm^2
-        "mass": props.Mass() * scale,  # g
+        **({"warning": got.warning} if got.warning else {}),
+        "volume": got.volume if known else None,  # mm^3
+        "surface_area": got.area if known else None,  # mm^2
+        "mass": weighted.volume * 1e-6 if known else None,  # g
         "density": density_kg_m3,
-        "center_of_mass": [com.X(), com.Y(), com.Z()],
-        "inertia_at_com": [[m.Value(i, j) * scale for j in (1, 2, 3)] for i in (1, 2, 3)],  # g*mm^2
+        "center_of_mass": weighted.centre.tolist() if known else None,
+        "inertia_at_com": (weighted.inertia * 1e-6).tolist() if known else None,  # g*mm^2
         "bounding_box": {"min": [bb.min.X, bb.min.Y, bb.min.Z], "max": [bb.max.X, bb.max.Y, bb.max.Z]},
         "bodies": len(shape.solids()),
         "faces": len(shape.faces()),

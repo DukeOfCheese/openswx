@@ -742,8 +742,9 @@ def body_names(body: np.ndarray, node_region, yields: list | None) -> list[str]:
 def _build_structural_separate(body, E: float, nu: float, element_size, target_elements, regions):
     """Mesh every solid on its own grid (no shared nodes, so bodies interact only through connectors or
     contact) and merge the systems block-diagonally."""
+    from openswx.core import integrals
     from scipy.sparse import block_diag
-    h = float(element_size) if element_size else (body.volume / target_elements) ** (1 / 3)
+    h = float(element_size) if element_size else (abs(integrals.volume(body)) / target_elements) ** (1 / 3)
     subs = [_build_structural(sol, E, nu, h, target_elements, _region_of(sol, regions)) for sol in body.solids()]
     node0 = np.cumsum([0] + [m["nn"] for m in subs])
     e0 = np.cumsum([0] + [len(m["fr"]) for m in subs])
@@ -813,7 +814,8 @@ def _build_structural(body, E: float, nu: float, element_size, target_elements, 
     """Finite-cell voxel mesh + assembled stiffness. regions: [(solid, E factor[, density factor[, Poisson ratio]])];
     what a region leaves out is as the study's material. keep: also
     return the element matrices (Kall) and their global rows / cols, to reassemble with per-element factors."""
-    h = float(element_size) if element_size else (body.volume / target_elements) ** (1 / 3)
+    from openswx.core import integrals
+    h = float(element_size) if element_size else (abs(integrals.volume(body)) / target_elements) ** (1 / 3)
     frac, flags, origin, n = voxelize(body, h)
     mask = frac > 0.0  # finite-cell method: cut cells are integrated over their inside part only
     if mask.sum() > 60000:
@@ -1273,10 +1275,11 @@ def _thermal_point_matrices(h, sub):
 
 def _thermal_system(body, conductivity, temperatures, heat, convection, element_size, target_elements):
     """Conduction matrix (W/K), load vector (W), convection diagonal and node data on the voxel mesh."""
+    from openswx.core import integrals
     if not conductivity:
         raise ValueError("assign a library material (with thermal conductivity) first")
     k = conductivity / 1000.0  # W/(mm K)
-    h = float(element_size) if element_size else (body.volume / target_elements) ** (1 / 3)
+    h = float(element_size) if element_size else (abs(integrals.volume(body)) / target_elements) ** (1 / 3)
     frac, flags, origin, n = voxelize(body, h)
     mask = frac > 0.0
     if mask.sum() > 80000:
@@ -1319,7 +1322,7 @@ def _thermal_system(body, conductivity, temperatures, heat, convection, element_
     conv_diag = np.zeros(nn)
     for face, hc, tamb in convection:  # Robin: h A (T - Tamb), area shared by tributary weight
         sel = nodes_near(face)
-        ha = hc * 1e-6 * face.area * adj[sel] / adj[sel].sum()  # W/(m^2 K) -> W/(mm^2 K)
+        ha = hc * 1e-6 * integrals.area(face) * adj[sel] / adj[sel].sum()  # W/(m^2 K) -> W/(mm^2 K)
         conv_diag[sel] += ha
         rhs[sel] += ha * tamb
     for face, q in heat:

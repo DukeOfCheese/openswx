@@ -27,8 +27,8 @@ __all__ = ["readable", "write_step", "write_3mf", "write_stl"]
 
 READ_BACK_LIMIT = 10_000_000  # bytes of a STEP file (about two seconds to read)
 FIT = 1e-4  # mm: how close a surface made for the file stays to the one it stands for
-# The kernel's volume of a body with free-form faces is itself only good to about half a percent: a smaller difference
-# between the body and the file says nothing.
+# A volume counts as known when it is good to one percent (integrals.KNOWN), and the reader fits some faces anew: a smaller
+# difference between the body and the file says nothing.
 VOLUME_TOLERANCE = 0.01
 
 
@@ -138,6 +138,15 @@ def _read(path: Path):
         return None
 
 
+def _volume(solids) -> float | None:
+    """The volume of `solids` together, mm3, or None when it is not known. Without the signs: a solid can be inside out in
+    the model, and the reader turns it."""
+    from openswx.core import integrals
+    each = [integrals.of(s) for s in solids]
+    total = sum(abs(e.volume) for e in each)
+    return total if sum(e.apart for e in each) <= integrals.KNOWN * total else None
+
+
 def _compare(shape, back) -> tuple[str | None, str | None]:
     """(why the file must not be handed over, what to warn of) for `shape` and what was read back of it."""
     if back is None:
@@ -148,8 +157,12 @@ def _compare(shape, back) -> tuple[str | None, str | None]:
         return f"it reads back without its solid ({lost} of {faces} faces are lost)", None
     if lost > 0:
         return f"{lost} of its {faces} faces are lost when it is read back", None
-    # (without the signs: a solid can be inside out in the model, and the reader turns it)
-    want, got = sum(abs(s.volume) for s in solids), sum(abs(s.volume) for s in back.solids())
+    want, got = _volume(solids), _volume(back.solids())
+    if want is None:
+        return None, None  # (nothing to compare with: the fault is the model's own, whose mass properties say it)
+    if got is None:
+        return None, (f"its volume cannot be worked out when it is read back, because some faces do not fit together there "
+                      f"(the model has {want:.6g} mm3): check it in the program that will use it before you send it")
     if abs(got - want) > VOLUME_TOLERANCE * want:
         return None, (f"its volume reads back as {got:.6g} mm3 where the model has {want:.6g} mm3: check it in the "
                       "program that will use it before you send it")
