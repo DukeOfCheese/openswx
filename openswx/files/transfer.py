@@ -61,9 +61,11 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
+from openswx.core import inserted
 from openswx.core.document import DocumentError
 from openswx.files import Entry
 from openswx.files.local import trash
+from openswx.system import shares
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +109,11 @@ class Item:
 class TransferResult:
     items: list[Item] = dataclasses.field(default_factory=list)
     cancelled: bool = False  # (the job was cancelled: the files not reached are skipped)
+    said: list[str] = dataclasses.field(default_factory=list)  # (inserted parts that went without their shape)
+
+    @property
+    def warning(self) -> str:
+        return " ".join(self.said)
 
     def add(self, name: str, source, state: str, reason: str | None = None, **kw) -> Item:
         it = Item(name, str(source), state, reason, **kw)
@@ -119,7 +126,7 @@ class TransferResult:
     def to_dict(self) -> dict:
         out = {"items": [dataclasses.asdict(i) for i in self.items], "ok": self.count("ok"),
                "skipped": self.count("skipped"), "failed": self.count("failed")}
-        return {**out, "cancelled": True} if self.cancelled else out
+        return {**out, **({"cancelled": True} if self.cancelled else {}), **({"warning": self.warning} if self.said else {})}
 
 
 def _report(result: TransferResult, on_progress: Progress | None, fraction: float, message: str) -> bool:
@@ -544,14 +551,15 @@ def _open_doc(path: Path, *, kind: str | None = None):
     return None
 
 
-def _file_content(path: Path) -> tuple[dict, dict[str, bytes]]:
-    """A closed .oswprt as a cloud document's first state (read and checked, not rebuilt)."""
+def _file_content(path: Path, said: list[str]) -> tuple[dict, dict[str, bytes]]:
+    """A closed .oswprt as a cloud document's first state (read and checked, not rebuilt; its inserted parts are read, see
+    commands_collab.part_content)."""
     from openswx.collab import blobs, doc as client
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise DocumentError(f"{path.name} cannot be read as an openswx part: {exc}") from exc
-    data = _checked_part(data, path.name)
+    data = inserted.with_shapes(_checked_part(data, path.name), said, [shares.of_file(path)])
     sink: dict[str, bytes] = {}
     return client.plain(blobs.externalize(data, sink)), sink
 
@@ -601,7 +609,6 @@ def assembly_check(paths: list[Path]) -> tuple[list[Path], bool]:
     assembly is skipped (it is not one openswx can open either). A Scan: its `cut` and `unsure` say why it is
     incomplete (incomplete_message)."""
     from openswx.core.assembly import referenced_files
-    from openswx.system import shares
     wanted, keys = set(), set()
     for p in paths:
         shares.remember(p)  # (the user's own file: assemblies that refer to its share are looked at)
@@ -838,7 +845,6 @@ def used_since(part: Path, since: float, accepted=(), written=(), unknown: list 
     is added to `unknown`, when that list is given."""
     from openswx.core import assembly as asm
     from openswx.session import APP
-    from openswx.system import shares
     skip = {os.path.normcase(str(Path(a))) for a in accepted}
 
     def counted(p) -> bool:
@@ -924,7 +930,6 @@ def _refs(asm: Path, within: Path | None) -> list[Path]:
     (`shares.may_read`) is left out. None read from a file that cannot be read as an assembly, or larger than
     MAX_ASSEMBLY_BYTES."""
     from openswx.core.assembly import component_file
-    from openswx.system import shares
     try:
         if asm.stat().st_size > MAX_ASSEMBLY_BYTES:
             return []
@@ -986,6 +991,40 @@ def parts_in(entries: list[Entry]) -> list[Path]:
             out += [f.resolve() for f in _walk(p)[1] if f.suffix.lower() == PART]
         elif p.suffix.lower() == PART:
             out.append(p)
+    return out
+
+
+def project_name(target_key: str) -> str | None:
+    """The name of the project that `target_key` (a project or folder of the Cloud) is in, for a question."""
+    from openswx.files import cloud as cloud_mod
+    cloud = cloud_mod.root()
+    kind, _, ident = str(target_key).partition(":")
+    if kind not in ("project", "folder"):
+        return None  # (the move says what is wrong)
+    return cloud._project(ident if kind == "project" else cloud._project_of_folder(ident))[1].get("name")
+
+
+def files_to_ask(parts: list[Path], within: Path | None = None) -> list[dict]:
+    """The files of inserted parts that the part files `parts` would take into the Cloud and the user did not give on this
+    computer (inserted.not_given), with an open part as it is on screen. A part that an earlier attempt put there is not
+    looked at, nor one outside `within`."""
+    from openswx.files import cloud as cloud_mod
+    from openswx.session import APP
+    server = cloud_mod.root().host
+    out = []
+    for p in parts:
+        rec = _open_record(server, str(p))
+        if (rec is not None and rec.get("doc_id")) or (within is not None and not p.is_relative_to(within)):
+            continue
+        with APP.lock:
+            doc = _open_part(p)
+            if doc is not None:
+                out += _cc().files_to_ask(doc)
+        if doc is None:
+            try:
+                out += inserted.not_given(json.loads(p.read_text(encoding="utf-8")), p.stem, [shares.of_file(p)])
+            except (OSError, ValueError):  # (the move says what is wrong with it)
+                continue
     return out
 
 
@@ -1268,12 +1307,13 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
             rec.update(doc_id=info["id"], state="created")
             _put(server, rec)
 
+        said: list[str] = []
         with APP.lock:
             doc = _open_part(real)
         switched = None
         if doc is not None and not keep_local:  # (the open part becomes the cloud part)
             _, c = _cc().share_part(doc, project, name=real.stem, folder_id=fid, before_create=before,
-                                    on_created=created)
+                                    on_created=created, said=said)
             with APP.lock:
                 if c is not None and any(d is doc for d in APP.documents.values()):
                     doc.path = None  # (its file goes to the trash: it is saved by the server now)
@@ -1282,9 +1322,11 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
                     switched = doc
         else:
             with APP.lock:
-                content, sink = _cc().part_content(doc) if doc is not None else _file_content(real)
+                content, sink = _cc().part_content(doc, said) if doc is not None else _file_content(real, said)
+                whose = shares.whose(doc) if doc is not None else [shares.of_file(real)]
             before(content)
-            created(_cc().create_document(project["id"], real.stem, content, sink, fid, server))
+            created(_cc().create_document(project["id"], real.stem, content, sink, fid, server, whose=whose))
+        result.said += [f"{real.stem}: {s}" for s in said]
         _finish(result, server, rec, real, link, keep_local, sha=sha, switched=switched, guard=guard)
     except (DocumentError, OSError, ValueError) as exc:
         reason = str(exc)
@@ -1514,7 +1556,7 @@ def _write_part(folder: Path, name: str, data: dict, suffix: str = PART) -> Path
     from openswx.collab.copies import _safe
     from openswx.files.local import _place, _unique
     path = _unique(folder, _safe(name) + suffix)
-    body = {k: v for k, v in data.items() if not (isinstance(k, str) and k.startswith("~"))}
+    body = {k: v for k, v in inserted.detached(data).items() if not (isinstance(k, str) and k.startswith("~"))}
     if "format" not in body:  # (a content without its header: as this openswx writes it)
         if suffix == ASSEMBLY:
             from openswx.core.assembly import FORMAT as ASSEMBLY_FORMAT

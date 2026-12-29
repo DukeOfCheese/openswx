@@ -83,10 +83,10 @@ from openswx.collab import blobs as B
 from openswx.collab import copies, ids, issues, patch, protected, syncstate
 from openswx.collab.states import store_gate
 from openswx.collab.store import DocStore, StoreCorrupt, StoreInUse
+from openswx.core import inserted
 from openswx.core.document import (FORMAT, DocumentError, PartDocument, consumed_sketches, feature_refs, part_version,
                                    rename_dimension_refs, rename_refs)
 from openswx.exchange import migrate
-from openswx.system import shares
 
 log = logging.getLogger("openswx.collab")
 
@@ -495,6 +495,8 @@ class DocClient:
             self.doc = self._new_doc()
             self._fill(self.doc)
         self.doc._collab = self
+        if isinstance(self.doc, PartDocument):
+            self.doc.follows_files = False  # (share_part stores the shapes of a part that was open already)
         self.doc.dirty = False
         self.shown = self._shown_here()  # (covers collab_enable: the part was already open)
         APPLIER.start()
@@ -517,7 +519,7 @@ class DocClient:
     def _content(self) -> dict:
         """The open document as it travels: JSON values, long strings as blob references (each new blob on disk
         first: OSError)."""
-        return plain(self.blobs.externalize(self.doc.to_dict(), full=True))
+        return plain(self.blobs.externalize(self.doc.to_dict(as_shared=True), full=True))
 
     def _show(self, target: dict) -> None:
         """Load `target` (the engine's live document, blobs in, this user's own view carried) into the open part,
@@ -529,8 +531,10 @@ class DocClient:
         if "active_config" in target and isinstance(cfgs, dict) and target["active_config"] not in cfgs:
             target.pop("active_config")
         doc.newer_format = migrate.newer(target, self.FORMAT)  # (a newer format: shown as it is, view only)
-        shares.note_parts(target)
+        doc.follows_files = False  # (before it is built: nothing a cloud part names is opened here)
+        inserted.note_paths(doc)
         doc.load_dict(target)
+        inserted.note_paths(doc)
 
     def _open_store(self) -> None:
         try:
@@ -2255,14 +2259,14 @@ class DocClient:
         from openswx has it): a key every format version reads alike, so nothing of the newer version is lost."""
         with self.mu:
             confirmed = self.engine.confirmed()
-        return {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
+        return {**inserted.detached(self.blobs.internalize(confirmed, strict=False)), "name": self.part_name()}
 
     def backup_snapshot(self) -> tuple[int, dict] | None:
         with self.mu:
             if self.engine is None or not self.welcomed:
                 return None
             seq, confirmed = self.engine.seq, self.engine.confirmed()
-        return seq, {**self.blobs.internalize(confirmed, strict=False), "name": self.part_name()}
+        return seq, {**inserted.detached(self.blobs.internalize(confirmed, strict=False)), "name": self.part_name()}
 
     def view_only(self) -> dict | None:
         """Why this part can only be looked at here ({"reason", "message"}: session.view_only), or None. In order:
@@ -2413,6 +2417,8 @@ class DocClient:
         if self.blobs is not None:
             self.blobs.close()  # (a temporary folder goes; the store's stays)
         if self.doc is not None and getattr(self.doc, "_collab", None) is self:
+            if isinstance(self.doc, PartDocument):
+                self.doc.follow_files_again()
             self.doc._collab = None
         if CLIENTS.get(self.doc_id) is self:
             del CLIENTS[self.doc_id]

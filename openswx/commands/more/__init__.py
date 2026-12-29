@@ -23,7 +23,7 @@ from .routing import _sweep_circle, _virtual_component  # noqa: F401
 from .viewer import viewer_payload, write_viewer  # noqa: F401
 
 __all__ = ["flex", "deform", "freeform", "fillet_profile", "fillet_xpert", "parting_line",
-           "parting_surface", "shut_off_surfaces", "tooling_split", "insert_part", "mirror_part",
+           "parting_surface", "shut_off_surfaces", "tooling_split", "insert_part", "mirror_part", "update_inserted_part",
            "cosmetic_thread", "ruled_surface", "radiate_surface", "extend_surface",
            "untrim_surface", "flatten_surface", "filled_surface_edges", "save_library_feature",
            "list_design_library", "insert_library_feature", "delete_library_item",

@@ -14,9 +14,11 @@ import threading
 import time
 from typing import Any, Literal
 
+from openswx.core import inserted
 from openswx.core.document import DocumentError
 from openswx.session import APP, command, confine, lock_held, newer_format, unlocked
 from openswx.collab import MISSING, available
+from openswx.system import insertask, shares
 
 log = logging.getLogger("openswx.collab")
 
@@ -535,7 +537,11 @@ def collab_enable(project: str, name: str | None = None,
     agent's request never reads a file outside the agent workspace (a component whose file is outside it is made
     from the copy the assembly keeps). An assembly returns {document_id, name, project, items: [{name, source,
     state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud,
-    shared is false and the items say why (run it again to finish: nothing is made twice)."""
+    shared is false and the items say why (run it again to finish: nothing is made twice).
+
+    The shape of an inserted part whose file the user has not chosen on this computer goes along only when they say so: the
+    answer is then {needs: "inserted_files", files: [{name, used}], message} and nothing was done. The user answers in the
+    openswx window; call this again then."""
     auth, client = _need()
     doc = APP.active_doc
     if getattr(doc, "kind", "part") == "assembly":
@@ -545,8 +551,10 @@ def collab_enable(project: str, name: str | None = None,
         raise DocumentError(f"{doc.name} is already a cloud document")
     with _server() as s:
         p = _project(s, project)
-    info, c = share_part(doc, p, name=name)
-    out = {"document_id": info["id"], "name": info["name"], "project": p["name"]}
+    insertask.check(files_to_ask(doc), without=True, project=p["name"])
+    said: list[str] = []
+    info, c = share_part(doc, p, name=name, said=said)
+    out = {"document_id": info["id"], "name": info["name"], "project": p["name"], **({"warning": " ".join(said)} if said else {})}
     if c is None and any(d is doc for d in APP.documents.values()):  # (opened from the Cloud before it switched over)
         return {**out, "opened_meanwhile": True, "message": f"{info['name']} was opened from the Cloud while it was "
                 f"being shared: that one is the cloud document, and {doc.name} stays a local part"}
@@ -581,7 +589,7 @@ def _enable_assembly(doc, project: str, name: str | None, changed_files) -> dict
     except asmmove.Unanswered as exc:
         return {"needs": "changed_files", "shared": False, "changed": exc.changed}
     items = result.to_dict()["items"]
-    out = {"project": p["name"], "items": items}
+    out = {"project": p["name"], "items": items, **({"warning": result.warning} if result.warning else {})}
     first = plan.sources.get(plan.tops[0]) if plan is not None and plan.tops else None
     if first is None:
         return {**out, "document_id": None, "name": name or doc.name, "shared": False}
@@ -602,15 +610,28 @@ def _only_parts(doc) -> None:
         raise DocumentError(f"only parts can be put in the Cloud this way (this is a {kind})")
 
 
-def part_content(doc) -> tuple[dict, dict[str, bytes]]:
-    """A part as a cloud document's first state (call with the command lock held): its content with long strings
-    (imported bodies) as blob references, and those blobs (sha -> bytes)."""
+def files_to_ask(doc) -> list[dict]:
+    """The files of inserted parts that the open local part `doc` would take into the Cloud and the user did not give on
+    this computer (inserted.not_given; call with the command lock held)."""
+    with shares.allowing(getattr(doc, "shares_once", ())):
+        return inserted.not_given(doc.to_dict(), doc.name, shares.whose(doc), {f for f, _ in doc.ctx.files})
+
+
+def part_content(doc, said: list[str], shapes: dict | None = None) -> tuple[dict, dict[str, bytes]]:
+    """A part as a cloud document's first state (call with the command lock held): its content, with the shape of each
+    inserted part stored in it and long strings (imported bodies, those shapes) as blob references, and those blobs
+    (sha -> bytes). said: gets a sentence for each inserted part whose file could not be read. shapes: gets what was
+    stored (PartDocument.stop_following_files). The open part is not changed."""
     _, client = _need()
     from openswx.collab import blobs
     if newer_format(doc):  # (this version's reading of it would go up labelled as the newer one)
         raise DocumentError(newer_refusal(doc))
+    with shares.allowing(getattr(doc, "shares_once", ())):
+        content = inserted.with_shapes(doc.to_dict(), said, shares.whose(doc))
+    if shapes is not None:
+        shapes.update({(f["id"], inserted.path_of(f)): f.get(inserted.KEY) for f in content["features"] if inserted.inserted(f)})
     sink: dict[str, bytes] = {}
-    return client.plain(blobs.externalize(doc.to_dict(), sink)), sink
+    return client.plain(blobs.externalize(content, sink)), sink
 
 
 def newer_refusal(doc) -> str:
@@ -620,9 +641,9 @@ def newer_refusal(doc) -> str:
 
 
 def create_document(project_id: str, name: str, content: dict, sink: dict[str, bytes],
-                    folder_id: str | None = None, url: str | None = None, kind: str = "part") -> dict:
+                    folder_id: str | None = None, url: str | None = None, kind: str = "part", whose=()) -> dict:
     """Upload a document's blobs, then create it as a cloud document of `kind` ("part" or "assembly") in a project
-    (folder_id: in that folder). Talks to the server only, without the command lock; never reads or changes an
+    (folder_id: in that folder; whose: the local part that it was, shares.whose). Talks to the server only, without the command lock; never reads or changes an
     open document. Returns the server's document row. DocumentError when the server refuses or cannot be reached
     (_unreachable says which)."""
     from openswx.collab import blobs
@@ -641,6 +662,7 @@ def create_document(project_id: str, name: str, content: dict, sink: dict[str, b
         info = _ok(s.post(f"/api/projects/{project_id}/documents", json=body), "creating the cloud document")
     if not isinstance(info, dict) or not isinstance(info.get("id"), str):
         raise DocumentError("creating the cloud document: the server's answer is not a document")
+    shares.same_inserted(whose, shares.of_cloud(info["id"]))
     return info
 
 
@@ -648,14 +670,14 @@ _SHARING: set[int] = set()  # (ids of the open parts being shared right now: one
 
 
 def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | None = None,
-               before_create=None, on_created=None) -> tuple[dict, Any]:
+               before_create=None, on_created=None, said: list[str] | None = None) -> tuple[dict, Any]:
     """Make an open part a cloud document in `project` ({id, name}; folder_id: in that folder of it), as
     collab_enable does, keeping the command lock only while the part is read and switched over: its content is
     taken under the lock, uploaded without it (other commands, edits of this part included, run meanwhile), and
     the open part becomes the cloud part with the lock taken again; edits made meanwhile are diffed into its first
     change. before_create(content): called with the content to be sent, before the upload; on_created(info):
-    called as soon as the server has made the document, before anything else that can fail. Returns (the server's
-    document row, the part's client; None when the part was closed meanwhile, or someone here opened the new cloud
+    called as soon as the server has made the document, before anything else that can fail; said: see part_content.
+    Returns (the server's document row, the part's client; None when the part was closed meanwhile, or someone here opened the new cloud
     document first, which then keeps its tab and its connection: the cloud document then holds the part as it was when
     the share began, and an open part stays local). An assembly is refused: it goes into the
     Cloud with the parts it uses (collab_enable on the open assembly, or files_move)."""
@@ -672,10 +694,13 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
     url = auth.server()
     try:
         with APP.lock:
-            content, sink = part_content(doc)
+            said, shapes = [] if said is None else said, {}
+            content, sink = part_content(doc, said, shapes)
+            whose = shares.whose(doc)
+            shares.same_inserted(whose, whose[-1])
         if before_create is not None:
             before_create(content)
-        info = create_document(project["id"], name or doc.name, content, sink, folder_id, url)
+        info = create_document(project["id"], name or doc.name, content, sink, folder_id, url, whose=whose)
         if on_created is not None:
             on_created(info)
         info = {**info, "project_id": info.get("project_id") or project["id"]}
@@ -696,6 +721,7 @@ def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | 
                                   seq=int(info.get("seq") or 0), blobs=sink)
             c = client.client_for(doc)
             c._feature_json = client._feature_strings(content.get("features") or [])
+            said += doc.stop_following_files(shapes)
             c._local("edits made while sharing")  # (made nothing meanwhile: no change)
             APP.version += 1
             _remember(info["id"], info, url)
@@ -801,6 +827,7 @@ def _open(document_id: str, info: dict | None = None, check=None) -> dict:
     """Open a cloud document as a new part or assembly (by its kind; from its local store when it has one: offline
     too), or fail leaving nothing behind. The caller holds its opening (`_open_once`). check(): called while the server
     is waited for; what it raises ends the open."""
+    from openswx.commands.document import _not_inserted
     auth, client = _need()
     document_id = _id(document_id, "document")
     url, tok = auth.server(), auth.token()
@@ -848,7 +875,8 @@ def _open(document_id: str, info: dict | None = None, check=None) -> dict:
         opened.shown = True  # (its tab was there: closing the tab before the first pump now closes the part)
         APP.active = key
         doc.dirty = False
-        out = {"document_id": document_id, "name": info.get("name") or key, **_brief(opened)}
+        out = {"document_id": document_id, "name": info.get("name") or key, **_brief(opened),
+               **(_not_inserted(doc) if info["kind"] == "part" else {})}
     _remember(document_id, info, url)
     return out
 

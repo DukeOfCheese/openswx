@@ -86,7 +86,7 @@ class Source:
     key of the assembly it was first found in (None for a top). `depth`: 0 for a part, else 1 + the deepest
     subassembly it uses. `uses`: an assembly's source key per component, in component order (an instance takes its
     seed's). `folder`, `doc_name`: where it goes and its name there (`lay_out`). `reuse`: what it becomes instead of
-    a new document."""
+    a new document. `whose`: which open part a copy is of (shares.whose)."""
 
     key: str
     kind: str
@@ -103,6 +103,7 @@ class Source:
     folder: tuple[str, ...] = ()
     doc_name: str = ""
     reuse: Reuse | None = None
+    whose: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass
@@ -171,7 +172,8 @@ def shown(doc) -> dict[tuple, dict]:
             if path and not getattr(d, "dirty", False):
                 out[link] = {"kind": kind, "path": str(path)}
             else:
-                out[link] = {"kind": kind, "data": d.to_dict(), "folder": str(Path(path).parent) if path else None}
+                out[link] = {"kind": kind, "data": d.to_dict(), "folder": str(Path(path).parent) if path else None,
+                             **({"whose": shares.whose(d)} if kind == "part" else {})}
             if kind == "assembly" and id(d) not in seen:
                 seen.add(id(d))
                 todo.append(d)
@@ -426,7 +428,8 @@ class _Gather:
             c = {**c, "file": seen["path"]}
         elif seen is not None:
             where = Path(seen["folder"]) if seen.get("folder") else folder
-            return self.copy(None, {**c, "part": seen["data"]}, None, None, WHY_UNSAVED, holder, where, level, label)
+            return self.copy(None, {**c, "part": seen["data"]}, None, None, WHY_UNSAVED, holder, where, level, label,
+                             whose=seen.get("whose", ()))
         link = component_file(c, folder if folder is not None else Path())
         path = None
         if link is not None and link.is_absolute():  # (an assembly never saved: only an absolute file can be used)
@@ -473,7 +476,7 @@ class _Gather:
         return self.copy(key, c, path, link, why, holder, path.parent, level, label, name)
 
     def copy(self, key: str | None, c: dict, path: Path | None, link: Path | None, why: str, holder: str,
-             folder: Path | None, level: int, label: str, name: str | None = None) -> str:
+             folder: Path | None, level: int, label: str, name: str | None = None, whose: tuple[str, ...] = ()) -> str:
         """The source made from the copy component `c` holds; `key` is its file's (None: it names no file, so the
         copy's own). Its components' files are taken from `folder`."""
         raw = c.get("part")
@@ -494,7 +497,7 @@ class _Gather:
         except _Unreadable as exc:
             raise DocumentError(f"{label} cannot be read as an openswx assembly: component {c['name']!r}: "
                                 f"{exc}") from exc
-        return self.add(Source(key, kind, name, "copy", path, link, why, data, None, holder, 0, []), folder, level)
+        return self.add(Source(key, kind, name, "copy", path, link, why, data, None, holder, 0, [], whose=whose), folder, level)
 
 
 def gather(tops: list[Top], *, roots: list[Path], within: Path | None) -> Plan:

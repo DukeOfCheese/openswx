@@ -196,6 +196,14 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+#ask-box ul.ask-share {
+  max-height: 40vh;
+  overflow-y: auto;
+  list-style: none;
+}
+#ask-box ul.ask-share li + li {
+  margin-top: 8px;
+}
 .ask-share legend {
   float: left; /* (inside the frame, as the text of the one-share question) */
   width: 100%;
@@ -266,7 +274,7 @@
   pointer-events: none;
 }
 #net-notice .btn {
-  margin-top: 6px;
+  margin: 6px 6px 0 0;
 }
 @keyframes tin {
   from {

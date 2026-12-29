@@ -10,7 +10,7 @@ import re
 from typing import Literal
 
 from openswx import session as _S
-from openswx.core import partnames, sources
+from openswx.core import inserted, partnames, sources
 from openswx.core.features import END_CONDITIONS, mass_properties
 from openswx.commands.support import (
     _context_meshes,
@@ -21,6 +21,7 @@ from openswx.commands.support import (
     _import_file,
     _is_edge_sel,
     _is_face_sel,
+    _note_inserted,
     _measure_item,
     _open_sldasm_native,
     _recreate_drawing,
@@ -38,7 +39,7 @@ from openswx.session import (
     _TL,
     command,
 )  # noqa: F401
-from openswx.system import shareask, shares
+from openswx.system import shareask, shares, slowdrives
 
 __all__ = ["new_part", "open_part", "save_part", "recent_files", "clear_recent_files", "save_drawing_document", "list_documents", "activate_document",
            "close_document", "import_file", "export_file", "list_file_formats", "get_model", "get_feature", "get_topology",
@@ -453,6 +454,8 @@ def _save_original(d, target: Path, content: dict | None) -> str:
     else:
         raise DocumentError(f"{d.name} was made with a newer openswx and its original content is not available here, "
                             f"so no copy can be saved without changing it; update openswx")
+    if ext == ".oswprt":
+        shares.saved_inserted(shares.whose(d), target)
     return str(target)
 
 
@@ -1001,8 +1004,15 @@ def redo() -> dict:
 
 @command(category="edit")
 def rebuild() -> dict:
-    """Force a full rebuild (Ctrl+Q)."""
-    return {"rebuild": APP.doc.rebuild(), "model": APP.doc.summary()}
+    """Force a full rebuild (Ctrl+Q): the files of inserted parts are looked at again, whatever drive they are on. In an
+    assembly, those of the inserted parts in its parts and subassemblies. Returns {rebuild: {seconds, errors}, model}."""
+    d = APP.active_doc
+    changed = d.dirty
+    with slowdrives.every_file():
+        out = d.rebuild()
+    if getattr(d, "kind", "part") != "assembly":  # (an assembly says itself whether a component moved)
+        d.dirty = changed  # (the part names the same files; session._mark_dirty finds what else is new)
+    return {"rebuild": out, "model": d.summary()}
 
 
 @command(category="edit")
@@ -1016,37 +1026,75 @@ def edit_feature(name: str, params: dict) -> dict:
         return APP.doc.summary()
     if getattr(_TL, "preview", False):
         raise DocumentError("a preview never reads files: it cannot change the file of an inserted part")
+    _not_from_before(feat, params["path"])
     if _S.by_agent():
         _S._check_workspace("insert_part", params)  # (as if inserted: an agent stays in its workspace)
     with _given_file(params["path"]) as file:
         APP.doc.edit_feature(name, {**params, "path": file})
+    _note_inserted(APP.doc.find(name))
     return {**APP.doc.summary(), **_warned(APP.doc.find(name))}
 
 
+def _not_from_before(feat: dict, path) -> None:
+    """A file is read for an inserted part when it is given now. One that the part had before, and that this session did not
+    give, is given with Update from File."""
+    if inserted.was_shown(APP.doc, feat, path) and not shares.gave_inserted(shares.whose(APP.doc), feat["id"], path):
+        raise DocumentError(f"{feat['name']} had this file before and names another one now: to use this one, call "
+                            f"update_inserted_part with path")
+
+
+def _given_in_panel(feat: dict, path, path_was: str | None) -> None:
+    """The file that Edit Feature sends for `feat` is given by the user when it is not the one the panel was opened with
+    (path_was). A cloud part needs path_was to tell; in a local part nobody else changes the file."""
+    if feat["type"] != "insert_part":
+        raise DocumentError(f"{feat['name']} is not an inserted part any more: open Edit Feature again")
+    if path == inserted.path_of(feat):
+        return
+    if path == path_was:
+        raise DocumentError(f"the file of {feat['name']} was changed by someone else meanwhile: open Edit Feature again")
+    if path_was is None:
+        if not APP.doc.follows_files:
+            raise DocumentError(f"to give {feat['name']} another file, open Edit Feature again or call update_inserted_part with path")
+        _not_from_before(feat, path)
+
+
 @command(category="edit", mcp=False)
-def redefine_feature(name: str, command_name: str, args: dict) -> dict:
+def redefine_feature(name: str, command_name: str, args: dict, path_was: str | None = None) -> dict:
     """Re-define a feature using the creation command's arguments (used by the UI's Edit Feature).
-    The command runs on a scratch copy to translate selections into parameters."""
+    The command runs on a scratch copy to translate selections into parameters. path_was: of an inserted part, the file
+    it had when the panel was opened ("": none); needed to give one in a cloud part another file."""
     meta = COMMANDS.get(command_name)
     linked = (meta is not None and meta["mutates"] and meta["category"] in _S.FEATURE_CATEGORIES
               and command_name in _S.FILE_ARGS)  # (Insert Part, Mirror Part: a feature that names a file)
     if not (_S.feature_command(command_name) or (linked and not getattr(_TL, "preview", False))):
         raise DocumentError(f"{command_name!r} cannot redefine a feature (only commands that make one can"
                             f"{'; and a preview never reads files' if linked else ''})")
-    if linked and _S.by_agent():
-        _S._check_workspace(command_name, args)  # (as if called itself: an agent stays in its workspace)
     doc = APP.doc
     target = doc.find(name)
     if linked:
-        with _given_file(args.get("path"), target["params"].get("path")):
-            return _redefine(doc, target, name, command_name, args)
+        _given_in_panel(target, args.get("path"), path_was)
+    if linked and _S.by_agent():
+        _S._check_workspace(command_name, args)  # (as if called itself: an agent stays in its workspace)
+    if linked:
+        was = target["params"].get("path")
+        with _given_file(args.get("path"), was):
+            out = _redefine(doc, target, name, command_name, args)
+        if args.get("path") != was:
+            _note_inserted(doc.find(name))
+        return out
     return _redefine(doc, target, name, command_name, args)
 
 
 def _redefine(doc, target: dict, name: str, command_name: str, args: dict) -> dict:
     scratch = PartDocument(doc.name)
     scratch.shares_once = doc.shares_once
+    scratch._stands_in = doc  # (what the user gave for that one: shares.whose)
     scratch.load_dict(doc.to_dict())
+    if target["type"] == "insert_part" and (inserted.KEY in target or not doc.follows_files):
+        path, shape = inserted.path_of(target), target.get(inserted.KEY)
+        if shape is None and args.get("path") == path:
+            raise DocumentError(f"{name}: {inserted.not_stored(path)}")
+        scratch.follows_files, scratch._known_shapes = False, {path: shape}  # (the same file: not read again)
     # selections resolve against the model as it was before this feature (e.g. Delete Face's faces are gone after it)
     idx = scratch.index(name)
     if scratch.rollback is None or scratch.rollback > idx:
@@ -1058,13 +1106,17 @@ def _redefine(doc, target: dict, name: str, command_name: str, args: dict) -> di
     _TL.preview = True
     try:
         COMMANDS[command_name]["fn"](**args)
-        new_params = scratch.features[-1 if scratch.rollback is None else scratch.rollback - 1]["params"]
+        made = scratch.features[-1 if scratch.rollback is None else scratch.rollback - 1]
     finally:
         _TL.preview = was_preview
         APP.documents[key] = doc
     if target["type"] == "sketch":
         raise DocumentError("use the sketch tools to edit a sketch")
-    doc.edit_feature(name, new_params, replace=True)
+    params = made["params"]
+    if command_name == "mirror_part" and target["type"] == "insert_part" and target["params"].get("mirror"):
+        kept = ("op", "merge") if "rotation_deg" in args else ("op", "merge", "rotation")  # (not among its arguments)
+        params = {**params, **{k: target["params"][k] for k in kept if k in target["params"]}}
+    doc.edit_feature(name, params, replace=True, shape=made.get(inserted.KEY))
     return {**doc.summary(), **_warned(doc.find(name))}
 
 

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from openswx.core.equations import FEATURE_DIMS, EquationError, Evaluator, feature_param_path, get_path, is_expr, parse_target, set_path
-from openswx.core import integrals, naming, sources
+from openswx.core import inserted, integrals, naming, sources
 from openswx.core.features import BUILDERS, NAME_PREFIX, Ctx, FeatureError, build, end_condition_name, mass_properties
 from openswx.core.geom import STD_PLANES, edge_info, face_info, tessellate
 from openswx.collab.ids import new_id
@@ -265,6 +265,8 @@ class PartDocument(sources.HasPath):
         self.name = name
         self.path: str | None = None
         self.shares_once = shares.allowed_now()  # network shares the user allowed for this document (never saved)
+        # whether an inserted part is read from its file (a local part); a cloud part stores the shape (inserted.py)
+        self.follows_files = True
         self.units = "mm"
         self.material = {"name": None, "density": 1000.0}
         self.appearance: dict = {"part": None, "features": {}, "faces": []}  # colours "#rrggbb"
@@ -295,8 +297,10 @@ class PartDocument(sources.HasPath):
         self.journal: list | None = []  # (a new document: everything done to it gets recorded)
         self.rebuild()
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self, as_shared: bool = False) -> dict:
+        """The part as a dictionary. as_shared: a cloud part exactly as the others have it (for its client alone); any
+        other use takes it out of the Cloud, where the files its inserted parts name are not followed either."""
+        out = {
             "format": FORMAT, "version": part_version(), "name": self.name, "units": self.units,
             "material": self.material, "appearance": self.appearance, "properties": self.properties, "drawing": self.drawing,
             "study": self.study, "features": self.features, "rollback": self.rollback,
@@ -314,6 +318,7 @@ class PartDocument(sources.HasPath):
             **({"journal": self.journal} if getattr(self, "journal", None) is not None else {}),
             **getattr(self, "_extra", {}),  # (keys of the file this version does not use: written back)
         }
+        return out if as_shared or self.follows_files else inserted.detached(out)
 
     @staticmethod
     def _validate(d: dict) -> None:
@@ -391,6 +396,7 @@ class PartDocument(sources.HasPath):
         p = safefile.with_ext(path, ".oswprt")
         data = {**self.to_dict(), "name": p.stem}  # (the name it has from now on, not the one it had)
         safefile.write_text(p, json.dumps(data, indent=1))
+        shares.saved_inserted(shares.whose(self), p)
         was, self.path = self.path, str(p)
         self.name, self.dirty, self._clean = p.stem, False, None
         sources.saved(self, was)
@@ -401,6 +407,7 @@ class PartDocument(sources.HasPath):
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswprt")
         safefile.write_text(p, json.dumps({**self.to_dict(), "name": p.stem}, indent=1))
+        shares.saved_inserted(shares.whose(self), p)
         return str(p)
 
     @classmethod
@@ -424,7 +431,7 @@ class PartDocument(sources.HasPath):
 
     def snapshot(self):
         """The part as it is now, for `restore`."""
-        return snapshots.pack(self.to_dict())
+        return snapshots.pack(self.to_dict(as_shared=True))
 
     def restore(self, s) -> None:
         self.load_dict(snapshots.unpack(s))
@@ -437,14 +444,14 @@ class PartDocument(sources.HasPath):
     def undo(self) -> None:
         if not self._undo:
             raise DocumentError("nothing to undo")
-        self._redo.append(snapshots.pack(self.to_dict()))
+        self._redo.append(snapshots.pack(self.to_dict(as_shared=True)))
         self.load_dict(snapshots.unpack(self._undo.pop()))
         self.dirty = True
 
     def redo(self) -> None:
         if not self._redo:
             raise DocumentError("nothing to redo")
-        self._undo.append(snapshots.pack(self.to_dict()))
+        self._undo.append(snapshots.pack(self.to_dict(as_shared=True)))
         self.load_dict(snapshots.unpack(self._redo.pop()))
         self.dirty = True
 
@@ -519,15 +526,30 @@ class PartDocument(sources.HasPath):
             params["segments"] = [self._sketch_ref(params["sketch"], x) for x in params["segments"]]
         return params
 
-    def add_feature(self, ftype: str, params: dict, name: str | None = None, rebuild: bool = True) -> dict:
+    @shares.of_document
+    def _shape_from(self, path, name: str | None = None) -> list[dict] | None:
+        """The shape of the file `path`, read now (or known: see redefine_feature). name: of the inserted part that stores
+        it, which asks the user first when it has to (inserted.store); None: it is only looked at."""
+        known = self.__dict__.get("_known_shapes", {})
+        if isinstance(path, str) and path in known:
+            return known[path]
+        try:
+            return inserted.read(path) if name is None else inserted.store(path, name, self)
+        except FeatureError as exc:
+            raise DocumentError(str(exc)) from exc
+
+    def add_feature(self, ftype: str, params: dict, name: str | None = None, rebuild: bool = True, shape: list | None = None) -> dict:
+        """shape: of an inserted part, the one to store (inserted.py); a cloud part reads it from the file when not given."""
         if ftype not in BUILDERS:
             raise DocumentError(f"unknown feature type {ftype!r}")
+        stored = {} if ftype != "insert_part" or (self.follows_files and shape is None) else \
+            {inserted.KEY: copy.deepcopy(shape) if shape is not None else self._shape_from(params.get("path"), name or "Insert Part")}
         self._checkpoint()
         params = self._stored_refs(ftype, copy.deepcopy(params))
         if ftype == "sketch" and "sketch" in params:
             params["sketch"] = _sketch_input(params["sketch"])
         feat = {"id": self._new_id(), "name": name or self._new_name(ftype), "type": ftype,
-                "params": params, "suppressed": False}
+                "params": params, "suppressed": False, **stored}
         at = len(self.features) if self.rollback is None else self.rollback
         self.features.insert(at, feat)
         if self.rollback is not None:
@@ -545,10 +567,18 @@ class PartDocument(sources.HasPath):
                 raise DocumentError(f"{feat['name']}: {err}")
         return feat
 
-    def edit_feature(self, name: str, params: dict, replace: bool = False) -> dict:
+    def edit_feature(self, name: str, params: dict, replace: bool = False, shape: list | None = None) -> dict:
+        """Give a feature other parameters (`replace`: these and no others). shape: of an inserted part, the one to
+        store; when its file changes and the shape is stored, it is read from that file."""
         feat = self.find(name)
+        if shape is None and feat["type"] == "insert_part" and (inserted.KEY in feat or not self.follows_files) \
+                and "path" in params and params["path"] != feat["params"].get("path"):
+            shape = self._shape_from(params["path"], feat["name"])
         self._checkpoint()
         old, before = copy.deepcopy(feat["params"]), self.state
+        stored = {k: feat[k] for k in (inserted.KEY,) if k in feat}
+        if shape is not None:
+            feat[inserted.KEY] = copy.deepcopy(shape)
         params = copy.deepcopy(params)
         if feat["type"] == "sketch" and "sketch" in params:
             params["sketch"] = _sketch_input(params["sketch"])
@@ -557,10 +587,77 @@ class PartDocument(sources.HasPath):
         err = self.state.get(feat["name"], {}).get("error")  # (its own error always refuses: these are new parameters)
         if problem := f"{feat['name']}: {err}" if err else self._edit_problem(feat["name"], before):
             feat["params"] = old
+            feat.pop(inserted.KEY, None)
+            feat.update(stored)
             self._undo.pop()
             self.rebuild()
             raise DocumentError(problem)
         return feat
+
+    def read_inserted_again(self, name: str) -> bool:
+        """Read the file that a local inserted part follows again, with the part files in it, and rebuild; whether the file
+        holds another shape than the one shown so far. DocumentError when it cannot be read: nothing changes then."""
+        feat = self.find(name)
+        shown = self.ctx.read.get(feat["name"])  # (as read: displaying the part changes the copy in it, not this one)
+        said, dirty = self.state.get(feat["name"], {}).get("warning"), self.dirty
+        said = said and inserted.names_only(said, inserted.paths_in(self.ctx))
+        [new] = self._shape_from(inserted.path_of(feat))
+        changed = shown is None or inserted.encoded(shown) != new["brep"] or said != new.get("warning")
+        self._rb_cache = {}  # (the steps kept are of the file as it was)
+        self.rebuild()
+        self.dirty = dirty  # (the part names the same file as before)
+        return changed
+
+    def stop_following_files(self, shapes: dict) -> list[str]:
+        """This local part is a cloud part from now on: each inserted part gets its shape, the one `shapes` {(feature id,
+        path): shape or None} read for it, else (it was inserted since) from its file. What to tell the user of those that
+        have none."""
+        said: list[str] = []
+        self.follows_files = False
+        if not any(inserted.inserted(f) and inserted.KEY not in f for f in self.features):
+            return said
+        for f in self.features:
+            if inserted.inserted(f) and inserted.KEY not in f:
+                key = (f["id"], inserted.path_of(f))
+                if key in shapes:
+                    got = shapes[key]
+                else:
+                    with shares.allowing(self.shares_once):
+                        got = inserted.with_shapes({"features": [f]}, said, shares.whose(self))["features"][0].get(inserted.KEY)
+                if got is not None:
+                    f[inserted.KEY] = got
+        self.rebuild()
+        return said
+
+    def follow_files_again(self) -> None:
+        """This cloud part is a local part from now on. What has no stored shape is marked: its path is not followed.
+        So is what Undo brings back, except that a part inserted before the sharing has the shape stored for it then."""
+        if self.follows_files:
+            return
+        shapes = {(f["id"], inserted.path_of(f)): f.get(inserted.KEY) for f in self.features if inserted.inserted(f)}
+        self.features = inserted.detached({"features": self.features})["features"]
+        for stack in (self._undo, self._redo):
+            for i, s in enumerate(stack):
+                was = snapshots.unpack(s)
+                if inserted.detached(was) is not was:
+                    stack[i] = snapshots.pack({**was, "features": [
+                        {**f, inserted.KEY: shapes.get((f["id"], inserted.path_of(f)))}
+                        if inserted.inserted(f) and inserted.KEY not in f else f for f in was["features"]]})
+        self.follows_files = True
+
+    def put_back(self, was, undo: list, redo: list, follows_files: bool) -> None:
+        """The part and its Undo and Redo steps as they were (`was`: a snapshot, taken when `follows_files` was that). When
+        it has left the Cloud or entered it since, that stays: the inserted parts are then put back for where it is now."""
+        left, entered = self.follows_files and not follows_files, follows_files and not self.follows_files
+        shapes = {(f["id"], inserted.path_of(f)): f[inserted.KEY] for f in self.features if entered and inserted.KEY in f}
+        self.follows_files = follows_files and not entered  # (in the Cloud: nothing it names is opened)
+        if self.snapshot().text != was.text:
+            self.restore(was)
+        self._undo[:], self._redo[:] = undo, redo  # (whole: a full list drops its oldest steps for new ones)
+        if left:
+            self.follow_files_again()
+        elif entered:
+            self.stop_following_files(shapes)
 
     def edit_sketch(self, name: str, fn) -> dict:
         """Apply fn(Sketch) to a sketch feature and rebuild."""
@@ -1108,6 +1205,10 @@ class PartDocument(sources.HasPath):
                 v = overrides[f"{name}.{k}"]
             if is_expr(v):
                 p[k] = ev.eval(v)
+        if f["type"] == "insert_part":  # (built from the stored shape, never from the file, when it is not followed)
+            p.pop(inserted.KEY, None)
+            if inserted.KEY in f or not self.follows_files:
+                p[inserted.KEY] = f.get(inserted.KEY)
         return p
 
     def rollback_to(self, name: str | None) -> None:
@@ -1213,7 +1314,8 @@ class PartDocument(sources.HasPath):
                 cache.pop(k, None)
         chain = hashlib.sha256(repr((ctx.flat, sorted(ctx.unfold.items()))).encode())
         from openswx.core.advanced import still_holds
-        reuse, known = True, {}
+        from openswx.system.slowdrives import Watch
+        reuse, known, watch = True, {}, Watch()
         bodies: list[tuple[str, object]] = []  # (feature, body after it): which feature made each face
         for f in self.features:
             if f not in active:
@@ -1230,7 +1332,7 @@ class PartDocument(sources.HasPath):
                 chain.update(json.dumps([f["name"], f["type"], _input_only(f["type"], params)], sort_keys=True, default=str).encode())
                 key = chain.hexdigest()
                 hit = cache.get(key) if reuse else None
-                if hit is not None and not still_holds(hit[0].files, hit[0].lacks, known):
+                if hit is not None and not still_holds(hit[0].files, hit[0].lacks, known, watch):
                     hit = None  # (from files this request may not read, or one can be read that could not then)
                 if hit is not None:
                     ctx, ev.values = _ctx_copy(hit[0]), dict(hit[2])
@@ -1267,6 +1369,7 @@ class PartDocument(sources.HasPath):
         for name, (_, plane) in ctx.sketches.items():  # (a later bend may have moved a sketch's plane)
             if "plane_origin" in state.get(name, {}):
                 state[name].update(plane_origin=list(plane.origin), plane_x=list(plane.x_dir), plane_z=list(plane.z_dir))
+        watch.done()
         self.ctx, self.state, self.dim_values = ctx, state, dict(ev.values)
         self._feature_bodies, self._face_owner = bodies, None
         self.revision += 1
@@ -1314,6 +1417,9 @@ class PartDocument(sources.HasPath):
                 # (an imported SOLIDWORKS body: why its feature history was not rebuilt)
                 **({"history_not_rebuilt": f["params"]["history_not_rebuilt"]}
                    if f["params"].get("history_not_rebuilt") else {}),
+                # (an inserted part whose shape is stored in this part: it does not follow its file)
+                **({"stored": True} if f["type"] == "insert_part" and inserted.holds(f) else {}),
+                **({"warning": st["warning"]} if f["type"] == "insert_part" and st.get("warning") else {}),
             })
         return items
 
@@ -1346,7 +1452,7 @@ class PartDocument(sources.HasPath):
 
     def feature_detail(self, name: str) -> dict:
         f = self.find(name)
-        out = copy.deepcopy(f)
+        out = inserted.described(copy.deepcopy(f))
         out["state"] = self.state.get(f["name"], {})
         if f["type"] == "sketch":
             out["sketch"] = Sketch(f["params"].get("sketch")).summary()  # (as solved: ~solved, with labels)

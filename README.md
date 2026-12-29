@@ -60,7 +60,7 @@ history keeps every change with its author. See [Work together live](#work-toget
 
 ## What it does
 
-- **Agents**: <!-- counts -->504 commands, 478 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
+- **Agents**: <!-- counts -->509 commands, 479 of them MCP tools ([full list](https://github.com/DukeOfCheese/openswx/blob/main/docs/commands.md))<!-- /counts -->,
   over stdio or streamable HTTP, shown live in the UI's Agent activity pane.
 - **Live collaboration**: several people, and the agents working with them, in one part at once, on a server
   you host yourself ([openswx-collab](https://github.com/DukeOfCheese/openswx-collab)). Edits appear for
@@ -290,6 +290,12 @@ made offline, the part as you had it is kept as a file in `Documents/openswx/Syn
 someone took meanwhile gets the next free name, and two people drawing in one sketch at once get distinct
 labels (`P4`, `Line3`, `D2`). Cloud parts and kept copies are in part format 2, which openswx 0.5 and earlier
 cannot open.
+
+A part brought in with **Insert Part** or **Mirror Part** is stored in the cloud part with its shape, so the others
+need no file. When the file has changed, right-click the feature and choose **Update from File**: everyone gets the
+new shape. openswx asks for the file when it was not given on your computer. A local part follows the file instead.
+When a part goes into the Cloud and has inserted files that you never chose on this computer, for example because
+somebody else made it, openswx lists them before anything is uploaded and asks whether their shapes may go along.
 
 **Assemblies** live in the Cloud too. A cloud assembly opens from the Cloud like a part and is edited live by
 everyone in the project, offline too once it has been opened on this computer. Each component is pinned to a

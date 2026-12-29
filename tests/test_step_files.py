@@ -205,7 +205,8 @@ def test_a_part_kept_for_the_user_is_not_the_agents(tmp_path, monkeypatch):
     """The parts of a set count as files that were read for it."""
     main, part = _set(tmp_path / "work", "main", 20, monkeypatch)
     from openswx.core.advanced import _load_part
-    assert list(_load_part(str(main))[1]) == [str(part)]
+    from openswx.exchange.step import stamp
+    assert list(_load_part(str(main))[1]) == [(str(part), stamp(part))]
 
 
 # ------------------------------------------------------------------------------------------- files that are not there

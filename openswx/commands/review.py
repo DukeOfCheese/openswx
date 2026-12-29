@@ -9,7 +9,7 @@ import operator
 from pathlib import Path
 from typing import Literal
 
-from openswx.core import integrals
+from openswx.core import inserted, integrals
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
 from openswx.system import safefile, scriptfile
@@ -175,8 +175,10 @@ def compare_documents(a: str, b: str | None = None) -> dict:
         fa, fb = {f["name"]: f for f in da.features}, {f["name"]: f for f in db.features}
         changed = {}
         for n in fa.keys() & fb.keys():
-            d = _diff({"type": fa[n]["type"], "params": fa[n]["params"], "suppressed": fa[n].get("suppressed", False)},
-                      {"type": fb[n]["type"], "params": fb[n]["params"], "suppressed": fb[n].get("suppressed", False)})
+            d = _diff({"type": fa[n]["type"], "params": fa[n]["params"], "suppressed": fa[n].get("suppressed", False),
+                       "shape": inserted.digest(fa[n])},
+                      {"type": fb[n]["type"], "params": fb[n]["params"], "suppressed": fb[n].get("suppressed", False),
+                       "shape": inserted.digest(fb[n])})
             if d:
                 changed[n] = [{"parameter": p, "a": _short(x), "b": _short(y)} for p, x, y in d[:40]]
         order_a = [n for n in fa if n in fb]
@@ -605,7 +607,7 @@ def design_study(variables: dict[str, list[float]], measures: list[str] | None =
 
     doc._checkpoint()
     n_undo = len(doc._undo)
-    start = json.dumps(doc.to_dict())
+    start = doc.snapshot()
     runs = []
     best = None
     try:
@@ -631,7 +633,7 @@ def design_study(variables: dict[str, list[float]], measures: list[str] | None =
             if ok:
                 best = (min if objective["goal"] == "min" else max)(ok, key=lambda r: r[objective["quantity"]])
     finally:
-        doc.load_dict(json.loads(start))
+        doc.restore(start)
         del doc._undo[n_undo:]
     kept = False
     if keep_best and best is not None:

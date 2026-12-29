@@ -26,6 +26,7 @@ from pathlib import Path
 import send2trash
 
 from openswx.files import Entry, Listing
+from openswx.system import shares
 
 _ASSEMBLY = {".oswasm", ".sldasm"}
 _FILE = {".oswdrw", ".slddrw"}  # drawings open, but are neither parts nor assemblies
@@ -103,7 +104,14 @@ TEST_TRASH_ENV = "OPENSWX_TEST_TRASH"
 
 def trash(path) -> None:
     """Send a file or folder to the system's recycle bin / Trash (never deleted outright). Tests only: with
-    OPENSWX_TEST_TRASH set to a folder, it is moved into that folder instead (a name taken there gets " (2)")."""
+    OPENSWX_TEST_TRASH set to a folder, it is moved into that folder instead (a name taken there gets " (2)"). What the user
+    gave for the parts in it (shares.note_inserted) is forgotten."""
+    gone = shares.parts_at(path)
+    _to_trash(path)
+    shares.forget_inserted(gone)
+
+
+def _to_trash(path) -> None:
     folder = os.environ.get(TEST_TRASH_ENV, "").strip()
     if folder:
         if not os.path.lexists(path):

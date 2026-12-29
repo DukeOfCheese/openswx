@@ -13,9 +13,31 @@ formats or commands; files are migrated automatically and the change is listed h
   the flat pattern.
 - A SOLIDWORKS part opens with the material, the density and the colours saved in it, also inside an assembly. Its mass
   is worked out with that density.
+- **Update from File**, in the feature tree's menu of a part brought in with Insert Part or Mirror Part, reads its file
+  again and keeps position, rotation and mirror. Agents have it as `update_inserted_part`.
 
 ### Changed
 
+- **A cloud part stores the shape of the parts inserted into it** (Insert Part, Mirror Part), so everyone sees the same
+  part without having the file. It changes only with **Update from File** or when another file is chosen. A local part
+  that goes into the Cloud gets the shapes on the way, and a message names those whose file could not be read. A cloud
+  part saved as a local file keeps them.
+  In a cloud part made with 0.8.0 or older, an inserted part has no shape yet and shows an error that says so: use
+  Update from File once, on a computer that has the file. openswx 0.8.0 and older keep a stored shape but do not use
+  it: they still look for the file.
+- When a part goes into the Cloud with inserted files that you have not chosen on this computer, openswx lists them and
+  asks: upload their shapes, go without them, or cancel. The same when you insert a file into a cloud part and it uses such
+  files. If you upload, that counts for this part from now on: in another project too, and after you save, rename or move it
+  in openswx. A part that was moved outside openswx may ask again. Parts made before this version ask once. An agent waits
+  for your answer.
+- If the inserted files on a drive or network share take more than a second to check during an edit, openswx tells you
+  which drive it is, and you choose: keep checking on every change, or check only on Rebuild. Until you rebuild, a part then
+  uses the version that openswx found last, for this part or another open one. Click the drive in the status bar to go back.
+  The choice lasts until openswx closes.
+- An inserted part keeps the shape of the version that openswx found last while its file is missing or its drive is away, whatever you
+  edit, until openswx closes. Update from File still says that the file is not there.
+- **Rebuild** works in an assembly: it looks again at the inserted files of its parts. It no longer marks a saved part or
+  assembly as changed when nothing in it changed.
 - A file opened or imported in the browser is sent as it is and written to disk as it arrives, so a large file takes much less memory.
 - While an agent workspace is set, agents cannot send files to `/api/upload`.
 - Large assemblies orbit, highlight and select much faster, and use less graphics memory. Dragging a component, motion,
@@ -32,6 +54,10 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Fixed
 
+- A local part with inserted parts picks up a changed file on the next rebuild, also when the change is in a part inside
+  that file. It used to do so only after it was closed and opened again.
+- Edit Feature on a mirrored part (Mirror Part) keeps the mirror and the rotation, and its panel has the rotation too.
+- A design study in a cloud part puts it back exactly as it was.
 - The volume, mass, surface area, centre of mass and inertia of imported solids with uneven or offset spline faces, such as
   tubes, elbows and blends, are right. One imported tube was shown with a quarter of its volume. Cost estimates, the
   sustainability report, requirements and design studies work with the right mass. Parts made of planes, cylinders and the

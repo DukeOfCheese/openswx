@@ -34,6 +34,7 @@
   color: var(--cancel);
   font-weight: 600;
 }
+#sb-slow,
 #sb-sync {
   height: 100%;
   padding: 0 10px;
@@ -45,6 +46,7 @@
   cursor: pointer;
   box-shadow: inset 1px 0 0 var(--chrome-2);
 }
+#sb-slow:hover,
 #sb-sync:hover {
   color: var(--text);
 }
@@ -53,6 +55,7 @@
   color: var(--cancel);
   font-weight: 600;
 }
+#sb-slow,
 #sb-sync.waiting {
   color: var(--accent);
 }

@@ -1216,7 +1216,7 @@ def test_a_retry_starts_its_record_afresh(server, trash, docs, monkeypatch):
     assert first.get("features_sha") and first.get("failed_at")
     for did in [d["id"] for d in server.created()]:
         del server.docs[did]  # (nothing of the first attempt is found: the move starts again on its record)
-    monkeypatch.setattr(transfer, "_file_content", lambda p: (_ for _ in ()).throw(DocumentError("unreadable")))
+    monkeypatch.setattr(transfer, "_file_content", lambda p, said: (_ for _ in ()).throw(DocumentError("unreadable")))
     assert move("Gear.oswprt")["failed"] == 1
     [again] = transfer.failed(SERVER)
     assert again["id"] == first["id"] and "features_sha" not in again and again["failed_at"] > first["failed_at"]

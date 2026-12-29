@@ -24,6 +24,7 @@ import { installFiles } from "./mixins/files.js";
 import { installSettings } from "./mixins/settings.js";
 import { installDocTabs } from "./mixins/doctabs.js";
 import { installShares } from "./mixins/shares.js";
+import { installInserted } from "./mixins/inserted.js";
 import { JOB_CANCEL_NOTE, JOB_TOAST_DELAY, LONG_JOBS, NAMES_A_FILE } from "./lib/constants.js";
 import { $ } from "./lib/dom.js";
 
@@ -181,7 +182,9 @@ class App {
     if (["open_part", "files_open", "open_component", "activate_document"].includes(name)) {
       args = { include_volume: false, ...args };
     }
-    if (!["open_part", "files_open", "collab_open"].includes(name)) return this.askingShares(name, args, (n, a) => this.runCommandOrJob(n, a, n === name ? doc : undefined));
+    if (!["open_part", "files_open", "collab_open"].includes(name)) {
+      return this.askingShares(name, args, (n, a) => this.askingFiles(() => this.runCommandOrJob(n, a, n === name ? doc : undefined)));
+    }
     // (a double-click on a file, or Enter twice: it is opened once, and both get that answer)
     const key = JSON.stringify([name, args]), opening = (this.opening ||= new Map());
     if (!opening.has(key)) opening.set(key, this.askingShares(name, args, (n, a) => this.runCommandOrJob(n, a)).finally(() => opening.delete(key)));
@@ -260,7 +263,11 @@ class App {
       if (d.collab_status) this.collabMerge(d.collab, d.collab_status); // (peers, locks: only what changed)
       else if (d.collab !== undefined && d.collab !== this.cl.rev) this.refreshCollab();
       // (the first message of a connection leaves the list out when it is empty)
-      if (d.network_requests || fresh) this.networkRequests(d.network_requests || []);
+      if (d.network_requests || fresh) {
+        this.slowDrives(d.slow_drives || []);
+        this.insertedRequests(d.inserted_requests || []);
+        this.networkRequests(d.network_requests || []);
+      }
       fresh = false;
     };
     es.onerror = () => { $("#sb-agent").textContent = "Disconnected - retrying..."; };
@@ -362,6 +369,7 @@ installFiles(App);
 installSettings(App);
 installDocTabs(App);
 installShares(App);
+installInserted(App);
 App.prototype.newPartChoosers = [];
 installMore(App);
 installMfg(App);

@@ -1,12 +1,15 @@
 """Settings commands (same registry as session.py, which re-exports them)."""
 from __future__ import annotations
 
+from typing import Literal
+
 from openswx.system import settings
 from openswx.core.document import DocumentError
 from openswx.session import command
 
 __all__ = ["get_settings", "set_settings", "list_plugins", "check_for_updates", "network_share_requests",
-           "answer_network_share_request", "allowed_network_shares"]
+           "answer_network_share_request", "allowed_network_shares", "slow_drives", "answer_slow_drive",
+           "inserted_file_requests", "answer_inserted_files"]
 
 
 @command(mutates=False, category="tools", mcp=False)
@@ -90,3 +93,46 @@ def allowed_network_shares(forget: list[str] | None = None) -> dict:
         for x in names:
             shareask.forget(x)
     return {"shares": shares.listed()}
+
+
+@command(mutates=False, category="tools", mcp=False)
+def slow_drives() -> dict:
+    """The drives and network shares where looking at the files of inserted parts took long during an edit: {"drives":
+    [{drive, seconds, check}]}. check: "always" (at every edit), "rebuild" (only on Rebuild), or null while the user has
+    not chosen, which is as "always"."""
+    from openswx.system import slowdrives
+    _users_own("slow_drives")
+    return {"drives": slowdrives.listed()}
+
+
+@command(mutates=False, category="tools", mcp=False)
+def answer_slow_drive(drive: str, check: Literal["always", "rebuild"]) -> dict:
+    """The user's choice for a drive of slow_drives, until openswx closes: check "always" looks at the inserted files there
+    at every edit, "rebuild" only on Rebuild: until then a part uses the version that openswx read last, for any open part. Files
+    that have to be read are always looked at. Returns the drives."""
+    from openswx.system import slowdrives
+    _users_own("answer_slow_drive")
+    slowdrives.answer(drive, check)
+    return {"drives": slowdrives.listed()}
+
+
+@command(mutates=False, category="tools", mcp=False)
+def inserted_file_requests() -> dict:
+    """What agents wait for the user to answer about the files of inserted parts, the oldest first: {"requests": [{id,
+    files: [{path, name, used: where each is used}], parts: the inserted parts that would have no shape without them,
+    without: whether that can be chosen, project: the name of the one they go into, or null}]}. Answered with answer_inserted_files."""
+    from openswx.system import insertask
+    _users_own("inserted_file_requests")
+    return {"requests": insertask.requests()}
+
+
+@command(mutates=False, category="tools", mcp=False)
+def answer_inserted_files(id: str, answer: Literal["upload", "without", "refuse"]) -> dict:
+    """The user's answer when a command returned {needs: "inserted_files", id, ...} or an agent's request is listed in
+    inserted_file_requests: "upload" stores the shapes of the files listed, now and later; "without" leaves them out this
+    time; "refuse" drops the question, and an agent that asks again is told so. Nothing else is done: the command is run again. Returns the
+    agents' requests still open."""
+    from openswx.system import insertask
+    _users_own("answer_inserted_files")
+    insertask.answer(id, answer)
+    return {"requests": insertask.requests()}

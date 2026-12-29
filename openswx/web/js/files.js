@@ -855,7 +855,7 @@ const MIXIN = {
     const name = op === "copy" && isCloud(x) ? "files_copy" : "files_move";
     let args = { root: x.root, key: x.key, to_root: to.root, to_key: to.key || null };
     const title = isCloud(x) ? `Copying ${x.name} to this computer` : `Moving ${x.name} to the Cloud`;
-    let r = await this.fbJob(name, args, title);
+    let r = await this.askingFiles(() => this.fbJob(name, args, title));
     let copied = isCloud(x), jobTitle = title;
     // the command asks before it acts: which assemblies to keep working (confirm_assemblies), then which copy of a
     // file changed since it was copied (changed_files). Each answer goes back with the earlier ones.
@@ -871,7 +871,7 @@ const MIXIN = {
         if (!picked) return;
         args = { ...args, changed_files: picked };
       } else break;
-      r = await this.fbJob(name, args, jobTitle);
+      r = await this.askingFiles(() => this.fbJob(name, args, jobTitle));
     }
     if (!r.ok) { this.toast(r.error, "err"); return; }
     if (r.result?.needs) { this.toast(`${x.name} did not go: the answer to "${r.result.needs}" was still missing after ${4} tries. Nothing was moved.`, "err"); return; }
@@ -879,6 +879,7 @@ const MIXIN = {
     const done = items.filter((i) => i.state === "ok").map((i) => i.name);
     const where = isCloud(x) ? "Copied to this computer" : copied ? "Copied to the Cloud (the local files stay)" : "Moved to the Cloud";
     if (done.length) this.toast(`${where}: ${done.map(esc).join(", ")}`);
+    if (r.result.warning) this.toast(r.result.warning, "warn"); // (inserted parts that went without their shape)
     const left = items.filter((i) => i.state !== "ok");
     if (left.length) this.toast(left.map((i) => `${i.name}: ${i.state}${i.reason ? ` (${i.reason})` : ""}`).join("; "), left.some((i) => i.state === "failed") ? "err" : "warn");
     if (!done.length && !left.length) this.toast("Nothing to move: only parts and assemblies go into the Cloud", "warn");

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 
+from openswx.core import inserted
 from openswx.core.document import _KNOWN_KEYS, DocumentError, PartDocument, _coerce, default_value
 
 # top-level keys no feature depends on: a change to them rebuilds nothing (and so do keys this version does
@@ -90,6 +91,7 @@ def apply_ops(doc: PartDocument, ops: list[dict]) -> int | None:
     when only keys no feature depends on changed. Raises PatchError, leaving `doc` as it was, when an operation
     does not fit or the result is not a valid part."""
     batch = _Batch(doc)
+    inserted.note_paths(doc)
     first: int | None = None
     try:
         for op in ops:
@@ -109,6 +111,7 @@ def apply_ops(doc: PartDocument, ops: list[dict]) -> int | None:
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
         batch.restore()
         raise PatchError(f"an operation does not fit the document: {exc!r}") from exc
+    inserted.note_paths(doc)
     return first
 
 

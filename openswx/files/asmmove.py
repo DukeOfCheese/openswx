@@ -35,10 +35,12 @@ import time
 import uuid
 from pathlib import Path
 
+from openswx.core import inserted
 from openswx.core.document import DocumentError
 from openswx.files import asmplan, transfer
 from openswx.files.asmplan import Plan, Source, Top
 from openswx.files.transfer import Progress, TransferResult
+from openswx.system import insertask, shares
 
 IN_THE_CLOUD = "in the Cloud; the move stopped before the end, so its local file stays: move it again to finish"
 
@@ -55,6 +57,38 @@ class Unanswered(DocumentError):
         super().__init__("say for each changed file whether to use the cloud part or upload it (changed_files): "
                          + ", ".join(c["path"] for c in changed))
         self.changed = changed
+
+
+def _whose(s: Source) -> tuple[str, ...]:
+    """Which part `s` is, for what the user gave for it (shares.whose): the open part or the file it was read from; a copy
+    that an assembly keeps is that assembly's, also when it names a file."""
+    if s.whose:
+        return s.whose
+    if s.origin in ("file", "outside") and s.path is not None:
+        return (shares.of_file(s.path),)
+    return (f"copy:{s.holder}:{s.path or s.name}",)
+
+
+def files_to_ask(plan: Plan) -> list[dict]:
+    """The files of inserted parts that the parts of `plan` would take into the Cloud and the user did not give on this
+    computer (inserted.not_given). A part that is there already, by `reuse` or by an earlier attempt, is not looked at."""
+    from openswx.files import cloud as cloud_mod
+    from openswx.session import APP
+    rec = transfer.open_move(cloud_mod.root().host, plan.tops)
+    sent = rec["map"] if rec is not None else {}
+    out = []
+    for s in plan.sources.values():
+        if s.kind == "assembly" or s.reuse is not None or _doc_id({"map": sent}, s) is not None:
+            continue
+        doc = None
+        if s.origin in ("file", "outside") and s.path is not None:
+            with APP.lock:
+                doc = transfer._open_part(s.path)
+                if doc is not None:
+                    out += transfer._cc().files_to_ask(doc)
+        if doc is None:
+            out += inserted.not_given(s.data, s.name, _whose(s))
+    return out
 
 
 def _label(s: Source) -> str:
@@ -203,7 +237,9 @@ def _send(plan: Plan, target_key: str, *, keep_local: bool, result: TransferResu
                 amap[s.key] = _entry(s, s.reuse.doc_id, s.reuse.seq, "reused", keep_local)
                 transfer._put(server, move)
                 continue
-            _send_one(s, docs.get(s.key), move, amap, server, project, pid, where, keep_local)
+            said: list[str] = []
+            _send_one(s, docs.get(s.key), move, amap, server, project, pid, where, keep_local, said)
+            result.said += [f"{s.doc_name or s.name}: {t}" for t in said]
         current = None
         move.update(state="created")
         transfer._put(server, move)
@@ -262,7 +298,7 @@ def _entry(s: Source, doc_id: str, seq: int, via: str, keep_local: bool) -> dict
 
 
 def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, project: dict, pid: str, where: str,
-              keep_local: bool) -> None:
+              keep_local: bool, said: list[str]) -> None:
     """One source made a cloud document (or adopted from an earlier attempt); its record and the move's `map`
     written as it goes. DocumentError when it cannot be."""
     from openswx.session import APP
@@ -318,7 +354,8 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
         with APP.lock:
             doc = transfer._open_part(s.path)
     if doc is not None and s.origin == "file" and not keep_local:  # (the open part becomes the cloud part)
-        _, c = cc.share_part(doc, project, name=rec["name"], folder_id=fid, before_create=before, on_created=created)
+        _, c = cc.share_part(doc, project, name=rec["name"], folder_id=fid, before_create=before, on_created=created,
+                             said=said)
         with APP.lock:
             if c is not None and any(d is doc for d in APP.documents.values()):
                 doc.path = None  # (its file leaves at the end of the move: it is saved by the server now)
@@ -327,13 +364,16 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
         return
     with APP.lock:  # (an open part is read between commands; no request is made while it is held)
         if doc is not None:
-            content, sink = cc.part_content(doc)
+            content, sink = cc.part_content(doc, said)
+            whose = shares.whose(doc)
         elif s.origin in ("file", "outside") and s.path is not None:
-            content, sink = transfer._file_content(s.path)
+            content, sink = transfer._file_content(s.path, said)
+            whose = _whose(s)
         else:
-            content, sink = _copy_content(s)
+            content, sink = _copy_content(s, said)
+            whose = _whose(s)
     before(content)
-    created(cc.create_document(project["id"], rec["name"], content, sink, fid, server))
+    created(cc.create_document(project["id"], rec["name"], content, sink, fid, server, whose=whose))
 
 
 def _on_screen(s: Source) -> bool:
@@ -364,11 +404,11 @@ def _sent_as_now(s: Source, rec: dict, amap: dict) -> bool:
     return transfer.content_sha(content, s.kind) == rec["content_sha"]
 
 
-def _copy_content(s: Source) -> tuple[dict, dict[str, bytes]]:
+def _copy_content(s: Source, said: list[str]) -> tuple[dict, dict[str, bytes]]:
     """A part made from the copy an assembly keeps, as a cloud document's first state (checked, migrated)."""
     from openswx.collab import blobs, doc as client
     sink: dict[str, bytes] = {}
-    data = transfer._checked_part(s.data, s.name)
+    data = inserted.with_shapes(transfer._checked_part(s.data, s.name), said, _whose(s))
     return client.plain(blobs.externalize(data, sink)), sink
 
 
@@ -818,6 +858,8 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
             changed = asmplan._changed(plan)
             if changed:
                 raise Unanswered(changed)
+            if asks := files_to_ask(plan):
+                insertask.check(asks, without=True, project=transfer.project_name(target_key))
         else:
             plan, problem = _plan_of(rec, within)
             problem = problem or _still_there(plan, rec)

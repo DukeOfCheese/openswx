@@ -119,7 +119,7 @@ class _Scan:
                 continue
             for f in d.get("features") if isinstance(d.get("features"), list) else ():
                 path = f["params"].get("path") if isinstance(f, dict) and f.get("type") == "insert_part" and \
-                    isinstance(f.get("params"), dict) else None
+                    isinstance(f.get("params"), dict) and "stored_shape" not in f else None  # (stored: no file is read)
                 if isinstance(path, str) and path and self.met(path, self.top):
                     self.file(Path(shares.ordinary(path)))
             for c in d.get("components") if isinstance(d.get("components"), list) else ():

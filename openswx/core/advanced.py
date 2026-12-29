@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+from contextlib import contextmanager
+from typing import NamedTuple
 
 from build123d import Compound, Edge, Face, Location, Plane, Shape, Solid, Vector, Wire
 
-from openswx.core import integrals
+from openswx.core import inserted, integrals
 from openswx.core.features import Ctx, FeatureError, _add_surface, _compound, _material, _valid, apply_op, resolve_plane
 from openswx.core.geom import face_normal, geom_name, own_copy, resolve_edge, resolve_face, vec
 
@@ -375,7 +378,132 @@ def build_tooling_split(ctx: Ctx, p: dict, name: str) -> None:
     ctx.info[name] = {"level": level, "direction": list(d), "core_volume": integrals.known_volume(core), "cavity_volume": integrals.known_volume(cavity)}
 
 
-_PART_CACHE: dict = {}  # (path, time of its last change) -> what `_load_part` returns
+_PART_CACHE: dict = {}  # (path, its stamp) -> what `_load_part` returns
+
+
+class _Last(NamedTuple):
+    """What openswx knows of a part file, for when it is out of reach or not looked at."""
+    found: tuple = ()  # the stamps it was found with, on its own or as a file in another one, each once and the last one last
+    stamp: tuple | None = None  # that of the version read last on its own that had a shape ...
+    got: tuple | None = None  # ... and what `_load_part` gave for it
+    read: tuple = ()  # every reading that had a shape, (stamp, what `_load_part` gave): one for each version of the files in it
+
+    @property
+    def seen(self) -> tuple | None:
+        """The stamp it was found with last."""
+        return self.found[-1] if self.found else None
+
+
+FOUND = 64  # stamps of one file that are kept, and those that a reading has
+_LAST: dict[str, _Last] = {}  # path -> _Last
+_now = threading.local()  # .fresh: see only_from_disk
+
+
+def _met(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _last(path: str) -> _Last:
+    return _LAST.get(_met(path)) or _Last()
+
+
+def _found_with(path: str, stamp: tuple) -> _Last:
+    """`_last` of the file `path`, once it was found with `stamp`."""
+    last = _last(path)
+    if last.seen == stamp:
+        return last
+    found = [*(s for s in last.found if s != stamp), stamp]
+    if len(found) > FOUND:  # (one that a file was read with is still asked for once that file is out of reach: see _as_found)
+        me = _met(path)
+        had = {was for at in list(_LAST.values()) for got in (at.got, *(g for _, g in at.read)) if got for f, was in got[1] if _met(f) == me}
+        out = [s for s in found[:-1] if s not in had][:len(found) - FOUND]
+        found = [s for s in found if s not in out]
+    return last._replace(found=tuple(found))
+
+
+def _was_read(path: str, stamp: tuple, got: tuple) -> None:
+    """`_load_part` gave `got` for the file `path`, found in the version `stamp`. So were the part files in it, but not one
+    that is out of reach, or another one by now: `got` can be a reading from before."""
+    from openswx.exchange import step
+    if got[0] is not None and got[0].solids():
+        last, files = _last(path), dict(got[1])
+        again = getattr(_now, "again", False)  # (then the same date can stand for another content)
+        _LAST[_met(path)] = last._replace(read=(*(r for r in last.read if r[0] != stamp or not again and dict(r[1][1]) != files), (stamp, got)))
+    have = {_met(f): was for f, was in got[1]}
+    for f, was in dict.fromkeys((*got[1], *got[2])):
+        if isinstance(was, tuple) and step.stamp(f) == was:
+            _LAST[_met(f)] = _now_last(f, was, _reading(f, was, have))
+    _LAST[_met(path)] = _now_last(path, stamp, got)
+
+
+def _full(readings: list) -> list:
+    """Those of the readings of one version of a file that have every part file that another one of them has: not one that
+    was made while a file in it was damaged, or could not be read for that request."""
+    has = [({_met(f) for f, _ in got[1]}, {_met(f) for f, _ in got[2]}) for got in readings]
+    return [got for got, (files, lacks) in zip(readings, has, strict=True) if not any(files < more and lacks & more for more, _ in has)]
+
+
+def _reading(path: str, stamp: tuple, have: dict) -> tuple | None:
+    """What the version `stamp` of the file `path` gave with the part files in it in the versions `have` ({`_met`: stamp}), or None."""
+    fits = [got for was, got in _last(path).read if was == stamp and all(have.get(_met(f)) == w for f, w in got[1])]
+    return max(reversed(fits), key=lambda got: len(got[1]), default=None)
+
+
+def _found(files, lacks, found: set) -> None:
+    """What was made from `files` and lacks `lacks` holds (`still_holds`), and the files `found` are on the disk in just these
+    versions: they are the ones found last, also when a newer one was read before. Nothing is read for it."""
+    have = {_met(f): was for f, was in files}
+    for f, was in files:
+        last = _last(f)
+        if f not in found and last.seen != was:
+            continue  # (one that is gone, in the version found last, gives what it gave with these)
+        if last.seen == was and (last.got is None or last.stamp == was and all(have.get(_met(g), w) == w for g, w in last.got[1])):
+            continue
+        _LAST[_met(f)] = _now_last(f, was, _reading(f, was, have))
+    for f, was in lacks:
+        if f in found and isinstance(was, tuple) and _last(f).seen != was:
+            _LAST[_met(f)] = _found_with(f, was)
+
+
+def _now_last(path: str, stamp: tuple, got: tuple | None) -> _Last:
+    """`_last` of a file that was found in the version `stamp`, which gave `got` (None: it was not read on its own). What
+    was read before stays when `got` has no shape, or is the same version, with the same part files but for one that it lacks."""
+    last = _found_with(path, stamp)
+    if got is None or got[0] is None or not got[0].solids():
+        return last
+    if last.got and last.stamp == stamp:
+        had, has = ({_met(f): was for f, was in g[1]} for g in (last.got, got))
+        if any(_met(f) in had.keys() - has.keys() for f, _ in got[2]) and all(had.get(f, was) == was for f, was in has.items()):
+            return last
+    return last._replace(stamp=stamp, got=got)
+
+
+@contextmanager
+def only_from_disk():
+    """What is read meanwhile is on the disk now: a file in it that is out of reach gives nothing."""
+    before = getattr(_now, "fresh", False)
+    _now.fresh = True
+    try:
+        yield
+    finally:
+        _now.fresh = before
+
+
+@contextmanager
+def reading_again():
+    """A part file, and the part files in it, are read from the disk, also when their dates are the same. What was
+    read of other files is kept."""
+    kept, before = dict(_PART_CACHE), getattr(_now, "again", False)
+    _PART_CACHE.clear()
+    _now.again = True
+    try:
+        yield
+    finally:
+        _now.again = before
+        read = {k[0] for k in _PART_CACHE}
+        for k, v in kept.items():
+            if k[0] not in read:
+                _PART_CACHE.setdefault(k, v)
 
 
 def _unread(path: str) -> str | None:
@@ -394,49 +522,72 @@ def _as_it_is(path: str):
     why = _unread(path)
     if why is not None:
         return why
-    from openswx.exchange.step import stamp
-    return stamp(path)
+    from openswx.exchange import step
+    return step.stamp(path)
 
 
-def still_holds(files, lacks, known: dict | None = None) -> bool:
-    """Whether what was made from the part files `files`, while those of `lacks` [(path, _as_it_is then)] gave nothing or
-    belong to a set, holds for the request being run: an agent's gets nothing made from a file it may not read, and a
-    file that can be read by now, or has changed, is. known: what this said of each file, for the rebuild going on."""
-    from openswx.system import shares
+def still_holds(files, lacks, known: dict | None = None, watch=None) -> bool:
+    """Whether what was made from the part files `files` [(path, stamp then)], while those of `lacks` [(path, _as_it_is
+    then)] gave nothing or belong to a set, holds for the request being run: an agent's gets nothing made from a file it
+    may not read, and a file that can be read by now, or has changed, is. A file that is gone counts as it was found last
+    (`_Last`): what was made from that version holds, what was made from another one is made again, from what was read
+    last; so is what lacks it, once something was read of it. What holds because the disk has these very versions says so
+    in `_LAST` (`_found`): an older one that was put back with its old date counts from then on.
+    known: what this said of each file, for the rebuild going on. watch: that rebuild's (slowdrives.Watch), when what is
+    asked about is built already: then a file on a drive that the user has checked only on Rebuild is not looked at, and
+    counts as it was found last."""
+    from openswx.exchange import step
+    from openswx.system import shares, slowdrives
     known = {} if known is None else known
-    for f in files:
+    found = known.setdefault(None, set())  # the files that are there
+
+    def version(f, unknown, gone):
+        if watch is not None and not slowdrives.looks(f):
+            return _last(f).seen if _met(f) in _LAST else unknown
+        now = step.stamp(f) if watch is None else watch.ask(step.stamp, f)
+        if now:
+            found.add(f)
+        return now or gone
+    for f, was in files:
         if f not in known:
             known[f] = shares.may_insert(f)
         if not known[f]:
             return False
+        if (f, 1) not in known:  # (only a file that may be looked at now is)
+            known[f, 1] = version(f, None, _last(f).seen)
+        if known[f, 1] not in (None, was):
+            return False
     for f, was in lacks:
         if (f, 0) not in known:
-            known[f, 0] = _as_it_is(f)
+            known[f, 0] = _unread(f) or version(f, was, _last(f).stamp)
         if known[f, 0] != was:
             return False
+    _found(files, lacks, found)
     return True
 
 
-def _load_part_body(path: str, ctx: Ctx | None = None, name: str = ""):
+def _load_part_body(path: str, ctx: Ctx | None = None, name: str = "", kept: bool = False):
     """The body of a part file. `ctx`: the rebuild that wants it for the feature `name`, told which files were read, which
-    gave nothing, and what the user should hear."""
+    gave nothing, and what the user should hear. kept: see _load_version."""
     from openswx.system import shares
     if not isinstance(path, str):
         raise FeatureError("the feature names no part file")
     path = shares.ordinary(path)
     was = _as_it_is(path)
     try:
-        body, files, lacks, warning = _load_part(path)
+        stamp, (body, files, lacks, warning) = _load_version(path, kept)
     except Exception as exc:
         if ctx is not None:
             ctx.lacks += [(path, was), *getattr(exc.__cause__, "seen", {}).items()]
         raise
+    solid = body is not None and bool(body.solids())
     if ctx is not None:
-        ctx.files += [path, *files]
-        ctx.lacks += lacks
+        ctx.files += [*([(path, stamp)] if solid else []), *files]
+        ctx.lacks += [*([] if solid else [(path, stamp)]), *lacks]
+        ctx.read[name] = body
         if warning:
             ctx.info.setdefault(name, {})["warning"] = warning
-    if body is None or not body.solids():
+    if not solid:
         raise FeatureError(f"{os.path.basename(path)} has no solid body")
     return body
 
@@ -444,27 +595,107 @@ def _load_part_body(path: str, ctx: Ctx | None = None, name: str = ""):
 def _load_part(path: str) -> tuple:
     """(the body of a part file or None, the other files read for it, those that gave nothing or are of a set: see
     still_holds, what the user should hear or None)."""
+    return _load_version(path)[1]
+
+
+def _load_version(path: str, kept: bool = False) -> tuple[tuple, tuple]:
+    """(the stamp of the version of a part file that was read, what `_load_part` gives for it). kept: for a file that is
+    out of reach, the version read last."""
     why = _unread(path)
     if why is not None:
         raise FeatureError(why)
-    if not os.path.exists(path):
-        raise FeatureError(f"part file not found: {path}")
-    key = (os.path.abspath(path), os.path.getmtime(path))
+    from openswx.exchange import step
+    now = step.stamp(path)
+    if now is None:
+        return _out_of_reach(path, kept)
+    key = (os.path.abspath(path), now)
     hit = _PART_CACHE.get(key)
-    if hit is not None and still_holds(*hit[1:3]):
-        return hit
+    if hit is not None:
+        hit = _step_again(path, now, hit) if _is_step(path) else hit if still_holds(*hit[1:3]) else None
+    if hit is None:
+        try:
+            hit = _read_part(path)
+        except Exception:
+            if step.stamp(path) is None:  # (the drive went away meanwhile)
+                return _out_of_reach(path, kept)
+            _LAST[_met(path)] = _found_with(path, now)
+            raise
+        _PART_CACHE[key] = hit
+    _was_read(path, now, hit)
+    return now, hit
+
+
+def _out_of_reach(path: str, kept: bool) -> tuple[tuple, tuple]:
+    from openswx.system import shares
+    last = _last(path)
+    got = last.got
+    if kept and got and all(shares.may_insert(f) for f, was in (*got[1], *got[2]) if not isinstance(was, str)):
+        # (who may not read a file in it does not hear whether there was one either)
+        readings = _full([got, *(r for was, r in reversed(last.read) if was == last.stamp and r is not got)])
+        fits, there = _as_found(readings, away=True)
+        found = [(f, now) for f, now in there.items() if isinstance(now, tuple)]
+        _found(found, (), {f for f, _ in found})
+        if fits:
+            got = fits[0]
+            _LAST[_met(path)] = _last(path)._replace(got=got)
+            if all(_last(f).seen == was for f, was in got[1]):  # (else the files in it can have newer readings of their own)
+                _found(got[1], (), set())
+        return last.stamp, got
+    raise FeatureError(f"part file not found: {path}")
+
+
+def _is_step(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in (".step", ".stp")
+
+
+def _as_found(read: list, away: bool = False) -> tuple[list, dict]:
+    """(those of the readings `read` that have the part files in them as these are now, or were found last when they are out of
+    reach, how each of these is now: _as_it_is). away: the file that was read is out of reach itself. Then a version of a file
+    in it that it was never read with, or a damaged one, does not count, but the one found last before that."""
+    there = {f: _as_it_is(f) for f in {f: None for got in read for f, _ in (*got[1], *got[2])}}
+    known = {(f, was) for got in read for f, was in got[1]}
+
+    def version(f):
+        now, last = there[f], _last(f)
+        if now is not None and (not away or isinstance(now, str) or (f, now) in known):
+            return now
+        return next((s for s in reversed(last.found) if (f, s) in known), last.seen) if away else last.seen
+    counts = {f: version(f) for f, _ in known}
+    return [got for got in read if all(counts[f] == was or there[f] is None and counts[f] is None for f, was in got[1])
+            and all(there[f] in (None, was) for f, was in got[2])], there
+
+
+def _step_again(path: str, now: tuple, hit: tuple) -> tuple | None:
+    """What a STEP file that uses other files, itself in the version `now`, gives again without being read, or None: `hit`,
+    read last, or an earlier reading. A file that is out of reach would give less: it counts as it was found last, and
+    when nothing was read with that version, what the set gave last stays."""
+    last = _last(path)
+    read = [hit, *(got for was, got in reversed(last.read) if was == now)]
+    fits, there = _as_found(read)
+    if fits:
+        return fits[0]
+    can = [got for got in read if all(there[f] in (None, was) for f, was in (*got[1], *got[2]))]
+    return last.got if last.stamp == now and any(got is last.got for got in can) else next(iter(can), None)
+
+
+def _read_part(path: str) -> tuple:
+    """`_load_part`, from the disk."""
+    from openswx.exchange import step
     ext, files, lacks = os.path.splitext(path)[1].lower(), [], []
     warning = None
     if ext == ".oswprt":
         from openswx.core.document import PartDocument
         part = PartDocument.open(path)
         body, files, lacks = part.body, part.ctx.files, part.ctx.lacks
-        warning = " ".join(dict.fromkeys(st["warning"] for st in part.state.values() if st.get("warning"))) or None
-    elif ext in (".step", ".stp"):
+        missing = [f"{f['name']} in {os.path.basename(path)}: {st['error']}." for f in part.features
+                   if f["type"] == "insert_part" and (st := part.state.get(f["name"], {})).get("error")]
+        warning = " ".join(dict.fromkeys([*(st["warning"] for st in part.state.values() if st.get("warning")), *missing])) or None
+    elif _is_step(path):
         from openswx.exchange.step import StepFilesError, read_step
         try:
             got = read_step(path)
-            body, files, lacks = got.shape, got.files, list(got.seen.items())
+            body, files = got.shape, [(f, step.stamp(f)) for f in got.files]
+            lacks = [x for x in got.seen.items() if x not in files]
             warning = got.warning
         except (StepFilesError, OSError) as exc:
             raise FeatureError(str(exc)) from exc
@@ -476,20 +707,26 @@ def _load_part(path: str) -> tuple:
         body = read_sldprt(path)
     else:
         raise FeatureError(f"cannot insert a {ext} file as a part")
-    out = _PART_CACHE[key] = (body, tuple(files), tuple(lacks), warning)
-    return out
+    return body, tuple(files), tuple(lacks), warning
 
 
 def build_insert_part(ctx: Ctx, p: dict, name: str) -> None:
     """Insert Part (a derived part): another part file's body, placed by position / rotation (degrees about
-    X, Y, Z) and optionally mirrored about a plane (Mirror Part); it follows changes to that file on rebuild."""
-    shape = own_copy(_load_part_body(p["path"], ctx, name))  # (that one is kept for the next rebuild)
+    X, Y, Z) and optionally mirrored about a plane (Mirror Part); it follows changes to that file on rebuild, and keeps
+    the shape read last while the file is out of reach (not when the command was given that file). With its shape stored
+    in the part (see inserted.py) it is made from that, and the file is not looked at."""
+    if inserted.KEY in p:
+        shape, warning = inserted.shape_of(p[inserted.KEY], p.get("path"))
+        ctx.info[name] = {"stored": True, **({"warning": warning} if warning else {})}
+    else:
+        kept = not getattr(_now, "fresh", False) and not inserted.is_given(p["path"])
+        shape = own_copy(_load_part_body(p["path"], ctx, name, kept))  # (that one is kept for the next rebuild)
     if p.get("mirror"):
         shape = shape.mirror(resolve_plane(ctx, p["mirror"]))
     rx, ry, rz = (float(v) for v in (p.get("rotation") or [0, 0, 0]))
     shape = shape.moved(Location(tuple(float(v) for v in (p.get("position") or [0, 0, 0])), (rx, ry, rz)))
     apply_op(ctx, "cut" if p.get("op") == "cut" else "add", Compound(shape.solids()), p.get("merge", True))
-    ctx.info[name] = {"source": p["path"], "volume": integrals.known_volume(shape), **ctx.info.get(name, {})}
+    ctx.info[name] = {"source": p.get("path"), "volume": integrals.known_volume(shape), **ctx.info.get(name, {})}
 
 
 def build_cosmetic_thread(ctx: Ctx, p: dict, name: str) -> None:

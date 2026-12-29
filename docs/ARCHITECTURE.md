@@ -151,8 +151,25 @@ touching the real document, the undo stack or the journal.
   local assembly shows: the document open from its own file, or, for a part without one, the very document it came from;
   never one that only has the same name. The components of one part share a `Source`, and undo steps hold the same
   objects, so a save, rename, move or close applies to every state Undo can bring back.
+- **Inserted parts.** An `insert_part` feature of a local part names a file and is built from it. In a cloud part
+  (`PartDocument.follows_files` is False) it is built from the shape in the feature's `stored_shape` (a list of one, which
+  the sync engine sends as one value), and the path is only a name. `core/inserted.py` reads, checks and describes stored shapes. A part leaves the Cloud through
+  `to_dict()`, which marks inserted parts without a shape (`stored_shape: null`), so their paths are not followed
+  either; `to_dict(as_shared=True)` is the content as the server has it. `update_inserted_part` reads a file again.
+  Before a shape is stored in a cloud part, `inserted.taken` lists the files it takes along that the user did not give on
+  this computer, and `system/insertask.py` ends the command with a question (`session.Asks`, which the outermost command
+  returns as `{needs: "inserted_files"}`); the answer is a command of its own, then the command is run again.
+  What the user gave is remembered for one part (`shares.whose`: its file, its cloud document or the open document), and
+  `shares.same_inserted` carries it over when that part is saved, renamed or put in the Cloud; for a file that is replaced,
+  moved away or deleted by openswx it is dropped (`saved_inserted`, `moved_inserted`, `forget_inserted`). `inserted.with_shapes`,
+  which every way into the Cloud goes through, leaves out what has no answer.
+- **Slow drives.** An edit asks for the date of every inserted file. `system/slowdrives.py` adds up the time for each drive,
+  and the user can have the files there looked at only on Rebuild. That is about what is built already: a file that has to
+  be read is always looked at. `advanced._LAST` has the version of each file that was found last, in any open part, and what it
+  gave: it stands for a file that is not looked at or is out of reach, and steps made from another version are made again
+  (`advanced.still_holds`).
 - **Dirty tracking.** `PartDocument.dirty` is set by rebuilds; the `@command` wrapper additionally compares a
-  fingerprint of a previously clean document to catch property-only edits (`_mark_dirty`).
+  fingerprint of a previously clean document, without its journal, to catch property-only edits (`_mark_dirty`).
 - **Journal.** `session._journal` appends the command name and arguments to `document.journal` after each
   mutating command; commands about files and session state are excluded (`NO_JOURNAL`). This is what
   `export_script` and `openswx script` turn back into Python.

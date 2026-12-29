@@ -8,15 +8,15 @@ import re
 import tempfile
 import weakref
 import zipfile
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from openswx.core import integrals
+from openswx.core import inserted, integrals
 from openswx.core.assembly import NO_BODY, NO_SOLIDS
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import encode_shape
 from openswx.core.geom import edge_ref, face_ref
-from openswx.system import shareask, shares
+from openswx.system import shareask, shares, slowdrives
 
 _LOG = logging.getLogger("openswx")
 NO_MEMORY = ("not enough memory to solve this mesh: use a larger element_size, or mesh='voxel' when small holes and rounds make the "
@@ -1386,12 +1386,25 @@ def _feat(ftype: str, params: dict) -> dict:
     return {"feature": feat["name"], "info": APP.doc.ctx.info.get(feat["name"]), "model": APP.doc.summary(), **_warned(feat)}
 
 
+def _note_inserted(feat: dict) -> None:
+    """The user, or an agent, has given the file of the inserted part `feat` (inserted.note_given, shares.note_inserted)."""
+    if not getattr(_TL, "preview", False):
+        inserted.note_given(APP.doc, feat["params"]["path"])
+        shares.note_inserted(shares.whose(APP.doc), feat["id"], feat["params"]["path"])
+
+
+@contextmanager
+def _given_now(path):
+    with slowdrives.every_file(), shares.given(path) as stored, inserted.giving(stored):
+        yield stored
+
+
 def _given_file(path, stored=None):
     """`shares.given(path)` for a feature that names a file. A path that is already in the document (`stored`) is not
     one the user gave now, and neither is a preview's, whose arguments can be someone else's draft."""
     if path == stored or getattr(_TL, "preview", False):
         return nullcontext(path)
-    return shares.given(path)
+    return _given_now(path)
 
 
 def _point_spec(doc: PartDocument, pt):
