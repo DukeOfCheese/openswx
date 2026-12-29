@@ -90,6 +90,7 @@ formats or commands; files are migrated automatically and the change is listed h
   that file. It used to do so only after it was closed and opened again.
 - Edit Feature on a mirrored part (Mirror Part) keeps the mirror and the rotation, and its panel has the rotation too.
 - A design study in a cloud part puts it back exactly as it was.
+- If the disk fills up during a JSON upload, openswx removes the partial file and its temporary folder.
 - The volume, mass, surface area, centre of mass and inertia of imported solids with uneven or offset spline faces, such as
   tubes, elbows and blends, are right. One imported tube was shown with a quarter of its volume. Cost estimates, the
   sustainability report, requirements and design studies work with the right mass. Parts made of planes, cylinders and the
