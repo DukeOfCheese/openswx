@@ -163,6 +163,26 @@ touching the real document, the undo stack or the journal.
   `shares.same_inserted` carries it over when that part is saved, renamed or put in the Cloud; for a file that is replaced,
   moved away or deleted by openswx it is dropped (`saved_inserted`, `moved_inserted`, `forget_inserted`). `inserted.with_shapes`,
   which every way into the Cloud goes through, leaves out what has no answer.
+- **Component files from outside the assembly's folder.** The plan of an assembly on its way into the Cloud lists them
+  (`asmplan.Outside`). `_Gather.asked_about` says which they are: files that are not in the folder of the assembly that is moved
+  or copied, or below it. That folder also counts for the files of its subassemblies. A Local root is nobody's own folder, and
+  files outside the Local folders are always listed, also in the folder of an assembly that lies there. A folder that the user moves or copies whole (`chosen`, never an agent's)
+  counts with all that is in it. Then `asmmove.files_to_ask` puts those that the user did not choose for that assembly into the same
+  question. Inserting or replacing a component notes its file for the assembly (`shares.note_component`), as does saving a
+  part that was made here and had no file yet; it is kept and carried over like the files of inserted parts, also when openswx moves the
+  component's file; when openswx deletes that file, or moves another one into its place, it is dropped (`forget_deleted`,
+  `_moved_components`). The list that `files_move` shows, with each path and whether the file leaves, counts as the user's answer
+  (`insertask.tell`), not as one from an agent. An agent with a workspace gets only the names of files elsewhere
+  (`commands/files.py`, `in_workspace`). A file that is left out is replaced by the copy in the assembly's
+  own file: an open assembly holds what it read from the component's file, and saving writes that into it. So the copies are
+  taken when the user has answered, before anything is saved, and the plan is made again with them (`left`); saving then leaves
+  those files and copies as they are. When such a copy is not what the assembly shows, the assembly stays `dirty`, so closing it
+  asks and its recovery copy stays; while the move goes on, `sources.edited` tells that apart from edits
+  (`AssemblyDocument.is_short`). With an agent workspace, a file outside it is not used at all: its component is the copy in the
+  assembly's file, whatever is open (`_Gather.its_copy`), and saving leaves both alone (`Plan.alone`). The copy of a subassembly brings the copies of its own parts, so no file joins the plan
+  this way. `files_move` compares the final plan with the list that was shown and shows it again when a file, or an assembly that
+  stays and uses what leaves, was not in it. It does so before and after saving; the files of open documents that are saved
+  first count as leaving (`Plan.leaving_once_saved`). `move_in` takes only the loose parts that were looked at (`loose`).
 - **Slow drives.** An edit asks for the date of every inserted file. `system/slowdrives.py` adds up the time for each drive,
   and the user can have the files there looked at only on Rebuild. That is about what is built already: a file that has to
   be read is always looked at. `advanced._LAST` has the version of each file that was found last, in any open part, and what it

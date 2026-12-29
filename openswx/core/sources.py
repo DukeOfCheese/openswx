@@ -451,6 +451,9 @@ def saved(doc, was: str | None) -> None:
                 s.file, s.base, s.loaded, s.missing = str(Path(doc.path).resolve()), None, None, False
                 s.grant()
                 s._changed()
+                asm = s.holder() if s.holder is not None else None
+                if asm is not None and not asm.cloud:  # (made here, and put in the assembly before it had a file)
+                    shares.note_component(shares.whose(asm), s.file)
     doc.__dict__.pop("stands_for", None)
     if was:
         old = set(_keys(str(was), None)) - keys
@@ -502,6 +505,12 @@ def recovered(doc) -> None:
     for s in every() if keys else ():
         if s.unsaved and keys & set(s.keys()) and same_part(s.part, doc.to_dict()):
             s.unsaved = False
+
+
+def edited(doc) -> bool:
+    """Whether the open document `doc` has changes that its file does not have, other than the copies of parts that a save
+    left as they were for a move that goes on (AssemblyDocument.is_short)."""
+    return bool(getattr(doc, "dirty", False)) and not (hasattr(doc, "is_short") and doc.is_short())
 
 
 def same_part(a: dict, b: dict) -> bool:

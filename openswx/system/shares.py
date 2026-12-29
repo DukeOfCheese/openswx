@@ -381,12 +381,28 @@ def inserted_key(part: str, feature, stored) -> str:
     return f"{_part_mark(part)}:{hashlib.sha256(json.dumps([feature, stored]).encode('utf-8', 'surrogatepass')).hexdigest()}"
 
 
+_inserted_read: tuple[tuple | None, list[str]] = (None, [])  # (which version of the file, what it holds)
+
+
 def _inserted_list() -> list[str]:
+    """What the file holds, read again when it is another one (openswx replaces it whole). Not to be changed."""
+    global _inserted_read
+    file = path().with_name("inserted_files.json")
     try:
-        d = json.loads(path().with_name("inserted_files.json").read_text(encoding="utf-8"))
+        st = file.stat()
+        now = (str(file), st.st_ino, st.st_mtime_ns, st.st_size)
+        if _inserted_read[0] != now:
+            d = json.loads(file.read_text(encoding="utf-8"))
+            _inserted_read = (now, [x for x in d if isinstance(x, str)][-_INSERTED:] if isinstance(d, list) else [])
     except (OSError, ValueError):
         return []
-    return [x for x in d if isinstance(x, str)][-_INSERTED:] if isinstance(d, list) else []
+    return _inserted_read[1]
+
+
+def remembered() -> frozenset[str]:
+    """All the keys (`inserted_key`, `component_key`) that are remembered, to look for many of them."""
+    with _MU:
+        return frozenset((*_inserted, *_inserted_list()))
 
 
 def keep_inserted(keys) -> None:
@@ -411,8 +427,26 @@ def note_inserted(parts, feature: str, stored: str) -> None:
 
 def gave_inserted(parts, feature, stored) -> bool:
     """Whether the user gave the file `stored` for that inserted part on this computer (`note_inserted`)."""
-    keys = {inserted_key(p, feature, stored) for p in parts}
+    return gave({inserted_key(p, feature, stored) for p in parts})
+
+
+def gave(keys) -> bool:
+    """Whether one of `keys` (`inserted_key`, `component_key`) is remembered."""
+    keys = set(keys)
     return not _inserted.isdisjoint(keys) or not keys.isdisjoint(_inserted_list())
+
+
+def component_key(assembly: str, inside: tuple[str, ...], file) -> str:
+    """The component file `file` (links followed, where that is allowed) of `assembly` (one of `whose`), as it is remembered.
+    inside: the subassemblies that lead to it, where the assembly keeps them as copies."""
+    return inserted_key(assembly, ["component", *inside], os.path.normcase(os.path.abspath(ordinary(str(file)))))
+
+
+def note_component(assembly, file) -> None:
+    """The user put the part or subassembly in `file` into the assembly that `assembly` (`whose`) says: like `note_inserted`."""
+    from openswx.session import by_agent
+    if not by_agent():
+        keep_inserted([component_key(a, (), file) for a in assembly])
 
 
 def same_inserted(was, *now: str) -> None:
@@ -427,9 +461,10 @@ def same_inserted(was, *now: str) -> None:
 def forget_inserted(parts) -> None:
     """`parts` (`of_file`) are gone from where they were: what the user gave for them does not count for what comes there."""
     marks = {_part_mark(p) for p in parts}
+    _forget(lambda key: key.split(":", 1)[0] in marks)
 
-    def of_them(key: str) -> bool:
-        return key.split(":", 1)[0] in marks
+
+def _forget(of_them) -> None:
     with _MU:
         _inserted.difference_update([k for k in _inserted if of_them(k)])
         kept = _inserted_list()
@@ -447,26 +482,64 @@ def saved_inserted(was, file) -> None:
 
 
 def _files_in(item) -> list[Path]:
-    """The parts and library features in the file or folder `item`. A link is none: the file is where it was."""
+    """The parts, assemblies and library features in the file or folder `item`. What a link leads to (a junction of Windows is
+    one, too) is not in it: the file is where it was."""
     item = Path(item)
     if not _inserted and not _inserted_list():
         return []
-    found = [item] if not item.is_dir() else [
-        Path(at, n) for at, _, names in os.walk(item) for n in names if n.lower().endswith((".oswprt", ".oswlib"))]
-    return [f for f in found if not item.is_symlink() and not f.is_symlink()]
+    if item.is_symlink() or item.is_junction():
+        return []
+    if not item.is_dir():
+        return [item]
+    found = []
+    for at, folders, names in os.walk(item):
+        folders[:] = [n for n in folders if not os.path.isjunction(os.path.join(at, n))]  # (os.walk goes into those)
+        found += [Path(at, n) for n in names if n.lower().endswith((".oswprt", ".oswasm", ".oswlib"))]
+    return [f for f in found if not f.is_symlink()]
 
 
-def parts_at(item) -> list[str]:
-    """`of_file` for each part in the file or folder `item`, for `forget_inserted` once it is deleted."""
-    return [of_file(f) for f in _files_in(item)]
+def _end(file: Path) -> str:
+    """The end of the keys (`component_key`) of all the assemblies that the user put `file` into."""
+    return component_key("", (), file).split(":", 1)[1]
+
+
+def parts_at(item) -> list[tuple[str, str]]:
+    """The parts and assemblies in the file or folder `item`, for `forget_deleted`: each as `of_file` and by `_end`."""
+    item = Path(item)
+    at = item.parent.resolve() / item.name
+    return [(of_file(f), _end(at / f.relative_to(item))) for f in _files_in(item)]
+
+
+def forget_deleted(gone) -> None:
+    """The files `gone` (`parts_at`) were deleted: neither what the user gave for them, nor that they put them into an
+    assembly, counts for what comes there."""
+    marks, ends = {_part_mark(p) for p, _ in gone}, {e for _, e in gone}
+    if gone:
+        _forget(lambda key: key.partition(":")[0] in marks or key.partition(":")[2] in ends)
 
 
 def moved_inserted(old, new) -> None:
-    """The file or folder `old` is now at `new` (openswx moved it): what the user gave goes with the parts in it."""
+    """The file or folder `old` is now at `new` (openswx moved it): what the user gave goes with the parts and assemblies in it."""
     moved = [(of_file(Path(old, f.relative_to(new))), f) for f in _files_in(new)]
     for was, f in moved:
         saved_inserted([was], f)
     forget_inserted({was for was, _ in moved} - {of_file(f) for _, f in moved})
+    _moved_components(Path(old), Path(new), [f for _, f in moved])
+
+
+def _moved_components(old: Path, new: Path, files: list[Path]) -> None:
+    """`files` were in or at `old` and are now in or at `new`: an assembly that the user put one of them into has it still, and
+    not the file that was there before. (Those in the stored copy of a subassembly are asked about again.)"""
+    was, now = old.parent.resolve() / old.name, new.parent.resolve() / new.name
+    ends = {_end(was / f.relative_to(new)): _end(now / f.relative_to(new)) for f in files}
+    ends = {a: b for a, b in ends.items() if a != b}
+    with _MU:
+        had = [k for k in dict.fromkeys([*_inserted_list(), *sorted(_inserted)]) if k.partition(":")[2] in ends]
+        if ends:
+            there = {*ends, *ends.values()}
+            _forget(lambda key: key.partition(":")[2] in there)
+        if had:
+            keep_inserted([f"{mark}:{ends[e]}" for mark, e in (k.split(":", 1) for k in had)])
 
 
 def may_insert(stored) -> bool:

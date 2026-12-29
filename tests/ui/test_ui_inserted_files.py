@@ -6,6 +6,7 @@ the made-up collaboration server of the Python tests. Needs Playwright, like tes
 
 import json
 import os
+import shutil
 import socket
 import threading
 import time
@@ -23,6 +24,9 @@ pytest.importorskip("msgpack")
 from core_helpers import S  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401
 from test_files_transfer import docs, events, net, server, trash  # noqa: E402, F401
+from test_component_files_asked import COPY, SECRET, depths, rig  # noqa: E402
+from test_files_asm_move import serve  # noqa: E402
+from test_files_asm_plan import put_in  # noqa: E402
 from test_inserted_files_asked import received, shapes  # noqa: E402
 from test_inserted_shapes import cube_file, go_cloud, host  # noqa: E402
 
@@ -167,6 +171,131 @@ def test_moving_a_part_in(page, server, docs, tmp_path, label):
     assert shapes(server) == {"Plate": [label == "Upload its shape"]}
     warned = "\n".join(page.locator("#toasts .toast.warn").all_inner_texts())
     assert ("has no shape in the cloud part" in warned) == (label == "Go without it")
+
+
+@pytest.mark.parametrize("label", ["Upload them", "Go without them", "Cancel"])
+def test_an_assembly_with_files_of_both_kinds(page, server, net, docs, tmp_path, label):
+    """Copied by collab_enable: a component's file, and a file inserted in another component, in one question."""
+    serve(server, net)
+    secret = cube_file(tmp_path / "a & b" / "Secret & co.oswprt", SECRET)
+    plate = received(docs / "Plate.oswprt", cube_file(tmp_path / "Other.oswprt"))
+    S.call("open_part", {"path": str(put_in(rig(docs / "Rig.oswasm", secret, plate), plate))}, "ui")
+    page.wait_for_function("app.model.name === 'Rig'")
+    start(page, """() => app.run("collab_enable", {project: "p1"})""")
+    box = ask(page)
+    text = box.inner_text()
+    assert "This puts these files into the project " in text and "for everyone who can open the assembly" in text
+    assert str(secret.parent) in text and "used by Bolt-1 in Rig" in text and "used by Insert Part1 in Plate" in text
+    assert text.count("the copy stored in the assembly is used") == 1
+    assert "Without them, Insert Part1 in Plate has no shape in the Cloud until you use Update from File" in text
+    assert "that counts for this assembly and its parts from now on" in text
+    assert box.get_by_role("button").all_inner_texts() == ["Upload them", "Go without them", "Cancel"]
+    press(page, label)
+    over(page)
+    assert page.locator("#ask-box").locator("button:visible").count() == 0
+    if label == "Cancel":
+        assert server.contents == {} and page.evaluate("app.model.name") == "Rig"
+        return
+    up = label == "Upload them"
+    assert shapes(server)["Plate"] == [up] and (SECRET if up else COPY) in depths(server).values()
+
+
+@pytest.mark.parametrize("copy,said", [("same", "is the same as this file"), ("none", "The assembly has no copy of it"),
+                                       ("some", "Those that have none get no shape in the Cloud"),
+                                       ("other", "Without it, the copy stored in the assembly is used. If you saved this assembly here, "
+                                                 "that can be an earlier version of your file.")])
+def test_what_stands_for_a_component_file(page, copy, said):
+    page.evaluate("""(copy) => { app.askInserted({id: "x", without: true, parts: [], files: [
+        {name: "B", path: "/x/B", used: ["B-1 in Rig"], kind: "component", copy}]}); }""", copy)
+    box = ask(page)
+    assert said in box.inner_text() and "Update from File" not in box.inner_text()
+    assert box.get_by_role("button").all_inner_texts() == ["Upload it", "Go without it", "Cancel"]
+
+
+def test_moving_an_assembly_asks_once(page, server, docs, tmp_path):
+    """What the list of a move shows is not asked about again."""
+    rig(docs / "Rig.oswasm", cube_file(tmp_path / "mine" / "Secret.oswprt", SECRET))
+    start(page, """() => app.fbTransfer({root: "local", key: "Rig.oswasm", name: "Rig", kind: "assembly"}, {root: "cloud", key: "project:p1", name: "P1"}, "move")""")
+    box = page.locator("#modal-box")
+    box.get_by_role("button", name="Move", exact=True).wait_for()
+    assert "Secret.oswprt; that file stays" in box.inner_text()
+    box.get_by_role("button", name="Move", exact=True).click()
+    over(page)
+    assert list(depths(server).values()) == [SECRET]
+
+
+def test_the_list_of_a_move_says_when_only_a_link_goes(page, server, docs):
+    hidden = cube_file(docs / "Private" / "Hidden.oswprt", SECRET)
+    rig(docs / "Box" / "Rig.oswasm", cube_file(docs / "Box" / "Nut.oswprt", 3.5))
+    shutil.rmtree(docs / "Box" / "kept", ignore_errors=True)
+    link = docs / "Box" / "L.oswprt"
+    try:
+        link.symlink_to(hidden)
+    except OSError:
+        pytest.skip("this system does not let the tests make links")
+    start(page, """() => app.fbTransfer({root: "local", key: "Box", name: "Box", kind: "folder"}, {root: "cloud", key: "project:p1", name: "P1"}, "move")""")
+    box = page.locator("#modal-box")
+    box.get_by_role("button", name="Move", exact=True).wait_for()
+    row = box.locator("tr", has_text=str(link)).inner_text()
+    assert f"a link to {hidden}; that file stays" in row and "only the link goes to the recycle bin" in row and "file goes" not in row
+    box.get_by_role("button", name="Move", exact=True).click()
+    over(page)
+    assert hidden.exists() and SECRET in depths(server).values()
+
+
+@pytest.mark.parametrize("folder", [False, True])
+def test_the_list_of_a_move_shows_each_path_and_what_goes_to_the_recycle_bin(page, server, docs, tmp_path, folder):
+    nut, far = cube_file(docs / "Box" / "Parts" / "Nut & co.oswprt", 3.5), cube_file(tmp_path / "far" / "Far.oswprt", SECRET)
+    asm = rig(docs / "Box" / "Jobs" / "Rig.oswasm", nut, far)
+    shutil.rmtree(docs / "Box" / "kept")  # (what `rig` made the copies from)
+    spare = cube_file(docs / "Box" / "Spare.oswprt", 6.5)
+    x = {"root": "local", "key": "Box", "name": "Box", "kind": "folder"} if folder else {
+        "root": "local", "key": "Box/Jobs/Rig.oswasm", "name": "Rig", "kind": "assembly"}
+    start(page, """(x) => app.fbTransfer(x, {root: "cloud", key: "project:p1", name: "P1"}, "move")""", x)
+    box = page.locator("#modal-box")
+    box.get_by_role("button", name="Move", exact=True).wait_for()
+    row = {f: box.locator("tr", has_text=str(f)).inner_text() for f in (asm, nut, far)}
+    assert ["goes to the recycle bin" in row[f] for f in (asm, nut, far)] == [True, True, False]
+    assert "that file stays" in row[far]
+    assert box.locator("tr", has_text=str(spare)).count() == folder  # (no assembly uses it)
+    table = box.locator("table.fb-moving")
+    assert table.evaluate("(t) => t.scrollWidth <= t.closest('#modal-box').clientWidth")  # (long paths wrap)
+    box.get_by_role("button", name="Move", exact=True).click()
+    over(page)  # (nothing more was asked)
+    assert depths(server)["Nut & co"] == 3.5 and depths(server)["Far"] == SECRET and far.exists() and not nut.exists()
+    assert spare.exists() is not folder and ("Spare" in depths(server)) is folder
+
+
+@pytest.mark.parametrize("label", ["Upload it", "Go without it"])
+def test_an_agents_move_asks_with_the_path_and_the_recycle_bin(page, web, server, docs, label):
+    nut = cube_file(docs / "Private" / "Nut & co.oswprt", 3.5)
+    rig(docs / "Jobs" / "Rig.oswasm", nut)
+    args = {"root": "local", "key": "Jobs/Rig.oswasm", "to_root": "cloud", "to_key": "project:p1", "confirm_assemblies": "move"}
+    said = agent(web, "files_move", **args)["result"]
+    assert said["waiting_for"] == "user" and "Private" not in json.dumps(said) and server.contents == {}
+    notice(page, "Review")
+    text = ask(page).inner_text()
+    assert "An AI agent wants to put this file into the project " in text and "You have not chosen it for this assembly on this computer" in text
+    assert "Nut & co.oswprt" in text and str(nut.parent) in text
+    assert "If you upload it, the file on this computer goes to the recycle bin." in text
+    press(page, label)
+    page.locator("#ask").wait_for(state="hidden")
+    assert "needs" not in agent(web, "files_move", **args)["result"]
+    up = label == "Upload it"
+    assert list(depths(server).values()) == [3.5 if up else COPY] and nut.exists() is not up
+
+
+def test_a_copy_says_nothing_of_the_recycle_bin(page, server, net, docs):
+    serve(server, net)
+    nut = cube_file(docs / "Private" / "Nut.oswprt", 3.5)
+    S.call("open_part", {"path": str(rig(docs / "Jobs" / "Rig.oswasm", nut))}, "ui")
+    page.wait_for_function("app.model.name === 'Rig'")
+    start(page, """() => app.run("collab_enable", {project: "p1"})""")
+    text = ask(page).inner_text()
+    assert str(nut.parent) in text and "recycle bin" not in text
+    press(page, "Cancel")
+    over(page)
+    assert server.contents == {} and nut.exists()
 
 
 def test_names_are_shown_as_text(page):

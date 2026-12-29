@@ -32,10 +32,11 @@ from openswx.files import asmplan as P  # noqa: E402
 from openswx.files import transfer  # noqa: E402
 from openswx.files.asmplan import Top  # noqa: E402
 from openswx.files.transfer import TransferResult  # noqa: E402
+from openswx.system import shares  # noqa: E402
 from collab_fakes import welcome, wire  # noqa: E402
 from test_collab_doc import SERVER  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
-from test_files_asm_plan import ORG, _id, asm_dict, cloud_doc, comp, key, load, part_dict, part_file, put_part  # noqa: E402
+from test_files_asm_plan import ORG, _id, asm_dict, cloud_doc, comp, key, load, part_dict, part_file, put_in, put_part  # noqa: E402
 from test_files_transfer import Killed, assembly_using, saved_part  # noqa: E402
 from test_files_transfer import docs, events, net, server  # noqa: E402, F401 (the fake collaboration server)
 
@@ -75,7 +76,7 @@ def robot(folder: Path, *, real_base: bool = False, instance: bool = False) -> P
     data["mates"] = MATES
     top = folder / "Robot.oswasm"
     top.write_text(json.dumps(data), encoding="utf-8")
-    return top
+    return put_in(top)
 
 
 def plan(top: Path, folder: Path) -> P.Plan:
@@ -591,6 +592,7 @@ def test_files_go_to_the_trash_only_after_the_top_is_acknowledged(server, docs, 
     data = load(top)
     data["components"].append(comp("nut", str(nut), load(nut)))
     top.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(shares, "_inserted", {shares.component_key(shares.of_file(top), (), nut.resolve())})  # (chosen by the user)
     arm = docs / "Wrist" / "Arm.oswprt"
     at_robot(server, monkeypatch, arm.unlink)  # (gone meanwhile: nothing to keep, not an error)
     p, result = go(top)
@@ -813,6 +815,7 @@ def test_one_file_named_two_ways_is_trashed_once(server, docs, events, bin_, how
     top = docs / "Robot.oswasm"
     top.write_text(json.dumps(asm_dict("Robot", [comp("wrist", "Wrist/Wrist.oswasm", load(wrist)),
                                                  comp("base", "real/Base.oswprt", load(base))])), encoding="utf-8")
+    put_in(top)
     _, result = go(top)
     assert [n.lower() for n in made(events)].count("base") == 1  # (named as the first one met)
     assert [n.lower() for n in trashed(events)].count("base.oswprt") == 1 and not base.exists()
@@ -1084,6 +1087,7 @@ def test_a_link_retargeted_during_the_move_keeps_the_file(server, docs, events, 
     folder_link(docs / "lnk", docs / "real")
     top = docs / "Robot.oswasm"
     top.write_text(json.dumps(asm_dict("Robot", [comp("base", "lnk/Base.oswprt", load(base))])), encoding="utf-8")
+    put_in(top)
 
     def retarget():
         lnk = docs / "lnk"

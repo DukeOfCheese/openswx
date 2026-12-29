@@ -539,9 +539,13 @@ def collab_enable(project: str, name: str | None = None,
     state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud,
     shared is false and the items say why (run it again to finish: nothing is made twice).
 
-    The shape of an inserted part whose file the user has not chosen on this computer goes along only when they say so: the
-    answer is then {needs: "inserted_files", files: [{name, used}], message} and nothing was done. The user answers in the
-    openswx window; call this again then."""
+    A file the user has not chosen on this computer goes along only when they say so: the shape of an inserted part, and a
+    component's file from outside the folder of the open assembly (and the folders below it) that they did not put in that
+    assembly themselves; an assembly that was never saved, or lies directly in a Local root or outside the Local folders, has no
+    folder of its own. The answer
+    is then {needs: "inserted_files", files: [{name, used, kind, copy, leaves}], message} (see files_move) and nothing was done. The user
+    answers in the openswx window; call this again then. `warning` names the components that go without their file, and those
+    whose shape the assembly file on this computer does not have either."""
     auth, client = _need()
     doc = APP.active_doc
     if getattr(doc, "kind", "part") == "assembly":
@@ -568,6 +572,7 @@ def _enable_assembly(doc, project: str, name: str | None, changed_files) -> dict
     keep_local), its tab then replaced by the cloud assembly."""
     from pathlib import Path
 
+    from openswx.commands.files import in_workspace
     from openswx.files import asmmove, asmplan
     from openswx.files.transfer import TransferResult
     from openswx.session import agent_workspace
@@ -589,12 +594,15 @@ def _enable_assembly(doc, project: str, name: str | None, changed_files) -> dict
     except asmmove.Unanswered as exc:
         return {"needs": "changed_files", "shared": False, "changed": exc.changed}
     items = result.to_dict()["items"]
-    out = {"project": p["name"], "items": items, **({"warning": result.warning} if result.warning else {})}
     first = plan.sources.get(plan.tops[0]) if plan is not None and plan.tops else None
+    source = str(first.path) if first is not None and first.path is not None else first.key if first is not None else None
+    doc_id = next((i["doc_id"] for i in items if i["source"] == source and i["doc_id"]), None)
+    if doc_id is not None and not any(d is doc for d in APP.documents.values()):  # (else its tab still shows all of it)
+        result.said += asmmove.not_in_files(plan, doc)
+    items = in_workspace({"items": items}, agent_workspace())["items"]
+    out = {"project": p["name"], "items": items, **({"warning": result.warning} if result.warning else {})}
     if first is None:
         return {**out, "document_id": None, "name": name or doc.name, "shared": False}
-    source = str(first.path) if first.path is not None else first.key
-    doc_id = next((i["doc_id"] for i in items if i["source"] == source and i["doc_id"]), None)
     out.update(document_id=doc_id, name=first.doc_name or first.name, shared=doc_id is not None)
     c = client.CLIENTS.get(doc_id) if doc_id else None
     return {**out, **_brief(c)} if c is not None and not c.closed else out

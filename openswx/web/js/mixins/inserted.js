@@ -1,6 +1,6 @@
-// Two questions about the files of inserted parts:
-// - may the shape of a file that was not chosen on this computer go into a cloud part (the command returns the question,
-//   `needs`, and is made again after the answer; an AI agent's is kept by the server and a notice says so);
+// Two questions about the files of inserted parts and components:
+// - may a file that was not chosen on this computer go into the Cloud, as the shape of an inserted part or as a component of an
+//   assembly (the command returns the question, `needs`, and is made again after the answer; an AI agent's is kept by the server and a notice says so);
 // - what to do with a drive that answers slowly, asked by the same notice.
 // Names of files and drives come from documents somebody else made: text only, always escaped.
 
@@ -11,6 +11,11 @@ const NEEDS = "inserted_files";
 const name = (text) => `<bdi>${escapeHtml(text)}</bdi>`; // (as in shares.js)
 const folder = (path) => String(path || "").replace(/[^\\/]*$/, "");
 const names = (list) => list.slice(0, 5).map(name).join(", ") + (list.length > 5 ? ` and ${list.length - 5} more` : "");
+// what stands for a component's file that is left out (insertask.py, _both)
+const COPY = { other: "Without it, the copy stored in the assembly is used. If you saved this assembly here, that can be an earlier version of your file.", same: "The copy stored in the assembly is the same as this file, so going without it uploads the same.",
+  none: "The assembly has no copy of it. Without it, this component has no shape in the Cloud.",
+  some: "Without it, each component uses its own copy in the assembly. Those that have none get no shape in the Cloud." };
+const isComponent = (f) => f.kind === "component";
 const drives = (list) => (list.length === 1 ? list[0].drive : `${list.length} drives`);
 
 const MIXIN = {
@@ -34,15 +39,19 @@ const MIXIN = {
   askInserted(q, { agent = false, back = null, send = null } = {}) {
     const turn = (this.shareTurn || Promise.resolve()).then(() => {
       if (agent && !this.insAsked.some((r) => r.id === q.id)) return null; // (gone while it waited its turn)
-      const one = q.files.length === 1, inside = q.files.some((f) => f.used.some((u) => !q.parts.includes(u)));
-      const body = `<p>${agent ? "An AI agent wants to store" : "This stores"} the shape of ${one ? "this file" : "these files"} ${q.project ? `in the project <b>${name(q.project)}</b> in the Cloud` : "in the Cloud"}, for everyone who can open the part. You have not chosen ${one ? "it" : "them"} on this computer:</p>
+      const one = q.files.length === 1, shapes = !q.files.some(isComponent); // (else files of components, which go as they are)
+      const inside = q.files.some((f) => !isComponent(f) && f.used.some((u) => !q.parts.includes(u)));
+      const into = q.project ? `the project <b>${name(q.project)}</b> in the Cloud` : "the Cloud";
+      const intro = shapes ? `${agent ? "An AI agent wants to store" : "This stores"} the shape of ${one ? "this file" : "these files"} in ${into}, for everyone who can open the part.`
+        : `${agent ? "An AI agent wants to put" : "This puts"} ${one ? "this file" : "these files"} into ${into}, for everyone who can open the assembly.`;
+      const body = `<p>${intro} You have not chosen ${one ? "it" : "them"} ${shapes ? "" : "for this assembly "}on this computer:</p>
         <ul class="ask-share">${q.files.map((f) => `<li><bdi class="ask-name">${escapeHtml(f.name)}</bdi>
-          <div class="ask-files">${folder(f.path) ? `in <bdi dir="ltr">${escapeHtml(folder(f.path))}</bdi><br>` : ""}used by ${names(f.used)}</div></li>`).join("")}</ul>
-        ${q.without ? `<p class="muted">Without ${one ? "it" : "them"}, ${names(q.parts)} ${q.parts.length === 1 ? "has" : "have"} no shape in the Cloud until you use Update from File.${inside ? " An inserted file that uses a file listed here stays out as a whole." : ""}</p>`
+          <div class="ask-files">${folder(f.path) ? `in <bdi dir="ltr">${escapeHtml(folder(f.path))}</bdi><br>` : ""}used by ${names(f.used)}${isComponent(f) && q.without ? `<br>${COPY[f.copy] || ""}` : ""}${f.leaves ? "<br>If you upload it, the file on this computer goes to the recycle bin." : ""}</div></li>`).join("")}</ul>
+        ${!q.parts.length && q.without ? "" : q.without ? `<p class="muted">Without ${one ? "it" : "them"}, ${names(q.parts)} ${q.parts.length === 1 ? "has" : "have"} no shape in the Cloud until you use Update from File.${inside ? " An inserted file that uses a file listed here stays out as a whole." : ""}</p>`
           : `<p class="muted">The inserted file cannot be stored without ${one ? "it" : "them"}.</p>`}
-        <p class="muted">If you upload ${one ? "it" : "them"}, that counts for this part from now on, also in another project.</p>`;
-      return this.askBox({ title: "Shapes of files on this computer", body, id: agent ? q.id : null, back, send }, ({ button, answer, leave }) => {
-        button(one ? "Upload its shape" : "Upload their shapes", () => answer("upload"));
+        <p class="muted">If you upload ${one ? "it" : "them"}, that counts for this ${shapes ? "part" : q.parts.length ? "assembly and its parts" : "assembly"} from now on, also in another project.</p>`;
+      return this.askBox({ title: shapes ? "Shapes of files on this computer" : "Files on this computer", body, id: agent ? q.id : null, back, send }, ({ button, answer, leave }) => {
+        button(shapes ? (one ? "Upload its shape" : "Upload their shapes") : one ? "Upload it" : "Upload them", () => answer("upload"));
         if (q.without) button(one ? "Go without it" : "Go without them", () => answer("without"));
         if (agent) button("Refuse", () => answer("refuse"));
         button(agent ? "Not now" : "Cancel", leave);
@@ -81,7 +90,7 @@ const MIXIN = {
     const r = this.insAsked?.[0], slow = this.slowList?.find((d) => !d.check);
     if (r) {
       const more = r.files.length - 1;
-      return { kind: "inserted", text: `An AI agent wants to store the shape of <b>${name(r.files[0].name)}</b>${more ? ` and ${more} more file${more === 1 ? "" : "s"}` : ""} in the Cloud. It needs your answer.`,
+      return { kind: "inserted", text: `An AI agent wants to ${r.files.some(isComponent) ? "put" : "store the shape of"} <b>${name(r.files[0].name)}</b>${more ? ` and ${more} more file${more === 1 ? "" : "s"}` : ""} in the Cloud. It needs your answer.`,
         buttons: [["Review", (back) => this.reviewInserted(this.insAsked[0], back)]] };
     }
     if (!slow) return null;

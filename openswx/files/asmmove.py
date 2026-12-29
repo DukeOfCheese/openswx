@@ -35,12 +35,14 @@ import time
 import uuid
 from pathlib import Path
 
-from openswx.core import inserted
-from openswx.core.document import DocumentError
+from openswx.core import inserted, integrals
+from openswx.core.document import DocumentError, PartDocument
+from openswx.core.sources import edited, whole
 from openswx.files import asmplan, transfer
-from openswx.files.asmplan import Plan, Source, Top
+from openswx.files.asmplan import Left, Outside, Plan, Source, Top
 from openswx.files.transfer import Progress, TransferResult
 from openswx.system import insertask, shares
+from openswx.system.shareask import shown
 
 IN_THE_CLOUD = "in the Cloud; the move stopped before the end, so its local file stays: move it again to finish"
 
@@ -69,16 +71,139 @@ def _whose(s: Source) -> tuple[str, ...]:
     return (f"copy:{s.holder}:{s.path or s.name}",)
 
 
-def files_to_ask(plan: Plan) -> list[dict]:
-    """The files of inserted parts that the parts of `plan` would take into the Cloud and the user did not give on this
-    computer (inserted.not_given). A part that is there already, by `reuse` or by an earlier attempt, is not looked at."""
+def _sent(plan: Plan) -> dict:
+    """What an earlier attempt that stopped put in the Cloud (its record's `map`)."""
     from openswx.files import cloud as cloud_mod
-    from openswx.session import APP
     rec = transfer.open_move(cloud_mod.root().host, plan.tops)
-    sent = rec["map"] if rec is not None else {}
+    return {"map": rec["map"] if rec is not None else {}}
+
+
+def not_chosen(plan: Plan) -> list[Outside]:
+    """The files to ask about (`Plan.outside`) that `plan` takes along and that the user did not choose on this computer for the
+    assembly that has them. One that is in the Cloud already, by `reuse` or by an earlier attempt, is none."""
+    if not plan.outside:
+        return []
+    sent, gave, new = _sent(plan), shares.remembered(), []
+    for u in plan.outside:
+        s = plan.sources[u.source]
+        if s.reuse is None and _doc_id(sent, s) is None and gave.isdisjoint(u.keys):
+            new.append(u)
+    return new
+
+
+def leave_out(plan: Plan, left: Left) -> bool:
+    """Once the user has answered (insertask.check went on): what they still did not choose is what to go without, added to
+    `left`. Whether there is any, so that the plan is to be made again."""
+    new = [u for u in not_chosen(plan) if u.key not in left]
+    for u in new:
+        left.setdefault(u.key, {})[u.component] = u
+    return bool(new)
+
+
+def not_in_files(plan: Plan, doc) -> list[str]:
+    """What to say when files were left out (`Plan.without`) and the open assembly `doc`, which went into the Cloud, showed a
+    shape of theirs that the file of the assembly on this computer does not have (command lock held)."""
+    out: dict[str, set[str]] = {}
+    for key, name in plan.without:
+        s = plan.sources.get(key)
+        if s is not None and s.path is not None:
+            out.setdefault(os.path.normcase(str(s.path)), set()).add(name)
+    said, todo, seen = [], [(doc, getattr(doc, "path", None))] if out else [], set()
+    met: dict = {}
+    while todo:
+        asm, file = todo.pop(0)
+        path = shares.real(file, asm) if file else None
+        if path is None or os.path.normcase(str(path)) in seen:
+            continue
+        seen.add(os.path.normcase(str(path)))
+        comps, live = [c for c in asm._all_components() if c.ref is None], getattr(asm, "live_docs", None)
+        if wanted := out.get(os.path.normcase(str(path))):
+            try:
+                kept = _copies(asmplan._read(path)[1])
+            except asmplan._Unreadable:
+                kept = {}
+            lacks = [shown(c.name) for c in comps if c.name in wanted and _lacks(c, live, kept.get(c.name), met)]
+            if lacks:
+                names = lacks if len(lacks) <= 5 else [*lacks[:5], f"{len(lacks) - 5} more"]
+                names = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+                said.append(f"The assembly file on this computer, {shown(path.name)}, does not have the "
+                            f"shape{'s' if len(lacks) > 1 else ''} that {names} showed either.")
+        todo += [(d, whole(c.source.file, c.source.base)) for c in comps if getattr(d := c.doc(live), "kind", "part") == "assembly"]
+    return said
+
+
+def _copies(data) -> dict[str, dict]:
+    """The copies that the stored assembly `data` has, by the component's name."""
+    comps = data.get("components") if isinstance(data, dict) else None
+    return {c["name"]: c.get("part") for c in (comps if isinstance(comps, list) else ()) if isinstance(c, dict) and isinstance(c.get("name"), str)}
+
+
+def _lacks(c, live, stored, met: dict) -> bool:
+    """Whether component `c` of an open assembly shows a shape that its `stored` copy does not have. met: what this said of
+    each part and copy, for one call of `not_in_files` (each copy is built once, however many components have it)."""
+    d, kept = c.doc(live), _copies(stored)
+    if getattr(d, "kind", "part") == "assembly":
+        return any(_lacks(x, getattr(d, "live_docs", None), kept.get(x.name), met) for x in d._all_components() if x.ref is None)
+    if d.body is None or not integrals.area(d.body):
+        return False  # (it shows none)
+    key = id(d), asmplan._copy_key(stored)
+    if key not in met:
+        met[key] = d, _copy_lacks(d, c.source.current(live), stored)  # (`d` is kept, so that its id stays its own)
+    return met[key][1]
+
+
+def _copy_lacks(d, now: dict, stored) -> bool:
+    """Whether the open part `d` (`now`: as stored) shows a shape that the copy `stored` does not have. False when that is not
+    known: a file that the copy needs cannot be read for this request."""
+    if not asmplan._can_be_used(stored):
+        return True
+    if all(now.get(k) == stored.get(k) for k in {*now, *stored} - {"name", "journal"}):
+        return False
+    other = PartDocument()
+    try:
+        other.load_dict(stored)
+    except (DocumentError, ValueError, KeyError, TypeError):
+        return True
+    states = [other.state.get(f["name"], {}) for f in other.features if inserted.inserted(f)]
+    if any(st.get("error") or st.get("warning") for st in states):  # (a warning: a file that is used by that file)
+        return False
+    return other.body is None or not _same_shape(d.body, other.body)
+
+
+def _same_shape(a, b) -> bool:
+    """Whether two bodies have the same extent, area, volume, centre and moments, to 1e-6 of their size."""
+    def extent(s) -> list[float]:
+        box = s.bounding_box()
+        return [*box.min, *box.max]
+    size, one, two = max(map(abs, extent(a))), integrals.of(a), integrals.of(b)
+    return (all(abs(x - y) <= 1e-6 * size for x, y in zip(extent(a), extent(b)))
+            and abs(one.area - two.area) <= 1e-6 * size ** 2 and abs(one.volume - two.volume) <= 1e-6 * size ** 3
+            and abs(one.first - two.first).max() <= 1e-6 * size ** 4 and abs(one.second - two.second).max() <= 1e-6 * size ** 5)
+
+
+def _component_uses(plan: Plan, leaving) -> list[dict]:
+    sent = _sent(plan)
     out = []
+    for u in not_chosen(plan):
+        if u.stored is not None and _doc_of(sent, asmplan.left_key(u)) is not None:
+            continue  # (an earlier attempt went without it, and put the copy in the Cloud)
+        copy = "none" if u.stored is None else "same" if asmplan.alike(plan.sources[u.source].data, u.stored) else "other"
+        out.append({"path": str(u.path), "name": u.name, "key": u.key, "kind": "component", "copy": copy,
+                    "leaves": u.source in leaving and asmplan.leaves_as(u.path, plan.sources[u.source].link) == u.path,  # (not when only a link goes)
+                    "used": f"{shown(u.component)} in {shown(plan.sources[u.holder].name)}"})
+    return out
+
+
+def files_to_ask(plan: Plan, leaving=()) -> list[dict]:
+    """The files that `plan` would take into the Cloud and the user did not give on this computer: component files
+    (`not_chosen`), and files of inserted parts (inserted.not_given). leaving: the keys of the sources whose file goes to the
+    recycle bin. A part that is there already, by
+    `reuse` or by an earlier attempt, is not looked at."""
+    from openswx.session import APP
+    sent = _sent(plan)
+    out = _component_uses(plan, leaving)
     for s in plan.sources.values():
-        if s.kind == "assembly" or s.reuse is not None or _doc_id({"map": sent}, s) is not None:
+        if s.kind == "assembly" or s.reuse is not None or _doc_id(sent, s) is not None:
             continue
         doc = None
         if s.origin in ("file", "outside") and s.path is not None:
@@ -87,7 +212,11 @@ def files_to_ask(plan: Plan) -> list[dict]:
                 if doc is not None:
                     out += transfer._cc().files_to_ask(doc)
         if doc is None:
-            out += inserted.not_given(s.data, s.name, _whose(s))
+            asks = inserted.not_given(s.data, s.name, _whose(s))
+            if asks and s.instead is not None:  # (what the file itself would take along was asked about with it)
+                gone = {u["path"] for u in inserted.not_given(s.data, s.name, (shares.of_file(s.instead),)) if u["key"] in insertask.out()}
+                asks = [u for u in asks if u["path"] not in gone]
+            out += asks
     return out
 
 
@@ -241,6 +370,7 @@ def _send(plan: Plan, target_key: str, *, keep_local: bool, result: TransferResu
             _send_one(s, docs.get(s.key), move, amap, server, project, pid, where, keep_local, said)
             result.said += [f"{s.doc_name or s.name}: {t}" for t in said]
         current = None
+        result.said += [text for _, text in plan.said]
         move.update(state="created")
         transfer._put(server, move)
         return move
@@ -450,8 +580,12 @@ REOPEN = ("moved", "top", "none")
 
 def _doc_id(rec: dict, s: Source) -> str | None:
     """The document a source became, from the move's `map` (a server id, else None)."""
+    return _doc_of(rec, s.key)
+
+
+def _doc_of(rec: dict, key: str) -> str | None:
     amap = rec.get("map")
-    e = amap.get(s.key) if isinstance(amap, dict) else None
+    e = amap.get(key) if isinstance(amap, dict) else None
     doc_id = e.get("doc_id") if isinstance(e, dict) else None
     return doc_id if isinstance(doc_id, str) and transfer._cc()._ID.fullmatch(doc_id) else None
 
@@ -527,9 +661,9 @@ def _reopen(plan: Plan, rec: dict, which: str, keep_local: bool, top: Top | None
             local_name = _tab_name(local)
             if cloud_name is None or local_name is None:
                 continue  # (closed meanwhile: whichever is still open stays; the file is looked at in step 2)
-            edited = (not _holds(local, top.data) if which == "top" and top is not None and top.doc is not None
-                      else getattr(local, "dirty", False))  # ("top": unsaved edits went, as on screen; later ones did not)
-            if edited:
+            changed = (not _holds(local, top.data) if which == "top" and top is not None and top.doc is not None
+                      else edited(local))  # ("top": unsaved edits went, as on screen; later ones did not)
+            if changed:
                 kept[s.key] = EDITED.format(name=s.doc_name or s.name)
                 if APP.active == cloud_name and before in APP.documents:
                     APP.active = before
@@ -799,11 +933,12 @@ def _not_used(plan: Plan, rec: dict, why: str, result: TransferResult) -> None:
     transfer._put(cloud_mod.root().host, {**rec, "state": "created", "error": why, "failed_at": time.time()})
 
 
-def plan_move(tops: list[Top], target_key: str, *, within: Path | None, anchor, answers: dict[str, str]) -> Plan:
+def plan_move(tops: list[Top], target_key: str, *, within: Path | None, anchor, answers: dict[str, str],
+              left: Left | None = None, chosen=()) -> Plan:
     """The plan of moving `tops` into the Cloud project or folder `target_key` (`asmplan.plan_for`, in that
     project's organisation, the Local roots as roots), made with the command lock let go: what the move will make,
-    to show first. Changed files not answered stay in it (`asmplan.listing` lists them). Offline, or a target that
-    is not a project or folder: raises."""
+    to show first. Changed files not answered stay in it (`asmplan.listing` lists them). left: the files to go without,
+    chosen: the folders that the user moves as a whole (asmplan.gather). Offline, or a target that is not a project or folder: raises."""
     from openswx.files import cloud as cloud_mod
     from openswx.session import unlocked
     cloud = cloud_mod.root()
@@ -815,12 +950,13 @@ def plan_move(tops: list[Top], target_key: str, *, within: Path | None, anchor, 
         org, _ = cloud._project(pid)
         roots = [Path(r.root) for r in transfer._local_roots().values()]
         return asmplan.plan_for(tops, cloud, org.get("id"), roots=roots, within=within, anchor=anchor,
-                                answers=answers)
+                                answers=answers, left=left, chosen=chosen)
 
 
 def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[str, str], within: Path | None,
          anchor: Path | None, accepted: list[Path], since: float | None, reopen: str, on_progress: Progress | None,
-         result: TransferResult, accepted_cut=frozenset()) -> Plan | None:
+         result: TransferResult, accepted_cut=frozenset(), left: Left | None = None, expected: set[str] | None = None,
+         chosen=()) -> Plan | None:
     """Move (keep_local: copy) local assemblies, with everything they use, into the Cloud project or folder
     `target_key`: the plan (`asmplan.plan_for`, with the command lock let go), then `send`, then `finish` (reopen,
     the checked trash, the record). Returns the plan, or None when the move stopped before every document was in
@@ -836,7 +972,9 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
 
     Files that changed since they were copied to the Cloud must each be answered in `answers` ({path: "cloud" or
     "upload"}); otherwise `Unanswered` (a DocumentError), before anything is sent. anchor: as for
-    `asmplan.plan_for` (AT_FIRST_TOP: below the first top's folder). accepted, since, reopen, accepted_cut: as for
+    `asmplan.plan_for` (AT_FIRST_TOP: below the first top's folder). left: the files that it was already decided to go
+    without (`leave_out`); any other file that the user did not choose is asked about here. chosen: as for `plan_move`. expected: the files that the
+    caller's plan reads (Plan.files): with another one, which came up since, nothing is sent (DocumentError). accepted, since, reopen, accepted_cut: as for
     `finish`."""
     from openswx.files import cloud as cloud_mod
     from openswx.session import unlocked
@@ -854,12 +992,19 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
             # was kept), so it is planned and sent again; `send` adopts each document of it still as it is now
             rec = None
         if rec is None:
-            plan = plan_move(tops, target_key, within=within, anchor=anchor, answers=answers)
-            changed = asmplan._changed(plan)
-            if changed:
-                raise Unanswered(changed)
-            if asks := files_to_ask(plan):
-                insertask.check(asks, without=True, project=transfer.project_name(target_key))
+            left = dict(left or {})
+            while True:
+                plan = plan_move(tops, target_key, within=within, anchor=anchor, answers=answers, left=left, chosen=chosen)
+                changed = asmplan._changed(plan)
+                if changed:
+                    raise Unanswered(changed)
+                if expected is not None and (more := plan.files() - expected):
+                    name = next(s.path.name for s in plan.sources.values() if s.path is not None and os.path.normcase(str(s.path)) in more)
+                    raise DocumentError(f"{shown(name)} came up while the move began, so nothing was sent: do it again")
+                if asks := files_to_ask(plan, () if keep_local else {s.key for s in plan.leaving()}):
+                    insertask.check(asks, without=True, project=transfer.project_name(target_key))
+                if not leave_out(plan, left):
+                    break
         else:
             plan, problem = _plan_of(rec, within)
             problem = problem or _still_there(plan, rec)

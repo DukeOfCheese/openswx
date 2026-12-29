@@ -23,6 +23,7 @@ from openswx.files import local  # noqa: E402
 from openswx.system import insertask, shares  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401
 from test_files_asm_move import serve  # noqa: E402
+from test_files_asm_plan import put_in  # noqa: E402
 from test_files_transfer import docs, events, net, server, trash  # noqa: E402, F401
 from test_inserted_shapes import (CUBE, HOST, KEY, asked, cube_file, go_cloud, host, insert, opened, other_client,  # noqa: E402, F401
                                   the, touched, vol)
@@ -54,7 +55,7 @@ def assembly(path: Path, **parts: Path) -> Path:
         {"name": f"{n}-1", "part": json.loads(p.read_text(encoding="utf-8")), "link": None, "x": [0, 0, 0, 0, 0, 0],
          "fixed": True, "file": str(p)} for n, p in parts.items()]}
     path.write_text(json.dumps(data), encoding="utf-8")
-    return path
+    return put_in(path)  # (the parts themselves are not what these tests ask about)
 
 
 def ui(name, /, **args):
