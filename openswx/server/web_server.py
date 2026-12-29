@@ -376,7 +376,11 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                 content = base64.b64decode(body["data"])
                 mode, document = body.get("mode"), _document(body)
                 tmp = _temp_path(str(body.get("filename") or ""), "upload")
-                tmp.write_bytes(content)
+                try:
+                    tmp.write_bytes(content)
+                except OSError:
+                    shutil.rmtree(tmp.parent, ignore_errors=True)
+                    raise
         except (ClientDisconnect, KeyError, TypeError, ValueError):
             return refused(400, _NOT_WHOLE)
         except OSError as exc:  # (a full disk, say)

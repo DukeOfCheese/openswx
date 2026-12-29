@@ -395,6 +395,19 @@ def patch_writes(monkeypatch, name, wrap):
     monkeypatch.setattr(Path, "open", opened)
 
 
+def test_failed_json_upload_removes_the_partial_file(staging, web, monkeypatch):
+    write = Path.write_bytes
+
+    def short_write(path, data):
+        write(path, data[:2])
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(Path, "write_bytes", short_write)
+    response = web.post("/api/upload", json={"mode": "stage", "filename": "full.step", "data": "YWJj"})
+    assert response.status_code == 500 and response.json() == {"ok": False, "error": os.strerror(errno.ENOSPC)}
+    assert left(staging) == [] and not S.APP.documents
+
+
 def test_a_full_disk_halfway_leaves_nothing(staging, monkeypatch):
     seen = []
     patch_writes(monkeypatch, "full.step", lambda fh, path: Failing(fh, path, seen))
