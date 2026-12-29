@@ -17,6 +17,7 @@ from .features import (_draft_variants, _fillet_radii, _helix, _hole_variants, _
                        _scale_factor)
 from .features_weld import _weld_member
 from .patterns import _try_pattern
+from .sheet import SHEET, SHEET_TIME, NoSheet, open_sheet
 from .sketches import _consume, _loose_axes, _orient_arcs, _reach, _revolve_angles, _settle_arcs, _sketch_dict
 from openswx.core.sketch import shown_points
 
@@ -273,7 +274,11 @@ def _open_partial(doc: PartDocument, fb: dict, exc: RebuildError) -> dict:
 def _record(doc: PartDocument, report: dict) -> dict:
     """Keep on the document why features are not editable (imported, left out) and where a partial open
     stopped, for `sldinfo`, `check` and the feature tree."""
-    if report.get("partial") or report.get("notes") or report.get("neutral"):
+    if "sheet_parameters" in report:
+        doc.history_report = {"source": "SOLIDWORKS", "sheet_parameters": report["sheet_parameters"],
+                              "sheet_profiles": "reconstructed from stored faces",
+                              **({"notes": dict(report["notes"])} if report.get("notes") else {})}
+    elif report.get("partial") or report.get("notes") or report.get("neutral"):
         doc.history_report = {"source": "SOLIDWORKS", "partial": report.get("partial"),
                               "neutral": list(report.get("neutral") or []), "notes": dict(report.get("notes") or {})}
     return report
@@ -282,9 +287,14 @@ def _record(doc: PartDocument, report: dict) -> dict:
 _RUN: dict = {}  # the stored body's oracle and face ids, kept between the passes of one rebuild_part call
 
 
-def rebuild_part(path: str, doc: PartDocument, config: int | None = None, budget: float = 150.0) -> dict:
+def rebuild_part(path: str, doc: PartDocument, config: int | None = None, budget: float = 150.0,
+                 sheet_only: bool = False) -> dict:
     """Recreate the part's features in `doc` (an empty part). Returns a report; raises RebuildError when no
     editable history that gives the stored body can be made.
+
+    Sheet metal with a saved flat pattern is tried first, checked against both bodies (sheet.py), within a time of
+    its own: `budget` is for the ordinary rebuild that follows when it fails. sheet_only: nothing follows, a failure
+    is a RebuildError.
 
     Partial open: a feature that cannot be rebuilt or read off the stored body ends the editable history there;
     the stored body comes in as one imported feature for it and the rest of the tree (report["partial"] says
@@ -296,6 +306,12 @@ def rebuild_part(path: str, doc: PartDocument, config: int | None = None, budget
     later feature can extend those faces though (a coplanar boss keeps the earlier tag), so when that leaves
     the base feature not editable, the history is rebuilt once more keeping every built feature, and the
     comparison of the finished body with the stored one decides."""
+    if SHEET not in _AVOID[0]:
+        try:
+            return _record(doc, open_sheet(path, config, doc, min(SHEET_TIME, budget)))
+        except NoSheet as exc:
+            if sheet_only:
+                raise RebuildError(str(exc)) from exc
     _FALLBACK[0] = None
     try:
         return _record(doc, _rebuild_all(path, doc, config, budget))
@@ -967,12 +983,13 @@ def _rebuild(path: str, doc: PartDocument, config: int | None, budget: float, tr
             "stored_area": oracle.area, "deviation": dev, "partial": stop, "neutral": neutral, "notes": notes}
 
 
-def _rebuild_worker(path: str, config: int | None, conn, avoid: frozenset = frozenset(), budget: float = 150.0) -> None:
+def _rebuild_worker(path: str, config: int | None, conn, avoid: frozenset = frozenset(), budget: float = 150.0,
+                    sheet_only: bool = False) -> None:
     try:
         from pathlib import Path
         _PROGRESS[0], _AVOID[0] = conn, set(avoid)
         doc = PartDocument(Path(path).stem)
-        report = rebuild_part(path, doc, config, budget)
+        report = rebuild_part(path, doc, config, budget, sheet_only)
         conn.send(("stage", "checking the rebuilt part"))
         data = doc.to_dict()
         # the document as saved must regenerate to the same body (a sketch edited for a later feature can leave
@@ -994,12 +1011,21 @@ def _rebuild_worker(path: str, config: int | None, conn, avoid: frozenset = froz
         conn.close()
 
 
+SHEET_GRACE = 10.0  # seconds past its own time after which a child still in the sheet metal attempt is stopped
+
+
 def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.0,
-                     progress=None) -> tuple[dict, dict]:
+                     progress=None, sheet_only: bool = False) -> tuple[dict, dict]:
     """rebuild_part in a child process: trying candidate parameters can drive the geometry kernel into a crash,
     which must not take the application down. When the child crashes, the rebuild runs again with the feature
     it was trying taken from the stored body (up to 3 such features). Returns (part document dict, report);
     raises RebuildError when the history is not understood, the child keeps crashing or it runs out of time.
+
+    The sheet metal attempt (see rebuild_part) is made once. When it crashes, hangs or its result fails the check, the
+    ordinary rebuild runs in a new child with all of `timeout`; when it only fails, the time it took does not count.
+    sheet_only=True makes the attempt and nothing else, all within `timeout`. An ordinary result that follows an attempt
+    which crashed or ran out of time has `sheet_unfinished` (in the report, or on the RebuildError): another day the
+    attempt may go through.
 
     progress(fraction, message), when given, hears how far the rebuild is: (index / features, "Boss-Extrude1
     (feature 3 of 12)") before each feature, and (None, None) about twice a second in between. Whatever it
@@ -1009,34 +1035,52 @@ def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.
     from multiprocessing.connection import wait
     ctx = mp.get_context("spawn")
     avoid: set = set()
+    skip: set = set()  # (SHEET, once the sheet metal attempt was made)
+    unfinished = False  # (whether it ended without an answer)
+
+    def refused(why: str) -> RebuildError:
+        exc = RebuildError(why)
+        exc.sheet_unfinished = unfinished
+        return exc
     deadline = time.monotonic() + timeout
     while True:
         parent, child = ctx.Pipe(duplex=False)
         # (the child's own budget leaves time for its start-up, the final comparison and the result transfer)
         budget = max(5.0, 0.85 * (deadline - time.monotonic()) - 5.0)
-        proc = ctx.Process(target=_rebuild_worker, args=(path, config, child, frozenset(avoid), budget), daemon=True)
-        proc.start()
-        if progress:  # (a child takes a few seconds to start: say so rather than nothing)
-            progress(0.0, None)
-            progress(None, "starting the rebuild" if not avoid else f"starting again without {', '.join(sorted(avoid))}")
+        proc = ctx.Process(target=_rebuild_worker, args=(path, config, child, frozenset(avoid | skip), budget),
+                           kwargs={"sheet_only": True} if sheet_only else {}, daemon=True)
         # the child end stays open here until the child is done: on Windows the child copies the handle out of
         # this process after it starts, and closing it first can leave the child unconnected (it then hangs).
         # A crash is seen through the process sentinel instead of the end of the pipe.
         current, result, partial = None, None, None
+        trying = None  # since when the child has been at the sheet metal attempt
         try:
+            proc.start()
+            if progress:  # (a child takes a few seconds to start: say so rather than nothing)
+                progress(0.0, None)
+                progress(None, f"starting again without {', '.join(sorted(avoid)) or 'the flat pattern'}" if avoid or skip
+                         else "starting the rebuild")
             while result is None:
-                left = deadline - time.monotonic()
+                left = (deadline if trying is None else trying + SHEET_TIME + SHEET_GRACE) - time.monotonic()
                 if left <= 0:
+                    if trying is not None:
+                        break
                     raise RebuildError(f"rebuilding the history took longer than {timeout:g} s")
                 ready = wait([parent, proc.sentinel], min(left, 0.5) if progress else left)
                 if not ready:
-                    if progress is None or time.monotonic() >= deadline:
-                        raise RebuildError(f"rebuilding the history took longer than {timeout:g} s")
-                    progress(None, None)  # (a cancel is heard between features too: one can take many seconds)
+                    if progress:
+                        progress(None, None)  # (a cancel is heard between features too: one can take many seconds)
                     continue
                 if parent in ready or parent.poll():
                     msg = parent.recv()
-                    if msg[0] == "feature":
+                    if msg[0] == "sheet":
+                        skip = {SHEET}
+                        unfinished = msg[1] or not msg[2]
+                        if not sheet_only:
+                            if not msg[1]:
+                                deadline += time.monotonic() - trying
+                            trying = time.monotonic() if msg[1] else None
+                    elif msg[0] == "feature":
                         current = msg[1]
                         if current == PARTIAL:
                             partial = msg[2]  # (why the history stopped where the partial open starts)
@@ -1052,18 +1096,24 @@ def rebuild_isolated(path: str, config: int | None = None, timeout: float = 300.
         finally:
             if proc.is_alive():
                 proc.kill()
-            proc.join(5)
+            if proc.pid is not None:  # (it was started)
+                proc.join(5)
             child.close()
             parent.close()
+        if trying is not None and (result is None or result[0] != "ok"):
+            deadline = time.monotonic() + timeout
+            continue
         if result is not None:
             status, data, report = result
             if status != "ok":
-                raise RebuildError(data)
+                raise refused(data)
+            if unfinished and "flat_pattern" not in report:
+                report["sheet_unfinished"] = True
             return data, report
         if current == PARTIAL:  # (the history was not rebuilt anyway: the stored body opens, as without partial open)
             # (worded as a plain refusal: it happens every time, so open_part may remember it like any other)
-            raise RebuildError(f"{partial.removeprefix('RebuildError: ')}; the geometry kernel failed bringing in the "
-                               "stored body for the rest")
+            raise refused(f"{partial.removeprefix('RebuildError: ')}; the geometry kernel failed bringing in the "
+                          "stored body for the rest")
         if current is None or current in avoid or len(avoid) >= 3:
             raise RebuildError("the geometry kernel crashed while rebuilding the history")
         avoid.add(current)
