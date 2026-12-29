@@ -28,6 +28,7 @@ from openswx.core.document import PartDocument  # noqa: E402
 from openswx.system import shares  # noqa: E402
 from collab_fakes import SERVER, FakeNet, accepted, remote, settle, welcome, wire  # noqa: E402
 from test_collab_doc import META, _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
+from test_files_asm_plan import put_in  # noqa: E402
 from test_files_transfer import assembly_using, docs, events, move, net, server, trash  # noqa: E402, F401
 
 KEY = "stored_shape"
@@ -440,7 +441,7 @@ def test_an_assembly_takes_the_shapes_of_its_parts_along(server, trash, docs, ne
     insert(str(f), merge=False)
     S.save_part(str(docs / "Host.oswprt"))
     S.close_document(S.APP.active)
-    assembly_using(docs / "Kit.oswasm", docs / "Host.oswprt")
+    put_in(assembly_using(docs / "Kit.oswasm", docs / "Host.oswprt"))
     asked = move("Kit.oswasm")
     out = move("Kit.oswasm", confirm_assemblies="move") if asked.get("needs") else asked
     assert out["failed"] == 0, out

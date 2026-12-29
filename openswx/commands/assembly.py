@@ -60,6 +60,14 @@ def _cloud_pin(asm, source: str | None, document_id: str | None, seq, version) -
     raise DocumentError(_LOCAL_IN_CLOUD)
 
 
+def _chosen(asm, c) -> None:
+    """The user, or an agent, has put the file of the component `c` in the local assembly `asm` (shares.note_component). A part
+    without a file is noted once it is saved (sources.saved)."""
+    file = sources.whole(c.source.file, c.source.base)
+    if file is not None and not getattr(_S._TL, "preview", False):
+        shares.note_component(shares.whose(asm), file)
+
+
 @command(category="assembly")
 def insert_component(source: str | None = None, position: Vec3 | None = None, rotation_deg: Vec3 | None = None,
                      fixed: bool | None = None, document_id: str | None = None, seq: int | None = None,
@@ -115,6 +123,7 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
                 read = _import_file(part, str(p))
                 link = None
         comp = asm.insert(part, link, position or [0, 0, 0], rotation_deg or [0, 0, 0], fixed)
+        _chosen(asm, comp)
         asm.shares_once |= shares.allowed_now()  # (what was allowed for the file: when it is refreshed)
         return {"component": comp.name, "assembly": asm.summary(), **_warned(read)}
 
@@ -756,6 +765,7 @@ def replace_component(name: str, source: str | None = None, all_instances: bool 
                 part = PartDocument(p.stem)
                 read = _import_file(part, str(p))
         done = asm.replace_component(name, part, link, all_instances)
+        _chosen(asm, asm.component(name))
         asm.shares_once |= shares.allowed_now()
         return {"replaced": done, "failing_mates": asm.status.get("failing", []), "assembly": asm.summary(), **_warned(read)}
 

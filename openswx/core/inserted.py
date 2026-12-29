@@ -264,7 +264,7 @@ def shape_of(stored, path) -> tuple:
 def with_shapes(content: dict, said: list[str], whose) -> dict:
     """`content`, a local part (`whose`: shares.whose) about to become a cloud part, with the shape of each inserted part that has none yet. One
     whose file cannot be read stays as it is, and `said` gets a sentence that names it; so does one that would take a
-    file along that the user did not give and does not send (`not_given`). `content` is not changed. A file that many parts
+    file along that the user did not give and does not send (`not_given`). What a shape was read without is said too. `content` is not changed. A file that many parts
     use is read once."""
     from openswx.core.features import FeatureError
     feats = content.get("features")
@@ -281,7 +281,10 @@ def with_shapes(content: dict, said: list[str], whose) -> dict:
             if asks:
                 raise FeatureError(f"{asks[0]['name']} was left out" if asks[0]["path"] == path_of(f) else
                                    f"{file_name(path_of(f))} uses {asks[0]['name']}, which was left out")
-            out[i], new = {**f, KEY: read(path_of(f), again=False, ours=ours, whose=whose)}, True
+            shape = read(path_of(f), again=False, ours=ours, whose=whose)
+            out[i], new = {**f, KEY: shape}, True
+            if warning := shape[0].get("warning"):  # (a file inside it is missing, for example)
+                said.append(f"{f.get('name')}: {warning}")
         except Exception as exc:  # noqa: BLE001 - one file never keeps the part out of the Cloud
             _LOG.info("the shape of an inserted part was not stored", exc_info=True)
             said.append(_left(f, str(exc)))

@@ -118,8 +118,9 @@ def answer_slow_drive(drive: str, check: Literal["always", "rebuild"]) -> dict:
 
 @command(mutates=False, category="tools", mcp=False)
 def inserted_file_requests() -> dict:
-    """What agents wait for the user to answer about the files of inserted parts, the oldest first: {"requests": [{id,
-    files: [{path, name, used: where each is used}], parts: the inserted parts that would have no shape without them,
+    """What agents wait for the user to answer about the files of inserted parts and components, the oldest first: {"requests": [{id,
+    files: [{path, name, used: where each is used, kind: "inserted" or "component", copy: for a component, what the assembly
+    keeps of it ("other", "same", "none", "some" of its uses)}], parts: the inserted parts that would have no shape without them,
     without: whether that can be chosen, project: the name of the one they go into, or null}]}. Answered with answer_inserted_files."""
     from openswx.system import insertask
     _users_own("inserted_file_requests")
@@ -129,8 +130,8 @@ def inserted_file_requests() -> dict:
 @command(mutates=False, category="tools", mcp=False)
 def answer_inserted_files(id: str, answer: Literal["upload", "without", "refuse"]) -> dict:
     """The user's answer when a command returned {needs: "inserted_files", id, ...} or an agent's request is listed in
-    inserted_file_requests: "upload" stores the shapes of the files listed, now and later; "without" leaves them out this
-    time; "refuse" drops the question, and an agent that asks again is told so. Nothing else is done: the command is run again. Returns the
+    inserted_file_requests: "upload" lets the files listed go along (of an inserted part: its shape), now and later; "without" leaves them out this
+    time (a component is then made from the copy in its assembly); "refuse" drops the question, and an agent that asks again is told so. Nothing else is done: the command is run again. Returns the
     agents' requests still open."""
     from openswx.system import insertask
     _users_own("answer_inserted_files")

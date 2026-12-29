@@ -21,7 +21,7 @@ from typing import Literal
 
 from openswx.core import sources
 from openswx.core.document import DocumentError
-from openswx.system import insertask, shares
+from openswx.system import insertask, shareask, shares
 from openswx.session import APP, command
 from openswx.system.browser import child_env
 
@@ -249,13 +249,15 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
 
     An openswx assembly (.oswasm), or a folder holding some, goes with every part and subassembly it uses, each
     once (a folder's assemblies together: those no other one uses are the assemblies, the rest their
-    subassemblies), into cloud folders that keep the local layout; each component is pinned to the document its
+    subassemblies), with the parts of the folder that no assembly uses, into cloud folders that keep the local
+    layout; each component is pinned to the document its
     file became. Such a move always asks first: {needs: "confirm_assemblies", moved: false, moving: [{name,
     kind, source, how (new, reused: already in the Cloud from an earlier move or copy, from_copy: made from the
     copy the assembly keeps (detail says why), from_outside: a file outside the Local folders, uploaded, that
-    stays), detail, folder, leaves (its file goes to the recycle bin)}], changed, leaving: [files], unsaved:
+    stays), detail, folder, leaves (its file goes to the recycle bin), link (only when source is a link: the link goes,
+    and the file it leads to, named here, stays)}], changed, leaving: [files], unsaved:
     [open documents of the move with unsaved changes], assemblies: [other assemblies that use what leaves],
-    parts: [the files that leave], complete}. Call again with confirm_assemblies "move" (the unsaved documents
+    parts: [the files and links that leave], complete}. Call again with confirm_assemblies "move" (the unsaved documents
     are saved first, then every file that leaves goes to the recycle bin once the whole assembly is in the
     Cloud) or "copy" (saved too; every local file stays). A file changed since an earlier copy put it in the
     Cloud is listed in `changed` ({path, name, kind, doc_id}); until each is answered the move answers {needs:
@@ -264,9 +266,21 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     the cloud assemblies. An agent's move never reads a file outside the agent workspace: a component whose
     file is outside it is made from the copy the assembly keeps.
 
-    The shape of an inserted part whose file the user has not chosen on this computer goes along only when they say so: the
-    answer is then {needs: "inserted_files", files: [{name, used}], message} and nothing was done. The user answers in the
-    openswx window; call this again then, with the same arguments.
+    A file the user has not chosen on this computer goes along only when they say so: the shape of an inserted part, and a
+    component's file that they did not put in that assembly themselves, unless it is in the folder of the assembly that is moved
+    or below it. (An assembly that lies directly in a Local root has no folder of its own; for the files of a subassembly the
+    folder of the assembly that is moved counts. Files outside the Local folders are always asked about. When the user moves a
+    whole folder, the files in it are not asked about.) The
+    answer is then {needs: "inserted_files", files: [{name, used, kind ("inserted" or "component"), copy (of a component: what
+    the assembly keeps, "other", "same", "none", or "some": not for all that use it), leaves (its file would go to the recycle
+    bin)}], message} and nothing was done (more: how many files are not named). The list with confirm_assemblies does not
+    count as the user's answer when an agent confirms it. The user answers in the openswx window;
+    call this again then, with the same arguments. A component whose file they leave out is made from the copy the assembly
+    keeps, a subassembly with the copies of its own parts; its unsaved changes stay unsaved. With no copy it has no shape, and
+    `warning` names it. When more goes in the end than the list said, the move answers "confirm_assemblies" once more.
+    `warning` also names the components that were made from copies, and an assembly that stays here with unsaved changes: its
+    file keeps the copies it had, and saving it (save_part) stores what it shows. What comes into a moved folder after it was
+    looked at stays there (skipped).
 
     Cloud to Local copies, as files_copy does (the cloud part or assembly stays). A move that failed partway can be
     run again: what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state
@@ -297,9 +311,9 @@ def files_copy(root: str, key: str, to_root: str, to_key: str | None = None,
     assembly. Offline or inside a batch the states come from what is kept on this computer; a state not there is
     listed as skipped ("not available: ...") and its components are placeholders.
     Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
-    local file stays (inserted files the user has not chosen here are asked about first, {needs: "inserted_files"}: see
-    files_move); an openswx assembly (.oswasm), or a folder holding some, goes with every part and
-    subassembly it uses, each once, as files_move does it, without asking first and keeping every local file
+    local file stays (inserted files, and component files from outside the folder of the assembly, that the user has not chosen here are
+    asked about first, {needs: "inserted_files"}: see files_move); an openswx assembly (.oswasm), or a folder holding some, goes with every part and
+    subassembly it uses, each once, as files_move does it, without showing the list first and keeping every local file
     (open parts, the open assemblies copied, and the open documents those show go as they are on screen, unsaved
     changes included; nothing is saved). A file changed since an earlier copy put it in
     the Cloud must be answered first: the answer is then {needs: "changed_files", moved: false, changed: [{path,
@@ -320,6 +334,34 @@ def _progress(fraction: float, message: str) -> None:
 
 def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool, confirm: str | None,
             changed_files=None) -> dict:
+    from openswx.session import agent_workspace
+    return in_workspace(_go_across(root, key, to_root, to_key, move=move, confirm=confirm, changed_files=changed_files), agent_workspace())
+
+
+def in_workspace(out: dict, folder: Path | None) -> dict:
+    """The answer `out` of a move or copy for a request kept in `folder` (an agent's workspace; None: no limit): files elsewhere
+    are only named, without their folder. Nothing is looked up."""
+    if folder is None:
+        return out
+
+    def said(p):
+        there = Path(os.path.abspath(p)) if isinstance(p, str) and Path(p).is_absolute() else None
+        return p if there is None or there.is_relative_to(folder) else there.name
+
+    def linked(row):
+        file = row.get("link")
+        return {} if file is None else {"link": said(file), "detail": row["detail"].replace(file, said(file))}
+    for k in ("moving", "items"):
+        if isinstance(out.get(k), list):
+            out[k] = [{**row, "source": said(row.get("source")), **linked(row)} for row in out[k]]
+    for k in ("assemblies", "parts", "leaving"):
+        if isinstance(out.get(k), list):
+            out[k] = [said(p) for p in out[k]]
+    return out
+
+
+def _go_across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool, confirm: str | None,
+               changed_files=None) -> dict:
     from openswx.files import asmplan, transfer
     from openswx.files.cloud import ROOT, Cloud
     from openswx.files.local import Local
@@ -342,24 +384,26 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
         since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
         if move:
             with unlocked():  # (it only reads the disk, perhaps for a long while: other commands run meanwhile)
-                parts = transfer.parts_in([entry])
+                named = transfer.named_in([entry], within)
+                parts = list(named)
                 check = transfer.assembly_check(parts)
             users, complete = check
             if (users or not complete) and confirm is None:
                 out = {"needs": "confirm_assemblies", "assemblies": [str(p) for p in users],
-                       "parts": [str(p) for p in parts], "moved": False, "complete": complete}
+                       "parts": [str(asmplan.leaves_as(p, at)) for p, at in named.items()], "moved": False, "complete": complete}
                 if not complete:
                     out["message"] = transfer.incomplete_message(check)
                 return out
             keep = confirm == "copy"
             cut = check.cut
         with unlocked():
-            asks = transfer.files_to_ask(transfer.parts_in([entry]), within)
+            parts = list(transfer.named_in([entry], within))
+            asks = transfer.files_to_ask(parts, within)
             into = transfer.project_name(to_key) if asks else None
         insertask.check(asks, without=True, project=into)
         return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep,
-                                             within=within, accepted=users, since=since,
-                                             accepted_cut=cut)).to_dict()
+                                             within=within, accepted=users, since=since, accepted_cut=cut,
+                                             expected=frozenset(), loose={_norm(p) for p in parts})).to_dict()
     if isinstance(src, Cloud) and isinstance(dst, Local):
         entry = _run(src.stat, key)
         out = _run(lambda: transfer.copy_out([entry], to_key, on_progress=_progress, to_root=to_root)).to_dict()
@@ -378,85 +422,209 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     and checked first with the command lock let go (what will go, what changed, which other assemblies use what
     leaves), the confirmation asked (a move), the changed files asked about, the unsaved documents saved (a
     confirmed move; planned again then, so a file the saving changed since an earlier copy is asked about too),
-    then transfer.move_in does the move."""
+    then transfer.move_in does the move. The list is shown again when what goes in the end is more than it said."""
     from openswx.files import asmmove, asmplan, transfer
-    from openswx.session import unlocked
+    from openswx.session import by_agent, unlocked
     real = src._resolve(entry.key)
     folder = real.is_dir()
+    chosen = [real] if folder and not by_agent() else []  # (the user asks for all that is in it)
     link = None if folder else src._item(entry.key)
     since = time.time()  # (assemblies saved from here on are looked at again before a file goes to the trash)
     with unlocked():  # (the assemblies are read with the command lock let go)
         tops = transfer.assembly_tops(asms, within)
+        at = transfer.named_in([entry], within, transfer.ASSEMBLY)
 
     def plan_of():
-        shown = transfer.tops_as_shown(tops, [link if link is not None else t for t in tops])  # (as on screen)
+        shown = transfer.tops_as_shown(tops, [link if link is not None else at.get(t, t) for t in tops])  # (as on screen)
         with unlocked():  # (the disk is read, and the server asked, with the command lock let go)
             return _run(lambda: asmmove.plan_move(shown, to_key, within=within,
                                                   anchor=real.parent if folder else asmplan.AT_FIRST_TOP,
-                                                  answers=answers))
+                                                  answers=answers, left=left, chosen=chosen))
+    left: dict = {}  # (component files to go without)
     plan = plan_of()
-    with unlocked():
-        own = {_norm(p) for p in [*asms, *plan.assembly_paths()]}
-        mine = {_norm(s.path) for s in plan.sources.values() if s.path is not None} | own
-        loose = [p for p in transfer.parts_in([entry]) if _norm(p) not in mine] if folder else []
-        leaving = [s.path for s in plan.leaving()] + loose
+
+    def first_saved() -> set[str]:
+        """The files of the open documents that are saved before anything goes (command lock held)."""
+        return {_norm(shares.real(d.path, d)) for d in _unsaved(plan, leave_alone())} if move else set()
+
+    def left_files() -> set[str]:
+        """The files to go without, but for one that goes for another component."""
+        return {_norm(u.path) for uses in left.values() for u in uses.values()} - plan.files()
+
+    def loose_in() -> dict[Path, Path]:
+        """The parts of the folder that no assembly of it uses, each with its path there (command lock let go)."""
+        mine = {_norm(p) for p in [*asms, *plan.assembly_paths()]} | left_files() | {_norm(p) for s in plan.sources.values() for p in (s.path, s.screen) if p is not None}
+        return {p: named for p, named in transfer.named_in([entry], within).items() if _norm(p) not in mine} if folder else {}
+
+    def rows_of(loose: dict[Path, Path]) -> list[dict]:
+        """`loose` as rows of the list, as in asmplan.listing (command lock let go)."""
+        return [{"name": p.stem, "kind": "part", "how": "new", "leaves": True, **asmplan.leaving_row(p, named),
+                 "folder": named.parent.relative_to(real.parent).as_posix()} for p, named in loose.items()]
+
+    def users_of(loose: dict[Path, Path]) -> tuple:
+        """What leaves, the assemblies that stay and use it, and the check that found them (command lock let go)."""
+        late = plan.leaving_once_saved(saved)
+        own = {_norm(p) for p in [*asms, *plan.assembly_paths(), *(s.screen for s in late if s.kind == "assembly")]} - left_files()
+        leaving = [s.path for s in plan.leaving()] + [s.screen for s in late] + list(loose)
         check = transfer.assembly_check(leaving) if move else transfer.Scan([], True)
-        users, complete = check
-        users = [u for u in users if _norm(u) not in own]
-    unsaved = _unsaved(plan) if move else []
-    if move and confirm is None:  # (an assembly move always asks first)
-        out = {"needs": "confirm_assemblies", "moved": False, **asmplan.listing(plan),
-               "unsaved": [d.name for d in unsaved], "assemblies": [str(p) for p in users],
-               "parts": [str(p) for p in leaving], "complete": complete}
-        if not complete:
+        return leaving, [u for u in check[0] if _norm(u) not in own], check
+
+    def files_of(loose: dict[Path, Path]) -> set[str]:
+        return plan.files() | {_norm(p) for p in loose} | {_norm(s.screen) for s in plan.sources.values() if s.screen is not None and _norm(s.screen) in saved}
+
+    def the_list(loose: dict[Path, Path], users: list[Path], check) -> dict:
+        with unlocked():
+            shown, more = asmplan.listing(plan, saved), rows_of(loose)
+        shown["moving"] += more
+        shown["leaving"] += [row["source"] for row in more]
+        out = {"needs": "confirm_assemblies", "moved": False, **shown,
+               "unsaved": [d.name for d in _unsaved(plan, leave_alone())], "assemblies": [str(p) for p in users],
+               "parts": list(shown["leaving"]), "complete": check[1]}
+        if not check[1]:
             out["message"] = transfer.incomplete_message(check)
+        rows = {s.key for s in plan.sources.values() if s.origin in ("file", "outside")} | going()  # (listed with their file)
+        insertask.tell([u.key for u in asmmove.not_chosen(plan) if u.source in rows],
+                       files_of(loose) | (told["files"] if told else set()), {_norm(u) for u in users} | (told["users"] if told else set()))
+        insertask.again()
         return out
-    changed = asmplan.listing(plan)["changed"]
-    if changed:
-        return {"needs": "changed_files", "moved": False, "changed": changed}
+
+    def going() -> set[str]:
+        """The keys of the sources whose file goes to the recycle bin."""
+        return {s.key for s in (*plan.leaving(), *plan.leaving_once_saved(saved))} if move and confirm != "copy" else set()
+
+    def leave_alone() -> dict:
+        """The files to go without, and those that are not used, as AssemblyDocument.save takes them."""
+        return {**plan.alone, **{key: {name: u.stored for name, u in uses.items()} for key, uses in left.items()}}
+
+    saved = first_saved()
     with unlocked():
-        asks = asmmove.files_to_ask(plan) + transfer.files_to_ask(loose, within)
-        into = transfer.project_name(to_key) if asks else None
-    insertask.check(asks, without=True, project=into)
-    for d in unsaved:  # (confirmed: what is on screen is saved first, so the files that go hold it)
-        d.save()  # (an assembly saves the changed documents it follows first)
-        APP.version += 1
-    if unsaved:  # (saving can make a file changed since an earlier copy: asked about now, not failed later)
-        changed = asmplan.listing(plan_of())["changed"]
+        loose = loose_in()
+    told = insertask.told() if move else None
+    if move and confirm is None:
+        told = None  # (a new list, whatever the last one said)
+    if move and (confirm is None or (told is not None and not files_of(loose) <= told["files"])):  # (an assembly move always asks first)
+        with unlocked():
+            _, users, check = users_of(loose)
+        return the_list(loose, users, check)
+    agreed = [u.key for u in plan.outside if u.key in told["keys"]] if told is not None else []
+    while True:
+        changed = asmplan.listing(plan)["changed"]
         if changed:
             return {"needs": "changed_files", "moved": False, "changed": changed}
-    keep = confirm == "copy" if move else True
-    return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep, within=within,
-                                         accepted=users, since=since, changed_files=answers,
-                                         accepted_cut=check.cut)).to_dict()
+        shares.keep_inserted(agreed)
+        with unlocked():
+            asks = asmmove.files_to_ask(plan, going()) + transfer.files_to_ask(loose, within)
+            into = transfer.project_name(to_key) if asks else None
+        insertask.check(asks, without=True, project=into)
+        if not asmmove.leave_out(plan, left):
+            break
+        plan = plan_of()  # (with the copies in the place of those files: they bring no others)
+    saved = first_saved()
+    with unlocked():
+        loose = loose_in()
+        leaving, users, check = users_of(loose)
+    if told is not None and not (files_of(loose) <= told["files"] and {_norm(u) for u in users} <= told["users"]):
+        return the_list(loose, users, check)
+    keep, leave = confirm == "copy" if move else True, leave_alone()
+    unsaved = _unsaved(plan, leave) if move else []
+    try:
+        if unsaved:
+            files, had, went = files_of(loose), _files_followed(unsaved), {_norm(p) for p in leaving}
+            for d in unsaved:  # (confirmed: what is on screen is saved first, so the files that go hold it)
+                if sources.edited(d) or getattr(d, "kind", "part") == "assembly":
+                    d.save(**({"leave": leave} if leave and getattr(d, "kind", "part") == "assembly" else {}))  # (it saves the changed documents it follows first)
+                    APP.version += 1
+            files |= _files_followed(unsaved) - had  # (those that the save made, for parts that had none)
+            plan = plan_of()
+            saved = set()
+            with unlocked():
+                loose = loose_in()
+                if {_norm(p) for p in (*(s.path for s in plan.leaving()), *loose)} - went:
+                    leaving, users, check = users_of(loose)
+            told = told or {"files": files, "users": {_norm(u) for u in users}}
+            told = {**told, "files": told["files"] | files}
+            if files_of(loose) - told["files"] or {_norm(u) for u in users} - told["users"]:
+                return the_list(loose, users, check)  # (something came up meanwhile)
+            changed = asmplan.listing(plan)["changed"]
+            if changed:  # (saving can make a file changed since an earlier copy: asked about now, not failed later)
+                insertask.again()
+                return {"needs": "changed_files", "moved": False, "changed": changed}
+        out = _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep, within=within,
+                                            accepted=users, since=since, changed_files=answers, accepted_cut=check.cut,
+                                            left=left, expected=plan.files(), loose={_norm(p) for p in loose})).to_dict()
+    finally:
+        short = _still_short(unsaved)
+    if short:
+        out["warning"] = " ".join(filter(None, [out.get("warning"), *(
+            f"{shareask.shown(n)} still has unsaved changes: its file does not have all the shapes that it shows. Save it to keep them." for n in short)]))
+    return out
 
 
-def _unsaved(plan) -> list:
+def _files_followed(docs) -> set[str]:
+    """The files of the components of the open assemblies among `docs`, and of the open subassemblies they show (command lock held)."""
+    out, todo, seen = set(), [d for d in docs if getattr(d, "kind", "part") == "assembly"], set()
+    while todo:
+        d = todo.pop()
+        if id(d) in seen:
+            continue
+        seen.add(id(d))
+        for s in d._sources():
+            if (f := sources.whole(s.file, s.base)) is not None:
+                out.add(_norm(shares.real(f, d)))
+            sub = s.open_in(d.live_docs)
+            if getattr(sub, "kind", "part") == "assembly":
+                todo.append(sub)
+    return out
+
+
+def _still_short(docs) -> list[str]:
+    """The move that saved `docs` is over: the file names of those that still are open and show more than their files have. They
+    count as changed like any other from now on."""
+    from openswx.collab import doc as client
+    out = []
+    for d in docs:
+        if getattr(d, "short", None) is None:
+            continue
+        d.short = None
+        if d.dirty and client.client_for(d) is None and any(x is d for x in APP.documents.values()):
+            out.append(Path(d.path).name)
+    return out
+
+
+def _unsaved(plan, leave: dict) -> list:
     """The open local documents of a move's plan with unsaved changes (command lock held): the parts and
     assemblies whose file the plan reads and that are changed, and the open assemblies of the plan that follow an
     open document that is changed or was never saved (saving the assembly saves it), with the changed documents
-    they follow that have a file of their own (listed, and saved, before the assembly)."""
+    they follow that have a file of their own, also through changed subassemblies (listed, and saved, before the assembly). leave: the files to go without
+    (AssemblyDocument.save), whose documents stay as they are."""
     from openswx.collab import doc as client
     from openswx.files import transfer
     from openswx.files.asmplan import followed
     out: list = []
+    met: set[int] = set()
 
     def add(d) -> None:
         if not any(x is d for x in out):
             out.append(d)
-    for s in plan.sources.values():
-        if s.path is None or s.origin not in ("file", "outside"):
-            continue
-        d = transfer._open_doc(s.path)
-        if d is None or client.client_for(d) is not None:
-            continue
+
+    def look(d) -> None:
+        met.add(id(d))
         follows = list(followed(d)) if getattr(d, "kind", "part") == "assembly" else []
+        alone = {id(s.open_in(d.live_docs)) for s in d._sources() if id(s) in d.left_alone(leave)} if follows and leave else ()
+        follows = [x for x in follows if id(x[1]) not in alone]
         unsaved = [f for _, f in follows if getattr(f, "dirty", False) or not getattr(f, "path", None)]
         for f in unsaved:
             if getattr(f, "path", None) and client.client_for(f) is None:
+                if getattr(f, "kind", "part") == "assembly" and id(f) not in met:
+                    look(f)
                 add(f)
         if getattr(d, "dirty", False) or unsaved:
             add(d)
+    for s in plan.sources.values():
+        if s.path is not None and s.origin in ("file", "outside"):
+            d = transfer._open_doc(s.path)
+            if d is not None and client.client_for(d) is None:
+                look(d)
     return out
 
 
@@ -493,7 +661,6 @@ def files_open(root: str, key: str, include_volume: bool = True, network_shares:
     from openswx.commands.document import _ask_about, _open, _recent
     from openswx.files.local import Local
     from openswx.session import confine
-    from openswx.system import shareask
     if not isinstance(prov, Local):
         raise DocumentError(f"{e.name} cannot be opened: it is not a document")
     path = prov.root.joinpath(*e.path)

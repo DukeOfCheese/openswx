@@ -651,6 +651,7 @@ class AssemblyDocument(sources.HasPath):
         self.shares_once = shares.allowed_now()  # (see PartDocument.shares_once)
         self.saved_parts: dict = {"files": [], "changed": []}  # what the last save wrote besides the assembly (see save)
         self._save_failed = False
+        self.short: str | None = None  # what it held when a save left copies as they were (`save`: `leave`), while a move goes on
         self.not_loaded: dict[str, str] = {}  # component -> why its file was not looked for (refresh_from_files)
         self.components: list[Component] = []
         self.mates: list[dict] = []
@@ -1061,16 +1062,19 @@ class AssemblyDocument(sources.HasPath):
         p = safefile.with_ext(path, ".oswasm")
         safefile.write_text(p, json.dumps({**self.to_dict(), "name": p.stem}, indent=1))
         _note_saved(p)
+        shares.saved_inserted(shares.whose(self), p)
         return str(p)
 
-    def save(self, path: str | None = None) -> str:
+    def save(self, path: str | None = None, leave: dict[str, dict[str, dict | None]] | None = None) -> str:
         """Write the assembly to `path` (.oswasm). Each part (or subassembly) open in the session is saved to its own
         file first: the file it already has, or `<name>.oswprt` / `<name>.oswasm` beside the assembly, which then
         becomes that document's file. The assembly refers to those files (relative to itself) and keeps a copy of
         each part too, used when a file is missing. Parts that came from other formats (STEP, ...) are kept as
         copies only. A part open as the copy of one whose file could not be used (`stands_for`) is left as it was unless
         it was edited; then it goes into a new file. `saved_parts` says what was written: {"files": the parts' files,
-        "changed": a sentence for each part that has another file now}."""
+        "changed": a sentence for each part that has another file now}. leave: the component files to leave alone, by
+        `shares.component_key` (for a part's changes: they stay unsaved), with the copy that each component by name keeps. When
+        that is not what the assembly shows, it stays marked as changed (`is_short`), so nothing it shows is lost unasked."""
         path = path or self.path
         if not path:
             raise DocumentError("no file path given")
@@ -1081,7 +1085,7 @@ class AssemblyDocument(sources.HasPath):
             self.saved_parts = {"files": [], "changed": []}
         self._save_failed = True
         try:
-            self._write(p)
+            short = self._write(p, leave)
         except (DocumentError, OSError) as exc:
             wrote = self.saved_parts["files"]
             if not wrote:
@@ -1089,22 +1093,54 @@ class AssemblyDocument(sources.HasPath):
             more = f" and {len(wrote) - 5} more" if len(wrote) > 5 else ""
             raise DocumentError(f"{safefile.why(exc) if isinstance(exc, OSError) else str(exc).rstrip('.')}. The assembly was not saved, but these "
                                 f"part files were: {', '.join(wrote[:5])}{more}") from exc
+        shares.saved_inserted(shares.whose(self), p)
         was, self.path = self.path, str(p)
-        self.name, self.dirty, self._clean, self._save_failed = p.stem, False, None, False
+        self.name, self.dirty, self._clean, self._save_failed = p.stem, short, None, False
         sources.saved(self, was)
+        self.short = self._held() if short else None
         return str(p)
 
-    def _write(self, p: Path) -> None:
+    def _held(self) -> str:
+        """A hash of what it holds (not its name, which is its tab's)."""
+        d = {k: v for k, v in self.to_dict().items() if k != "name"}
+        return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+    def is_short(self) -> bool:
+        """Whether all that its file lacks is the shown state of the components that the last save left alone. Said until
+        the move that saved it is over (`short` is None then)."""
+        return self.short is not None and self.short == self._held()
+
+    def left_alone(self, leave: dict | None) -> dict[int, dict]:
+        """{id of a source: the copies its components keep, by name} for those whose file is one to `leave` alone (see `save`)."""
+        out, who = {}, shares.whose(self) if leave else ()
+        for s in self._sources() if leave else ():
+            f = sources.whole(s.file, s.base)
+            kept = next((leave[k] for w in who if (k := shares.component_key(w, (), f)) in leave), None) if f is not None else None
+            if kept is not None:
+                out[id(s)] = kept
+        return out
+
+    def _write(self, p: Path, leave: dict | None = None) -> bool:
+        """Writes the file `p`; whether a component that is left alone shows something else than the copy it has there."""
         from openswx.system import safefile
-        self._save_parts(p.parent)
+        left = self.left_alone(leave)
+        self._save_parts(p.parent, leave, left)
         for s in self._sources():  # the current state of each part, kept as its copy
-            s.take(self.live_docs)
+            if id(s) not in left:
+                s.take(self.live_docs)
         partnames.settle(self)  # (a part may have got its file, and its name, just now)
         data = {**self.to_dict(), "name": p.stem}  # (the name it has from now on, not the one it had)
         # Component paths are resolved. Use the same base even when the save folder is a symlink.
         base = p.parent.resolve()
         partnames.keep_places(self, base)
+        short, same = False, {}  # ((source, copy) -> whether that is what is shown)
         for cd, c in zip(data["components"], self._all_components()):
+            if c.ref is None and (kept := left.get(id(c.source))):
+                cd["part"] = kept.get(c.name, kept.get((c.derived or {}).get("seed"), next(iter(kept.values())))) or {}
+                pair = id(c.source), id(cd["part"])
+                if not short and cd["part"] and pair not in same:
+                    same[pair] = sources.same_part(cd["part"], c.source.current(self.live_docs))
+                short = short or not (same[pair] if cd["part"] else not c.source.current(self.live_docs))
             if cd.get("file"):
                 cd["file"] = _relative(cd["file"], base)
             if "bom_for" in cd:
@@ -1113,6 +1149,7 @@ class AssemblyDocument(sources.HasPath):
                 cd["origin_at"] = at
         safefile.write_text(p, json.dumps(data, indent=1))
         _note_saved(p)
+        return short
 
     def _sources(self) -> list[Source]:
         """The sources of its own components, each once (not a cloud component's: that is of a pinned state)."""
@@ -1149,11 +1186,13 @@ class AssemblyDocument(sources.HasPath):
                 cd["part"] = parts[id(c.source)]
         return data
 
-    def _save_parts(self, folder: Path) -> None:
+    def _save_parts(self, folder: Path, leave: dict | None = None, left: dict | tuple = ()) -> None:
         """Save each part that is open and changed to its own file. One that has none goes beside the assembly under its
         own name, unless a file of that name is already there. Changes that have no file to go to (a copy edited in place
         of a part, a part of a recovered assembly) go into a new file, under a name that is free there."""
         for s in self._sources():
+            if id(s) in left:
+                continue
             doc = s.open_in(self.live_docs)
             users = [c for c in self._all_components() if c.ref is None and c.source is s]
             kind = "assembly" if users[0].is_subassembly else "part"
@@ -1163,10 +1202,10 @@ class AssemblyDocument(sources.HasPath):
             if doc is None or doc is self or getattr(doc, "kind", "part") != kind:
                 continue
             if getattr(doc, "path", None):
-                if not getattr(doc, "dirty", False):
+                if not sources.edited(doc):
                     continue
                 name = doc.name
-                doc.save()
+                doc.save(**({"leave": leave} if leave and kind == "assembly" else {}))
                 doc.name = name  # (its tab's name, also when that is not the file's)
             else:
                 stands = getattr(doc, "stands_for", None)

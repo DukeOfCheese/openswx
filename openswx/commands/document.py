@@ -454,8 +454,7 @@ def _save_original(d, target: Path, content: dict | None) -> str:
     else:
         raise DocumentError(f"{d.name} was made with a newer openswx and its original content is not available here, "
                             f"so no copy can be saved without changing it; update openswx")
-    if ext == ".oswprt":
-        shares.saved_inserted(shares.whose(d), target)
+    shares.saved_inserted(shares.whose(d), target)
     return str(target)
 
 

@@ -912,7 +912,8 @@ const MIXIN = {
   fbAskMove(res, to) {
     const rows = (res.moving || []).map((m) => {
       const detail = m.detail || (m.how === "reused" ? "already in the Cloud" : "new");
-      return `<tr><td class="fb-mname">${esc(m.name)}</td><td>${esc(m.kind || "")}</td><td>${esc(detail)}</td><td>${m.folder ? `in ${esc(m.folder)}` : ""}</td></tr>`;
+      const file = String(m.source || ""), path = file && (m.link || !detail.includes(file)) ? `<div class="fb-mpath"><bdi dir="ltr">${esc(file)}</bdi></div>` : "";
+      return `<tr><td><span class="fb-mname">${esc(m.name)}</span>${path}</td><td>${esc(m.kind || "")}</td><td>${esc(detail)}${m.leaves ? `<div class="fb-mleaves">${m.link ? "only the link" : "file"} goes to the recycle bin</div>` : ""}</td><td>${m.folder ? `in ${esc(m.folder)}` : ""}</td></tr>`;
     }).join("");
     const unsaved = (res.unsaved || []).length
       ? `<p>Unsaved changes to ${(res.unsaved || []).map((n) => `<b>${esc(String(n).split(/[\\/]/).pop())}</b>`).join(", ")} are saved first.</p>` : "";

@@ -30,6 +30,26 @@ formats or commands; files are migrated automatically and the change is listed h
   files. If you upload, that counts for this part from now on: in another project too, and after you save, rename or move it
   in openswx. A part that was moved outside openswx may ask again. Parts made before this version ask once. An agent waits
   for your answer.
+- The same question covers an assembly that goes into the Cloud: it lists the component files outside the assembly's own
+  folder and the folders below it that you did not put in that assembly on this computer, also when they are in your
+  documents folders. An assembly directly in a documents folder has no folder of its own, so there openswx asks about
+  every file you did not put in. The same goes for an assembly outside your documents folders. For the files of a
+  subassembly, the folder of the assembly you move or copy counts. If you move or copy a whole folder, openswx does not
+  ask about the files in it. The question shows where each file is and whether it goes to the recycle bin. Go without a
+  file, and the copy stored in the assembly is used. If you saved the assembly on this computer, that can be an earlier
+  version of your file; the question says when it is the same. If there is no copy, the component has no shape in the
+  Cloud and a message names it. A subassembly that you go without brings the copies of its own parts, not their files.
+  When the assembly file on this computer does not have a shape that you went without either, the message says so.
+  Unsaved changes in a file that you go without stay unsaved. Move to Cloud already lists these files, so it does not
+  ask about them again; if more would go than it listed, it shows the list once more. The result names the components
+  that were made from copies, also those whose file is gone or cannot be read. An assembly that stays on this computer
+  and shows something else than its copies stays marked as changed, so you can save it. Assemblies made before this
+  version ask once.
+- The list of Move to Cloud shows the full path of each file and which files go to the recycle bin. For a folder it also names
+  the parts that no assembly uses. For a link to a file it shows the link and the file it leads to: only the link goes.
+- Renaming, moving or deleting a folder link (a junction) keeps your answers for the files that it leads to.
+- The list of Move to Cloud shows open files with unsaved changes as files that leave, as they are saved first. A file that
+  comes into the folder after the list was made stays where it is.
 - If the inserted files on a drive or network share take more than a second to check during an edit, openswx tells you
   which drive it is, and you choose: keep checking on every change, or check only on Rebuild. Until you rebuild, a part then
   uses the version that openswx found last, for this part or another open one. Click the drive in the status bar to go back.

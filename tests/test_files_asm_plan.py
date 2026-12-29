@@ -24,6 +24,7 @@ from openswx.exchange import migrate  # noqa: E402
 from openswx.files import asmplan as P  # noqa: E402
 from openswx.files import transfer  # noqa: E402
 from openswx.files.asmplan import Top  # noqa: E402
+from openswx.system import shares  # noqa: E402
 from test_collab_doc import SERVER  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home for every test)
 from test_files_transfer import events, server  # noqa: E402, F401 (the fake collaboration server)
@@ -65,6 +66,15 @@ def asm_file(path: Path, components: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(asm_dict(path.stem, components)), encoding="utf-8")
     return path
+
+
+def put_in(asm: Path, *files) -> Path:
+    """The user put `files` (none given: all that it and its subassemblies name) into the assembly file `asm` on this computer."""
+    for f in files or [asm.parent / c["file"] for c in load(asm)["components"] if c.get("file")]:
+        shares.keep_inserted([shares.component_key(shares.of_file(asm), (), Path(f).resolve())])
+        if not files and Path(f).suffix == ".oswasm":
+            put_in(Path(f))
+    return asm
 
 
 def load(path: Path) -> dict:

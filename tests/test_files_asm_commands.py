@@ -26,7 +26,7 @@ from openswx.files import asmplan as P  # noqa: E402
 from openswx.files import transfer  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
 from test_files_asm_move import EDITED, at_robot, by_name, hook, made, refs, robot, serve  # noqa: E402
-from test_files_asm_plan import asm_file, comp, load, part_dict, part_file  # noqa: E402
+from test_files_asm_plan import asm_file, comp, load, part_dict, part_file, put_in  # noqa: E402
 from test_files_transfer import assembly_using, call, move, saved_part, state_of  # noqa: E402
 from test_files_transfer import docs, events, net, server, trash  # noqa: E402, F401 (the fake collaboration server)
 
@@ -59,9 +59,9 @@ def rig(folder: Path) -> Path:
     base = saved_part(folder / "Base.oswprt")
     arm = saved_part(folder / "Wrist" / "Arm.oswprt", depth=5.0)
     wrist = asm_file(folder / "Wrist" / "Wrist.oswasm", [comp("arm", "Arm.oswprt", load(arm))])
-    return asm_file(folder / "Robot.oswasm", [comp("wrist", "Wrist/Wrist.oswasm", load(wrist)),
-                                               comp("base", "Base.oswprt", load(base)),
-                                               comp("bolt", copy=part_dict("Bolt", 3.0))])
+    return put_in(asm_file(folder / "Robot.oswasm", [comp("wrist", "Wrist/Wrist.oswasm", load(wrist)),
+                                                      comp("base", "Base.oswprt", load(base)),
+                                                      comp("bolt", copy=part_dict("Bolt", 3.0))]))
 
 
 # ------------------------------------------------------------------------------------------------- files_move
@@ -163,7 +163,7 @@ def test_a_file_that_saving_on_confirm_changes_is_asked_about(server, trash, doc
     rig(docs)
     assert copy("Robot.oswasm")["ok"] == 5
     base = docs / "Base.oswprt"
-    top = asm_file(docs / "Cart.oswasm", [comp("base", "Base.oswprt", load(base))])  # (new; its Base copied before)
+    top = put_in(asm_file(docs / "Cart.oswasm", [comp("base", "Base.oswprt", load(base))]))  # (new; its Base copied before)
     S.open_part(str(base))
     doc = S.APP.active_doc
     S.edit_feature("Boss-Extrude1", {"depth": 33})  # (not saved: the file is still the copied one)
@@ -188,7 +188,7 @@ def test_moving_a_folder_moves_its_assemblies_with_each_part_once(server, trash,
                                           comp("bolt", copy=part_dict("Bolt", 3.0))])
     part_file(docs / "Rigs" / "Loose.oswprt", 4.0)
     out = move("Rigs")
-    assert out["needs"] == "confirm_assemblies" and sorted(rows(out)) == ["A", "B", "Base", "Bolt"]
+    assert out["needs"] == "confirm_assemblies" and sorted(rows(out)) == ["A", "B", "Base", "Bolt", "Loose"]
     assert rows(out)["Base"]["folder"] == "Rigs/Parts" and rows(out)["A"]["folder"] == "Rigs"
     assert names(out["parts"]) == ["A.oswasm", "B.oswasm", "Base.oswprt", "Loose.oswprt"]
     out = move("Rigs", confirm_assemblies="move")
@@ -243,6 +243,7 @@ def test_an_assembly_following_a_changed_part_is_listed_and_saved_on_confirm(ser
     local = S.APP.active_doc
     S.insert_component(source="Gear")  # (never saved: saving the assembly writes it beside it)
     S.save_part(str(top))
+    put_in(top, docs / "Gear.oswprt")
     assert (docs / "Gear.oswprt").exists() and not local.dirty
     S.activate_document("Gear")
     S.edit_feature("Boss-Extrude1", {"depth": 20})
@@ -476,6 +477,7 @@ def test_an_agent_s_assembly_move_stays_in_the_workspace(server, trash, docs, ev
         assert item["state"] == "skipped" and "agent workspace" in item["reason"]
         assert "Linked" not in made(events)
     # the user's own move of the same is not limited by the agent workspace
+    put_in(ws / "Two" / "Rig.oswasm", secrets[1])
     out = S.call("files_move", {"root": "local", "key": "ws/Two", "to_root": "cloud", "to_key": "project:p1",
                                 "confirm_assemblies": "move"}, "ui")
     assert out["failed"] == 0

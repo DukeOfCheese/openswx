@@ -507,9 +507,21 @@
 }
 .fb-moving td {
   padding: 2px 12px 2px 0;
+  vertical-align: top;
+}
+.fb-moving td:nth-child(odd) {
+  overflow-wrap: anywhere; /* (paths) */
+}
+.fb-moving td:last-child {
+  min-width: 90px;
+  overflow-wrap: anywhere;
 }
 .fb-mname {
   font-weight: 600;
+}
+.fb-mpath,
+.fb-mleaves {
+  color: var(--muted);
 }
 .fb-changed {
   margin: 0 0 12px;

@@ -295,7 +295,8 @@ A part brought in with **Insert Part** or **Mirror Part** is stored in the cloud
 need no file. When the file has changed, right-click the feature and choose **Update from File**: everyone gets the
 new shape. openswx asks for the file when it was not given on your computer. A local part follows the file instead.
 When a part goes into the Cloud and has inserted files that you never chose on this computer, for example because
-somebody else made it, openswx lists them before anything is uploaded and asks whether their shapes may go along.
+somebody else made it, openswx lists them before anything is uploaded and asks whether their shapes may go along. For an
+assembly it also asks about component files outside its own folder that you did not put in it yourself.
 
 **Assemblies** live in the Cloud too. A cloud assembly opens from the Cloud like a part and is edited live by
 everyone in the project, offline too once it has been opened on this computer. Each component is pinned to a

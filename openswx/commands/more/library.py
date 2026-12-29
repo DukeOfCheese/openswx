@@ -100,7 +100,7 @@ def delete_library_item(path: str) -> dict:
         raise DocumentError("that file is not in the Design Library")
     gone = shares.parts_at(p)
     p.unlink()
-    shares.forget_inserted(gone)
+    shares.forget_deleted(gone)
     return {"deleted": str(p)}
 
 

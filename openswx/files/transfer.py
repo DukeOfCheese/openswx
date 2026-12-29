@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Callable
 
 from openswx.core import inserted
+from openswx.core.sources import edited
 from openswx.core.document import DocumentError
 from openswx.files import Entry
 from openswx.files.local import trash
@@ -88,6 +89,9 @@ LOCK_WAIT = 15.0  # seconds a write waits for another process's records lock
 _LOCK_BUSY = (FileExistsError, PermissionError) if os.name == "nt" else (FileExistsError,)
 FIND_SLACK = 600.0  # seconds: a document made up to this long before the transfer's start (clocks differ) may be it
 CANCELLED = "the job was cancelled before it got to this one"
+CAME_LATE = "it came into the folder as the move began, so it stays here: move it again to take it along"
+NOT_WITH_ITS_ASSEMBLY = "the assembly that uses it did not go"
+LEFT_OUT = "it was left out, so it stays here"
 INTERRUPTED = "interrupted: openswx stopped before the move finished; move it again to finish it"
 
 Progress = Callable[[float, str], None]
@@ -981,16 +985,23 @@ def assembly_tops(paths: list[Path], within: Path | None = None) -> list[Path]:
     return [by_key[k] for k in keys if k in set(tops)]
 
 
-def parts_in(entries: list[Entry]) -> list[Path]:
-    """The .oswprt files the Local entries are or hold (resolved), for the assembly check."""
-    out = []
+def named_in(entries: list[Entry], within: Path | None = None, ending: str = PART) -> dict[Path, Path]:
+    """The files with this ending that the Local entries are or hold and that a move takes (`move_in`): each resolved, with
+    the path it has there. One that is there itself and by a link counts as itself."""
+    out: dict[Path, Path] = {}
     for e in entries:
         root = _local(e.root)
         p = root._resolve(e.key)
-        if p.is_dir():
-            out += [f.resolve() for f in _walk(p)[1] if f.suffix.lower() == PART]
-        elif p.suffix.lower() == PART:
-            out.append(p)
+        if not p.is_dir():
+            if p.suffix.lower() == ending:
+                out[p] = root._item(e.key)
+            continue
+        for f in _walk(p)[1]:
+            real = f.resolve()
+            if real.suffix.lower() != ending or not real.is_relative_to(root._real) or (within is not None and not real.is_relative_to(within)):
+                continue
+            if real not in out or (out[real].is_symlink() and not f.is_symlink()):
+                out[real] = f
     return out
 
 
@@ -1048,7 +1059,7 @@ class _Guard:
 def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progress | None = None,
             keep_local: bool = False, within: Path | None = None, accepted=(),
             since: float | None = None, changed_files: dict[str, str] | None = None,
-            accepted_cut=frozenset()) -> TransferResult:
+            accepted_cut=frozenset(), left=None, expected=None, loose=None) -> TransferResult:
     """Move Local parts, assemblies and folders (entries of a Local root) into a Cloud project or folder (its key):
     each part becomes a cloud document there and its local file goes to the trash once the server has it
     (keep_local: the file stays, and an open part stays the local one). Folders go with their structure, made
@@ -1066,8 +1077,11 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     its local file. accepted_cut: what cut that check short (Scan.cut) when the person chose to move anyway: it
     no longer keeps a file (kept_reason). changed_files: for each file changed since it was copied to the Cloud,
     "cloud" or "upload"
-    (asmplan.answer); one not answered fails the assembly move, before anything of it is sent."""
+    (asmplan.answer); one not answered fails the assembly move, before anything of it is sent. left, expected: the
+    component files to go without, and those that the assemblies may take (asmmove.move). loose: the parts of a folder (normcase)
+    that go without an assembly, as they were looked at before: another one that is there now stays, and its item says so."""
     from openswx.files import cloud as cloud_mod
+    from openswx.session import by_agent
     guard = None if since is None else _Guard(since, accepted, accepted_cut)
     cloud = cloud_mod.root()
     kind, ident = cloud_mod._parse(cloud_folder_key)
@@ -1085,6 +1099,8 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
     if kind == "folder" and ident not in {f.get("id") for f in folders or [] if isinstance(f, dict)}:
         raise FileNotFoundError(f"no folder {ident} that you can see")
     result = TransferResult()
+    without = {_norm(u.path) for uses in (left or {}).values() for u in uses.values()} - set(expected or ())
+    chosen = [] if by_agent() else [p for e in entries if (p := _local(e.root)._resolve(e.key)).is_dir()]
     # the plan: (path, link path, cloud parent key or None while its folder is not made yet, local folder parent)
     files: list[tuple[Path, Path, str]] = []  # (resolved file, the path to trash, the local folder it is in)
     made: dict[str, str | None] = {}  # local folder (resolved, as text) -> its cloud key (None: could not make it)
@@ -1146,8 +1162,11 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
         anchor = first_folder.parent if first_folder is not None else asmplan.AT_FIRST_TOP
         taken = _move_assemblies(result, asms, cloud_folder_key, anchor=anchor, keep_local=keep_local, within=within,
                                  accepted=accepted, since=since, answers=changed_files or {},
-                                 on_progress=on_progress, accepted_cut=accepted_cut)
+                                 on_progress=on_progress, accepted_cut=accepted_cut, left=left, expected=expected, chosen=chosen)
     for real, link, parent in files:
+        if _norm(real) in without:
+            result.add(real.name, real, "skipped", LEFT_OUT)
+            continue
         if real.suffix.lower() == ASSEMBLY or _norm(real) in taken:
             continue  # (the assembly move listed it)
         if result.cancelled or not progress(f"Moving {real.name}"):
@@ -1157,6 +1176,9 @@ def move_in(entries: list[Entry], cloud_folder_key: str, *, on_progress: Progres
             why = (SLDASM_SKIPPED if real.suffix.lower() == ".sldasm"
                    else "only openswx parts (.oswprt) go into the Cloud: open it and share it to put it there")
             result.add(real.name, real, "skipped", why)
+            continue
+        if loose is not None and _norm(real) not in loose:
+            result.add(real.name, real, "skipped", NOT_WITH_ITS_ASSEMBLY if _norm(real) in (expected or ()) else CAME_LATE)
             continue
         where = cloud_folder_key if parent == "" else made.get(parent)
         if where is None:
@@ -1191,13 +1213,13 @@ def tops_as_shown(paths: list[Path], links: list[Path]) -> list:
         if d is None or client.client_for(d) is not None:
             out.append(Top(path, link))
         else:
-            out.append(Top(path, link, data=d.to_dict() if getattr(d, "dirty", False) else None, live=shown(d)))
+            out.append(Top(path, link, data=d.to_dict() if edited(d) else None, live=shown(d)))
     return out
 
 
 def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], target: str, *, anchor, keep_local: bool,
                      within: Path | None, accepted, since: float | None, answers: dict[str, str],
-                     on_progress: Progress | None, accepted_cut=frozenset()) -> set[str]:
+                     on_progress: Progress | None, accepted_cut=frozenset(), left=None, expected=None, chosen=()) -> set[str]:
     """move_in's assembly move: the assemblies `asms` ((resolved file, the path to trash)) and all they use, as one
     asmmove.move into `target`; its items are added to `result` (a move that cannot start: one failed item per
     assembly, with the reason). Returns the files it dealt with (normcase), which are not moved again one by
@@ -1215,7 +1237,7 @@ def _move_assemblies(result: TransferResult, asms: list[tuple[Path, Path]], targ
         plan = asmmove.move(tops_as_shown(tops, [links[_norm(t)] for t in tops]), target, keep_local=keep_local, answers=answers,
                             within=within, anchor=anchor, accepted=list(accepted), since=since,
                             reopen="none" if keep_local else "moved", on_progress=on_progress, result=result,
-                            accepted_cut=accepted_cut)
+                            accepted_cut=accepted_cut, left=left, expected=expected, chosen=chosen)
     except (DocumentError, OSError, ValueError) as exc:
         for real, _ in asms:
             result.add(real.name, real, "failed", str(exc))

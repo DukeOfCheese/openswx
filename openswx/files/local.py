@@ -105,10 +105,10 @@ TEST_TRASH_ENV = "OPENSWX_TEST_TRASH"
 def trash(path) -> None:
     """Send a file or folder to the system's recycle bin / Trash (never deleted outright). Tests only: with
     OPENSWX_TEST_TRASH set to a folder, it is moved into that folder instead (a name taken there gets " (2)"). What the user
-    gave for the parts in it (shares.note_inserted) is forgotten."""
+    gave for the parts in it (shares.note_inserted), and that they put them into an assembly (note_component), is forgotten."""
     gone = shares.parts_at(path)
     _to_trash(path)
-    shares.forget_inserted(gone)
+    shares.forget_deleted(gone)
 
 
 def _to_trash(path) -> None:
