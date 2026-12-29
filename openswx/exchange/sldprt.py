@@ -153,11 +153,12 @@ def read_info(path: str, streams: dict[str, bytes] | None = None) -> dict:
     return info
 
 
-def configurations(path: str) -> list[dict]:
+def configurations(path: str, streams: dict | None = None) -> list[dict]:
     """The configurations of a SOLIDWORKS part that have geometry stored: [{"id", "name", "active"}], in file
     order. (A configuration that was never activated since the last rebuild has no partition of its own and is
     left out: SOLIDWORKS would rebuild it on demand, which needs the feature history.)"""
-    streams = read_streams(path)
+    if streams is None:
+        streams = read_streams(path)
     have = _stored(streams)
     return [c for c in _listed_configurations(streams) if c["id"] in have]
 
@@ -242,6 +243,13 @@ def _active_config(streams: dict) -> int | None:
             idm = re.search(r'swID="(\d+)"', tag)
             return int(idm.group(1)) if idm else None
     return None
+
+
+def active_configuration(path: str) -> int | None:
+    """Id of the configuration a part opens in, when it has a body stored for it."""
+    streams = read_streams(path)
+    active = _active_config(streams)
+    return active if active in _stored(streams) else None
 
 
 def read_sldprt(path: str, config: int | None = None):

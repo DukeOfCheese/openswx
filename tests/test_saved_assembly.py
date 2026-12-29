@@ -202,7 +202,7 @@ def _with_a_sheet(folder: Path, monkeypatch) -> None:
     _part(folder, "block", {0: "cut_thru"})
     _part(folder, "sheet", {0: "cut_thru"})
     real = support._read_foreign
-    monkeypatch.setattr(support, "_read_foreign", lambda path, config: (Face.make_rect(10, 20), []) if "sheet" in path else real(path, config))
+    monkeypatch.setattr(support, "_read_foreign", lambda path, config: (Face.make_rect(10, 20), []) if Path(path).stem == "sheet" else real(path, config))
     S.call("open_part", {"path": _write(folder / "asm.SLDASM", _xml({"a": "asm.SLDASM", "p": "block.SLDPRT", "s": "sheet.SLDPRT"}, [
         ("part", "p", {}, []), ("sheet", "s", {}, []), ("top", "a", {}, [_ref("block", "part"), _ref("sheet", "sheet", at=(0, 0, 50))])]))})
 

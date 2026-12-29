@@ -381,17 +381,23 @@ class _Oracle:
             return False
         return self.skin.distance_to(Vertex(pnt.X, pnt.Y, pnt.Z)) < TOL
 
-    def deviation(self, body, parts: bool = False):
+    def deviation(self, body, parts: bool = False, tick=lambda: None):
         """Largest distance between sample points (vertices, points along edges) of either body and the other
         body's boundary. Face centres are not used: a face's centroid can lie in a hole or outside a concave face.
-        parts=True returns (body's points to the stored boundary, stored points to the body's) instead."""
+        parts=True returns (body's points to the stored boundary, stored points to the body's) instead.
+        tick() is called before each measurement: it may raise to stop."""
         from build123d import Compound, Vertex
 
         def samples(shape):
             return [e.position_at(t) for e in shape.edges() for t in (0.0, 0.25, 0.5, 0.75)]
-        skin = Compound(body.faces())
-        d1 = max((self.skin.distance_to(Vertex(p.X, p.Y, p.Z)) for p in samples(body)), default=0.0)
-        d2 = max((skin.distance_to(Vertex(p.X, p.Y, p.Z)) for p in samples(self.shape)), default=0.0)
+        def far(shape, points):
+            most = 0.0
+            for p in points:
+                tick()
+                d = shape.distance_to(Vertex(p.X, p.Y, p.Z))
+                most = max(most, d if d == d else math.inf)  # (not a number: nothing is known of that point)
+            return most
+        d1, d2 = far(self.skin, samples(body)), far(Compound(body.faces()), samples(self.shape))
         return (d1, d2) if parts else max(d1, d2)
 
 def _try(doc: PartDocument, oracle: _Oracle, ftype: str, name: str, variants: list[dict]) -> dict:
@@ -446,7 +452,7 @@ def _trial(doc: PartDocument, ftype: str, params: dict, name: str):
     """The build state after adding one feature to the end of the part, without touching the document."""
     from openswx.core.features import build
     ctx = copy.copy(doc.ctx)
-    for fld in ("surfaces", "planes", "sketches", "tools", "info", "axes", "points", "csys", "curves"):
+    for fld in ("surfaces", "planes", "panels", "anchors", "sketches", "tools", "info", "axes", "points", "csys", "curves"):
         setattr(ctx, fld, dict(getattr(ctx, fld)))
     if ctx.sheet is not None:
         ctx.sheet = dict(ctx.sheet)

@@ -8,6 +8,18 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Added
 
+- Opening a SOLIDWORKS assembly keeps verified sheet metal features on its components. Open Part
+  shows the flanges and cuts after saving and reopening the assembly. Rebuilding them takes at most five minutes for
+  an assembly and one minute for a part. Components that are not done by then open with their stored bodies, and a
+  note names them. openswx tries those again a day later at the earliest, or sooner when more time is left for them.
+
+- SOLIDWORKS sheet metal parts with a matching flat pattern can open with editable flanges and cuts.
+  The rebuilt part is checked against both the folded body and the saved blank. When this does not work out, takes
+  too long or crashes, the part opens with the feature history it had before. After a crash or a
+  timeout openswx tries again a day later at the earliest. Holes and trims that became part of the
+  flange sketches are listed under `not_rebuilt`.
+- A sketched flange whose end reliefs were made for another bend width gives an error that says so.
+
 - Edge Flange can take a sketched outline and a bend line. This form is available through commands and agents;
   the window edits its angle and direction. Sketches on the new flange follow it through later bends and into
   the flat pattern.

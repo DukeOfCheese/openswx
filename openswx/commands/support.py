@@ -6,6 +6,7 @@ import logging
 import math
 import re
 import tempfile
+import time
 import weakref
 import zipfile
 from contextlib import contextmanager, nullcontext
@@ -106,7 +107,151 @@ def _sw_properties(doc, info: dict, streams: dict, config: int | None = None) ->
     doc.dirty = False
 
 
-def _open_sldasm_native(p: Path):
+def _history_key(path: str, config: int | None, kind: str = "sldprt-history") -> str | None:
+    """Where what was rebuilt of a part's configuration is kept: under its id also when none is asked for, so a part
+    and an assembly that uses it share it."""
+    from openswx.exchange.sldprt import active_configuration
+    from openswx.system import cache
+    return cache.key(path, kind, active_configuration(path) if config is None else config)
+
+
+def _rebuilt_history(path: str, config: int | None = None):
+    """Share the isolated rebuild and its content cache across part and assembly imports."""
+    from openswx import session as S
+    from openswx.exchange.sw_rebuild import RebuildError, rebuild_isolated
+    from openswx.system import cache, jobs
+
+    key = _history_key(path, config)
+    hit = cache.get_json("history", key)
+    if hit is not None and ("at" not in hit or _recent(hit["at"])):
+        if not hit.get("ok"):
+            raise RebuildError(hit["error"])
+        jobs.progress(None, "loading the history rebuilt before")
+        return hit["data"], hit["report"]
+
+    def progress(fraction, message):
+        jobs.progress(fraction, f"rebuilding {message}" if message and fraction is not None else message)
+
+    try:
+        with S.unlocked():
+            data, report = rebuild_isolated(path, config=config, progress=progress)
+    except RebuildError as exc:
+        if not re.search(r"took longer|crashed", str(exc)):
+            cache.put_json("history", key, {"ok": False, "error": str(exc),
+                                            **({"at": time.time()} if getattr(exc, "sheet_unfinished", False) else {})})
+        raise
+    # (without the sheet metal features only by chance, a crash or too little time: they are tried again another day)
+    cache.put_json("history", key, {"ok": True, "data": data, "report": report,
+                                    **({"at": time.time()} if report.get("sheet_unfinished") else {})})
+    return data, report
+
+
+SHEET_ASSEMBLY_TIME = 300.0  # seconds that opening one assembly may spend on the sheet metal features of its components
+SHEET_PART_TIME = 60.0  # and on those of one part
+SHEET_RETRY = 86400.0  # seconds after which a part that crashed the kernel or ran out of time is tried again
+
+
+def _recent(at: float) -> bool:
+    return 0 <= time.time() - at < SHEET_RETRY
+
+
+class _KeepStored(Exception):
+    """A component stays as its stored body. The text says why, without file names or paths."""
+
+
+class _OutOfSheetTime(_KeepStored):
+    """... because the assembly's time ran out, not the part's own."""
+
+
+class _SheetWork:
+    """The sheet metal features of an assembly's components, while it opens: the time left for them and what to say."""
+
+    def __init__(self):
+        self.left = SHEET_ASSEMBLY_TIME
+        self.late: list[str] = []
+        self.kept: list[str] = []
+
+    def component(self, name: str, part: PartDocument, path: str, config: int | None, progress) -> PartDocument:
+        """`part` with its flanges and cuts, or as it is when they cannot be had."""
+        from openswx.system import jobs
+        name, began = shareask.shown(name), time.monotonic()
+        try:
+            if self.left <= 0:
+                raise _OutOfSheetTime
+            return _sheet_component(part, path, config, min(SHEET_PART_TIME, self.left), progress)
+        except jobs.Cancelled:
+            raise
+        except _OutOfSheetTime:
+            self.late.append(name)
+        except Exception as exc:
+            _LOG.debug("sheet metal features not rebuilt", exc_info=True)
+            why = str(exc) if isinstance(exc, _KeepStored) else "its features could not be used"
+            self.kept.append(f"{name}: using the stored sheet metal body ({why})")
+        finally:
+            self.left -= time.monotonic() - began
+        return part
+
+    def notes(self) -> list[str]:
+        late = [_said_of(self.late, "shown with the stored sheet metal body, because the time for rebuilding sheet metal "
+                                    "features ran out")] if self.late else []
+        return self.kept[:5] + ([f"and {len(self.kept) - 5} more"] if len(self.kept) > 5 else []) + late
+
+
+def _sheet_history(path: str, config: int | None, limit: float, progress):
+    """(data, report) of a part's sheet metal history, made within `limit` seconds. What comes out is kept with the
+    histories of parts; that there is none is kept apart, since the part may still open with another history. A refusal
+    holds for as long as the file is the same. Running out of time or crashing can be chance: that holds for SHEET_RETRY,
+    and running out of time only until there is more of it. A cancelled rebuild leaves nothing."""
+    from openswx import session as S
+    from openswx.exchange.sw_rebuild import RebuildError, rebuild_isolated
+    from openswx.exchange.sw_rebuild.sheet import NOT_MATCHED
+    from openswx.system import cache
+
+    done = _history_key(path, config)
+    hit = cache.get_json("history", done)
+    if hit is not None and hit.get("ok") and hit["report"].get("flat_pattern"):
+        progress(None, "loading the features rebuilt before")
+        return hit["data"], hit["report"]
+    key = _history_key(path, config, "sldprt-sheet")
+    no = cache.get_json("sheet", key)
+    if no is None or not (no["final"] or (_recent(no["at"]) and limit <= no["limit"])):
+        try:
+            with S.unlocked():
+                data, report = rebuild_isolated(path, config=config, timeout=limit, progress=progress, sheet_only=True)
+            if report.get("flat_pattern"):
+                if _history_key(path, config) == done:  # (the file was not replaced meanwhile)
+                    cache.put_json("history", done, {"ok": True, "data": data, "report": report})
+                return data, report
+            raise RebuildError(NOT_MATCHED)
+        except RebuildError as exc:
+            final, late = NOT_MATCHED in str(exc), "took longer" in str(exc)
+            no = {"final": final, "at": time.time(), "limit": limit if late else SHEET_PART_TIME,
+                  "why": NOT_MATCHED if final else f"it took longer than {limit:g} s" if late else "its rebuild failed"}
+            if _history_key(path, config) == done:
+                cache.put_json("sheet", key, no)
+    raise (_KeepStored if no["limit"] >= SHEET_PART_TIME else _OutOfSheetTime)(no["why"])
+
+
+def _sheet_component(part: PartDocument, path: str, config: int | None, limit: float, progress) -> PartDocument:
+    """`part` with sheet features that match the component's saved configuration. The rebuild compared them point by
+    point with the body in the file. Here, where the user waits, a few exact measures tell whether what came back is
+    still that body: the file can have been replaced since its features were rebuilt."""
+    from openswx.exchange.sw_rebuild.sheet import check_measures
+
+    data, _ = _sheet_history(path, config, limit, progress)
+    doc = PartDocument()
+    doc.load_dict(data)
+    if any(state.get("status") == "error" for state in doc.state.values()):
+        raise _KeepStored("its features do not regenerate")
+    try:
+        check_measures(doc.body, part.body)
+    except ValueError as exc:
+        raise _KeepStored("its features give another body than the one stored") from exc
+    doc.name, doc.origin = part.name, part.origin
+    return doc
+
+
+def _open_sldasm_native(p: Path, *, history: bool = True):
     """A SOLIDWORKS assembly as an openswx assembly without SOLIDWORKS, in the configuration it was saved in: the
     component tree from the file's XML summary, each part's B-rep from its embedded Parasolid data (the component's
     configuration), placed at its saved position, then the mates. Returns (assembly, notes, failed): failed lists
@@ -116,7 +261,7 @@ def _open_sldasm_native(p: Path):
     from openswx.session import agent_workspace
     tree = shareask.tree_of(p) or assembly_tree(str(p), within=agent_workspace())
     with tempfile.TemporaryDirectory(prefix="openswx-assembly-") as scratch:  # (for the documents stored inside others)
-        asm, notes, failed = _assemble(p, tree, Embedded(Path(scratch)))
+        asm, notes, failed = _assemble(p, tree, Embedded(Path(scratch)), history)
     asm.name = APP.free_name(asm.name)
     APP.documents[asm.name] = asm
     APP.active = asm.name
@@ -132,7 +277,7 @@ _IMPORT_ISSUES = {"no_body": (NO_BODY, "without a stored body"),
                   "cut": ("An assembly cut is missing", "shown whole, because a cut made in the assembly could not be read")}
 
 
-def _assemble(p: Path, tree: dict, embedded):
+def _assemble(p: Path, tree: dict, embedded, history: bool):
     """The assembly `tree` (see sldprt.assembly_tree) of the file `p`; `embedded` unpacks its virtual components."""
     from scipy.spatial.transform import Rotation
     from openswx.core import partnames, sources
@@ -143,6 +288,7 @@ def _assemble(p: Path, tree: dict, embedded):
     if tree["configuration"] and tree["configuration"] not in asm.configurations:
         asm.add_configuration(tree["configuration"])
     parts, origins, placed, failed, hidden = {}, {}, {}, [], []
+    sheets = _SheetWork() if history else None
     marked: dict[str, list[str]] = {k: [] for k in _IMPORT_ISSUES}
     comps = [c for c in tree["components"] if not c["suppressed"]]
     cuts, not_cut = _assembly_cuts(p, tree, embedded)
@@ -157,7 +303,9 @@ def _assemble(p: Path, tree: dict, embedded):
         key = (c["path"], c["virtual"], c["configuration"], c["configuration_id"], c["linked_configuration"], cut and cut[:2])
         if key not in parts:
             try:
-                parts[key] = _component_part(c, embedded, cut)
+                def step(fraction, message, at=i, what=f"reading component {name} ({i + 1} of {len(comps)})"):
+                    jobs.progress(None if fraction is None else (at + fraction) / len(comps), f"{what}: {message}" if message else None)
+                parts[key] = _component_part(c, embedded, cut, sheets, step)
                 if (c["path"], c["virtual"]) not in origins:  # (not of the file its body was unpacked to)
                     origins[c["path"], c["virtual"]] = sources.origin_of(c["path"], c["virtual"])
             except jobs.Cancelled:
@@ -209,7 +357,7 @@ def _assemble(p: Path, tree: dict, embedded):
         said.append(_said_of(held, "kept fixed, because solving the mates would move parts"))
     if said:
         asm._extra = {**getattr(asm, "_extra", {}), "import_warning": ". ".join(said)}
-    return asm, tree["notes"] + not_cut + notes, failed
+    return asm, tree["notes"] + not_cut + (sheets.notes() if sheets else []) + notes, failed
 
 
 def _said_of(names: list[str], what: str) -> str:
@@ -287,10 +435,12 @@ def _assembly_cuts(p: Path, tree: dict, embedded) -> tuple[dict, list[str]]:
     return out, notes[:5] + ([f"and in {len(notes) - 5} more"] if len(notes) > 5 else [])
 
 
-def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, int | None, dict, list[str], str | None]:
+def _component_part(c: dict, embedded, cut: tuple | None, sheets: _SheetWork | None,
+                    progress) -> tuple[str, int | None, dict, list[str], str | None]:
     """(the file its faces are named in, the configuration shown, what an assembly keeps of the part, what is not as in the
     file: keys of _IMPORT_ISSUES, the name of its size) for the component `c` of `sldprt.assembly_tree`. cut: what a cut in
-    an assembly leaves of it (`_assembly_cuts`); where that cannot be read, the part is shown as its own file has it."""
+    an assembly leaves of it (`_assembly_cuts`); where that cannot be read, the part is shown as its own file has it.
+    sheets: rebuilds sheet metal features and tells progress(fraction, message) how far it is; None: stored bodies only."""
     from openswx.exchange.sldprt import EmptyPartition, component_configuration, file_properties, size_name
     source = embedded.file(c["path"], c["virtual"])
     part = PartDocument(Path(c["stored_path"].replace(chr(92), "/")).stem if c["virtual"] else Path(c["path"]).stem)
@@ -314,6 +464,12 @@ def _component_part(c: dict, embedded, cut: tuple | None = None) -> tuple[str, i
             issues.append("surfaces")
         elif not part.body.is_valid:
             issues.append("invalid")
+    # A cut body belongs to its occurrence. The part's own history would put the removed material back.
+    if sheets is not None and cut is None and not issues:
+        from openswx.exchange.sldprt import configurations
+        from openswx.exchange.sw_rebuild.sheet import flat_pattern
+        if flat_pattern(configurations(source, streams), config) is not None:
+            part = sheets.component(c["name"], part, source, config, progress)
     _sw_properties(part, {"properties": file_properties(streams)}, streams, config)
     return body or source, config, part.to_dict(), issues, size_name(streams, wanted)
 
