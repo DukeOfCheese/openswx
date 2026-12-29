@@ -73,9 +73,9 @@ const MIXIN = {
       const cls = [f.suppressed ? "suppressed" : "", f.rolled_back ? "rolled" : "", f.status === "error" ? "error" : ""].join(" ");
       const hidden = this.treeItemHidden(f.name);
       const eye = f.type === "sketch" && f.hidden != null ? { hidden, toggle: () => this.toggleSketchVisibility(f.name) } : null;
-      const warn = f.history_not_rebuilt ? `Feature history not rebuilt: ${f.history_not_rebuilt}` : null;
+      const warn = f.history_not_rebuilt ? `Feature history not rebuilt: ${f.history_not_rebuilt}` : f.warning || null;
       const r = row({ icon: f.suppressed ? "suppress" : TYPE_ICON[f.type] || "part", label, depth, error: f.error, warn, eye,
-        title: f.error || warn || f.type,
+        title: f.error || warn || (f.stored ? "Inserted part: its shape is stored in this part" : f.type),
         children: kids.length > 0, open, toggle: () => { open ? this.expanded.delete(f.name) : this.expanded.add(f.name); this.renderTree(); },
         selected: this.selection.some((s) => s.kind === "feature" && s.id === f.name), feature: depth < 1 ? f.name : null,
         hidden,
@@ -708,6 +708,7 @@ const MIXIN = {
       items.push(["edit", "Edit Feature", () => this.editFeature(f.name)]);
       const sk = this.model.features.find((k) => k.absorbed_by === f.name);
       if (sk) items.push(["sketch", "Edit Sketch", () => this.enterSketch(sk.name)]);
+      if (f.type === "insert_part") items.push(["import", "Update from File...", () => this.updateFromFile(f.name)]);
     }
     if (f.type === "plane" || f.type === "csys") items.push(["sketch", "Sketch", () => this.createSketch(f.name)]);
     const skOf = f.type === "sketch" ? f.name : this.model.features.find((k) => k.absorbed_by === f.name && k.type === "sketch")?.name;

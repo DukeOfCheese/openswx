@@ -4,6 +4,7 @@ import { icon } from "../icons.js";
 import { el, escapeHtml, SPECS } from "../propman.js";
 import { $ } from "../lib/dom.js";
 import { FEATURE_TO_SPEC, CURVE_TYPES } from "../lib/constants.js";
+import { PART_FILES } from "../more.js";
 import { cap, applicableRelations, planeBasis } from "../lib/helpers.js";
 
 const MIXIN = {
@@ -63,9 +64,9 @@ const MIXIN = {
     this.openPM(spec, { initial });
   },
 
-  openPM(spec, { initial = {}, edit = null } = {}) {
+  openPM(spec, { initial = {}, edit = null, file = null } = {}) { // file: the one an inserted part has as the panel opens
     if (this.editBlocked()) return; // (view only: ui.js)
-    this.editing = edit; this.pmDoc = this.docId();
+    this.editing = edit; this.editingFile = file; this.pmDoc = this.docId();
     this.pm.open(spec, {
       initial, title: edit ? `${edit}` : spec.title,
       onChange: (args) => this.schedulePreview(args), onOK: (args) => this.pmOK(args), onCancel: () => this.pmCancel(),
@@ -104,9 +105,10 @@ const MIXIN = {
     this.pmBusy = session;
     try {
       const cmd = spec.commandFor ? spec.commandFor(this.pm.values) : spec.command;
-      if (this.editing) await this.run("redefine_feature", { name: this.editing, command_name: cmd, args }, { quiet: true, document: this.pmDoc });
+      if (this.editing) await this.run("redefine_feature", { name: this.editing, command_name: cmd, args, ...(this.editingFile != null ? { path_was: this.editingFile } : {}) }, { quiet: true, document: this.pmDoc });
       else await this.run(cmd, args, { quiet: true, document: this.pmDoc });
     } catch (err) {
+      if (err.message === "") return; // (the user closed a question: the panel stays as it was)
       if (this.pm.session === session && this.pm.active) this.pm.setMessage(String(err.message || err), true);
       else this.toast(String(err.message || err), "err"); // (its panel was closed meanwhile)
       return;
@@ -137,8 +139,24 @@ const MIXIN = {
     }
     if (!res.ok) { this.collabRelease("pm"); return this.toast(res.error, "err"); }
     const params = res.result.params;
-    const spec = key === "edge_flange" && params.bend_line ? SPECS.sketched_flange : SPECS[key];
-    this.openPM(spec, { initial: spec.fromParams(params), edit: name });
+    const spec = key === "edge_flange" && params.bend_line ? SPECS.sketched_flange
+      : key === "insert_part" && params.mirror ? SPECS.mirror_part : SPECS[key];
+    this.openPM(spec, { initial: spec.fromParams(params), edit: name, file: f.type === "insert_part" ? params.path || "" : null });
+  },
+
+  // an inserted part's file is read again: at once when it was given on this computer, else the user picks it
+  async updateFromFile(name) {
+    if (this.editBlocked()) return; // (view only: ui.js)
+    const doc = this.docId();
+    try {
+      let r = await this.run("update_inserted_part", { name }, { document: doc });
+      if (r.result.needs === "part_file") {
+        const path = await this.askPath("open", "", [PART_FILES], `Update from File: choose ${r.result.file}`);
+        if (!path) return;
+        r = await this.run("update_inserted_part", { name, path }, { document: doc });
+      }
+      this.toast(r.result.changed ? `${escapeHtml(name)} is updated from its file` : `${escapeHtml(name)} is up to date: its shape is the same`);
+    } catch { /* toast already shown */ }
   },
 
   cancelAll() {

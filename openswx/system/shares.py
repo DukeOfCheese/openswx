@@ -10,6 +10,7 @@ The user can also allow a share when asked (`shareask`): always (`<home>/shares_
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import re
@@ -19,7 +20,7 @@ from pathlib import Path
 
 LIMIT = 200  # shares remembered
 DEVICE = "a device path"  # what share_of says of a network-style path that names no plain host and share
-_MU = threading.Lock()
+_MU = threading.RLock()
 _seen: set[str] = set()  # (also when the list cannot be written)
 _now = threading.local()  # .shares: those of the files the command running on this thread was given (see `given`)
 # .once: those the user allowed for the document this thread works on (see `allowing`)
@@ -341,9 +342,131 @@ def note_parts(content, *files) -> None:
         if not isinstance(d, dict):
             continue
         for f in d.get("features") if isinstance(d.get("features"), list) else ():
-            if isinstance(f, dict) and f.get("type") == "insert_part" and isinstance(f.get("params"), dict):
+            if isinstance(f, dict) and f.get("type") == "insert_part" and isinstance(f.get("params"), dict) \
+                    and "stored_shape" not in f:  # (core/inserted.py: its file is not read)
                 note(f["params"].get("path"))
         todo += [c.get("part") for c in (d.get("components") if isinstance(d.get("components"), list) else ()) if isinstance(c, dict)]
+
+
+_INSERTED = 2000  # files of inserted parts remembered
+_inserted: set[str] = set()  # (also when the list cannot be written)
+
+
+def of_file(path) -> str:
+    """The part (or library feature) in the file `path`, for `inserted_key`."""
+    return f"file:{_file_key(str(path)) or os.path.normcase(os.path.abspath(ordinary(str(path))))}"
+
+
+def of_cloud(document_id: str) -> str:
+    """The cloud part `document_id`, for `inserted_key`."""
+    return f"cloud:{document_id}"
+
+
+def whose(doc) -> tuple[str, ...]:
+    """What the open part `doc` is, for `inserted_key`: the cloud part, the file it is saved in, and this open document
+    itself (which is not kept on disk). For a copy that `_stands_in` for another document, that one."""
+    from openswx.session import open_id
+    doc = doc.__dict__.get("_stands_in", doc)
+    c, file = getattr(doc, "_collab", None), getattr(doc, "path", None)
+    return (*([of_cloud(c.doc_id)] if c is not None and not getattr(c, "closed", True) else []),
+            *([of_file(file)] if file else []), f"open:{open_id(doc)}")
+
+
+def _part_mark(part: str) -> str:
+    return ("~" if part.startswith("open:") else "") + hashlib.sha256(part.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
+def inserted_key(part: str, feature, stored) -> str:
+    """The file `stored` in the inserted part with the id `feature` of `part` (one of `whose`), as it is remembered."""
+    return f"{_part_mark(part)}:{hashlib.sha256(json.dumps([feature, stored]).encode('utf-8', 'surrogatepass')).hexdigest()}"
+
+
+def _inserted_list() -> list[str]:
+    try:
+        d = json.loads(path().with_name("inserted_files.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [x for x in d if isinstance(x, str)][-_INSERTED:] if isinstance(d, list) else []
+
+
+def keep_inserted(keys) -> None:
+    """Remember that the user gave these files, for the inserted parts in their keys (`inserted_key`)."""
+    with _MU:
+        new = [k for k in dict.fromkeys(keys) if k not in _inserted]
+        _inserted.update(new)
+        new = [k for k in new if not k.startswith("~")]
+        if new:
+            old = [k for k in _inserted_list() if k not in new]
+            _write(path().with_name("inserted_files.json"), [*old, *new][-_INSERTED:])
+
+
+def note_inserted(parts, feature: str, stored: str) -> None:
+    """The user gave the file `stored` for the inserted part `feature` (its id) of the part that `parts` (`whose`) says:
+    it may be read for that one, and its shape stored, without asking, as long as the path stays the same. Kept as
+    hashes. Nothing is noted for an agent."""
+    from openswx.session import by_agent
+    if not by_agent():
+        keep_inserted([inserted_key(p, feature, stored) for p in parts])
+
+
+def gave_inserted(parts, feature, stored) -> bool:
+    """Whether the user gave the file `stored` for that inserted part on this computer (`note_inserted`)."""
+    keys = {inserted_key(p, feature, stored) for p in parts}
+    return not _inserted.isdisjoint(keys) or not keys.isdisjoint(_inserted_list())
+
+
+def same_inserted(was, *now: str) -> None:
+    """The part that `was` (`whose`) says is also `now`, after it was saved, renamed or put in the Cloud: the files the
+    user gave for it stay the user's."""
+    marks = {_part_mark(p) for p in was}
+    with _MU:
+        gave = [k.split(":", 1)[1] for k in dict.fromkeys([*_inserted_list(), *sorted(_inserted)]) if k.split(":", 1)[0] in marks]
+        keep_inserted([f"{_part_mark(p)}:{k}" for p in now for k in gave])
+
+
+def forget_inserted(parts) -> None:
+    """`parts` (`of_file`) are gone from where they were: what the user gave for them does not count for what comes there."""
+    marks = {_part_mark(p) for p in parts}
+
+    def of_them(key: str) -> bool:
+        return key.split(":", 1)[0] in marks
+    with _MU:
+        _inserted.difference_update([k for k in _inserted if of_them(k)])
+        kept = _inserted_list()
+        if any(map(of_them, kept)):
+            _write(path().with_name("inserted_files.json"), [k for k in kept if not of_them(k)])
+
+
+def saved_inserted(was, file) -> None:
+    """The part that `was` (`whose`) says was written to `file`: `same_inserted`, and no longer the part that was there."""
+    now = of_file(file)
+    with _MU:
+        if now not in was:
+            forget_inserted([now])
+        same_inserted(was, now)
+
+
+def _files_in(item) -> list[Path]:
+    """The parts and library features in the file or folder `item`. A link is none: the file is where it was."""
+    item = Path(item)
+    if not _inserted and not _inserted_list():
+        return []
+    found = [item] if not item.is_dir() else [
+        Path(at, n) for at, _, names in os.walk(item) for n in names if n.lower().endswith((".oswprt", ".oswlib"))]
+    return [f for f in found if not item.is_symlink() and not f.is_symlink()]
+
+
+def parts_at(item) -> list[str]:
+    """`of_file` for each part in the file or folder `item`, for `forget_inserted` once it is deleted."""
+    return [of_file(f) for f in _files_in(item)]
+
+
+def moved_inserted(old, new) -> None:
+    """The file or folder `old` is now at `new` (openswx moved it): what the user gave goes with the parts in it."""
+    moved = [(of_file(Path(old, f.relative_to(new))), f) for f in _files_in(new)]
+    for was, f in moved:
+        saved_inserted([was], f)
+    forget_inserted({was for was, _ in moved} - {of_file(f) for _, f in moved})
 
 
 def may_insert(stored) -> bool:

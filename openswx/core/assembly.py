@@ -27,7 +27,7 @@ from scipy.spatial.transform import Rotation
 
 from openswx.collab.ids import new_id  # (stdlib only: core does not need the collaboration extra)
 from openswx.core.document import FORMAT as PART_FORMAT
-from openswx.core import integrals, partnames, sources
+from openswx.core import inserted, integrals, partnames, sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.sources import Source
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
@@ -185,7 +185,7 @@ def _share_rebuild(doc: PartDocument, part: dict) -> None:
     component not linked to an open part has its own document): the part is then built once, not once per
     component. The steps are kept by content and copied on read, so either document can be edited."""
     steps = part.get("features")
-    if not isinstance(steps, list) or any(isinstance(f, dict) and f.get("type") in _READS_FILES for f in steps):
+    if not isinstance(steps, list) or any(isinstance(f, dict) and f.get("type") in _READS_FILES and inserted.KEY not in f for f in steps):
         return  # (nothing to share, or not ours to judge: load_dict reads it, or refuses it, as it is)
     key = hashlib.sha256(_json(part).encode("utf-8", "surrogatepass")).hexdigest()
     same = _BUILT.get(key)
@@ -2188,6 +2188,31 @@ class AssemblyDocument(sources.HasPath):
         self.status = self._mate_status(x0, free, idx, ents, residuals)
         self.revision += 1
         return self.status
+
+    def rebuild(self) -> dict:
+        """Build the parts that follow files (Insert Part) again, also those in subassemblies, each once, and solve the
+        mates. The parts do not count as changed: they name the same files."""
+        t0, errors, met = time.perf_counter(), {}, {}
+
+        def again(asm) -> bool:
+            """Whether a part of `asm` was built again; its mates are solved then."""
+            for d in [c.doc(asm.live_docs) for c in asm._all_components()]:
+                if id(d) in met:
+                    continue
+                met[id(d)] = False
+                if getattr(d, "kind", "part") == "assembly":
+                    met[id(d)] = again(d)
+                elif any(f["type"] in _READS_FILES and inserted.KEY not in f for f in d.features):
+                    dirty, met[id(d)] = d.dirty, True
+                    with shares.allowing(d.shares_once):
+                        errors.update((f"{k} in {d.name}", e) for k, e in d.rebuild()["errors"].items())
+                    d.dirty = dirty
+            new = asm is self or any(met.get(id(c.doc(asm.live_docs))) for c in asm._all_components())
+            if new:
+                asm._solve_again()
+            return new
+        again(self)
+        return {"seconds": round(time.perf_counter() - t0, 3), "errors": errors}
 
     def solve(self, hold: dict | None = None, hold_pose: dict | None = None) -> dict:
         """Solve the mates. hold: {component: rotvec} orientations kept while the rest solves (Rotate

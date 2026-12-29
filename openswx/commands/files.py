@@ -21,7 +21,7 @@ from typing import Literal
 
 from openswx.core import sources
 from openswx.core.document import DocumentError
-from openswx.system import shares
+from openswx.system import insertask, shares
 from openswx.session import APP, command
 from openswx.system.browser import child_env
 
@@ -91,6 +91,7 @@ def _moved(prov, found: list[tuple], old: Path | None, entry) -> None:
     new = prov.root.joinpath(*entry.path).resolve()
     if found:
         _follow_local(found, old, new)
+    shares.moved_inserted(old, prov.root.joinpath(*entry.path))  # (a link itself, not what it leads to)
     sources.moved(old, new)  # (the assemblies refer to their parts where they are now, open or not)
     _shown_again()
 
@@ -263,6 +264,10 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     the cloud assemblies. An agent's move never reads a file outside the agent workspace: a component whose
     file is outside it is made from the copy the assembly keeps.
 
+    The shape of an inserted part whose file the user has not chosen on this computer goes along only when they say so: the
+    answer is then {needs: "inserted_files", files: [{name, used}], message} and nothing was done. The user answers in the
+    openswx window; call this again then, with the same arguments.
+
     Cloud to Local copies, as files_copy does (the cloud part or assembly stays). A move that failed partway can be
     run again: what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state
     (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many
@@ -292,7 +297,8 @@ def files_copy(root: str, key: str, to_root: str, to_key: str | None = None,
     assembly. Offline or inside a batch the states come from what is kept on this computer; a state not there is
     listed as skipped ("not available: ...") and its components are placeholders.
     Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
-    local file stays; an openswx assembly (.oswasm), or a folder holding some, goes with every part and
+    local file stays (inserted files the user has not chosen here are asked about first, {needs: "inserted_files"}: see
+    files_move); an openswx assembly (.oswasm), or a folder holding some, goes with every part and
     subassembly it uses, each once, as files_move does it, without asking first and keeping every local file
     (open parts, the open assemblies copied, and the open documents those show go as they are on screen, unsaved
     changes included; nothing is saved). A file changed since an earlier copy put it in
@@ -347,6 +353,10 @@ def _across(root: str, key: str, to_root: str, to_key: str | None, *, move: bool
                 return out
             keep = confirm == "copy"
             cut = check.cut
+        with unlocked():
+            asks = transfer.files_to_ask(transfer.parts_in([entry]), within)
+            into = transfer.project_name(to_key) if asks else None
+        insertask.check(asks, without=True, project=into)
         return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep,
                                              within=within, accepted=users, since=since,
                                              accepted_cut=cut)).to_dict()
@@ -404,6 +414,10 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     changed = asmplan.listing(plan)["changed"]
     if changed:
         return {"needs": "changed_files", "moved": False, "changed": changed}
+    with unlocked():
+        asks = asmmove.files_to_ask(plan) + transfer.files_to_ask(loose, within)
+        into = transfer.project_name(to_key) if asks else None
+    insertask.check(asks, without=True, project=into)
     for d in unsaved:  # (confirmed: what is on screen is saved first, so the files that go hold it)
         d.save()  # (an assembly saves the changed documents it follows first)
         APP.version += 1

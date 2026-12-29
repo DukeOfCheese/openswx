@@ -396,6 +396,7 @@ def test_a_part_an_agent_opens_inserts_files_in_the_workspace_only(places, no_pa
 
 def test_an_agent_is_told_the_same_whether_a_file_outside_the_workspace_exists_or_not(places, no_parts):
     from openswx.core import advanced
+    from openswx.exchange.step import stamp
     ws, out = places
     _block(out / "a.oswprt", 20)
     seen = []
@@ -409,7 +410,7 @@ def test_an_agent_is_told_the_same_whether_a_file_outside_the_workspace_exists_o
     # and a body already read for the user is not handed out either
     _block(out / "a.oswprt", 20)
     f = out / "a.oswprt"
-    advanced._PART_CACHE[(str(f), f.stat().st_mtime)] = (object(), (), (), None)
+    advanced._PART_CACHE[(str(f), stamp(f))] = (object(), (), (), None)
     S.call("open_part", {"path": str(_with_insert(ws, f))})
     assert "outside the agent workspace" in _errors()[0]
 
@@ -592,6 +593,7 @@ def test_a_part_the_user_opened_keeps_rebuilding_for_an_agent(places, no_parts, 
     assert _seen_by_an_agent(how) == (whole, [])
     S.APP.doc.__dict__.pop("_rb_cache")  # (and with nothing kept)
     advanced._PART_CACHE.clear()
+    advanced._LAST.clear()
     assert _seen_by_an_agent(how) == (whole, [])
 
 

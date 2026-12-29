@@ -120,7 +120,7 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
         if why is not None:
             raise DocumentError(f"command {i + 1}: {why}")
     before = {n: (d, d.snapshot(), list(d._undo), list(d._redo), d.dirty, getattr(d, "path", None),
-                  getattr(d, "drawing_path", None), d.__dict__.get("stands_for")) for n, d in APP.documents.items()}
+                  getattr(d, "drawing_path", None), d.__dict__.get("stands_for"), getattr(d, "follows_files", None)) for n, d in APP.documents.items()}
     sources_back = sources.keep()
     active = APP.active
     results = []
@@ -158,13 +158,16 @@ def batch(commands: list[dict], atomic: bool = True) -> dict:
         if atomic:
             APP.documents.clear()
             sources_back()
-            for n, (d, was, undo, redo, dirty, path, drawing_path, stands) in before.items():
-                now = d.snapshot()
-                if now.text != was.text or now.sources != was.sources:
-                    d.restore(was)
+            for n, (d, was, undo, redo, dirty, path, drawing_path, stands, follows) in before.items():
+                if follows is not None:
+                    d.put_back(was, undo, redo, follows)
+                else:  # (an assembly)
+                    now = d.snapshot()
+                    if now.text != was.text or now.sources != was.sources:
+                        d.restore(was)
+                    d._undo[:], d._redo[:] = undo, redo  # (whole: a full list drops its oldest steps for new ones)
                 if stands is not None:
                     d.stands_for = stands
-                d._undo[:], d._redo[:] = undo, redo  # (whole: a full list drops its oldest steps for new ones)
                 d.dirty, d.path = dirty, path
                 if getattr(d, "drawing_path", None) != drawing_path:
                     from openswx.commands.document import _drawing_file

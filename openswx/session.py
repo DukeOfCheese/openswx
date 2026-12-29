@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from openswx.system import applog, jobs, shares
+from openswx.system import applog, insertask, jobs, shares
 from openswx.core import sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import FeatureError
@@ -247,6 +247,14 @@ ERRORS = (DocumentError, FeatureError, SketchError, ValueError, KeyError, OSErro
 
 class CommandError(RuntimeError):
     pass
+
+
+class Asks(CommandError):
+    """A command ends with a question for the user, before it did anything: `result` is its answer meanwhile (`needs`)."""
+
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.result = {**result, "message": message}
 
 
 def by_agent() -> bool:
@@ -478,7 +486,7 @@ class _Before:
         known = {id(s) for s in self.undo}
         taken = next((s for s in doc._undo if id(s) not in known), None)  # (the document just before the command)
         if taken is not None:
-            if json.dumps(doc.to_dict(), default=str) != json.dumps(snapshots.unpack(taken), default=str):
+            if json.dumps(snapshots.unpack(doc.snapshot()), default=str) != json.dumps(snapshots.unpack(taken), default=str):
                 doc.restore(taken)
         if self.counters is not None:
             doc.counters = self.counters
@@ -533,6 +541,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             outer = None if depth == 0 else True  # (a command called by a command is not the outermost)
             if outer is None:
                 APP.running[threading.get_ident()] = (fn.__name__, time.time())
+                insertask.begin(fn.__name__, by_agent(), open_id(APP.documents.get(APP.active)), bound.arguments)
             watch = None  # a document without unsaved changes: did this command change it? (see _mark_dirty)
             if mutates and outer is None and not getattr(_TL, "preview", False) and \
                     fn.__name__ not in ("recover_document", "discard_recovered", "activate_document", "open_component", "edit_in_context") and \
@@ -565,7 +574,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                     done, hooked = hooked, None
                     _hooks_after(done, True)
                 before = None  # (it went through)
-                asks = isinstance(result, dict) and result.get("needs") == "network_shares"  # (a question: nothing was done)
+                asks = isinstance(result, dict) and result.get("needs") in ("network_shares", "part_file")  # (a question: nothing was done)
                 if mutates and not asks and not getattr(_TL, "preview", False):
                     # still under the lock: once it is let go another client may switch documents, and this command
                     # would be written into the journal of the wrong one
@@ -584,6 +593,10 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                     _LOG.warning("%s (%s) failed after %.3f s: %s", fn.__name__, origin, time.perf_counter() - t0, exc,
                                  exc_info=True)
                 raise CommandError(_reason(fn.__name__, exc)) from exc
+            except Asks as exc:
+                if depth:
+                    raise
+                return exc.result  # (what the command began is put back below)
             except CommandError:
                 raise
             except jobs.Cancelled as exc:
@@ -604,6 +617,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                     _hooks_after(hooked, False)
                 _TL.depth = depth
                 if outer is None:
+                    insertask.done()
                     APP.running.pop(threading.get_ident(), None)
                 APP.lock.release()
             if mutates and outer is None and not getattr(_TL, "preview", False):
@@ -624,7 +638,7 @@ FILE_ARGS = {
     "export_file": ("path",), "create_drawing": ("path",), "export_drawing": ("path",), "insert_component": ("source",),
     "replace_component": ("source",), "motion_export": ("path",), "export_bom": ("path",), "import_dxf": ("path",),
     "export_sketch_dxf": ("path",), "export_flat_pattern_dxf": ("path",), "insert_part": ("path",),
-    "mirror_part": ("path",), "add_part_to_design_library": ("path",), "pack_and_go": ("folder", "zip_file"),
+    "mirror_part": ("path",), "update_inserted_part": ("path",), "add_part_to_design_library": ("path",), "pack_and_go": ("folder", "zip_file"),
     "pdm_set_vault": ("path",), "pdm_check_in": ("path",), "pdm_check_out": ("dest_dir",),
     "pdm_get_version": ("dest_dir",), "add_decal": ("image",), "export_edrawing": ("path",), "macro_stop": ("path",),
     "run_macro": ("path",), "cam_gcode": ("path",), "inspection_report": ("path",), "electrical_import_wires": ("path",),
@@ -773,8 +787,11 @@ def _journal(name: str, arguments) -> None:
 
 
 def _fingerprint(doc) -> str | None:
+    """What tells whether the document changed. Not from its journal, which gets a line for a command that changed nothing
+    (Rebuild), too."""
     try:
-        return hashlib.sha256(json.dumps(doc.to_dict(), default=str).encode("utf-8")).hexdigest()
+        content = {k: v for k, v in doc.to_dict().items() if k != "journal"}
+        return hashlib.sha256(json.dumps(content, default=str).encode("utf-8")).hexdigest()
     except Exception:  # noqa: BLE001 - a document that cannot be written out is reported when it is saved
         return None
 

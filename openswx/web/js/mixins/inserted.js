@@ -1,0 +1,119 @@
+// Two questions about the files of inserted parts:
+// - may the shape of a file that was not chosen on this computer go into a cloud part (the command returns the question,
+//   `needs`, and is made again after the answer; an AI agent's is kept by the server and a notice says so);
+// - what to do with a drive that answers slowly, asked by the same notice.
+// Names of files and drives come from documents somebody else made: text only, always escaped.
+
+import { escapeHtml } from "../propman.js";
+import { $ } from "../lib/dom.js";
+
+const NEEDS = "inserted_files";
+const name = (text) => `<bdi>${escapeHtml(text)}</bdi>`; // (as in shares.js)
+const folder = (path) => String(path || "").replace(/[^\\/]*$/, "");
+const names = (list) => list.slice(0, 5).map(name).join(", ") + (list.length > 5 ? ` and ${list.length - 5} more` : "");
+const drives = (list) => (list.length === 1 ? list[0].drive : `${list.length} drives`);
+
+const MIXIN = {
+  // Runs a command through `call()`. While its answer is this question the user is asked, and it is made again.
+  async askingFiles(call) {
+    for (;;) {
+      const res = await call();
+      if (!res.ok || res.result?.needs !== NEEDS || !res.result.id) return res;
+      const q = res.result, choice = await this.askInserted(q);
+      const told = await this.answerInserted(q.id, choice || "refuse");
+      if (!choice) return { ok: false, cancelled: true, error: "" };
+      if (!told.ok) return told;
+    }
+  },
+
+  answerInserted(id, answer) {
+    return this.api("/api/command", { name: "answer_inserted_files", args: { id, answer } });
+  },
+
+  // After any question that is open. Resolves with "upload", "without", "refuse" (an agent's), or null.
+  askInserted(q, { agent = false, back = null, send = null } = {}) {
+    const turn = (this.shareTurn || Promise.resolve()).then(() => {
+      if (agent && !this.insAsked.some((r) => r.id === q.id)) return null; // (gone while it waited its turn)
+      const one = q.files.length === 1, inside = q.files.some((f) => f.used.some((u) => !q.parts.includes(u)));
+      const body = `<p>${agent ? "An AI agent wants to store" : "This stores"} the shape of ${one ? "this file" : "these files"} ${q.project ? `in the project <b>${name(q.project)}</b> in the Cloud` : "in the Cloud"}, for everyone who can open the part. You have not chosen ${one ? "it" : "them"} on this computer:</p>
+        <ul class="ask-share">${q.files.map((f) => `<li><bdi class="ask-name">${escapeHtml(f.name)}</bdi>
+          <div class="ask-files">${folder(f.path) ? `in <bdi dir="ltr">${escapeHtml(folder(f.path))}</bdi><br>` : ""}used by ${names(f.used)}</div></li>`).join("")}</ul>
+        ${q.without ? `<p class="muted">Without ${one ? "it" : "them"}, ${names(q.parts)} ${q.parts.length === 1 ? "has" : "have"} no shape in the Cloud until you use Update from File.${inside ? " An inserted file that uses a file listed here stays out as a whole." : ""}</p>`
+          : `<p class="muted">The inserted file cannot be stored without ${one ? "it" : "them"}.</p>`}
+        <p class="muted">If you upload ${one ? "it" : "them"}, that counts for this part from now on, also in another project.</p>`;
+      return this.askBox({ title: "Shapes of files on this computer", body, id: agent ? q.id : null, back, send }, ({ button, answer, leave }) => {
+        button(one ? "Upload its shape" : "Upload their shapes", () => answer("upload"));
+        if (q.without) button(one ? "Go without it" : "Go without them", () => answer("without"));
+        if (agent) button("Refuse", () => answer("refuse"));
+        button(agent ? "Not now" : "Cancel", leave);
+      });
+    });
+    this.shareTurn = turn.catch(() => null);
+    return turn;
+  },
+
+  // the full list of what agents wait for, from the event stream or an answer
+  insertedRequests(list) {
+    this.insAsked = list;
+    this.closeAnswered();
+    this.drawNetNotice();
+  },
+
+  async reviewInserted(r, back) {
+    const send = async (answer) => {
+      const res = await this.answerInserted(r.id, answer);
+      if (!res.ok) {
+        const now = await this.api("/api/command", { name: "inserted_file_requests", args: {} });
+        if (now.ok) this.insertedRequests(now.result.requests);
+        if (this.insAsked.some((x) => x.id === r.id)) return res.error;
+        this.toast(res.error, "warn");
+        return null;
+      }
+      this.insertedRequests(res.result.requests);
+      this.toast(answer === "refuse" ? "Refused. The agent is told so if it asks again." : "The agent can go on");
+      return null;
+    };
+    await this.askInserted(r, { agent: true, back, send });
+  },
+
+  // What the notice says when no network share waits: { kind, text, buttons }, or null.
+  insertedNotice() {
+    const r = this.insAsked?.[0], slow = this.slowList?.find((d) => !d.check);
+    if (r) {
+      const more = r.files.length - 1;
+      return { kind: "inserted", text: `An AI agent wants to store the shape of <b>${name(r.files[0].name)}</b>${more ? ` and ${more} more file${more === 1 ? "" : "s"}` : ""} in the Cloud. It needs your answer.`,
+        buttons: [["Review", (back) => this.reviewInserted(this.insAsked[0], back)]] };
+    }
+    if (!slow) return null;
+    const choose = (check) => this.answerSlow([slow.drive], check);
+    return { kind: `slow ${slow.drive}`, text: `<b>${name(slow.drive)}</b> is slow: looking at the inserted files there took ${Number(slow.seconds).toFixed(1)} s. openswx does this on every change, to see whether they are newer.
+      With "Check only on Rebuild" it looks when you rebuild or it needs the file again. Until then a part uses the version read last, also if another part read it. To go back, click the drive in the status bar at the bottom.`,
+      buttons: [["Keep checking", () => choose("always")], ["Check only on Rebuild", () => choose("rebuild")]] };
+  },
+
+  // the drives that were slow and what the user chose for each, from the event stream or an answer
+  slowDrives(list) {
+    this.slowList = list;
+    const less = list.filter((d) => d.check === "rebuild"), b = $("#sb-slow");
+    b.classList.toggle("hidden", !less.length);
+    b.textContent = less.length ? `${drives(less)} ${less.length === 1 ? "is" : "are"} checked only on Rebuild` : "";
+    b.title = less.length ? `${less.map((d) => d.drive).join("\n")}\nUntil you rebuild, a part uses the version of an inserted file that was read last, also if another part read it. Click to check on every change again.` : "";
+    b.onclick = () => this.answerSlow(less.map((d) => d.drive), "always");
+    this.drawNetNotice();
+  },
+
+  async answerSlow(which, check) {
+    for (const drive of which) {
+      const r = await this.api("/api/command", { name: "answer_slow_drive", args: { drive, check } });
+      if (!r.ok) return this.toast(r.error, "err");
+      this.slowDrives(r.result.drives);
+    }
+    const what = which.length === 1 ? `<b>${name(which[0])}</b>` : `${which.length} drives`;
+    this.toast(check === "rebuild" ? `Inserted files on ${what} are checked only on Rebuild. Click the drive in the status bar to go back.`
+      : `Inserted files on ${what} are checked on every change`);
+  },
+};
+
+export function installInserted(App) {
+  Object.assign(App.prototype, MIXIN);
+}

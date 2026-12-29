@@ -25,7 +25,7 @@ from openswx import __version__
 from openswx import session as S
 from openswx.icons import sprite as icon_sprite
 from openswx.server.mesh_binary import encode_mesh
-from openswx.system import shareask
+from openswx.system import insertask, shareask, slowdrives
 
 _log = logging.getLogger("openswx.web")
 
@@ -295,7 +295,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         async def stream():
             last, last_collab = -1, 0
             users = _origin(request) == "ui" and not request.scope.get("openswx.view_only")  # (agents' requests: for the user only)
-            last_asked = -1 if users else 0  # (the first event has their list, also when it is empty)
+            last_asked = None  # (the first event has their lists, also when they are empty)
             sent: dict[str, dict[str, str]] = {}  # (per cloud document: each field as last sent on this stream)
             first = True
             if page:
@@ -309,7 +309,7 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                         break
                     # (read once: a change while the status below is awaited is the next event's, not lost)
                     version, rev = S.APP.version, collab_revision()
-                    asked = shareask.REVISION[0] if users else 0
+                    asked = (shareask.REVISION[0], insertask.REVISION[0], slowdrives.REVISION[0]) if users else None
                     if version != last or rev != last_collab or asked != last_asked:
                         entry = S.APP.log[-1] if S.APP.log else None
                         event = {"version": version, "last": entry}
@@ -320,6 +320,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                             first = False
                         if asked != last_asked:
                             event["network_requests"] = shareask.requests()
+                            event["inserted_requests"] = insertask.requests()
+                            event["slow_drives"] = slowdrives.listed()
                         last, last_collab, last_asked = version, rev, asked
                         yield f"data: {json.dumps(event, default=str)}\n\n"
                     await asyncio.sleep(0.05 if collab_live() else 0.15)  # (others' pointers: ~20 a second)

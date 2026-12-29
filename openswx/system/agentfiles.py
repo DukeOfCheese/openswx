@@ -79,7 +79,7 @@ NAMES = {"save_library_feature": "name", "drawing_save_sheet_format": "name"}
 # Commands whose file or path argument is only read, or names a sketch, a curve or a cloud folder.
 READS = frozenset({"add_decal", "add_reference_photo", "compare_documents", "electrical_import_wires", "import_dxf", "import_file",
                    "import_sw_configurations", "insert_component", "insert_part", "mirror_part", "open_part", "replace_component",
-                   "sketch_from_image", "delete_library_item", "curve_pattern", "cut_sweep", "sweep", "swept_surface",
+                   "sketch_from_image", "update_inserted_part", "delete_library_item", "curve_pattern", "cut_sweep", "sweep", "swept_surface",
                    "collab_new_assembly"})
 
 _COPIED = ("add_part_to_design_library", "pdm_check_in", "pdm_check_out", "pdm_get_version")  # (their file is read)

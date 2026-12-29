@@ -92,7 +92,7 @@ def digest() -> dict:
         c = client.client_for(doc)
         if isinstance(doc, AssemblyDocument) and c is not None:
             return asm_digest(doc, c)
-        live = client.plain(c.blobs.externalize(doc.to_dict(), full=True)) if c else client.plain(doc.to_dict())
+        live = client.plain(c.blobs.externalize(doc.to_dict(as_shared=True), full=True)) if c else client.plain(doc.to_dict())
         topo = doc.topology()
         names = sorted(str(f.get("name")) for f in topo["faces"]) + sorted(str(e.get("name")) for e in topo["edges"])
         st = c.status() if c else {}
@@ -115,7 +115,7 @@ def dump() -> dict:
     with S.APP.lock:
         c = _client()
         live = c._content() if c.KIND == "assembly" else client.plain(
-            c.blobs.externalize(S.APP.active_doc.to_dict(), full=True))
+            c.blobs.externalize(S.APP.active_doc.to_dict(as_shared=True), full=True))
         with c.mu:
             confirmed = c.engine.confirmed()
     from openswx.collab import protected

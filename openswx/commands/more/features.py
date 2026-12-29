@@ -4,8 +4,13 @@ from __future__ import annotations
 from typing import Literal
 
 from openswx.core.document import DocumentError
+from openswx.core.features import FeatureError
 from openswx.core.geom import defeature_shape
-from openswx.commands.support import _edge, _face, _feat, _given_file, _surfaces_left_out
+from openswx import session as _S
+from openswx.commands.support import (_edge, _face, _feat, _given_file, _note_inserted, _surfaces_left_out,
+                                      _warned)
+from openswx.core import inserted
+from openswx.system import shares, slowdrives
 from openswx.session import APP, Vec3, command
 
 
@@ -75,18 +80,76 @@ def fillet_xpert(edges: list[str], radius: float) -> dict:
 def insert_part(path: str, position: Vec3 | None = None, rotation_deg: Vec3 | None = None,
                 op: Literal["add", "cut"] = "add", merge: bool = True) -> dict:
     """Insert Part: bring another part file's body (.oswprt, STEP, Parasolid, .sldprt) into this part, linked
-    to the file (it updates on rebuild), placed by position and rotation (deg about X, Y, Z). Returns {feature, info,
-    model}, and a "warning" when files that a STEP file uses are not there."""
+    to the file, placed by position and rotation (deg about X, Y, Z). In a cloud part the shape itself is stored, so
+    everyone has it without the file; update_inserted_part reads the file again. A file that uses others which the user has
+    not chosen on this computer is not stored before they agree: {needs: "inserted_files", files, message} means that
+    nothing was done and the user is asked in the openswx window; call this again then. Returns {feature, info, model}, and a
+    "warning" when files that a STEP file uses are not there."""
     with _given_file(path) as file:
-        return _feat("insert_part", {"path": file, "position": position, "rotation": rotation_deg, "op": op, "merge": merge})
+        out = _feat("insert_part", {"path": file, "position": position, "rotation": rotation_deg, "op": op, "merge": merge})
+    _note_inserted(APP.doc.find(out["feature"]))
+    return out
 
 
 @command(category="features")
-def mirror_part(path: str, plane: str = "Right", position: Vec3 | None = None) -> dict:
+def mirror_part(path: str, plane: str = "Right", position: Vec3 | None = None,
+                rotation_deg: Vec3 | None = None) -> dict:
     """Mirror Part: a mirrored (opposite-hand) copy of another part file's body, about plane (Front / Top /
-    Right or a plane name), linked to the file."""
+    Right or a plane name), linked to the file, placed by position (mm) and rotation (deg about X, Y, Z). In a
+    cloud part the shape itself is stored, as insert_part does (and asks: {needs: "inserted_files"})."""
     with _given_file(path) as file:
-        return _feat("insert_part", {"path": file, "mirror": plane, "position": position, "merge": False})
+        out = _feat("insert_part", {"path": file, "mirror": plane, "position": position, "merge": False,
+                                    **({"rotation": rotation_deg} if rotation_deg else {})})
+    _note_inserted(APP.doc.find(out["feature"]))
+    return out
+
+
+@command(category="features")
+def update_inserted_part(name: str, path: str | None = None) -> dict:
+    """Update from File: read the file of an Insert Part or Mirror Part feature again, and keep its position, rotation,
+    mirror and options. In a cloud part this stores the new shape for everyone; a cloud part made with an older openswx,
+    where the shape is missing, is put right this way by whoever has the file. path: the file to read (default: the one
+    the feature names, which is only used when the user gave it on this computer; otherwise nothing is done and the
+    answer is {needs: "part_file", file: its name, message}: call again with path; {needs: "inserted_files"} is as for insert_part). Returns {feature, changed (False: the
+    shape was the same, and nothing was changed), model}, and a "warning" when files that a STEP file uses are not there."""
+    doc = APP.doc
+    feat = doc.find(name)
+    if feat["type"] != "insert_part":
+        raise DocumentError(f"{name} is not an inserted part: Update from File is for Insert Part and Mirror Part")
+    if getattr(_S._TL, "preview", False):
+        raise DocumentError("a preview never reads files: it cannot update an inserted part")
+    stored = feat["params"].get("path")
+    follows = doc.follows_files and inserted.KEY not in feat  # (a local part, which reads its file itself)
+    if path is None and not follows:
+        if not (shares.gave_inserted(shares.whose(doc), feat["id"], stored) and shares.may_read(stored)):
+            message = (f"Choose the file of {name} ({inserted.file_name(stored)}): it was not given on this computer for this "
+                       f"part, so openswx does not open it by itself.")
+            if getattr(_S._TL, "in_batch", False) or getattr(_S._TL, "macro_depth", None) is not None:
+                raise DocumentError(f"{message} Give it as path")
+            return {"needs": "part_file", "feature": name, "file": inserted.file_name(stored), "message": message}
+        path = stored
+        if _S.by_agent():
+            _S._check_workspace("insert_part", {"path": path})  # (as if named by the agent)
+    if follows and path in (None, stored):
+        with slowdrives.every_file():
+            changed = doc.read_inserted_again(name)
+    elif follows:
+        with _given_file(path) as file:
+            doc.edit_feature(name, {"path": file})
+        changed = True
+    else:
+        with _given_file(path) as file:
+            try:
+                shape = inserted.store(file, name, doc)
+            except FeatureError as exc:
+                raise DocumentError(str(exc)) from exc
+            changed = not (inserted.same(shape, feat.get(inserted.KEY)) and inserted.fits(feat))
+            if changed:
+                doc.edit_feature(name, {"path": file}, shape=shape)
+    feat = doc.find(name)
+    if path is not None and changed:
+        _note_inserted(feat)
+    return {"feature": name, "changed": changed, "model": doc.summary(), **_warned(feat)}
 
 
 @command(category="features")
@@ -119,4 +182,4 @@ def defeature(max_hole_diameter: float | None = None, max_fillet_radius: float |
 
 
 __all__ = ["flex", "deform", "freeform", "fillet_profile", "fillet_xpert", "insert_part",
-           "mirror_part", "cosmetic_thread", "defeature"]
+           "mirror_part", "update_inserted_part", "cosmetic_thread", "defeature"]

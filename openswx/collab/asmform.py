@@ -16,7 +16,7 @@ from collections.abc import Callable
 
 from openswx.collab import ids
 from openswx.collab.patch import PatchError, _walk, edit_list, edit_node
-from openswx.core import partnames, sources
+from openswx.core import inserted, partnames, sources
 from openswx.core.assembly import FORMAT, _pose_of, _usable_config, usable_mate
 from openswx.core.assembly import valid_ref as _valid
 from openswx.core.document import PartDocument
@@ -187,7 +187,7 @@ def fill(content: dict, state: Callable[[str, int], dict | None], why: Callable[
                     filled[(key, level)] = level_of(s, level + 1)
                 c["part"] = filled[(key, level)]
         else:
-            c["part"] = s
+            c["part"] = inserted.detached(s)  # (the files its inserted parts name are not followed)
         return c
 
     def level_of(cont: dict, level: int) -> dict:

@@ -24,6 +24,7 @@ async function waitForPass(gl, isCancelled) {
 }
 
 const $ = (s) => document.querySelector(s);
+export const PART_FILES = "openswx / STEP / Parasolid / SOLIDWORKS part (*.oswprt;*.step;*.stp;*.x_t;*.x_b;*.sldprt)";
 const vec = (s) => String(s ?? "").split(/[,\s]+/).filter(Boolean).map(Number);
 const vec3 = (s, d = null) => { const v = vec(s); return v.length === 3 && v.every((x) => !isNaN(x)) ? v : d; };
 const pts3 = (s) => String(s ?? "").split(/[;\n]+/).map((l) => vec(l)).filter((p) => p.length === 3 && p.every((x) => !isNaN(x)));
@@ -108,21 +109,22 @@ export const MORE_SPECS = {
     { key: "keep_part", type: "check", label: "Keep the part body", value: true }], (v) => ({ margin: v.margin, keep_part: !!v.keep_part })),
   insert_part: {
     title: "Insert Part", icon: "import", command: "insert_part", noPreview: true, // (previews never read files)
-    groups: [{ title: "Part", fields: [txt("path", "File (.oswprt, .step, .x_t, .sldprt)", "", { browse: ["openswx / STEP / Parasolid / SOLIDWORKS part (*.oswprt;*.step;*.stp;*.x_t;*.x_b;*.sldprt)"] })] },
+    groups: [{ title: "Part", fields: [txt("path", "File (.oswprt, .step, .x_t, .sldprt)", "", { browse: [PART_FILES] })] },
       { title: "Locate Part", fields: [txt("position", "Position x, y, z", "0, 0, 0"), txt("rotation", "Rotation x, y, z (°)", "0, 0, 0")] },
       { title: "Options", fields: [{ key: "op", type: "select", value: "add", options: [["add", "Add (merge)"], ["cut", "Cut from the body"]] },
         { key: "merge", type: "check", label: "Merge result", value: true }] }],
     args: (v) => ({ path: v.path, position: vec3(v.position, [0, 0, 0]), rotation_deg: vec3(v.rotation, [0, 0, 0]), op: v.op, merge: !!v.merge }),
     fromParams: (p) => ({ path: p.path, position: (p.position || [0, 0, 0]).join(", "), rotation: (p.rotation || [0, 0, 0]).join(", "), op: p.op || "add", merge: p.merge ?? true }),
-    message: "Pick a part file to bring in as a body (it updates when the file changes).",
+    message: "Pick a part file to bring in as a body. A local part follows the file; a cloud part stores the shape, and Update from File in the tree's menu reads the file again.",
   },
   mirror_part: {
     title: "Mirror Part", icon: "mirror", command: "mirror_part", noPreview: true, // (previews never read files)
-    groups: [{ title: "Part", fields: [txt("path", "File to mirror", "", { browse: ["openswx / STEP / Parasolid / SOLIDWORKS part (*.oswprt;*.step;*.stp;*.x_t;*.x_b;*.sldprt)"] }),
+    groups: [{ title: "Part", fields: [txt("path", "File to mirror", "", { browse: [PART_FILES] }),
       { key: "plane", type: "select", value: "Right", options: [["Right", "Right Plane (YZ)"], ["Front", "Front Plane (XY)"], ["Top", "Top Plane (XZ)"]] },
-      txt("position", "Position x, y, z", "0, 0, 0")] }],
-    args: (v) => ({ path: v.path, plane: v.plane, position: vec3(v.position, [0, 0, 0]) }),
-    message: "A mirrored (opposite-hand) copy of a part file, linked to it.",
+      txt("position", "Position x, y, z", "0, 0, 0"), txt("rotation", "Rotation x, y, z (°)", "0, 0, 0")] }],
+    args: (v) => ({ path: v.path, plane: v.plane, position: vec3(v.position, [0, 0, 0]), rotation_deg: vec3(v.rotation, [0, 0, 0]) }),
+    fromParams: (p) => ({ path: p.path, plane: p.mirror, position: (p.position || [0, 0, 0]).join(", "), rotation: (p.rotation || [0, 0, 0]).join(", ") }),
+    message: "A mirrored (opposite-hand) copy of a part file. A local part follows the file; a cloud part stores the shape.",
   },
   cosmetic_thread: {
     title: "Cosmetic Thread", icon: "thread", command: "cosmetic_thread",

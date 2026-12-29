@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import copy
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
+from openswx.core import inserted
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
 from openswx.session import APP, Vec2, command, confine
+from openswx.system import shares
 
 from .common import openswx_home, plain_name
 
@@ -43,7 +46,7 @@ def save_library_feature(name: str, features: list[str], description: str = "") 
                 picked.append(sk)
         if f["name"] not in picked:
             picked.append(f["name"])
-    feats = [copy.deepcopy(f) for f in doc.features if f["name"] in picked]
+    feats = [copy.deepcopy(f) for f in doc.to_dict()["features"] if f["name"] in picked]
     for f in feats:
         p = {k: v for k, v in f["params"].items() if k != "plane"}
         if _has_model_refs(p):
@@ -51,6 +54,7 @@ def save_library_feature(name: str, features: list[str], description: str = "") 
     path = _library_dir() / f"{plain_name(name)}.oswlib"
     path.write_text(json.dumps({"format": "openswx-library-feature", "name": name, "description": description,
                                 "units": doc.units, "features": feats}, indent=1), encoding="utf-8")
+    shares.saved_inserted(shares.whose(doc), path)
     return {"saved": str(path), "features": [f["name"] for f in feats]}
 
 
@@ -79,10 +83,12 @@ def add_part_to_design_library(path: str | None = None) -> dict:
     if path:
         dst = d / Path(path).name
         shutil.copyfile(path, dst)
+        shares.saved_inserted([shares.of_file(path)], dst)
     else:
         doc = APP.doc
         dst = d / f"{_file_name(doc.name)}.oswprt"
         dst.write_text(json.dumps(doc.to_dict(), indent=1), encoding="utf-8")
+        shares.saved_inserted(shares.whose(doc), dst)
     return {"added": str(dst)}
 
 
@@ -92,8 +98,17 @@ def delete_library_item(path: str) -> dict:
     p = Path(path).resolve()
     if _library_dir().resolve() not in p.parents:
         raise DocumentError("that file is not in the Design Library")
+    gone = shares.parts_at(p)
     p.unlink()
+    shares.forget_inserted(gone)
     return {"deleted": str(p)}
+
+
+def _stored_shape(f: dict) -> list | None:
+    """The shape stored with an inserted part of a library feature, or None when it follows its file."""
+    if inserted.KEY in f and not inserted.holds(f):
+        raise DocumentError(f"{f['name']}: {inserted.not_stored(f['params'].get('path'))}")
+    return f.get(inserted.KEY)
 
 
 @command(category="library")
@@ -121,7 +136,8 @@ def insert_library_feature(name: str, plane: str | dict = "Top", offset: Vec2 | 
         if isinstance(v, list):
             return [remap(x) for x in v]
         return v
-    added = []
+    added, mine, here = [], shares.of_file(path), shares.whose(doc)
+    shares.same_inserted([mine], *here)
     for f in data["features"]:
         p = remap(copy.deepcopy(f["params"]))
         if f["type"] == "sketch":
@@ -132,7 +148,11 @@ def insert_library_feature(name: str, plane: str | dict = "Top", offset: Vec2 | 
                 xy = pt["xy"] if isinstance(pt, dict) else pt  # (a library feature saved before part format 2: [x, y])
                 xy[0] += dx
                 xy[1] += dy
-        doc.add_feature(f["type"], p, name=rename[f["name"]])
+        gave = inserted.inserted(f) and shares.gave_inserted([mine], f.get("id"), p.get("path"))
+        with inserted.giving(p["path"]) if gave else nullcontext():  # (the user inserted this file, then saved the feature)
+            new = doc.add_feature(f["type"], p, name=rename[f["name"]], shape=_stored_shape(f))
+        if gave:
+            shares.keep_inserted([shares.inserted_key(x, new["id"], p["path"]) for x in here])
         added.append(rename[f["name"]])
     return {"inserted": added, "model": doc.summary()}
 
