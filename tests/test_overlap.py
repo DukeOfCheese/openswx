@@ -142,7 +142,8 @@ def test_state_is_of_one_moment(monkeypatch):
     """Another client switches documents between the two halves of GET /api/state."""
     block("A"), block("B")
     switch = Meanwhile(lambda: S.call("activate_document", {"name": "A"}))
-    before(monkeypatch, S, "list_documents", switch)
+    entry = S.COMMANDS["list_documents"]
+    monkeypatch.setitem(S.COMMANDS, "list_documents", {**entry, "fn": lambda: (switch(), entry["fn"]())[1]})
     with TestClient(create_app(mount_mcp=False, token=None), base_url=URL) as c:
         st = c.get("/api/state").json()
     switch.end()

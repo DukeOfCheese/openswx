@@ -11,7 +11,7 @@ from openswx.commands.support import OTHER_SHOWN
 from openswx.core import integrals, partnames
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
-from openswx.session import APP, command
+from openswx.session import APP, command, confine
 
 __all__ = ["build_guide", "build_files"]
 
@@ -208,6 +208,8 @@ def build_files(folder: str, bed: list[float] | None = None) -> dict:
     from openswx.system import safefile
     guide, parts = _guide(APP.active_doc, bed)
     out = Path(folder)
+    for listed in ("parts.csv", "BUILD.md"):
+        confine("build_files", out / listed)  # (it may be a link that leads elsewhere)
     out.mkdir(parents=True, exist_ok=True)
     files, failed, used = [], [], set()
     for row, p in zip(guide["parts"], parts):
@@ -224,6 +226,7 @@ def build_files(folder: str, bed: list[float] | None = None) -> dict:
         for ext, write in jobs:
             path = out / f"{name}{ext}"
             try:
+                confine("build_files", path)
                 if said := write(path):
                     guide["warnings"].append(f"{path.name}: {said}")
                 row["files"].append(path.name)

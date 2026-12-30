@@ -71,7 +71,24 @@ formats or commands; files are migrated automatically and the change is listed h
 - **Rebuild** works in an assembly: it looks again at the inserted files of its parts. It no longer marks a saved part or
   assembly as changed when nothing in it changed.
 - A file opened or imported in the browser is sent as it is and written to disk as it arrives, so a large file takes much less memory.
+- **An AI agent asks you before anything of this computer goes into the Cloud**: when it copies, moves or shares a part, an assembly
+  or a folder, or puts a file into a cloud part. One question in the window says what goes, to which project on which server and which files go
+  to the recycle bin. You allow or refuse. A yes is for that one time, that server and the files as they are then: if more would go, or one
+  of them changed, it asks again. If you sign in to another server meanwhile, the request stops. After a no, the agent cannot ask for the same files again until they change. Agents cannot do
+  this inside a batch. While such a request of an agent runs, agents cannot change documents, write files or sign in or out; you can go on
+  working. What you do yourself asks nothing new.
 - While an agent workspace is set, agents cannot send files to `/api/upload`.
+- While an agent workspace is set, an agent saves only inside it. Of a document that you have open from another folder it
+  can save a copy in the workspace; the document stays open with its own file and its unsaved changes until you save it, also
+  with "Save local parts automatically" on. When an agent saves an assembly, parts from other folders are not written, and
+  the result names those with unsaved changes. Checking out from the vault and saving a macro need a folder in the
+  workspace, items in the Design Library, sheet formats and custom materials can be added but not replaced, and recovered documents from other
+  folders are left to you.
+- A part from another folder that an agent changed is left for you to save or close. Its tab's tooltip says that it is not saved
+  automatically. openswx asks about it when you close the window, also with "Ask before closing the window with unsaved
+  changes" off, and Quit in the tray keeps a recovery copy.
+- A damaged record in the vault no longer stops the list, a search or Where Used: they leave that file out and name it. An agent
+  with a workspace does not follow a link that leads out of the vault.
 - Large assemblies orbit, highlight and select much faster, and use less graphics memory. Dragging a component, motion,
   zebra stripes, analysis colours and the section view are faster in them too.
 - The copies of a part in an assembly share one display mesh, also after they are moved or turned, so an assembly with

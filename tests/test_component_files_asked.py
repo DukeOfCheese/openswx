@@ -28,7 +28,7 @@ from test_files_asm_move import serve  # noqa: E402
 from test_files_asm_plan import put_in  # noqa: E402
 from test_files_transfer import docs, events, net, server, trash  # noqa: E402, F401
 from test_inserted_files_asked import _nothing_asked_before, agent, received, shapes, ui  # noqa: E402, F401
-from test_inserted_shapes import asked, cube_file, host, insert  # noqa: E402, F401
+from test_inserted_shapes import asked, cube_file, host, insert, let  # noqa: E402, F401
 
 SECRET, COPY = 33.125, 7.0  # mm: the sides of the file here and of the copy in the assembly
 
@@ -424,7 +424,7 @@ def test_an_agent_waits_for_the_user(server, trash, docs, events, monkeypatch, s
         monkeypatch.setattr(shares, "_parts", set())
         monkeypatch.setenv("OPENSWX_WORKSPACE", str(docs))
     if workspace and how == "copy":  # (the file is not read for it: the copy goes, as before)
-        assert "needs" not in go(agent) and list(depths(server).values()) == [COPY]
+        assert "needs" not in let(lambda: go(agent)) and list(depths(server).values()) == [COPY]
         return
     q = go(agent)
     assert q["needs"] == "inserted_files" and q["waiting_for"] == "user" and names(q) == ["Secret.oswprt"]
@@ -884,8 +884,8 @@ def test_a_file_outside_the_workspace_is_the_copy_in_the_file(server, trash, doc
         answer_it(q)
         out = agent("collab_enable", project="p1")
     else:
-        out = agent("collab_enable", project="p1") if how == "share" else copy_of(who=agent) if how == "copy" else \
-            mv(agent, "copy" if how == "keep" else "move")
+        out = let(lambda: agent("collab_enable", project="p1") if how == "share" else copy_of(who=agent) if how == "copy" else
+                  mv(agent, "copy" if how == "keep" else "move"))
     assert "needs" not in out and list(depths(server).values()) == [COPY]
     assert secret.read_bytes() == was and part.dirty == dirty
     assert "Bolt-1 in Rig" in out["warning"]
@@ -908,7 +908,7 @@ def test_a_subassembly_outside_the_workspace_is_the_copy_in_the_file(server, tra
     ui("move_component", name="Bolt-1", position=[1, 2, 3])
     was = sub.read_bytes(), secret.read_bytes()
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(docs))
-    out = mv(agent, confirm)
+    out = let(lambda: mv(agent, confirm))
     assert "needs" not in out and not out["failed"] and list(depths(server).values()) == [COPY]
     assert (sub.read_bytes(), secret.read_bytes()) == was
     assert all(S.APP.documents[n].dirty for n in ("Sub", "Secret"))
@@ -923,7 +923,7 @@ def test_a_file_outside_the_workspace_that_has_no_copy(server, trash, docs, secr
     ui("open_part", path=str(asm))
     ui("insert_component", source=str(other))
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
-    out = agent("collab_enable", project="p1")
+    out = let(lambda: agent("collab_enable", project="p1"))
     assert sorted(depths(server).values(), key=str) == [3.0, None] and "Other-1 in Rig has no shape" in out["warning"]
 
 

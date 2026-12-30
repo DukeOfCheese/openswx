@@ -223,6 +223,15 @@ def test_the_close_prompt_says_autosave_writes_a_local_part_anyway(page, tmp_pat
         assert "Save local parts automatically is on" in body and "are lost" not in body
         page.click("#modal-box .mb-foot button:has-text('Cancel')")
         page.wait_for_function(MODAL_HIDDEN)
+        # (a part that waits for the user's own Save, list_documents' not_autosaved, is not written)
+        assert "Not saved automatically" not in page.get_attribute(TAB.format("Washer"), "title")
+        page.evaluate("window.app.docs.documents.find((d) => d.name === 'Washer').not_autosaved = true; window.app.renderDocTabs()")
+        assert "Not saved automatically: an AI agent changed it." in page.get_attribute(TAB.format("Washer"), "title")
+        page.click(TAB.format("Washer") + " .dt-close")
+        page.wait_for_function(MODAL_SHOWN)
+        assert "If you don't save, your changes are lost." in page.inner_text("#modal-box .mb-body")
+        page.click("#modal-box .mb-foot button:has-text('Cancel')")
+        page.wait_for_function(MODAL_HIDDEN)
     finally:
         page.evaluate("T.run('set_settings', {values: {autosave_local: false}})")
     page.click(TAB.format("Washer") + " .dt-close")

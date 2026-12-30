@@ -270,6 +270,11 @@ async def main():
 
                     await call("new_part", name="MountingPlate", pause=150, think="Sharing it with the team...")
                     shared = await call("collab_enable", project="Brackets", pause=150, show="project = Brackets")
+                    if shared.get("needs") == "inserted_files":  # (the user is asked in the window, and allows it)
+                        [asked] = command(base, TOKEN, "inserted_file_requests")["requests"]
+                        command(base, TOKEN, "answer_inserted_files", id=asked["id"], answer="upload")
+                        await page.wait_for_function("!window.app.insAsked?.length")
+                        shared = await call("collab_enable", project="Brackets", pause=150, show=False)
                     joining = [asyncio.ensure_future(m.do("collab_open", document_id=shared["document_id"])) for m in (sam, maya)]
                     await page.evaluate("CHAT.thinkText('Sketching the base plate...'); window.app.showTask('people');"
                                         "DEMO.cc('Claude shares it with the team, and Sam and Maya join.')")

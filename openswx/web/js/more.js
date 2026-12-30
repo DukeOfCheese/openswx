@@ -832,6 +832,7 @@ const MIXIN = {
     this.modal("PDM Vault", `<div class="field"><label>Vault folder</label><div style="display:flex;gap:6px"><input id="pdv" value="${escapeHtml(all.vault)}" style="flex:1"><button class="btn" id="pdvs">Set</button></div></div>
       <div style="display:flex;gap:6px;margin:6px 0"><input id="pdq" placeholder="Search name, comments, properties" value="${escapeHtml(filter)}" style="flex:1"><button class="btn" id="pdqs">Search</button></div>
       <div style="overflow-x:auto"><table class="dw-bom"><tr><th>File</th><th>Ver</th><th>Rev</th><th>State</th><th>Checked out</th><th>Modified</th><th></th></tr>${rows || "<tr><td colspan=7>No files.</td></tr>"}</table></div>
+      ${all.not_read ? `<p class="muted">Left out, as their records in the vault cannot be read: ${escapeHtml(all.not_read.join(", "))}</p>` : ""}
       <h4>Check In the active document</h4><div style="display:flex;gap:6px;flex-wrap:wrap"><input id="pdc" placeholder="Comment" style="flex:1"><label class="pm-check"><input id="pdk" type="checkbox"> Keep checked out</label><button class="btn primary" id="pdci">Check In</button></div>`, null, "folder", { document: doc });
     const again = () => this.pdmDialog(filter, doc);
     $("#pdvs").onclick = async () => { await this.run("pdm_set_vault", { path: $("#pdv").value }).catch(() => {}); this.pdmDialog("", doc); };

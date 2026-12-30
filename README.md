@@ -223,7 +223,11 @@ What an agent sees and can do:
 - **Tool hints.** Each tool carries MCP annotations (read-only, destructive) so clients can ask before
   saving over or deleting something.
 - **Limits you can set.** `--workspace DIR` (or `OPENSWX_WORKSPACE`) confines agents' file reads and writes to
-  one folder (the Home file browser's Local files and Sync issue files included); while it is set, agents cannot send files to `/api/upload`. `--share` prints a separate view-only link for people watching. The rules are in
+  one folder (the Home file browser's Local files and Sync issue files included); while it is set, agents cannot send files to `/api/upload`.
+  An agent saves only there too: of a document you have open from another folder it can save a copy in the workspace, and
+  your file waits for your own Save. With or without a workspace, an agent that wants to copy, move or share something of this computer into
+  the Cloud, or put a file into a cloud part, waits for your answer: a question in the window says what goes, where to, and
+  which files go to the recycle bin. Your yes is for that one time, and for those files as they are then. `--share` prints a separate view-only link for people watching. The rules are in
   [`openswx/server/security.py`](https://github.com/DukeOfCheese/openswx/blob/main/openswx/server/security.py).
 - **Your own tools.** A Python package can add commands and file formats through the `openswx.plugins` entry
   point: commands become MCP tools in the `plugins` toolset, and a format opens and exports everywhere the built-in
@@ -326,7 +330,7 @@ Roles decide who can do what: an organisation has owners, admins and members, an
 the role of owner, editor or viewer (a viewer follows along but cannot change the part). Invitations go by
 email or by a code.
 
-Agents take part too. An agent connected to your openswx edits the cloud part you have open the way you do,
+Agents take part too. When one wants to take something of this computer into the Cloud, openswx asks you first. An agent connected to your openswx edits the cloud part you have open the way you do,
 so its changes reach everyone live, and the `collab` toolset gives it the same commands as the menus: open
 cloud parts and assemblies, see who is in them, read the history, name versions, make cloud assemblies and
 take their parts' newer changes (`collab_new_assembly`, `collab_insertable`, `collab_fetch_state`,

@@ -82,7 +82,16 @@ READS = frozenset({"add_decal", "add_reference_photo", "compare_documents", "ele
                    "sketch_from_image", "update_inserted_part", "delete_library_item", "curve_pattern", "cut_sweep", "sweep", "swept_surface",
                    "collab_new_assembly"})
 
+# Commands that store what is in a file in the open document, and the argument that names it (Insert Part: core/inserted.py).
+INTO = {"import_file": "path", "import_dxf": "path", "import_sw_configurations": "path", "sketch_from_image": "path",
+        "add_reference_photo": "path", "add_decal": "image", "electrical_import_wires": "path", "insert_library_feature": "name"}
+
 _COPIED = ("add_part_to_design_library", "pdm_check_in", "pdm_check_out", "pdm_get_version")  # (their file is read)
+
+
+def writes(command: str) -> bool:
+    """Whether `command` writes a file."""
+    return command in WRITES or command in FOLDERS or command in NAMES
 
 
 def access(command: str, arg: str | None) -> str:
@@ -216,6 +225,26 @@ def check_places(command: str, args) -> None:
         real = _real(args[FOLDERS[command]])
         if _starts_by_itself(real):
             _refuse(command, f"files in {str(real)!r} are opened when the computer starts: choose another folder")
+
+
+def also_written(command: str, args) -> list[Path]:
+    """The files that `command` may write besides the one its argument names (its paths are whole by now): that name with the
+    ending the command adds, a file that goes with it, and the .zip of a folder. (A command that writes into a folder looks at each
+    name itself, `session.confine`.)"""
+    from openswx.system import safefile
+    out: list[Path] = []
+    if command in WRITES and WRITES[command][0] != "name" and command not in ("pdm_check_in", "add_part_to_design_library"):
+        arg, endings, _ = WRITES[command]
+        value = args.get(arg)
+        if isinstance(value, str) and Path(value).name:
+            for ending in (*(endings(args) if callable(endings) else endings), *((".bin",) if command == "export_file" else ())):
+                p = safefile.with_ext(value, ending)
+                out += [p] if ending != ".bin" else [Path(value).with_suffix(ending)]
+    folder = args.get(FOLDERS.get(command, ""))
+    if isinstance(folder, str) and folder:
+        if command == "export_handoff_pack" and args.get("zip_file", True):
+            out.append(Path(folder).parent / f"{Path(folder).name}.zip")
+    return out
 
 
 def renamed(old: str, new: str) -> None:

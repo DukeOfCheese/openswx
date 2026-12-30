@@ -482,7 +482,10 @@ def save_part(path: str | None = None) -> dict:
     path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no
     saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's
     view_only) is never saved over: without a path (or with its own) this is refused, and with another path it
-    writes a copy ("copy": true) and the open document stays the view-only one. Saving an assembly writes the changed
+    writes a copy ("copy": true) and the open document stays the view-only one. An agent with a workspace writes only in it:
+    for a document whose own file is elsewhere, saving without a path is refused and nothing is written, and a path in the
+    workspace writes a copy ("copy": true) while the open document keeps its file, its name and its unsaved changes. Parts of
+    an assembly whose files are elsewhere are not written either; the "warning" names those with unsaved changes. Saving an assembly writes the changed
     parts it shows to their own files, and a part that has none yet to one beside the assembly. Returns {"saved": path},
     with "parts" (those files, when there are any) and a "warning" that names each part whose changes its own file does
     not have (it was not loaded, or the assembly was recovered), and that is in a new file now. A part saved under another
@@ -522,6 +525,11 @@ def save_part(path: str | None = None) -> dict:
         kind = getattr(d, "kind", "part")
         raise DocumentError(f"{d.name} has never been saved to a file, so there is nowhere to save it: give the "
                             f"path argument (the file to write, e.g. {d.name}{'.oswasm' if kind == 'assembly' else '.oswprt'})")
+    if d.path and not _S.in_reach(d.path):  # (the user's: an agent with a workspace saves copies of it there)
+        if not path:
+            raise DocumentError(f"{d.name} has its own file outside the agent workspace, so nothing was written: give a path in "
+                                f"the workspace to save a copy there. The user can save {d.name} itself in openswx")
+        return _copied_there(d, path)
     if path and getattr(d, "_auto", False) and getattr(d, "kind", "part") == "part" and not d.features and not d.path:
         from openswx.system import safefile
         if safefile.with_ext(path, ".oswprt").exists():  # (the part made on demand when nothing is open)
@@ -539,6 +547,17 @@ def save_part(path: str | None = None) -> dict:
     said = [*wrote["changed"], *([left.format(Path(saved).name)] if left else [])]
     return {"saved": saved, **({"parts": wrote["files"]} if wrote["files"] else {}),
             **({"warning": " ".join(said)} if said else {})}
+
+
+def _copied_there(d, path: str) -> dict:
+    """Save a copy of the document `d` as it is shown, which stays open with its own file and unsaved changes."""
+    asm = getattr(d, "kind", "part") == "assembly"
+    saved = d.save_copy(path, as_shown=True) if asm else d.save_copy(path)
+    _recent(Path(saved))
+    shares.remember(saved)
+    names = sorted({s.own_name(APP.documents) for s in d._sources() if s.file and s.not_in_file(APP.documents)}) if asm else []
+    return {"saved": saved, "copy": True,
+            **({"warning": f"These parts have unsaved changes, so the copy holds them itself and does not follow their files: {', '.join(names)}."} if names else {})}
 
 
 def _left_behind(d) -> str | None:
@@ -582,7 +601,9 @@ def save_drawing_document(path: str | None = None) -> dict:
     """Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part /
     assembly file by a relative path (save the model first); opening it opens the model with this drawing. Without
     path it is written to the drawing's own file, else beside the model under its name. The file of another drawing
-    that was opened on this document is never written over."""
+    that was opened on this document is never written over. An agent with a workspace writes only in it: when the drawing
+    would go elsewhere nothing is written, and with a path in the workspace a drawing whose own file is elsewhere is
+    written as a copy ("copy": true)."""
     import os
     d = APP.active_doc
     if not getattr(d, "drawing", None) and d.body is None:  # (with a body, the automatic drawing can be saved as it is)
@@ -591,6 +612,11 @@ def save_drawing_document(path: str | None = None) -> dict:
         raise DocumentError("save the part / assembly first: the drawing refers to its file")
     model = Path(d.path).resolve()
     dp = _drawing_target(d, path)
+    if not _S.in_reach(dp):
+        raise DocumentError(f"the drawing of {d.name} goes to a file outside the agent workspace, so nothing was written: give a "
+                            f"path in the workspace")
+    own = getattr(d, "drawing_path", None)
+    copy = bool(own) and not _S.in_reach(own)
     try:
         ref = os.path.relpath(model, dp.parent)
     except ValueError:  # another drive: keep the full path
@@ -600,8 +626,9 @@ def save_drawing_document(path: str | None = None) -> dict:
         partnames.settle(d)
         partnames.keep_places(d, model.parent)
     safefile.write_text(dp, json.dumps({"format": "openswx-drawing", "version": 1, "model": ref, "drawing": d.drawing or {}}, indent=1))
-    d.drawing_path = str(dp)
-    return {"saved": str(dp), "model": str(model)}
+    if not copy:  # (else it stays the drawing of the user's own file)
+        d.drawing_path = str(dp)
+    return {"saved": str(dp), "model": str(model), **({"copy": True} if copy else {})}
 
 
 @command(mutates=False, category="document")
@@ -611,10 +638,14 @@ def list_documents() -> dict:
     when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open,
     also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this
     tab before it, whose file was read again or that became this cloud document), "kept_by" (only for a part without a
-    file of its own: the open assemblies that keep it as it is now when it is closed)}]}, in the order they were opened."""
+    file of its own: the open assemblies that keep it as it is now when it is closed), "not_autosaved" (only when true:
+    an agent changed a part outside its workspace, so the part's file is written only when the user saves it)}]}, in the
+    order they were opened."""
+    from openswx.system import autosave
     return {"active": APP.active, "documents": [
         {"name": n, "open_id": _S.open_id(d), "path": d.path, "dirty": d.dirty, "kind": getattr(d, "kind", "part"), "drawing": bool(getattr(d, "drawing_path", None)),
-         **({"replaces": _S.replaced(d)} if _S.replaced(d) else {}), **({"kept_by": k} if (k := sources.keep_it(APP.documents, d)) else {})}
+         **({"replaces": _S.replaced(d)} if _S.replaced(d) else {}), **({"kept_by": k} if (k := sources.keep_it(APP.documents, d)) else {}),
+         **({"not_autosaved": True} if autosave.held(d) else {})}
         for n, d in APP.documents.items()]}
 
 
@@ -652,10 +683,12 @@ def close_document(name: str | None = None) -> dict:
     """Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local
     parts automatically" on, a local part with a file is written before it closes, and an open assembly that uses a part
     without a file of its own keeps the part as it is. The active document stays active;
-    when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents
-    does."""
+    when it is the one closed, the last one used before it is (else the one beside it). A part outside the agent workspace
+    that an agent changed is closed by the user only, until they save it. Returns what list_documents does."""
     name = name or APP.active
     from openswx.system import autosave
+    if _S.by_agent() and autosave.waits_for_save(APP.documents.get(name)):
+        raise DocumentError(f"{name} has unsaved changes and its file is outside the agent workspace: the user has to save or close it")
     autosave.flush(APP, APP.documents.get(name))  # (a pending local autosave is written first; off: nothing)
     closed = APP.documents.get(name)
     APP.discard(name)
@@ -673,7 +706,9 @@ def import_file(path: str) -> dict:
     """Import a STEP (.step/.stp), IGES, BREP, Parasolid (.x_t/.x_b), SOLIDWORKS part (.sldprt, read natively),
     a closed triangle mesh (.stl, .3mf: becomes a faceted solid) or a file of a format a plugin added
     (list_file_formats shows them all) into the active part as an Imported feature. A STEP file that leaves parts to
-    other STEP files is read with those in its folder or below; a "warning" lists the ones that are not there."""
+    other STEP files is read with those in its folder or below; a "warning" lists the ones that are not there.
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     feat = _import_file(APP.doc, path)
     return {"feature": feat["name"], "model": APP.doc.summary(), **_warned(feat)}
 
@@ -1288,8 +1323,12 @@ def set_material(name: str, density_kg_m3: float | None = None, properties: dict
 def save_custom_material(name: str, properties: dict) -> dict:
     """Save a material to the user's Custom Materials library (kept across documents): density (kg/m^3)
     is required; elastic_modulus, poisson, yield_strength, tensile_strength, thermal_conductivity,
-    specific_heat, color optional."""
+    specific_heat, color optional. A custom material of that name is replaced, by the user only when agents have a
+    workspace."""
+    from openswx.core.materials import custom_materials
     from openswx.core.materials import save_custom_material as _save
+    if name.strip().lower() in {n.lower() for n in custom_materials()}:
+        _S.only_the_user("save_custom_material", f"there is a custom material {name.strip()!r} already, and an agent with a workspace may not replace it")
     try:
         return {"material": _save(name, properties)}
     except ValueError as exc:
@@ -1298,7 +1337,8 @@ def save_custom_material(name: str, properties: dict) -> dict:
 
 @command(category="document")
 def delete_custom_material(name: str) -> dict:
-    """Remove a material from the Custom Materials library."""
+    """Remove a material from the Custom Materials library. An agent with a workspace cannot: the user does it."""
+    _S.only_the_user("delete_custom_material", "an agent with a workspace may not delete a custom material")
     from openswx.core.materials import delete_custom_material as _del
     try:
         _del(name)

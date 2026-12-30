@@ -394,11 +394,12 @@ class PartDocument(sources.HasPath):
             raise DocumentError("no file path given")
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswprt")
+        sources.check_reach(p)
         data = {**self.to_dict(), "name": p.stem}  # (the name it has from now on, not the one it had)
         safefile.write_text(p, json.dumps(data, indent=1))
         shares.saved_inserted(shares.whose(self), p)
         was, self.path = self.path, str(p)
-        self.name, self.dirty, self._clean = p.stem, False, None
+        self.name, self.dirty, self._clean, self.changed_by_agent = p.stem, False, None, False
         sources.saved(self, was)
         return str(p)
 
@@ -406,6 +407,7 @@ class PartDocument(sources.HasPath):
         """Write the part to `path` (.oswprt) as a copy: the open document keeps its name, file and state."""
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswprt")
+        sources.check_reach(p)
         safefile.write_text(p, json.dumps({**self.to_dict(), "name": p.stem}, indent=1))
         shares.saved_inserted(shares.whose(self), p)
         return str(p)

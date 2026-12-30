@@ -355,7 +355,7 @@ def cancelled_while_it_waits(monkeypatch, name, args):
     """Run `name` as a job, cancelled once it waits for someone else's open; the job, ended."""
     waits, real = threading.Event(), cc._not_cancelled
     monkeypatch.setattr(cc, "_not_cancelled", lambda: (waits.set(), real())[1])
-    jid = S.call("start_job", {"name": name, "args": args})["id"]
+    jid = S.call("start_job", {"name": name, "args": args}, "ui")["id"]
     assert waits.wait(20), "it did not wait"
     assert S.call("cancel_job", {"id": jid})["cancel_requested"]
     jobs.wait(jid, 20)
@@ -594,7 +594,7 @@ def test_a_part_opened_from_the_cloud_while_it_is_being_shared(cloud, monkeypatc
     mock = httpx.MockTransport(handler)
     monkeypatch.setattr(auth, "shared", lambda u=None, tok=None: contextlib.nullcontext(
         httpx.Client(base_url=u or SERVER, transport=mock)))
-    out = S.call("collab_enable", {"project": "Rover", "name": "Block"})
+    out = S.call("collab_enable", {"project": "Rover", "name": "Block"}, "ui")
     seen[0].end()
     did = out["document_id"]
     assert out["opened_meanwhile"] and "stays a local part" in out["message"]
@@ -613,7 +613,7 @@ def test_a_part_opened_from_the_cloud_as_its_share_switches_over(cloud, monkeypa
         return real(cls, server, doc_id, meta, **kw)
     monkeypatch.setattr(D.DocClient, "open", classmethod(switch))
     cloud.net.on_attach = cloud.attached.append
-    out = S.call("collab_enable", {"project": "Rover"})
+    out = S.call("collab_enable", {"project": "Rover"}, "ui")
     assert opened[0].end()["document_id"] == out["document_id"]
     assert len(cloud.attached) == 1 and D.CLIENTS[out["document_id"]].doc is local
 

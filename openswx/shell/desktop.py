@@ -420,13 +420,32 @@ def integrate_title_bar(window, api) -> str:
     return api._chrome
 
 
-def unsaved_documents() -> list:
-    """Names of the open documents with unsaved changes. Empty while the splash shows: the session is then not
+def unsaved_documents(which=lambda doc: getattr(doc, "dirty", False)) -> list:
+    """Names of the open documents with unsaved changes (or of those that `which` is true for). Empty while the splash shows: the session is then not
     loaded, or still being imported (closing the window during start-up must not fail on a half-made module)."""
     app = getattr(sys.modules.get("openswx.session"), "APP", None)
     if app is None:
         return []
-    return [n for n, d in app.documents.items() if getattr(d, "dirty", False)]
+    return [n for n, d in list(app.documents.items()) if which(d)]
+
+
+_closing = {"asked": False, "unasked": False}  # whether the user said that the window may close; whether asking failed
+
+
+def may_close(window) -> bool:
+    """The window is about to close: ask about unsaved changes. With that question turned off, only about the parts that autosave
+    leaves to the user's own Save."""
+    from openswx.system import autosave, settings
+    dirty = unsaved_documents()
+    if dirty and not settings.get("confirm_close"):
+        dirty = unsaved_documents(autosave.held)
+    if not dirty:
+        return True
+    names = ", ".join(dirty[:5]) + (" ..." if len(dirty) > 5 else "")
+    _closing["unasked"] = False
+    goes = confirm_close(window, f"Close without saving the changes to {names}?")
+    _closing["asked"] = goes and not _closing["unasked"]
+    return goes
 
 
 def confirm_close(window, message: str) -> bool:
@@ -439,6 +458,7 @@ def confirm_close(window, message: str) -> bool:
             return bool(BrowserView.display_confirmation_dialog("Close", "Cancel", message))
         except Exception as exc:  # noqa: BLE001 - never hang the quit: close (autosave keeps a recovery copy)
             print(f"openswx: could not ask before closing ({exc})", file=sys.stderr)
+            _closing["unasked"] = True
             return True
     return bool(window.create_confirmation_dialog("openswx", message))
 
@@ -496,17 +516,7 @@ def run(port: int = 8765, file: str | None = None) -> int:
 
     window.events.shown += shown
 
-    def closing():  # unsaved changes: ask before the window goes (False keeps it open)
-        dirty = unsaved_documents()
-        if not dirty:
-            return True
-        from openswx.system import settings
-        if not settings.get("confirm_close"):
-            return True
-        names = ", ".join(dirty[:5]) + (" ..." if len(dirty) > 5 else "")
-        return confirm_close(window, f"Close without saving the changes to {names}?")
-
-    window.events.closing += closing
+    window.events.closing += lambda: may_close(window)  # (False keeps it open)
     servers = []
     gone = threading.Event()  # the window has closed: nothing may call into it any more (see window_control)
 
@@ -623,5 +633,5 @@ def run(port: int = 8765, file: str | None = None) -> int:
     from openswx import collab
     collab.shutdown()  # (cloud parts: stores closed, sockets closed)
     from openswx.system import recovery
-    recovery.clean_exit()  # (the window was closed by the user: nothing to recover next time)
+    recovery.clean_exit(asked=_closing["asked"])  # (the window was closed by the user: nothing to recover next time)
     return 0

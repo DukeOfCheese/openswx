@@ -24,7 +24,8 @@ from pathlib import Path
 HEARTBEAT = "alive"
 STALE = 180.0  # a session whose heartbeat is older than this is over, whatever its process id says now
 
-_state = {"dir": None, "thread": None, "written": {}, "version": -1, "stop": threading.Event(), "taken": 0, "kept": 0}
+_state = {"dir": None, "thread": None, "written": {}, "version": -1, "stop": threading.Event(), "taken": 0, "kept": 0,
+          "asked": False, "atexit": False}
 # The recovery folder and the state above change under this lock: a normal exit waits for a copy being written and
 # then removes it, and none is written after. The command lock is never taken while it is held (a caller may hold
 # the command lock already, as the tray's Quit does), so the two cannot deadlock.
@@ -97,8 +98,15 @@ def session_dir() -> Path:
             d.mkdir(parents=True, exist_ok=True)
             (d / HEARTBEAT).write_text(str(os.getpid()), encoding="ascii")
             _state["dir"] = d
-            atexit.register(clean_exit)
+            at_exit()
         return _state["dir"]
+
+
+def at_exit() -> None:
+    """Have `clean_exit` run when the process ends."""
+    if not _state["atexit"]:
+        _state["atexit"] = True
+        atexit.register(clean_exit)
 
 
 def _write(path: Path, text: str) -> None:
@@ -107,14 +115,14 @@ def _write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def save_now(app, stop: threading.Event | None = None) -> list[str]:
+def save_now(app, stop: threading.Event | None = None, which=None) -> list[str]:
     """Write every document with unsaved changes that differs from its last recovery copy; drop the copies of
     documents that were saved or closed since. Returns the names written. stop: the recovery thread's own signal;
-    once it is set nothing is written any more (the session has ended)."""
+    once it is set nothing is written any more (the session has ended). which: only the documents it is true for."""
     from openswx.session import open_id
     with app.lock:
         taken = _state["taken"] = _state["taken"] + 1
-        docs = [(n, doc) for n, doc in app.documents.items() if getattr(doc, "dirty", False)]
+        docs = [(n, doc) for n, doc in app.documents.items() if getattr(doc, "dirty", False) and (which is None or which(doc))]
         snaps = []
         for name, doc in docs:
             kind = getattr(doc, "kind", "part")
@@ -123,7 +131,8 @@ def save_now(app, stop: threading.Event | None = None) -> list[str]:
                 doc.live_docs = app.documents
                 data = doc.current_dict()
                 unsaved = [c.name for c in doc.components if c.ref is None and c.file and c.source.not_in_file(app.documents)]
-            snaps.append((open_id(doc), name, kind, getattr(doc, "path", None), json.dumps(data), unsaved))
+            snaps.append((open_id(doc), name, kind, getattr(doc, "path", None), json.dumps(data), unsaved,
+                          bool(getattr(doc, "changed_by_agent", False))))
     written, live = [], {s[0] for s in snaps}
     with _MU:
         if (stop is not None and stop.is_set()) or taken < _state["kept"]:
@@ -139,15 +148,15 @@ def save_now(app, stop: threading.Event | None = None) -> list[str]:
             except OSError:  # (held open by another program, on Windows: tried again with the next copies)
                 continue
             del copies[i]
-        for i, name, kind, path, text, unsaved in snaps:
-            digest = hashlib.sha256(json.dumps([name, path, text, unsaved]).encode("utf-8")).hexdigest()
+        for i, name, kind, path, text, unsaved, waits in snaps:
+            digest = hashlib.sha256(json.dumps([name, path, text, unsaved, waits]).encode("utf-8")).hexdigest()
             stem, was = copies.get(i) or (_stem(name, [s for s, _ in copies.values()]), None)
             if was == digest:
                 continue
             copies[i] = (stem, was)  # (its files are its own from now on, also when writing them fails half way)
             _write(d / f"{stem}.{'oswasm' if kind == 'assembly' else 'oswprt'}", text)
             _write(d / f"{stem}.json", json.dumps({"name": name, "kind": kind, "path": path, "saved": time.time(),
-                                                        **({"unsaved": unsaved} if unsaved else {})}))
+                                                        **({"unsaved": unsaved} if unsaved else {}), **({"changed_by_agent": True} if waits else {})}))
             copies[i] = (stem, digest)
             written.append(name)
     return written
@@ -180,15 +189,39 @@ def start(app) -> None:
             t.start()
 
 
-def clean_exit() -> None:
-    """The session ended normally: nothing of it needs recovering."""
+def clean_exit(asked: bool = False) -> None:
+    """The session ended normally: nothing of it needs recovering. Only a part that autosave leaves to the user's own Save keeps its
+    copy, unless the user was asked about it as the window closed (asked; that holds for the end of the process, too)."""
     _state["stop"].set()
+    _state["asked"] = _state["asked"] or asked
+    if not _state["asked"] and _keep_waiting():
+        return
     with _MU:
         d, _state["dir"] = _state["dir"], None
         _state["written"].clear()
         _state["thread"] = None
         if d is not None:
             shutil.rmtree(d, ignore_errors=True)
+
+
+def _keep_waiting() -> bool:
+    """Write the copies of the parts that wait for the user's Save, and no others: whether there are any."""
+    session = sys.modules.get("openswx.session")
+    app = getattr(session, "APP", None)
+    if app is None:
+        return False
+    from openswx.system import autosave
+    if not any(autosave.held(d) for d in list(app.documents.values())):
+        return False
+    if app.lock.acquire(timeout=autosave.EXIT_WAIT):  # (else a command never ends: the copies written before stay)
+        try:
+            save_now(app, which=autosave.held)
+        except OSError as exc:  # (the end goes on; the copies written before stay)
+            print(f"openswx: recovery copies not written ({exc})", file=sys.stderr)
+        finally:
+            app.lock.release()
+    _state["thread"] = None
+    return True
 
 
 def recovered() -> list[dict]:
@@ -218,6 +251,7 @@ def recovered() -> list[dict]:
                 if f.is_file():
                     out.append({"id": f"{d.name}/{m.stem}", "name": meta["name"], "kind": meta.get("kind", "part"),
                                 "path": meta.get("path"), "saved": meta.get("saved", 0.0), "file": str(f),
+                                "changed_by_agent": meta.get("changed_by_agent") is True,
                                 "unsaved": [n for n in un if isinstance(n, str)] if isinstance(un := meta.get("unsaved"), list) else []})
             except (OSError, ValueError, KeyError):
                 continue

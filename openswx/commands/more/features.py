@@ -81,9 +81,10 @@ def insert_part(path: str, position: Vec3 | None = None, rotation_deg: Vec3 | No
                 op: Literal["add", "cut"] = "add", merge: bool = True) -> dict:
     """Insert Part: bring another part file's body (.oswprt, STEP, Parasolid, .sldprt) into this part, linked
     to the file, placed by position and rotation (deg about X, Y, Z). In a cloud part the shape itself is stored, so
-    everyone has it without the file; update_inserted_part reads the file again. A file that uses others which the user has
-    not chosen on this computer is not stored before they agree: {needs: "inserted_files", files, message} means that
-    nothing was done and the user is asked in the openswx window; call this again then. Returns {feature, info, model}, and a
+    everyone has it without the file; update_inserted_part reads the file again. There an agent's file is asked about first,
+    and so is a file that uses others which the user has not chosen on this computer: {needs: "inserted_files", files,
+    message} means that nothing was done and the user is asked in the openswx window; call this again once they have
+    answered. Returns {feature, info, model}, and a
     "warning" when files that a STEP file uses are not there."""
     with _given_file(path) as file:
         out = _feat("insert_part", {"path": file, "position": position, "rotation": rotation_deg, "op": op, "merge": merge})

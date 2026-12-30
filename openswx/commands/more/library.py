@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from contextlib import nullcontext
 from pathlib import Path
 
 from openswx.core import inserted
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
-from openswx.session import APP, Vec2, command, confine
+from openswx.session import APP, Vec2, command, confine, only_the_user
 from openswx.system import shares
 
 from .common import openswx_home, plain_name
@@ -19,6 +20,14 @@ def _library_dir() -> Path:
     d = openswx_home() / "library"
     (d / "parts").mkdir(parents=True, exist_ok=True)
     return d
+
+
+def feature_file(name: str) -> Path:
+    """The file of the library feature `name`: a plain name, or a path as list_design_library gives them."""
+    path = Path(os.path.abspath(name)) if name.endswith(".oswlib") else _library_dir() / f"{plain_name(name)}.oswlib"
+    if _library_dir() not in path.parents:
+        confine("insert_library_feature", path, "library feature")
+    return path
 
 
 def _has_model_refs(v) -> bool:
@@ -32,10 +41,17 @@ def _has_model_refs(v) -> bool:
     return False
 
 
+def _new_item(name: str, path: Path) -> None:
+    """An agent with a workspace adds to the library, and replaces nothing there."""
+    if path.exists():
+        only_the_user(name, f"{path.name} is already in the Design Library, and an agent with a workspace may not replace it")
+
+
 @command(category="library")
 def save_library_feature(name: str, features: list[str], description: str = "") -> dict:
     """Save features (and the sketches they use) as a library feature in the Design Library, to insert into
-    other parts. Sketch-based features travel; features on model faces / edges (fillets...) cannot."""
+    other parts. Sketch-based features travel; features on model faces / edges (fillets...) cannot. An agent with a
+    workspace cannot replace an item that is there already."""
     from openswx.core.document import consumed_sketches
     doc = APP.doc
     picked: list[str] = []
@@ -52,6 +68,7 @@ def save_library_feature(name: str, features: list[str], description: str = "") 
         if _has_model_refs(p):
             raise DocumentError(f"{f['name']} uses faces or edges of this part; library features take sketch-based features")
     path = _library_dir() / f"{plain_name(name)}.oswlib"
+    _new_item("save_library_feature", path)
     path.write_text(json.dumps({"format": "openswx-library-feature", "name": name, "description": description,
                                 "units": doc.units, "features": feats}, indent=1), encoding="utf-8")
     shares.saved_inserted(shares.whose(doc), path)
@@ -77,16 +94,19 @@ def list_design_library() -> dict:
 
 @command(category="library")
 def add_part_to_design_library(path: str | None = None) -> dict:
-    """Add a part file (default: the active part, saved under its name) to the Design Library's parts."""
+    """Add a part file (default: the active part, saved under its name) to the Design Library's parts. An agent
+    with a workspace cannot replace one that is there already."""
     import shutil
     d = _library_dir() / "parts"
     if path:
         dst = d / Path(path).name
+        _new_item("add_part_to_design_library", dst)
         shutil.copyfile(path, dst)
         shares.saved_inserted([shares.of_file(path)], dst)
     else:
         doc = APP.doc
         dst = d / f"{_file_name(doc.name)}.oswprt"
+        _new_item("add_part_to_design_library", dst)
         dst.write_text(json.dumps(doc.to_dict(), indent=1), encoding="utf-8")
         shares.saved_inserted(shares.whose(doc), dst)
     return {"added": str(dst)}
@@ -94,10 +114,11 @@ def add_part_to_design_library(path: str | None = None) -> dict:
 
 @command(category="library")
 def delete_library_item(path: str) -> dict:
-    """Remove a library feature or part from the Design Library."""
+    """Remove a library feature or part from the Design Library (not for an agent with a workspace)."""
     p = Path(path).resolve()
     if _library_dir().resolve() not in p.parents:
         raise DocumentError("that file is not in the Design Library")
+    only_the_user("delete_library_item", "an agent with a workspace may not delete from the Design Library")
     gone = shares.parts_at(p)
     p.unlink()
     shares.forget_deleted(gone)
@@ -114,11 +135,11 @@ def _stored_shape(f: dict) -> list | None:
 @command(category="library")
 def insert_library_feature(name: str, plane: str | dict = "Top", offset: Vec2 | None = None) -> dict:
     """Insert a library feature into the active part: its sketches go on `plane` (a plane name or 'FaceN'),
-    moved by offset [x, y] in sketch coordinates; features are renamed to fit this part."""
+    moved by offset [x, y] in sketch coordinates; features are renamed to fit this part.
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     from openswx.commands.support import _plane_spec
-    path = Path(name) if name.endswith(".oswlib") else _library_dir() / f"{plain_name(name)}.oswlib"
-    if _library_dir() not in path.parents or ".." in path.parts:  # (list_design_library gives the paths in the library)
-        confine("insert_library_feature", path, "library feature")
+    path = feature_file(name)
     if not path.exists():
         raise DocumentError(f"no library feature {name!r}")
     data = json.loads(path.read_text(encoding="utf-8"))

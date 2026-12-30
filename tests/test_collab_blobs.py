@@ -53,6 +53,11 @@ def _home(tmp_path, monkeypatch):
     ids._forget()
 
 
+@pytest.fixture(autouse=True)
+def _by_the_user(monkeypatch):
+    monkeypatch.setattr(S._TL, "origin", "ui", raising=False)  # (an agent's import into a cloud part is asked about)
+
+
 def brep_file(tmp_path, n=30):
     """A BREP file of `n` boxes (30: an imported body of about 116,000 characters)."""
     from build123d import Box, Compound, Pos, export_brep

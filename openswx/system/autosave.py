@@ -20,6 +20,7 @@ it, and when it is closed or openswx exits. It is a second route to the same fil
   user still sees that the file does not have the changes.
 - Every part a command left with unsaved changes is scheduled, not only the active one (a command may change one
   part and end with another active).
+- A part outside the agent workspace that an agent changed is not written until the user saves it (`hold_changed`).
 - A view-only part (a newer format, a read-only file), a cloud part (its server keeps it), an assembly (saving one
   writes its component files too: Save, as before) and a part with no file yet are never written.
 Crash recovery (recovery.py) is unchanged and keeps running either way.
@@ -58,12 +59,71 @@ def eligible(doc) -> bool:
     from openswx import session
     if doc is None or getattr(doc, "kind", "part") != "part" or not getattr(doc, "path", None):
         return False
-    if not getattr(doc, "dirty", False):
+    if not getattr(doc, "dirty", False) or waits_for_save(doc):
         return False
     c = getattr(doc, "_collab", None)
     if c is not None and getattr(c, "closed", True) is False:
         return False  # (a cloud part: every change already goes to the server)
     return session.view_only(doc) is None
+
+
+def waits_for_save(doc) -> bool:
+    """Whether the unsaved changes of `doc` are only written when the user saves it (see `hold_changed`)."""
+    return bool(getattr(doc, "dirty", False) and getattr(doc, "changed_by_agent", False))
+
+
+def held(doc) -> bool:
+    """Whether autosave would write `doc`, but for that."""
+    return waits_for_save(doc) and enabled()
+
+
+def _look(doc, whole: bool) -> tuple:
+    """What tells whether a command changed `doc`. whole: by its content too (not every change of a property has another sign)."""
+    from openswx import session
+    return (doc.dirty, doc.revision, len(doc._undo), id(doc._undo[-1]) if doc._undo else None,
+            session._fingerprint(doc) if whole and doc.dirty else None)
+
+
+_running: list[list[list]] = []  # what `out_of_reach` gave, for the commands of agents that run now (command lock)
+
+
+def out_of_reach(app, active) -> list[list]:
+    """The open parts whose file the agent with a workspace that acts now may not write, each as it is (command lock held), until
+    `hold_changed`. active: the document its command is for."""
+    from openswx import session
+    far = [[d, _look(d, d is active), d is active] for d in app.documents.values()
+           if getattr(d, "kind", "part") == "part" and d.path and not session.in_reach(d.path)]
+    if far:
+        _running.append(far)
+    return far
+
+
+def hold_changed(before: list[list]) -> None:
+    """The agent's command is over: those of the parts `before` (`out_of_reach`) that it changed wait for the user's own Save
+    (PartDocument.save)."""
+    _running[:] = [far for far in _running if far is not before]
+    _hold(before)
+
+
+def _hold(far) -> None:
+    from openswx.system import recovery
+    for doc, was, whole in far:
+        if doc.dirty and not waits_for_save(doc) and _look(doc, whole) != was:
+            doc.changed_by_agent = True
+            recovery.at_exit()
+
+
+def user_begins() -> None:
+    """A command of the user begins while commands of agents that let go of the lock may be running: what is changed by now is theirs."""
+    for far in _running:
+        _hold(far)
+
+
+def user_done() -> None:
+    """That command is over, and nothing else ran meanwhile: what it changed is the user's."""
+    for far in _running:
+        for entry in far:
+            entry[1] = _look(entry[0], entry[2])
 
 
 def schedule(app, doc) -> None:

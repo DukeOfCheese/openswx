@@ -124,7 +124,7 @@ def _names_in(path: str) -> list[tuple[str, str, str]]:
     ext = os.path.splitext(path)[1].lower()
     out = []
     try:
-        if ext == ".oswprt":
+        if ext in (".oswprt", ".oswlib"):
             with open(path, "rb") as fh:
                 d = json.loads(fh.read().decode("utf-8"))
             for f in d["features"]:
@@ -148,16 +148,20 @@ def taken(path, feature, name: str, part: str, whose, given: bool = False, known
     give is not opened to see what it names, unless it is one of `known`, the files that are shown already. given: they
     gave `path` just now. A file inside another one counts as given when it was given for that one, too."""
     from openswx.core.advanced import _as_it_is
-    from openswx.system import shares
+    from openswx.system import insertask, shares
     from openswx.system.shareask import shown
     ours, asks, seen = set(), [], set()
     top = f"{shown(name)} in {shown(part)}"
     todo = [(path, feature, top, given, whose)]
     while todo:
         path, feature, used, given, of = todo.pop(0)
-        if not isinstance(path, str) or not isinstance(_as_it_is(shares.ordinary(path)), tuple):
-            continue  # (not there, or not to be read here: it gives nothing)
+        if not isinstance(path, str):
+            continue
         real = shares.ordinary(path)
+        now = _as_it_is(real)
+        insertask.along(real, now)
+        if not isinstance(now, tuple):
+            continue  # (not there, or not to be read here: it gives nothing)
         if given or shares.gave_inserted(of, feature, path):
             ours.add(real)
         else:
@@ -187,9 +191,12 @@ def store(path, name: str, doc) -> list[dict]:
     """The shape of the file `path` to store in the open part `doc` for the inserted part `name`, read now. The user is asked first when
     it takes files along that they did not give (session.Asks: nothing was done)."""
     from openswx.system import insertask, shares
-    whose, meta = shares.whose(doc), getattr(getattr(doc.__dict__.get("_stands_in", doc), "_collab", None), "meta", None) or {}
+    real = doc.__dict__.get("_stands_in", doc)
+    whose, meta = shares.whose(doc), getattr(getattr(real, "_collab", None), "meta", None) or {}
     ours, asks = taken(path, "", name, doc.name, whose, given=is_given(path))
-    insertask.check(asks, without=False, project=meta.get("project_name"))
+    goes = insertask.adding(real, list(dict.fromkeys([path, *sorted(ours), *(u["path"] for u in asks)]))) \
+        if isinstance(path, str) and getattr(real, "_collab", None) is not None else None
+    insertask.check(asks, without=False, project=meta.get("project_name"), goes=goes)
     try:
         return read(path, ours=ours, whose=whose)
     except NotAsked as exc:  # (a file that names others in a way that shows only as it is read)

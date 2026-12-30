@@ -163,6 +163,17 @@ touching the real document, the undo stack or the journal.
   `shares.same_inserted` carries it over when that part is saved, renamed or put in the Cloud; for a file that is replaced,
   moved away or deleted by openswx it is dropped (`saved_inserted`, `moved_inserted`, `forget_inserted`). `inserted.with_shapes`,
   which every way into the Cloud goes through, leaves out what has no answer.
+- **An agent's request into the Cloud.** `files_copy`, `files_move`, `collab_enable` and the commands that store a file in an open
+  cloud document (`agentfiles.INTO`, `inserted.store`) tell `insertask.check` what goes (`insertask.going`). For an agent it puts
+  that and the files without an answer into one question. A yes is kept for the request (command, active document, arguments) until it is made
+  again (`begin`), and counts when the kind, the server and the target are the same, nothing more goes or leaves than was listed, and all of it is as it
+  was (`stamp`: what an open document holds and its file's time and size, so opening or closing a file is no change). While the
+  request runs, `insertask.refused` turns away every command of an agent that changes or writes something, or changes the sign-in (`insertask.ACCOUNT`), once it has the command
+  lock, and the request does not begin while another such command is half done. So what was asked about is what is sent, but for
+  files that others change: `insertask.still` and `along` look at those again where they are read for the upload. The request sends to the server that
+  was asked about only: `commands_collab._server` takes the token from `insertask.token_for`, which stops the request when the user has
+  signed in to another one meanwhile. A no is kept for the kind, the server, the target and that list. When a command that puts a file into an open document
+  fails and changed nothing, its yes is given back (`done`). Not in a batch, and not for a script that has not said it is the user's.
 - **Component files from outside the assembly's folder.** The plan of an assembly on its way into the Cloud lists them
   (`asmplan.Outside`). `_Gather.asked_about` says which they are: files that are not in the folder of the assembly that is moved
   or copied, or below it. That folder also counts for the files of its subassemblies. A Local root is nobody's own folder, and
@@ -227,7 +238,12 @@ touching the real document, the undo stack or the journal.
   started with `--no-token`, checks origins, confines remote access unless `--allow-remote`, and supports a
   view-only share token that the server rejects non-query commands for. `OPENSWX_WORKSPACE` additionally
   confines agent file arguments (`session._check_workspace`), also in batches and jobs, and the files that documents
-  name (`shares.may_insert`). While it is set, `/api/upload` takes files from the user's page only. An open document is shared with the agent: parts used
+  name (`shares.may_insert`). `PartDocument.save` and `AssemblyDocument.save` (and their `save_copy`) ask `session.in_reach`,
+  so whatever saves a document for an agent writes only there; `save_part` then makes a copy of a document whose file is
+  elsewhere, `_save_parts` leaves such a part unsaved and says so, and `autosave.hold_changed` keeps what an agent changed in
+  one for the user's Save (its recovery copy says so too, `recovery.clean_exit` keeps that copy when nobody was asked, and
+  `desktop.may_close` always asks). Other files a command writes besides the one it is given are in `agentfiles.also_written`; a
+  default folder of openswx, and each file written into a folder it is given, goes through `session.confine`. While it is set, `/api/upload` takes files from the user's page only. An open document is shared with the agent: parts used
   in one that the user opened, put them into or edited are available to it.
 
 ## Collaboration

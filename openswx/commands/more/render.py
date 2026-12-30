@@ -56,7 +56,9 @@ def set_render_scene(scene: Literal["studio", "warehouse", "outdoor", "plain_whi
 @command(category="render")
 def add_decal(face: str, image: str, width: float = 20.0, rotation: float = 0.0, name: str | None = None) -> dict:
     """Decal: an image (PNG/JPEG file path or data: URL) on a face of the active part, centred on the face,
-    `width` mm wide and rotated by `rotation` degrees. Shown in the viewport and in renders."""
+    `width` mm wide and rotated by `rotation` degrees. Shown in the viewport and in renders.
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     import base64
     import mimetypes
     from openswx.core.geom import face_normal, interior_point, resolve_face

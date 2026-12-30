@@ -320,7 +320,9 @@ def sketch_intersection_curve(sketch: str) -> dict:
 def import_dxf(path: str, sketch: str | None = None, plane: str = "Front", scale: float = 1.0,
                offset: Vec2 | None = None) -> dict:
     """File > Open DXF into a sketch: LINE / CIRCLE / ARC / (LW)POLYLINE with bulges / SPLINE / ELLIPSE / POINT
-    from model space, into `sketch` (or a new sketch on `plane`), scaled and offset (mm)."""
+    from model space, into `sketch` (or a new sketch on `plane`), scaled and offset (mm).
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     from openswx.exchange.dxf_io import dwg_to_dxf, import_into_sketch
     if not Path(path).exists():
         raise FileNotFoundError(path)

@@ -66,7 +66,7 @@ from openswx.core.sources import edited
 from openswx.core.document import DocumentError
 from openswx.files import Entry
 from openswx.files.local import trash
-from openswx.system import shares
+from openswx.system import insertask, shares
 
 log = logging.getLogger(__name__)
 
@@ -1005,14 +1005,19 @@ def named_in(entries: list[Entry], within: Path | None = None, ending: str = PAR
     return out
 
 
-def project_name(target_key: str) -> str | None:
-    """The name of the project that `target_key` (a project or folder of the Cloud) is in, for a question."""
+def org_name(target_key: str) -> str | None:
+    """The name of the organisation that `target_key` is in, as for `project_name`."""
+    return project_name(target_key, 0)
+
+
+def project_name(target_key: str, which: int = 1) -> str | None:
+    """The name of the project (which=0: its organisation) that `target_key` (a project or folder of the Cloud) is in, for a question."""
     from openswx.files import cloud as cloud_mod
     cloud = cloud_mod.root()
     kind, _, ident = str(target_key).partition(":")
     if kind not in ("project", "folder"):
         return None  # (the move says what is wrong)
-    return cloud._project(ident if kind == "project" else cloud._project_of_folder(ident))[1].get("name")
+    return cloud._project(ident if kind == "project" else cloud._project_of_folder(ident))[which].get("name")
 
 
 def files_to_ask(parts: list[Path], within: Path | None = None) -> list[dict]:
@@ -1332,6 +1337,7 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
         said: list[str] = []
         with APP.lock:
             doc = _open_part(real)
+            insertask.still(real, doc)
         switched = None
         if doc is not None and not keep_local:  # (the open part becomes the cloud part)
             _, c = _cc().share_part(doc, project, name=real.stem, folder_id=fid, before_create=before,
@@ -1344,6 +1350,7 @@ def _move_part(result: TransferResult, server: str, real: Path, link: Path, proj
                     switched = doc
         else:
             with APP.lock:
+                insertask.still(real, doc)
                 content, sink = _cc().part_content(doc, said) if doc is not None else _file_content(real, said)
                 whose = shares.whose(doc) if doc is not None else [shares.of_file(real)]
             before(content)

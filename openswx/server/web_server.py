@@ -77,15 +77,15 @@ def _document(body) -> str | None:
     return wanted if isinstance(wanted, str) else None
 
 
-def _viewport_mesh() -> bytes:
-    """Keep one packed frame per open assembly across tab switches."""
+def _viewport_mesh(origin: str | None = None) -> bytes:
+    """Keep one packed frame per open assembly across tab switches. origin: whose request it is (`_origin`)."""
     with _at_rest():
         doc = S.APP.active_doc
         key = doc.mesh_key() if getattr(doc, "kind", "part") == "assembly" else None
         cached = getattr(doc, "_packed_mesh", None)
         if key is not None and cached and cached[0] == key:
             return cached[1]
-        mesh = S.get_mesh()
+        mesh = S.call("get_mesh", {}, origin)
     data = encode_mesh(mesh)
     # Publish the bytes together with the key captured under the lock. A subsequent edit
     # changes that key, even if it happened while the bytes were being packed.
@@ -207,9 +207,10 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             return {"ok": False, "error": f"no preview for {body.get('name')}"}
 
     @app.get("/api/state")
-    def state(include_volume: bool = True):
+    def state(req: Request, include_volume: bool = True):
         with _at_rest():  # (the model and the list of documents of one moment)
-            return {"version": S.APP.version, "model": S.get_model(include_volume=include_volume), "documents": S.list_documents()}
+            return {"version": S.APP.version, "model": S.call("get_model", {"include_volume": include_volume}, _origin(req)),
+                    "documents": S.call("list_documents", {}, _origin(req))}
 
     def collab_module():
         # Home can be importing the optional client on another thread when
@@ -251,13 +252,13 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
                                                        "document (details in the log)"}, status_code=400)
 
     @app.get("/api/mesh")
-    def mesh():
-        return S.get_mesh()
+    def mesh(req: Request):
+        return S.call("get_mesh", {}, _origin(req))
 
     @app.get("/api/mesh.bin")
-    def mesh_binary():
+    def mesh_binary(req: Request):
         """The same mesh as /api/mesh, with its big number arrays as little-endian typed-array buffers."""
-        return Response(_viewport_mesh(), media_type="application/octet-stream")
+        return Response(_viewport_mesh(_origin(req)), media_type="application/octet-stream")
 
     def collab_revision() -> int:
         mod = collab_module()
@@ -393,10 +394,13 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
             result = await asyncio.to_thread(S.call, cmd, {"path": str(tmp)}, _origin(req), document)
         except S.CommandError as exc:
             return refused(400, str(exc))
+        if mode == "import" and result.get("needs") == insertask.NEEDS:  # (an agent's, into a cloud part: it is imported from here later)
+            result = {**result, "path": str(tmp), "message": result["message"].replace(
+                "call the same command again", "call import_file with this path (the file is kept there)")}
         return {"ok": True, "result": result}
 
     @app.get("/api/download")
-    def download(format: str = "oswprt", document: str | None = None):
+    def download(req: Request, format: str = "oswprt", document: str | None = None):
         if format == "oswprt":
             with _at_rest(document):
                 doc = S.APP.doc
@@ -414,16 +418,16 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         with _at_rest(document):  # (the file is named after the document it is of)
             tmp = _temp_path(f"{S.APP.active_doc.name}.{ext}", f"model.{ext}")  # assemblies export too
             try:
-                said = S.export_file(str(tmp), format).get("warning")
+                said = S.call("export_file", {"path": str(tmp), "format": format}, _origin(req)).get("warning")
             except S.CommandError as exc:
                 raise HTTPException(400, str(exc)) from exc
         # (the page shows it: the body is the file itself)
         return FileResponse(tmp, filename=tmp.name, headers={"X-Openswx-Warning": quote(said)} if said else None)
 
     @app.get("/api/drawing")
-    def drawing(sheet: str = "A3", projection: str = "third", document: str | None = None):
+    def drawing(req: Request, sheet: str = "A3", projection: str = "third", document: str | None = None):
         try:
-            res = S.call("create_drawing", {"sheet": sheet, "projection": projection}, document=document)
+            res = S.call("create_drawing", {"sheet": sheet, "projection": projection}, _origin(req), document)
         except S.CommandError as exc:
             raise HTTPException(400, str(exc)) from exc
         return Response(res["svg"], media_type="image/svg+xml")
@@ -440,9 +444,9 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return FileResponse(tmp, filename=tmp.name, content_disposition_type="inline" if inline else "attachment")
 
     @app.get("/api/image")
-    def image(view: str = "isometric", width: int = 800, height: int = 600, document: str | None = None):
+    def image(req: Request, view: str = "isometric", width: int = 800, height: int = 600, document: str | None = None):
         with _at_rest(document):
-            res = S.get_view_image(view=view, width=width, height=height)
+            res = S.call("get_view_image", {"view": view, "width": width, "height": height}, _origin(req))
         return Response(base64.b64decode(res["png_base64"]), media_type="image/png")
 
     return app

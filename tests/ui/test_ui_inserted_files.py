@@ -266,7 +266,7 @@ def test_the_list_of_a_move_shows_each_path_and_what_goes_to_the_recycle_bin(pag
     assert spare.exists() is not folder and ("Spare" in depths(server)) is folder
 
 
-@pytest.mark.parametrize("label", ["Upload it", "Go without it"])
+@pytest.mark.parametrize("label", ["Allow", "Go without it"])
 def test_an_agents_move_asks_with_the_path_and_the_recycle_bin(page, web, server, docs, label):
     nut = cube_file(docs / "Private" / "Nut & co.oswprt", 3.5)
     rig(docs / "Jobs" / "Rig.oswasm", nut)
@@ -274,15 +274,55 @@ def test_an_agents_move_asks_with_the_path_and_the_recycle_bin(page, web, server
     said = agent(web, "files_move", **args)["result"]
     assert said["waiting_for"] == "user" and "Private" not in json.dumps(said) and server.contents == {}
     notice(page, "Review")
-    text = ask(page).inner_text()
-    assert "An AI agent wants to put this file into the project " in text and "You have not chosen it for this assembly on this computer" in text
-    assert "Nut & co.oswprt" in text and str(nut.parent) in text
-    assert "If you upload it, the file on this computer goes to the recycle bin." in text
+    box = ask(page)
+    text = box.inner_text()
+    assert "An AI agent wants to move Rig.oswasm and 1 more file to the project " in text and "You have not chosen this file on this computer" in text
+    assert "Nut & co.oswprt" in text and str(nut.parent) in text and "the copy stored in the assembly is used" in text
+    assert "These files on this computer go to the recycle bin:" in text
+    assert box.get_by_role("button").all_inner_texts() == ["Allow", "Go without it", "Refuse", "Not now"]
     press(page, label)
     page.locator("#ask").wait_for(state="hidden")
     assert "needs" not in agent(web, "files_move", **args)["result"]
-    up = label == "Upload it"
+    up = label == "Allow"
     assert list(depths(server).values()) == [3.5 if up else COPY] and nut.exists() is not up
+
+
+@pytest.mark.parametrize("label", ["Allow", "Refuse", "Not now"])
+def test_an_agent_wants_to_copy_a_part(page, web, server, docs, label):
+    nut = cube_file(docs / "Jobs" / "Nut & co.oswprt", 3.5)
+    args = {"root": "local", "key": "Jobs/Nut & co.oswprt", "to_root": "cloud", "to_key": "project:p1"}
+    assert agent(web, "files_copy", **args)["result"]["waiting_for"] == "user" and server.contents == {}
+    assert "An AI agent wants to copy Nut & co.oswprt to the project " in notice(page, "Review")
+    box = ask(page)
+    text = box.inner_text()
+    assert "An AI agent wants to copy Nut & co.oswprt to the project " in text and str(nut.parent) in text and "recycle bin" not in text
+    assert box.get_by_role("button").all_inner_texts() == ["Allow", "Refuse", "Not now"]
+    press(page, label)
+    page.locator("#ask").wait_for(state="hidden")
+    if label == "Refuse":
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            agent(web, "files_copy", **args)
+        assert b"the user refused" in refused.value.read() and page.locator("#net-notice:not(.quiet)").count() == 0
+    else:
+        assert ("needs" in agent(web, "files_copy", **args)["result"]) == (label == "Not now")
+    if label == "Not now":
+        assert "It needs your answer" in notice(page)
+    assert list(depths(server).values()) == ([3.5] if label == "Allow" else [])
+
+
+def test_an_agent_wants_to_move_a_folder(page, web, server, docs):
+    a, b = (cube_file(docs / "Box" / f"{n}.oswprt", 3.5) for n in "AB")
+    args = {"root": "local", "key": "Box", "to_root": "cloud", "to_key": "project:p1"}
+    agent(web, "files_move", **args)
+    notice(page, "Review")
+    text = ask(page).inner_text()
+    assert "wants to move the folder Box with 2 files to the project " in text and "These files on this computer go to the recycle bin:" in text
+    gone = text.split("go to the recycle bin:")[1]
+    assert "A.oswprt" in gone and "B.oswprt" in gone and str(a.parent) in gone and a.exists()
+    press(page, "Allow")
+    page.locator("#ask").wait_for(state="hidden")
+    assert "needs" not in agent(web, "files_move", **args)["result"]
+    assert sorted(depths(server)) == ["A", "B"] and not a.exists() and not b.exists()
 
 
 def test_a_copy_says_nothing_of_the_recycle_bin(page, server, net, docs):
@@ -309,6 +349,12 @@ def test_names_are_shown_as_text(page):
     press(page, "Cancel")
     page.evaluate("(m) => app.insertedRequests([{id: 'y', without: true, parts: [m], files: [{name: m, path: m, used: [m]}]}])", MARKUP)
     assert MARKUP in notice(page) and page.locator("#net-notice img").count() == 0
+    page.evaluate("""(m) => { const goes = {kind: "move", name: m, into: m, org: m, server: m, folder: false, count: 2, files: [{name: m, path: "/x/" + m + "/f"}, {name: m, path: ""}],
+        leaving: ["/x/" + m + "/" + m]}; app.insertedRequests([{id: "z", without: true, project: m, parts: [m], goes, files: [{name: m, path: "/x/" + m + "/f", used: [m]}]}]); }""", MARKUP)
+    assert notice(page, "Review").count(MARKUP) == 5 and page.locator("#net-notice img").count() == 0
+    box = ask(page)
+    assert box.inner_text().count(MARKUP) >= 11 and box.locator("img").count() == 0
+    press(page, "Not now")
     page.evaluate("app.insertedRequests([])")
     page.evaluate("(m) => app.slowDrives([{drive: m, seconds: 2, check: null}, {drive: m, seconds: 2, check: 'rebuild'}])", MARKUP)
     assert MARKUP in notice(page) and page.locator("#net-notice img").count() == 0
@@ -362,19 +408,20 @@ def test_cancel_in_the_panel_leaves_it_open(page, net, tmp_path):
     assert page.locator("#toasts .toast.err").count() == 0 and len(doc.features) == 2
 
 
-@pytest.mark.parametrize("label", ["Upload its shape", "Go without it", "Refuse", "Not now"])
+@pytest.mark.parametrize("label", ["Allow", "Go without it", "Refuse", "Not now"])
 def test_an_agents_request(page, new_page, web, server, docs, tmp_path, label):
     received(docs / "Plate.oswprt", cube_file(tmp_path / "Secret.oswprt"))
     args = {"root": "local", "key": "Plate.oswprt", "to_root": "cloud", "to_key": "project:p1"}
     assert agent(web, "files_copy", **args)["result"]["waiting_for"] == "user"
     other = new_page()  # (opened after the request)
-    assert "An AI agent wants to store the shape of Secret.oswprt in the Cloud" in notice(other)
+    assert "An AI agent wants to copy Plate.oswprt to the project " in notice(other)
     notice(page, "Review")
-    assert "An AI agent wants to store" in ask(page).inner_text()
+    text = ask(page).inner_text()
+    assert "An AI agent wants to copy Plate.oswprt" in text and "Secret.oswprt" in text and "Without it, Insert Part1 in Plate has no shape" in text
     press(page, label)
     page.locator("#ask").wait_for(state="hidden")
     if label == "Not now":
-        assert "Secret.oswprt" in notice(page)
+        assert "Plate.oswprt" in notice(page)
         return
     for p in (page, other):
         p.wait_for_function("!document.querySelector('#net-notice')")
@@ -384,7 +431,7 @@ def test_an_agents_request(page, new_page, web, server, docs, tmp_path, label):
         assert b"the user refused" in refused.value.read() and server.contents == {}
         return
     agent(web, "files_copy", **args)
-    assert shapes(server) == {"Plate": [label == "Upload its shape"]}
+    assert shapes(server) == {"Plate": [label == "Allow"]}
 
 
 # ----------------------------------------------------------------------------------------------- slow drives

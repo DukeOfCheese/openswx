@@ -68,6 +68,18 @@ def insert(path: str, **args) -> dict:
     return S.call("insert_part", {"path": path, **args}, "ui")
 
 
+def let(go):
+    """`go()`, an agent's request, once the user has said yes to what it takes into the Cloud. (When it also asks about files that
+    the user did not choose, that answer is returned.)"""
+    out = go()
+    if out.get("needs") != "inserted_files" or out["files"]:
+        return out
+    assert out["goes"]
+    [q] = S.call("inserted_file_requests", {}, "ui")["requests"]
+    S.call("answer_inserted_files", {"id": q["id"], "answer": "upload"}, "ui")
+    return go()
+
+
 def go_cloud(net):
     """The open part made a cloud part as collab_enable does, against the fake server of test_files_transfer."""
     out = S.call("collab_enable", {"project": "p1"}, "ui")
@@ -539,7 +551,7 @@ def test_an_agent_stays_in_its_workspace(server, net, tmp_path, monkeypatch, ask
     with pytest.raises(S.CommandError, match="outside the agent workspace"):
         S.call("update_inserted_part", {"name": name, "path": str(outside)}, "agent")
     assert S.APP.doc.body.volume == vol(HOST + 20 ** 3)
-    r = S.call("update_inserted_part", {"name": name, "path": str(inside)}, "agent")
+    r = let(lambda: S.call("update_inserted_part", {"name": name, "path": str(inside)}, "agent"))
     assert r["changed"] is True and S.APP.doc.body.volume == vol(HOST + CUBE)
 
 
@@ -802,7 +814,7 @@ def test_a_file_that_the_feature_had_before_is_only_read_when_it_is_given_again(
         redefine_or_edit(how, first)
     assert touched(asked, first) == [] and given == [] and n.changes("other") == []
     assert not shares.gave_inserted([shares.of_cloud("other")], "a1", str(first)) and the(doc)["params"]["position"] is None
-    S.call("update_inserted_part", {"name": "Insert Part1", "path": str(first)}, "agent" if how == "agent" else "ui")
+    let(lambda: S.call("update_inserted_part", {"name": "Insert Part1", "path": str(first)}, "agent" if how == "agent" else "ui"))
     assert doc.body.volume == vol(20 ** 3) and doc.features[0]["params"]["path"] == str(first)
 
 
@@ -860,12 +872,12 @@ def test_going_back_to_a_file_given_in_this_session_is_no_change_by_someone_else
     f, g = cube_file(tmp_path / "Cube.oswprt"), cube_file(tmp_path / "Big.oswprt", 20)
     doc = host()
     _, c = go_cloud(net)
-    name = S.call("insert_part", {"path": str(f), "merge": False}, who)["feature"]
+    name = let(lambda: S.call("insert_part", {"path": str(f), "merge": False}, who))["feature"]
     c.on_frame(accepted(net.changes(c.doc_id)[-1]["change_id"], 1))
     c.on_frame(remote(2, [{"op": "set", "path": ["features", the(doc, name)["id"], "params", "position"], "value": [0, 0, 33]}]))
     settle(c)
     for path, side in ((g, 20), (f, 10)):
-        S.call("edit_feature", {"name": name, "params": {"path": str(path)}}, who)
+        let(lambda path=path: S.call("edit_feature", {"name": name, "params": {"path": str(path)}}, who))
         assert doc.body.volume == vol(HOST + side ** 3)
 
 

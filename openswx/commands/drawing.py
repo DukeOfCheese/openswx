@@ -30,6 +30,7 @@ from openswx.session import (
     SheetSize,
     Vec2,
     command,
+    confine,
 )  # noqa: F401
 from openswx.system import safefile
 
@@ -959,8 +960,10 @@ def export_drawing(path: str, format: Literal["pdf", "dxf", "dwg", "svg"] | None
             p.write_bytes(svgs_to_pdf([svg for _, svg in svgs]))
             return {"path": str(p.resolve()), "format": fmt, "bytes": p.stat().st_size, "pages": len(svgs)}
         paths = []
-        for i, (name, svg) in enumerate(svgs):
-            q = p if i == 0 else p.with_name(f"{p.stem}-{_file_name(name)}{p.suffix}")
+        files = [p if i == 0 else p.with_name(f"{p.stem}-{_file_name(name)}{p.suffix}") for i, (name, _) in enumerate(svgs)]
+        for q in files:  # (all of them, before any is written)
+            confine("export_drawing", q)
+        for q, (name, svg) in zip(files, svgs):
             if fmt in ("dxf", "dwg"):
                 svg_to_dxf(svg, str(q))
             else:

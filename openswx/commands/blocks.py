@@ -138,7 +138,9 @@ def sketch_from_image(sketch: str, path: str, width: float, threshold: float = 0
     outline may be straightened (default 0.75 pixel) - larger gives fewer, longer lines. position: where the
     picture's lower-left corner goes. min_area: outlines enclosing less (mm2) are dropped as specks (default
     4 pixels). The outlines are ordinary lines: closed profiles that extrude, and can be dimensioned and edited.
-    Formats: PNG, JPEG, BMP, GIF, TIFF."""
+    Formats: PNG, JPEG, BMP, GIF, TIFF.
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     import numpy as np
 
     from openswx.manufacturing.cam import contours, simplify

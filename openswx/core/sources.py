@@ -437,6 +437,14 @@ def _reread(s: Source) -> None:
         asm.read_again(s)
 
 
+def check_reach(path) -> None:
+    """Every save of a document comes by here: an agent with a workspace writes no file outside it (DocumentError)."""
+    from openswx.core.document import DocumentError
+    from openswx.session import in_reach
+    if not in_reach(path):
+        raise DocumentError(f"{Path(path).name} is outside the agent workspace, so it was not written")
+
+
 def saved(doc, was: str | None) -> None:
     """`doc` was written to its `path`; `was`: the file it had before. What followed it while it had no file has that
     file now. A copy edited in place of a part, or a part saved under another name, goes its own way: what it was of

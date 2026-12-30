@@ -145,7 +145,9 @@ def drawing_set_sheet_format(preset: str | None = None, format: dict | None = No
 
 @command(mutates=False, category="drawing")
 def drawing_save_sheet_format(name: str) -> dict:
-    """Save the drawing's current sheet format under a name, for other drawings."""
+    """Save the drawing's current sheet format under a name, for other drawings. An agent with a workspace
+    cannot replace one that is there already."""
+    from openswx.session import only_the_user
     from openswx.drawing.drawing_more import formats_dir
     from openswx.commands.support import _drawing_state
     from .common import plain_name
@@ -153,6 +155,8 @@ def drawing_save_sheet_format(name: str) -> dict:
     if not fmt:
         raise DocumentError("the drawing uses the standard title block: set a sheet format first")
     p = formats_dir() / f"{plain_name(name)}.json"
+    if p.exists():
+        only_the_user("drawing_save_sheet_format", f"there is a sheet format {name!r} already, and an agent with a workspace may not replace it")
     p.write_text(json.dumps({**fmt, "name": name}, indent=1), encoding="utf-8")
     return {"saved": str(p)}
 

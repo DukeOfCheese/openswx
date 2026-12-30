@@ -65,6 +65,7 @@ import sys
 
 from openswx.core.document import DocumentError
 from openswx.files import Entry, Listing
+from openswx.system import insertask
 
 ROOT = "cloud"
 _KEY = re.compile(r"(org|libs|project|folder|doc):([A-Za-z0-9_-]{1,100})")
@@ -248,11 +249,20 @@ def place(project: dict, folder_id: str | None, folders: dict[str, dict]) -> str
 def cached_place(server: str | None, project_id: str | None, folder_id: str | None = None) -> str:
     """Where a cloud document is, from what this computer saved ("Organisation › Project › Folder"), for Recent;
     "" when nothing is known. Never asks the server."""
+    return SEP.join(n for n in _cached_names(server, project_id, folder_id) if n)
+
+
+def cached_org(server: str | None, project_id: str | None) -> str | None:
+    """The name of the organisation that has the project, from what this computer saved; None when it is not known."""
+    return next(iter(_cached_names(server, project_id)), None) or None
+
+
+def _cached_names(server: str | None, project_id: str | None, folder_id: str | None = None) -> tuple[str, ...]:
     from openswx.collab import auth, ids, store
     try:
         saved = store.cached_listing(ids.host_of(server or ""))
     except ValueError:
-        return ""
+        return ()
     me = str((auth.user() or {}).get("id") or "")
     names: tuple[str, ...] = ()
     orgs = (saved.get("orgs") or {}).get("")
@@ -270,7 +280,7 @@ def cached_place(server: str | None, project_id: str | None, folder_id: str | No
                 if folder_id in folders:
                     names += folder_path(folder_id, folders)
                     break
-    return SEP.join(n for n in names if n)
+    return names
 
 
 class Cloud:
@@ -296,6 +306,7 @@ class Cloud:
 
     def _need(self) -> None:
         if not self._signed_in():
+            insertask.token_for(self.host or "")  # (a request for another server says so itself)
             raise SignedOut("not signed in to a collaboration server: sign in to use the Cloud")
 
     def _host_dir(self) -> str:
