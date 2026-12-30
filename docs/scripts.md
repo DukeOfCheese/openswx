@@ -17,7 +17,8 @@ S.save_part("plate.oswprt")
 
 `S.run_as_user()` says that the script is yours. Without it, its commands have the limits an AI agent has, because
 openswx cannot tell who wrote the script: the files it writes need an ending of their format, an agent workspace
-applies when one is set, and network shares you have not used or allowed are refused.
+applies when one is set, network shares you have not used or allowed are refused, and so is taking something of this
+computer into the Cloud (an agent waits for your answer there, and a script has no window to ask in).
 
 Call it once at the start, in each thread that runs commands. It cannot be called through MCP, `POST /api/command`,
 `batch` or `start_job`, and scripts that openswx writes (`export_script`, a recorded macro) do not contain it. Read

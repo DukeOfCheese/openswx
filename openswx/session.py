@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from openswx.system import applog, insertask, jobs, shares
+from openswx.system import agentfiles, applog, insertask, jobs, shares
 from openswx.core import sources
 from openswx.core.document import DocumentError, PartDocument
 from openswx.core.features import FeatureError
@@ -539,33 +539,54 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 busy = getattr(APP, "busy", None)
                 raise CommandError(f"openswx is busy with {busy[0] if busy else 'another command'}; try again")
             outer = None if depth == 0 else True  # (a command called by a command is not the outermost)
-            if outer is None:
-                APP.running[threading.get_ident()] = (fn.__name__, time.time())
-                insertask.begin(fn.__name__, by_agent(), open_id(APP.documents.get(APP.active)), bound.arguments)
             watch = None  # a document without unsaved changes: did this command change it? (see _mark_dirty)
-            if mutates and outer is None and not getattr(_TL, "preview", False) and \
-                    fn.__name__ not in ("recover_document", "discard_recovered", "activate_document", "open_component", "edit_in_context") and \
-                    not fn.__name__.startswith("files_"):  # recovery, tab switches and file browsing never edit the current doc
-                watch = APP.documents.get(APP.active)
-                if watch is not None and getattr(getattr(watch, "_collab", None), "closed", True) is False:
-                    watch = None  # (a cloud document: the server keeps it, it is never "unsaved")
-                if watch is not None and not watch.dirty and getattr(watch, "_clean", None) is None:
-                    watch._clean = _fingerprint(watch)
-            t0 = time.perf_counter()
-            before = _Before(fn.__name__) if mutates and not getattr(_TL, "preview", False) else None
-            _TL.depth = depth + 1
+            far = None  # the user's parts outside an agent's workspace, before this command of the agent
+            users = None  # for a command of the user: how often this thread has let go of the lock
+            before = None
+            ran = undone = False  # it returned; it failed, and what it changed is put back
             hooked = None  # [(hook, token)] while the hooks wait for this command's outcome
-            try:
+            t0 = time.perf_counter()
+            try:  # (all that can fail with the lock held is in here)
+                writes = by_agent() and not getattr(_TL, "preview", False) and (
+                    mutates or agentfiles.writes(fn.__name__) or fn.__name__ in insertask.ACCOUNT)
+                if writes and (wait := insertask.refused(fn.__name__, bound.arguments, APP.documents.get(APP.active))):
+                    raise CommandError(wait)  # (looked at with the lock held: a command may have waited for it behind such a request)
+                if outer is None:
+                    APP.running[threading.get_ident()] = (fn.__name__, time.time())
+                    insertask.begin(fn.__name__, by_agent(), open_id(APP.documents.get(APP.active)), bound.arguments)
+                if mutates and outer is None and not getattr(_TL, "preview", False) and \
+                        fn.__name__ not in ("recover_document", "discard_recovered", "activate_document", "open_component", "edit_in_context") and \
+                        not fn.__name__.startswith("files_"):  # recovery, tab switches and file browsing never edit the current doc
+                    watch = APP.documents.get(APP.active)
+                    if watch is not None and getattr(getattr(watch, "_collab", None), "closed", True) is False:
+                        watch = None  # (a cloud document: the server keeps it, it is never "unsaved")
+                    if watch is not None and not watch.dirty and getattr(watch, "_clean", None) is None:
+                        watch._clean = _fingerprint(watch)
+                if outer is None and not getattr(_TL, "preview", False):
+                    from openswx.system import autosave
+                    if agent_workspace() is not None:
+                        far = autosave.out_of_reach(APP, watch)
+                    elif not by_agent():
+                        autosave.user_begins()
+                        users = getattr(_TL, "let_go", 0)
+                t0 = time.perf_counter()
+                before = _Before(fn.__name__) if mutates and not getattr(_TL, "preview", False) else None
+                _TL.depth = depth + 1
+                if writes and outer is None:
+                    insertask.enter(fn.__name__, bound.arguments)
                 gated = outer is None or depth == getattr(_TL, "macro_depth", None)  # (a macro's own calls too)
                 if mutates and gated and not getattr(_TL, "preview", False):
                     refusal = view_only_refusal(fn.__name__)  # (before anything runs: nothing to undo or send)
                     if refusal is not None:
                         raise DocumentError(refusal)
+                if mutates and by_agent() and not getattr(_TL, "preview", False):
+                    insertask.into_document(fn.__name__, bound.arguments, APP.documents.get(APP.active))
                 if COMMAND_HOOKS and mutates and outer is None and not getattr(_TL, "preview", False):
                     hooked = []
                     for h in list(COMMAND_HOOKS):
                         hooked.append((h, h.before(fn.__name__, bound.arguments)))
                 result = fn(*bound.args, **bound.kwargs)  # (as bound: the workspace check may have resolved paths)
+                ran = True
                 if watch is not None:  # (before the hooks: a hook may say the change is kept elsewhere)
                     _mark_dirty(watch)
                     if getattr(watch, "view_only", None) is not None:  # (a view-only file: never saved, never asks)
@@ -608,22 +629,28 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
                 raise CommandError(_reason(fn.__name__, exc)) from exc  # (never a raw error: the page and agents
                 # read CommandError only, and a batch puts the documents back on it)
             finally:
-                if before is not None:
-                    try:
-                        before.restore()
-                    except Exception:  # noqa: BLE001 - the command's own error is the one to report
-                        _LOG.exception("could not put the document back after %s failed", fn.__name__)
-                if hooked:  # (the command failed: hooks hear so, and nothing of it goes anywhere)
-                    _hooks_after(hooked, False)
-                _TL.depth = depth
-                if outer is None:
-                    insertask.done()
-                    APP.running.pop(threading.get_ident(), None)
-                APP.lock.release()
+                try:
+                    if before is not None:
+                        try:
+                            before.restore()
+                            undone = not ran
+                        except Exception:  # noqa: BLE001 - the command's own error is the one to report
+                            _LOG.exception("could not put the document back after %s failed", fn.__name__)
+                    if hooked:  # (the command failed: hooks hear so, and nothing of it goes anywhere)
+                        _hooks_after(hooked, False)
+                    if far:
+                        autosave.hold_changed(far)
+                    if users is not None and users == getattr(_TL, "let_go", 0):
+                        autosave.user_done()
+                finally:  # (whatever happened: others wait for this)
+                    _TL.depth = depth
+                    if outer is None:
+                        insertask.done(undone)
+                        APP.running.pop(threading.get_ident(), None)
+                    APP.lock.release()
             if mutates and outer is None and not getattr(_TL, "preview", False):
                 from openswx.system import recovery
                 recovery.start(APP)  # (autosave thread: started by the first change, see recovery.py)
-                from openswx.system import autosave
                 autosave.schedule_changed(APP)  # (local autosave, off by default)
             return _said(fn.__name__, result) if depth == 0 else result
         COMMANDS[fn.__name__] = {"fn": wrapper, "mutates": mutates, "category": category, "mcp": mcp,
@@ -694,6 +721,9 @@ def _check_workspace(name: str, arguments) -> None:
             raise CommandError(f"{name}: {v!r} is outside the agent workspace {str(ws)!r}; agents may only read and "
                                f"write files there (relative paths are taken from it)")
         arguments[arg] = str(target)
+    for p in agentfiles.also_written(name, arguments):
+        if _in_workspace(p, ws) is None:
+            raise CommandError(f"{name}: {p.name!r}, which it writes too, is outside the agent workspace {str(ws)!r}; use another name or folder")
 
 
 def agent_workspace() -> Path | None:
@@ -707,7 +737,7 @@ def check_agent_files(name: str, arguments) -> dict | None:
     """Before a command an agent asked for runs: the files it names are in the workspace, if one is set, and those it
     writes have an ending of their format (see agentfiles). Without a workspace the user is asked before a path on a
     network share they have not used or allowed is looked at: then what to return instead of running the command."""
-    from openswx.system import agentfiles, shareask
+    from openswx.system import shareask
     _check_workspace(name, arguments)
     agentfiles.check_names(name, arguments)
     waiting = shareask.about_paths(name, arguments)
@@ -717,18 +747,30 @@ def check_agent_files(name: str, arguments) -> dict | None:
     return None
 
 
+def in_reach(path) -> bool:
+    """Whether the request being run may open or change the local file `path`: an agent's with a workspace only when it is in
+    there, links followed."""
+    ws = agent_workspace()
+    if ws is None:
+        return True
+    try:
+        return _in_workspace(Path(path).absolute(), ws) is not None  # (relative: as the command would open it)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def only_the_user(name: str, what: str) -> None:
+    """Inside a command, before it replaces or deletes something of the user's that openswx keeps in a folder of its own:
+    refuse it to an agent with a workspace."""
+    if agent_workspace() is not None:
+        raise CommandError(f"{name}: {what}; ask the user to do it in the openswx window")
+
+
 def confine(name: str, path, what: str = "file") -> None:
     """Inside a command, for a local file it is about to open or change that no argument names (a Sync issue's
     copy, say): with a workspace set and the request an agent's, refuse it when it is outside the workspace."""
-    ws = workspace()
-    if ws is None or not by_agent():
-        return
-    try:
-        target = _in_workspace(Path(path).absolute(), ws)  # (relative: as the command would open it)
-    except (OSError, TypeError, ValueError):
-        target = None
-    if target is None:
-        raise CommandError(f"{name}: the {what} {str(path)!r} is outside the agent workspace {str(ws)!r}; agents "
+    if not in_reach(path):
+        raise CommandError(f"{name}: the {what} {str(path)!r} is outside the agent workspace {str(workspace())!r}; agents "
                            f"may only read and write files there")
 
 

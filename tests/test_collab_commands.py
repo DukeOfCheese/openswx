@@ -402,7 +402,7 @@ def test_collab_enable_lets_go_of_the_lock_while_it_uploads_and_sends_edits_made
 
         def run():
             try:
-                out.append(S.call("collab_enable", {"project": "Rover"}))
+                out.append(S.call("collab_enable", {"project": "Rover"}, "ui"))
             except Exception as exc:  # noqa: BLE001
                 err.append(exc)
         t = threading.Thread(target=run)

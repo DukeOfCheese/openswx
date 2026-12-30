@@ -220,6 +220,18 @@ def files_to_ask(plan: Plan, leaving=()) -> list[dict]:
     return out
 
 
+def goes(plan: Plan, kind: str, target: str, *, name: str | None = None, folder: bool = False, loose=(), leaving=()) -> dict | None:
+    """What `plan` takes into the Cloud, for the question about an agent's request (insertask.going): the assemblies asked for first.
+    Not what is there already, nor the copies used for files that the user left out. loose: the other parts of a folder that go."""
+    from openswx.session import by_agent
+    new = [s for s in reversed(plan.order()) if s.reuse is None and s.why != asmplan.WHY_LEFT_OUT]
+    at = {s.key: s.path if s.origin in ("file", "outside") else s.screen for s in new}
+    rows = [(at[s.key], _label(s), *(() if at[s.key] else ((_data_sha(s), None),))) for s in new] + [(p, p.name) for p in loose]
+    first = plan.sources.get(plan.tops[0]) if plan.tops else None
+    return insertask.going(kind, name or (_label(first) if first is not None else ""), rows, target=target, folder=folder, leaving=leaving,
+                           org=transfer.org_name(target) if by_agent() else None)
+
+
 def _label(s: Source) -> str:
     """How a source is named in messages: its file's name, else its own name."""
     return s.path.name if s.path is not None else s.name
@@ -483,6 +495,7 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
     if s.origin in ("file", "outside") and s.path is not None:
         with APP.lock:
             doc = transfer._open_part(s.path)
+            insertask.still(s.path, doc)
     if doc is not None and s.origin == "file" and not keep_local:  # (the open part becomes the cloud part)
         _, c = cc.share_part(doc, project, name=rec["name"], folder_id=fid, before_create=before, on_created=created,
                              said=said)
@@ -493,6 +506,8 @@ def _send_one(s: Source, rec: dict | None, move: dict, amap: dict, server: str, 
                 APP.version += 1
         return
     with APP.lock:  # (an open part is read between commands; no request is made while it is held)
+        if s.origin in ("file", "outside") and s.path is not None:
+            insertask.still(s.path, doc)
         if doc is not None:
             content, sink = cc.part_content(doc, said)
             whose = shares.whose(doc)
@@ -1001,10 +1016,15 @@ def move(tops: list[Top], target_key: str, *, keep_local: bool, answers: dict[st
                 if expected is not None and (more := plan.files() - expected):
                     name = next(s.path.name for s in plan.sources.values() if s.path is not None and os.path.normcase(str(s.path)) in more)
                     raise DocumentError(f"{shown(name)} came up while the move began, so nothing was sent: do it again")
-                if asks := files_to_ask(plan, () if keep_local else {s.key for s in plan.leaving()}):
-                    insertask.check(asks, without=True, project=transfer.project_name(target_key))
+                asks = files_to_ask(plan, () if keep_local else {s.key for s in plan.leaving()})
+                share = goes(plan, "share", target_key) if reopen == "top" else None  # (else files_move and files_copy asked)
+                if asks or share:
+                    insertask.check(asks, without=True, project=transfer.project_name(target_key), goes=share)
                 if not leave_out(plan, left):
                     break
+            for s in plan.order():  # (what was read of them is in the plan; the parts are looked at as they are sent)
+                if s.kind == "assembly" and s.path is not None and s.reuse is None:
+                    insertask.still(s.path)
         else:
             plan, problem = _plan_of(rec, within)
             problem = problem or _still_there(plan, rec)

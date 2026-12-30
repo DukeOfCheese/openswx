@@ -742,7 +742,8 @@ def test_an_open_assembly_edited_during_the_move_stays_and_keeps_its_file(server
     assert the_move()["state"] == "created" and the_move()["error"] == f"Robot.oswasm: {EDITED}"
 
 
-def test_collab_enable_s_reopen_replaces_a_tab_with_unsaved_changes(server, docs, events, net):
+def test_collab_enable_s_reopen_replaces_a_tab_with_unsaved_changes(server, docs, events, net, monkeypatch):
+    monkeypatch.setattr(S._TL, "origin", "ui", raising=False)  # (an agent's is asked about)
     from openswx.collab import asmdoc as A
     serve(server, net)
     top = robot(docs)
@@ -770,7 +771,8 @@ def test_collab_enable_s_reopen_replaces_a_tab_with_unsaved_changes(server, docs
     assert not any(d is pathless for d in S.APP.documents.values())
 
 
-def test_a_top_reopened_without_its_document_keeps_a_changed_tab(server, docs, events, net):
+def test_a_top_reopened_without_its_document_keeps_a_changed_tab(server, docs, events, net, monkeypatch):
+    monkeypatch.setattr(S._TL, "origin", "ui", raising=False)  # (an agent's is asked about)
     serve(server, net)
     top = robot(docs)
     local = open_local(top)

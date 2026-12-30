@@ -121,3 +121,40 @@ def test_an_allocator_hands_out_feature_ids_and_names():
     assert (sk, ext) == ("Sketch7", "Boss-Extrude9")
     assert [f["id"] for f in S.APP.doc.features] == ["f101", "f102"]
     assert S.APP.doc.next_id == 1  # (the document's own counter is not used)
+
+
+@pytest.mark.parametrize("agent", [False, True])
+@pytest.mark.parametrize("where, name", [("insertask", "refused"), ("insertask", "begin"), ("autosave", "user_begins"), ("autosave", "out_of_reach"),
+                                         ("session", "_Before"), ("session", "_fingerprint"), ("session", "open_id"), ("agentfiles", "writes")])
+def test_a_command_that_cannot_begin_holds_nothing(monkeypatch, tmp_path, where, name, agent):
+    """Whatever goes wrong before a command runs: the next one of anyone runs, and nothing is left behind."""
+    import threading
+
+    from openswx.system import agentfiles, autosave, insertask
+    if name == "out_of_reach":
+        monkeypatch.setenv("OPENSWX_WORKSPACE", str(tmp_path))
+    S.call("new_part", {"name": "Begin"}, "ui")
+    S.APP.doc.dirty, S.APP.doc._clean = False, None
+    who = "agent" if agent else "ui"
+    hit = []
+
+    def no(*a, **k):
+        hit.append(1)
+        raise RuntimeError("no")
+    with monkeypatch.context() as m:
+        m.setattr({"insertask": insertask, "autosave": autosave, "agentfiles": agentfiles, "session": S}[where], name, no)
+        command, args = ("get_model", {}) if name == "writes" else ("set_material", {"name": "Brass"})
+        if hit_is_expected(name, agent):
+            with pytest.raises(S.CommandError, match="no"):
+                S.call(command, args, who)
+            assert hit
+    got = []
+    t = threading.Thread(target=lambda: got.append((dict(S.APP.running), S.call("list_documents", {}, "ui"))), daemon=True)
+    t.start()
+    t.join(5)
+    assert got and got[0][0] == {} and getattr(S._TL, "depth", 0) == 0
+    assert autosave._running == [] and insertask._writing == {} and insertask._into_cloud == set()
+
+
+def hit_is_expected(name, agent) -> bool:
+    return {"refused": agent, "writes": agent, "out_of_reach": agent, "user_begins": not agent}.get(name, True)

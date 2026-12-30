@@ -61,7 +61,7 @@ Open a document. .oswprt/.oswasm open natively; .step/.stp/.brep, IGES, Parasoli
 save_part(path: str | None = None)
 ```
 
-Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. A file that is open in another tab is not replaced: the error names that document (close it first, or use another name). The document is then named after the file (with a number when another open document has that name). Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one. Saving an assembly writes the changed parts it shows to their own files, and a part that has none yet to one beside the assembly. Returns {"saved": path}, with "parts" (those files, when there are any) and a "warning" that names each part whose changes its own file does not have (it was not loaded, or the assembly was recovered), and that is in a new file now. A part saved under another name leaves the assemblies that use it with the file they had; replace_component gives them the new one.
+Save the active document (part .oswprt or assembly .oswasm). path: the file to write (Save As); the extension is added when missing. A file that is open in another tab is not replaced: the error names that document (close it first, or use another name). The document is then named after the file (with a number when another open document has that name). Without path the document is written to the file it was opened from or last saved to; a document never saved to a file needs a path, and gets an error that says so. Later saves without path go to the file last written. A cloud part (live collaboration) is kept by its server and needs no saving: with a path, this writes a local copy of it, and it stays the cloud part. A view-only file (get_model's view_only) is never saved over: without a path (or with its own) this is refused, and with another path it writes a copy ("copy": true) and the open document stays the view-only one. An agent with a workspace writes only in it: for a document whose own file is elsewhere, saving without a path is refused and nothing is written, and a path in the workspace writes a copy ("copy": true) while the open document keeps its file, its name and its unsaved changes. Parts of an assembly whose files are elsewhere are not written either; the "warning" names those with unsaved changes. Saving an assembly writes the changed parts it shows to their own files, and a part that has none yet to one beside the assembly. Returns {"saved": path}, with "parts" (those files, when there are any) and a "warning" that names each part whose changes its own file does not have (it was not loaded, or the assembly was recovered), and that is in a new file now. A part saved under another name leaves the assemblies that use it with the file they had; replace_component gives them the new one.
 
 ### `recent_files` *(read-only)*
 
@@ -85,7 +85,7 @@ Forget one recent file (path), one recent cloud part (doc_id), or the whole list
 save_drawing_document(path: str | None = None)
 ```
 
-Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part / assembly file by a relative path (save the model first); opening it opens the model with this drawing. Without path it is written to the drawing's own file, else beside the model under its name. The file of another drawing that was opened on this document is never written over.
+Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that refers to its part / assembly file by a relative path (save the model first); opening it opens the model with this drawing. Without path it is written to the drawing's own file, else beside the model under its name. The file of another drawing that was opened on this document is never written over. An agent with a workspace writes only in it: when the drawing would go elsewhere nothing is written, and with a path in the workspace a drawing whose own file is elsewhere is written as a copy ("copy": true).
 
 ### `list_documents` *(read-only)*
 
@@ -93,7 +93,7 @@ Save the drawing as its own document (.oswdrw, like a SOLIDWORKS .slddrw) that r
 list_documents()
 ```
 
-List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document), "kept_by" (only for a part without a file of its own: the open assemblies that keep it as it is now when it is closed)}]}, in the order they were opened.
+List the open documents and which one is active. Returns {"active": name, "documents": [{"name", "path" (the file, or null if never saved), "dirty" (unsaved changes), "kind" ("part" or "assembly"), "drawing" (true when a drawing document is open on it), "open_id" (tells it from every other document for as long as it is open, also after a rename), "replaces" (only when there are any: the open_ids of the documents that were open in this tab before it, whose file was read again or that became this cloud document), "kept_by" (only for a part without a file of its own: the open assemblies that keep it as it is now when it is closed), "not_autosaved" (only when true: an agent changed a part outside its workspace, so the part's file is written only when the user saves it)}]}, in the order they were opened.
 
 ### `activate_document`
 
@@ -109,7 +109,7 @@ Make an open document the active one (its tab in the window): the one later comm
 close_document(name: str | None = None)
 ```
 
-Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes, and an open assembly that uses a part without a file of its own keeps the part as it is. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). Returns what list_documents does.
+Close a document (default: the active one). Unsaved changes are discarded, except that with "Save local parts automatically" on, a local part with a file is written before it closes, and an open assembly that uses a part without a file of its own keeps the part as it is. The active document stays active; when it is the one closed, the last one used before it is (else the one beside it). A part outside the agent workspace that an agent changed is closed by the user only, until they save it. Returns what list_documents does.
 
 ### `import_file`
 
@@ -117,7 +117,7 @@ Close a document (default: the active one). Unsaved changes are discarded, excep
 import_file(path: str)
 ```
 
-Import a STEP (.step/.stp), IGES, BREP, Parasolid (.x_t/.x_b), SOLIDWORKS part (.sldprt, read natively), a closed triangle mesh (.stl, .3mf: becomes a faceted solid) or a file of a format a plugin added (list_file_formats shows them all) into the active part as an Imported feature. A STEP file that leaves parts to other STEP files is read with those in its folder or below; a "warning" lists the ones that are not there.
+Import a STEP (.step/.stp), IGES, BREP, Parasolid (.x_t/.x_b), SOLIDWORKS part (.sldprt, read natively), a closed triangle mesh (.stl, .3mf: becomes a faceted solid) or a file of a format a plugin added (list_file_formats shows them all) into the active part as an Imported feature. A STEP file that leaves parts to other STEP files is read with those in its folder or below; a "warning" lists the ones that are not there. In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 ### `export_file` *(read-only)*
 
@@ -149,7 +149,7 @@ Export the active assembly's bill of materials as CSV (item, part number, descri
 save_custom_material(name: str, properties: dict)
 ```
 
-Save a material to the user's Custom Materials library (kept across documents): density (kg/m^3) is required; elastic_modulus, poisson, yield_strength, tensile_strength, thermal_conductivity, specific_heat, color optional.
+Save a material to the user's Custom Materials library (kept across documents): density (kg/m^3) is required; elastic_modulus, poisson, yield_strength, tensile_strength, thermal_conductivity, specific_heat, color optional. A custom material of that name is replaced, by the user only when agents have a workspace.
 
 ### `delete_custom_material`
 
@@ -157,7 +157,7 @@ Save a material to the user's Custom Materials library (kept across documents): 
 delete_custom_material(name: str)
 ```
 
-Remove a material from the Custom Materials library.
+Remove a material from the Custom Materials library. An agent with a workspace cannot: the user does it.
 
 ### `pack_and_go` *(read-only)*
 
@@ -181,7 +181,7 @@ Document Recovery: documents with unsaved changes left by an openswx session tha
 recover_document(id: str, network_shares: dict | None = None)
 ```
 
-Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its parts as they were autosaved; changes their files do not have go into a new file beside it when it is saved, which that save names. When the document's file is open in another tab, `path` is null and Save asks for one. `warning` says so, and names the parts whose file is on a network share, which is not looked at, and the Insert Part features whose file was not read. A part with an Insert Part feature whose file is on a share the user has not allowed is not opened: see open_part, also for network_shares.
+Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and file path, so Save writes it back to where it belongs; the autosaved copy is then removed. An assembly shows its parts as they were autosaved; changes their files do not have go into a new file beside it when it is saved, which that save names. When the document's file is open in another tab, `path` is null and Save asks for one. `warning` says so, and names the parts whose file is on a network share, which is not looked at, and the Insert Part features whose file was not read. A part with an Insert Part feature whose file is on a share the user has not allowed is not opened: see open_part, also for network_shares. An agent with a workspace can recover only documents whose file is in it.
 
 ### `discard_recovered`
 
@@ -189,7 +189,7 @@ Open a recovered document (id from list_recovered). It opens with unsaved change
 discard_recovered(id: str | None = None)
 ```
 
-Delete a recovered document's autosaved copy (id from list_recovered), or all of them when no id is given.
+Delete a recovered document's autosaved copy (id from list_recovered), or all of them when no id is given. An agent with a workspace can do that only for documents whose file is in it.
 
 ### `save_diagnostic_report` *(read-only)*
 
@@ -245,7 +245,7 @@ Rename a folder or file. A Cloud part keeps its open tab and Recent entry; a Loc
 files_move(root: str, key: str, to_root: str, to_key: str | None = None, confirm_assemblies: Literal['copy', 'move'] | None = None, changed_files: dict[str, Literal['cloud', 'upload']] | None = None)
 ```
 
-Move a folder or file into the folder to_key (none is the root itself) of to_root. Within a root it is a plain move (a Cloud part moves only inside its project; a Local file open in openswx stays open and is saved to its new place) and returns the entry in its new place. Local to Cloud (to_key: a project or folder key): each openswx part (.oswprt) becomes a cloud document there, and its local file goes to the recycle bin once the server has it; a part open in openswx stays open as the cloud part. A folder goes with its structure; SOLIDWORKS assemblies and other files are skipped and stay. If assemblies in the Local folders use any of the parts (or there are too many to check them all: complete false), nothing is moved and the answer is {needs: "confirm_assemblies", assemblies: [their files], parts: [...], complete}: call again with confirm_assemblies "copy" (the parts are copied to the Cloud and the local files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show them as missing). An openswx assembly (.oswasm), or a folder holding some, goes with every part and subassembly it uses, each once (a folder's assemblies together: those no other one uses are the assemblies, the rest their subassemblies), with the parts of the folder that no assembly uses, into cloud folders that keep the local layout; each component is pinned to the document its file became. Such a move always asks first: {needs: "confirm_assemblies", moved: false, moving: [{name, kind, source, how (new, reused: already in the Cloud from an earlier move or copy, from_copy: made from the copy the assembly keeps (detail says why), from_outside: a file outside the Local folders, uploaded, that stays), detail, folder, leaves (its file goes to the recycle bin), link (only when source is a link: the link goes, and the file it leads to, named here, stays)}], changed, leaving: [files], unsaved: [open documents of the move with unsaved changes], assemblies: [other assemblies that use what leaves], parts: [the files and links that leave], complete}. Call again with confirm_assemblies "move" (the unsaved documents are saved first, then every file that leaves goes to the recycle bin once the whole assembly is in the Cloud) or "copy" (saved too; every local file stays). A file changed since an earlier copy put it in the Cloud is listed in `changed` ({path, name, kind, doc_id}); until each is answered the move answers {needs: "changed_files", moved: false, changed}: give changed_files {path: "cloud" (keep the cloud document; the local file stays) or "upload" (a new document from the file)}. Open assemblies whose files leave reopen as the cloud assemblies. An agent's move never reads a file outside the agent workspace: a component whose file is outside it is made from the copy the assembly keeps. A file the user has not chosen on this computer goes along only when they say so: the shape of an inserted part, and a component's file that they did not put in that assembly themselves, unless it is in the folder of the assembly that is moved or below it. (An assembly that lies directly in a Local root has no folder of its own; for the files of a subassembly the folder of the assembly that is moved counts. Files outside the Local folders are always asked about. When the user moves a whole folder, the files in it are not asked about.) The answer is then {needs: "inserted_files", files: [{name, used, kind ("inserted" or "component"), copy (of a component: what the assembly keeps, "other", "same", "none", or "some": not for all that use it), leaves (its file would go to the recycle bin)}], message} and nothing was done (more: how many files are not named). The list with confirm_assemblies does not count as the user's answer when an agent confirms it. The user answers in the openswx window; call this again then, with the same arguments. A component whose file they leave out is made from the copy the assembly keeps, a subassembly with the copies of its own parts; its unsaved changes stay unsaved. With no copy it has no shape, and `warning` names it. When more goes in the end than the list said, the move answers "confirm_assemblies" once more. `warning` also names the components that were made from copies, and an assembly that stays here with unsaved changes: its file keeps the copies it had, and saving it (save_part) stores what it shows. What comes into a moved folder after it was looked at stays there (skipped). Cloud to Local copies, as files_copy does (the cloud part or assembly stays). A move that failed partway can be run again: what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files take a while, so run it with start_job to follow its progress (a cancel stops it between files: the result then has cancelled: true, the files not reached listed as skipped).
+Move a folder or file into the folder to_key (none is the root itself) of to_root. Within a root it is a plain move (a Cloud part moves only inside its project; a Local file open in openswx stays open and is saved to its new place) and returns the entry in its new place. Local to Cloud (to_key: a project or folder key): each openswx part (.oswprt) becomes a cloud document there, and its local file goes to the recycle bin once the server has it; a part open in openswx stays open as the cloud part. A folder goes with its structure; SOLIDWORKS assemblies and other files are skipped and stay. If assemblies in the Local folders use any of the parts (or there are too many to check them all: complete false), nothing is moved and the answer is {needs: "confirm_assemblies", assemblies: [their files], parts: [...], complete}: call again with confirm_assemblies "copy" (the parts are copied to the Cloud and the local files stay, so the assemblies keep working) or "move" (moved anyway: those assemblies show them as missing). An openswx assembly (.oswasm), or a folder holding some, goes with every part and subassembly it uses, each once (a folder's assemblies together: those no other one uses are the assemblies, the rest their subassemblies), with the parts of the folder that no assembly uses, into cloud folders that keep the local layout; each component is pinned to the document its file became. Such a move always asks first: {needs: "confirm_assemblies", moved: false, moving: [{name, kind, source, how (new, reused: already in the Cloud from an earlier move or copy, from_copy: made from the copy the assembly keeps (detail says why), from_outside: a file outside the Local folders, uploaded, that stays), detail, folder, leaves (its file goes to the recycle bin), link (only when source is a link: the link goes, and the file it leads to, named here, stays)}], changed, leaving: [files], unsaved: [open documents of the move with unsaved changes], assemblies: [other assemblies that use what leaves], parts: [the files and links that leave], complete}. Call again with confirm_assemblies "move" (the unsaved documents are saved first, then every file that leaves goes to the recycle bin once the whole assembly is in the Cloud) or "copy" (saved too; every local file stays). A file changed since an earlier copy put it in the Cloud is listed in `changed` ({path, name, kind, doc_id}); until each is answered the move answers {needs: "changed_files", moved: false, changed}: give changed_files {path: "cloud" (keep the cloud document; the local file stays) or "upload" (a new document from the file)}. Open assemblies whose files leave reopen as the cloud assemblies. An agent's move never reads a file outside the agent workspace: a component whose file is outside it is made from the copy the assembly keeps. An agent's move or copy into the Cloud is asked about first, always: {needs: "inserted_files", waiting_for: "user", goes: {kind ("move" or "copy"), name, folder, count, files: [names], leaving: [names of the files that go to the recycle bin]}, files, message}, and nothing was done. The user answers in the openswx window; tell them, and call this again with the same arguments once they have. Their yes is for that once: another target, copy instead of move, or more files is a new question, and confirm_assemblies "move" from an agent does not count as it. When they refuse, the call fails and says so. It is refused inside a batch: run it on its own. A file the user has not chosen on this computer goes along only when they say so (in the same question): the shape of an inserted part, and a component's file that they did not put in that assembly themselves, unless it is in the folder of the assembly that is moved or below it. (An assembly that lies directly in a Local root has no folder of its own; for the files of a subassembly the folder of the assembly that is moved counts. Files outside the Local folders are always asked about. When the user moves a whole folder, the files in it are not asked about.) The answer is then {needs: "inserted_files", files: [{name, used, kind ("inserted" or "component"), copy (of a component: what the assembly keeps, "other", "same", "none", or "some": not for all that use it), leaves (its file would go to the recycle bin)}], message} and nothing was done (more: how many files are not named). The list with confirm_assemblies does not count as the user's answer when an agent confirms it. The user answers in the openswx window; call this again then, with the same arguments. A component whose file they leave out is made from the copy the assembly keeps, a subassembly with the copies of its own parts; its unsaved changes stay unsaved. With no copy it has no shape, and `warning` names it. When more goes in the end than the list said, the move answers "confirm_assemblies" once more. `warning` also names the components that were made from copies, and an assembly that stays here with unsaved changes: its file keeps the copies it had, and saving it (save_part) stores what it shows. What comes into a moved folder after it was looked at stays there (skipped). Cloud to Local copies, as files_copy does (the cloud part or assembly stays). A move that failed partway can be run again: what is in the Cloud already is not made twice. Across roots returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed} (copied: true for Cloud to Local); many files take a while, so run it with start_job to follow its progress (a cancel stops it between files: the result then has cancelled: true, the files not reached listed as skipped).
 
 ### `files_copy`
 
@@ -253,7 +253,7 @@ Move a folder or file into the folder to_key (none is the root itself) of to_roo
 files_copy(root: str, key: str, to_root: str, to_key: str | None = None, changed_files: dict[str, Literal['cloud', 'upload']] | None = None)
 ```
 
-Copy a folder or part between the Local roots and the Cloud, keeping the original. Cloud to Local (to_key: a Local folder key, none for the root): each cloud part is saved as an .oswprt file with its imported bodies (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)". A cloud assembly is saved into a new folder named after it: the assembly as an .oswasm and one file for each state of a part (.oswprt) or subassembly (.oswasm) it pins, instances sharing it and a second state of one document getting " (2)"; every component has its `file` and its embedded copy, so the copy opens as a local assembly. Offline or inside a batch the states come from what is kept on this computer; a state not there is listed as skipped ("not available: ...") and its components are placeholders. Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the local file stays (inserted files, and component files from outside the folder of the assembly, that the user has not chosen here are asked about first, {needs: "inserted_files"}: see files_move); an openswx assembly (.oswasm), or a folder holding some, goes with every part and subassembly it uses, each once, as files_move does it, without showing the list first and keeping every local file (open parts, the open assemblies copied, and the open documents those show go as they are on screen, unsaved changes included; nothing is saved). A file changed since an earlier copy put it in the Cloud must be answered first: the answer is then {needs: "changed_files", moved: false, changed: [{path, name, kind, doc_id}]}; call again with changed_files {path: "cloud" or "upload"}. Returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed}; run it with start_job to follow the progress of many files (a cancel stops it between files: cancelled: true, the rest listed as skipped).
+Copy a folder or part between the Local roots and the Cloud, keeping the original. Cloud to Local (to_key: a Local folder key, none for the root): each cloud part is saved as an .oswprt file with its imported bodies (offline, from what is kept on this computer), folders with their structure, names already taken get " (2)". A cloud assembly is saved into a new folder named after it: the assembly as an .oswasm and one file for each state of a part (.oswprt) or subassembly (.oswasm) it pins, instances sharing it and a second state of one document getting " (2)"; every component has its `file` and its embedded copy, so the copy opens as a local assembly. Offline or inside a batch the states come from what is kept on this computer; a state not there is listed as skipped ("not available: ...") and its components are placeholders. Local to Cloud (to_key: a project or folder key): for an agent the user is asked first ({needs: "inserted_files", goes, ...}: see files_move; once they have answered, call this again with the same arguments). Each openswx part becomes a cloud document there and the local file stays (inserted files, and component files from outside the folder of the assembly, that the user has not chosen here are asked about first, {needs: "inserted_files"}: see files_move); an openswx assembly (.oswasm), or a folder holding some, goes with every part and subassembly it uses, each once, as files_move does it, without showing the list first and keeping every local file (open parts, the open assemblies copied, and the open documents those show go as they are on screen, unsaved changes included; nothing is saved). A file changed since an earlier copy put it in the Cloud must be answered first: the answer is then {needs: "changed_files", moved: false, changed: [{path, name, kind, doc_id}]}; call again with changed_files {path: "cloud" or "upload"}. Returns {items: [{name, source, state (ok, skipped, failed), reason, doc_id, path}], ok, skipped, failed}; run it with start_job to follow the progress of many files (a cancel stops it between files: cancelled: true, the rest listed as skipped).
 
 ### `files_delete`
 
@@ -606,7 +606,7 @@ Delete a saved view.
 add_reference_photo(path: str, plane: str = 'Front', width: float = 100.0, center: Vec2 = (0.0, 0.0), name: str | None = None)
 ```
 
-Put a photo or a scanned drawing (PNG, JPEG, BMP, GIF, TIFF) on a plane of the part, to look at and sketch over: it is a picture, not geometry. plane: 'Front', 'Top', 'Right', a reference plane or a flat face. width: how wide the whole picture is in mm; when you do not know, leave it and set the scale from something of known length in it with edit_reference_photo(known_points, known_length). center: where its middle goes, in the plane's sketch coordinates (mm). The picture is saved in the part, scaled to at most 1600 pixels and without the camera's data. Returns the photo with its id; list_reference_photos(id) lets you see it. To turn dark shapes in a picture into lines instead, use sketch_from_image.
+Put a photo or a scanned drawing (PNG, JPEG, BMP, GIF, TIFF) on a plane of the part, to look at and sketch over: it is a picture, not geometry. plane: 'Front', 'Top', 'Right', a reference plane or a flat face. width: how wide the whole picture is in mm; when you do not know, leave it and set the scale from something of known length in it with edit_reference_photo(known_points, known_length). center: where its middle goes, in the plane's sketch coordinates (mm). The picture is saved in the part, scaled to at most 1600 pixels and without the camera's data. Returns the photo with its id; list_reference_photos(id) lets you see it. To turn dark shapes in a picture into lines instead, use sketch_from_image. In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 ### `edit_reference_photo`
 
@@ -833,7 +833,7 @@ Intersection Curve: add the section of the part body with the sketch plane as fi
 import_dxf(path: str, sketch: str | None = None, plane: str = 'Front', scale: float = 1.0, offset: Vec2 | None = None)
 ```
 
-File > Open DXF into a sketch: LINE / CIRCLE / ARC / (LW)POLYLINE with bulges / SPLINE / ELLIPSE / POINT from model space, into `sketch` (or a new sketch on `plane`), scaled and offset (mm).
+File > Open DXF into a sketch: LINE / CIRCLE / ARC / (LW)POLYLINE with bulges / SPLINE / ELLIPSE / POINT from model space, into `sketch` (or a new sketch on `plane`), scaled and offset (mm). In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 ### `export_sketch_dxf` *(read-only)*
 
@@ -1009,7 +1009,7 @@ Delete a sketch block (copies already inserted stay: they are ordinary geometry)
 sketch_from_image(sketch: str, path: str, width: float, threshold: float = 0.5, tolerance: float | None = None, invert: bool = False, position: Vec2 = (0.0, 0.0), min_area: float | None = None, max_segments: int = 3000)
 ```
 
-Trace a picture into sketch geometry: the dark shapes of an image (a scan of a drawing, a logo, a photographed gasket on a light background) become closed outlines of straight lines, holes included. width: how wide the whole picture is in mm (that sets the scale). threshold: 0-1 brightness below which a pixel counts as shape (invert=True traces the light shapes instead). tolerance: how far, in mm, an outline may be straightened (default 0.75 pixel) - larger gives fewer, longer lines. position: where the picture's lower-left corner goes. min_area: outlines enclosing less (mm2) are dropped as specks (default 4 pixels). The outlines are ordinary lines: closed profiles that extrude, and can be dimensioned and edited. Formats: PNG, JPEG, BMP, GIF, TIFF.
+Trace a picture into sketch geometry: the dark shapes of an image (a scan of a drawing, a logo, a photographed gasket on a light background) become closed outlines of straight lines, holes included. width: how wide the whole picture is in mm (that sets the scale). threshold: 0-1 brightness below which a pixel counts as shape (invert=True traces the light shapes instead). tolerance: how far, in mm, an outline may be straightened (default 0.75 pixel) - larger gives fewer, longer lines. position: where the picture's lower-left corner goes. min_area: outlines enclosing less (mm2) are dropped as specks (default 4 pixels). The outlines are ordinary lines: closed profiles that extrude, and can be dimensioned and edited. Formats: PNG, JPEG, BMP, GIF, TIFF. In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 
 ## Features
@@ -1444,7 +1444,7 @@ FilletXpert: fillet edges that will not fillet all at once, by finding an order 
 insert_part(path: str, position: Vec3 | None = None, rotation_deg: Vec3 | None = None, op: Literal['add', 'cut'] = 'add', merge: bool = True)
 ```
 
-Insert Part: bring another part file's body (.oswprt, STEP, Parasolid, .sldprt) into this part, linked to the file, placed by position and rotation (deg about X, Y, Z). In a cloud part the shape itself is stored, so everyone has it without the file; update_inserted_part reads the file again. A file that uses others which the user has not chosen on this computer is not stored before they agree: {needs: "inserted_files", files, message} means that nothing was done and the user is asked in the openswx window; call this again then. Returns {feature, info, model}, and a "warning" when files that a STEP file uses are not there.
+Insert Part: bring another part file's body (.oswprt, STEP, Parasolid, .sldprt) into this part, linked to the file, placed by position and rotation (deg about X, Y, Z). In a cloud part the shape itself is stored, so everyone has it without the file; update_inserted_part reads the file again. There an agent's file is asked about first, and so is a file that uses others which the user has not chosen on this computer: {needs: "inserted_files", files, message} means that nothing was done and the user is asked in the openswx window; call this again once they have answered. Returns {feature, info, model}, and a "warning" when files that a STEP file uses are not there.
 
 ### `mirror_part`
 
@@ -1958,7 +1958,7 @@ Override a dimension in one configuration, e.g. ('Long', 'D1@Boss-Extrude1', 80)
 import_sw_configurations(path: str, limit: int = 12)
 ```
 
-Bring the other configurations of a SOLIDWORKS part (.sldprt) into the active part, which was opened from that file. Each configuration that has geometry stored in the file becomes an openswx configuration of the same name showing that geometry as an imported body (the editable history, where it was rebuilt, belongs to the configuration the file was saved in, and is suppressed in the others). Configurations SOLIDWORKS had not rebuilt before saving carry no geometry and are listed under `without_geometry` in the file's own tools; they cannot be imported. limit: at most this many configurations (each is read and stored in the part).
+Bring the other configurations of a SOLIDWORKS part (.sldprt) into the active part, which was opened from that file. Each configuration that has geometry stored in the file becomes an openswx configuration of the same name showing that geometry as an imported body (the editable history, where it was rebuilt, belongs to the configuration the file was saved in, and is suppressed in the others). Configurations SOLIDWORKS had not rebuilt before saving carry no geometry and are listed under `without_geometry` in the file's own tools; they cannot be imported. limit: at most this many configurations (each is read and stored in the part). In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 
 ## Equations
@@ -2012,7 +2012,7 @@ List global variables, equations and the current value of every named dimension 
 save_library_feature(name: str, features: list[str], description: str = '')
 ```
 
-Save features (and the sketches they use) as a library feature in the Design Library, to insert into other parts. Sketch-based features travel; features on model faces / edges (fillets...) cannot.
+Save features (and the sketches they use) as a library feature in the Design Library, to insert into other parts. Sketch-based features travel; features on model faces / edges (fillets...) cannot. An agent with a workspace cannot replace an item that is there already.
 
 ### `list_design_library` *(read-only)*
 
@@ -2028,7 +2028,7 @@ The Design Library: library features (.oswlib) and parts (in its parts folder) w
 add_part_to_design_library(path: str | None = None)
 ```
 
-Add a part file (default: the active part, saved under its name) to the Design Library's parts.
+Add a part file (default: the active part, saved under its name) to the Design Library's parts. An agent with a workspace cannot replace one that is there already.
 
 ### `delete_library_item`
 
@@ -2036,7 +2036,7 @@ Add a part file (default: the active part, saved under its name) to the Design L
 delete_library_item(path: str)
 ```
 
-Remove a library feature or part from the Design Library.
+Remove a library feature or part from the Design Library (not for an agent with a workspace).
 
 ### `insert_library_feature`
 
@@ -2044,7 +2044,7 @@ Remove a library feature or part from the Design Library.
 insert_library_feature(name: str, plane: str | dict = 'Top', offset: Vec2 | None = None)
 ```
 
-Insert a library feature into the active part: its sketches go on `plane` (a plane name or 'FaceN'), moved by offset [x, y] in sketch coordinates; features are renamed to fit this part.
+Insert a library feature into the active part: its sketches go on `plane` (a plane name or 'FaceN'), moved by offset [x, y] in sketch coordinates; features are renamed to fit this part. In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 ### `list_standard_parts` *(read-only)*
 
@@ -2490,7 +2490,7 @@ Electrical from-to list: wires as {"id", "from": "J1-1", "to": "P2-3", "gauge": 
 electrical_import_wires(path: str, replace: bool = True)
 ```
 
-Electrical: import a from-to list from CSV with the columns Wire (or ID), From, To, Gauge, Color.
+Electrical: import a from-to list from CSV with the columns Wire (or ID), From, To, Gauge, Color. In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 ### `electrical_harness`
 
@@ -2901,7 +2901,7 @@ Use a sheet format for the drawing's title block: a preset / saved name ('ISO 72
 drawing_save_sheet_format(name: str)
 ```
 
-Save the drawing's current sheet format under a name, for other drawings.
+Save the drawing's current sheet format under a name, for other drawings. An agent with a workspace cannot replace one that is there already.
 
 ### `drawing_view_alternate_position`
 
@@ -3466,7 +3466,7 @@ Render scene for photo rendering (PhotoView-style): lighting environment, floor 
 add_decal(face: str, image: str, width: float = 20.0, rotation: float = 0.0, name: str | None = None)
 ```
 
-Decal: an image (PNG/JPEG file path or data: URL) on a face of the active part, centred on the face, `width` mm wide and rotated by `rotation` degrees. Shown in the viewport and in renders.
+Decal: an image (PNG/JPEG file path or data: URL) on a face of the active part, centred on the face, `width` mm wide and rotated by `rotation` degrees. Shown in the viewport and in renders. In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user answers in the openswx window, then call it again.
 
 ### `delete_decal`
 
@@ -3552,7 +3552,7 @@ PDM: use the vault folder at `path` (shared network folders work; created if mis
 pdm_list()
 ```
 
-PDM: the vault's files with their latest version, revision, workflow state and who has them checked out.
+PDM: the vault's files with their latest version, revision, workflow state and who has them checked out. `not_read` (only when there are any) names the files whose record in the vault is damaged or may not be read.
 
 ### `pdm_check_in` *(read-only)*
 
@@ -3568,7 +3568,7 @@ PDM Check In: store the file (default the active document, which must be saved) 
 pdm_check_out(name: str, dest_dir: str | None = None, open: bool = True)
 ```
 
-PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local workspace); opens it unless open=False. Others can view but not check in until you check it back in. Returns {name, path, version}, and the open_id of the document that was opened (see list_documents). When the file uses others on a network share the user has not allowed, it is checked out and not opened: the result then has `needs`, as open_part's, and open_part opens it once the user has answered.
+PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local workspace; an agent with a workspace of its own has to give a folder in that); opens it unless open=False. Others can view but not check in until you check it back in. Returns {name, path, version}, and the open_id of the document that was opened (see list_documents). When the file uses others on a network share the user has not allowed, it is checked out and not opened: the result then has `needs`, as open_part's, and open_part opens it once the user has answered.
 
 ### `pdm_undo_check_out` *(read-only)*
 
@@ -3584,7 +3584,7 @@ PDM Undo Check Out: release your lock without storing a new version.
 pdm_get_version(name: str, version: int | None = None, dest_dir: str | None = None)
 ```
 
-PDM Get Version: copy a version (default the latest) of a vault file to dest_dir (read-only use; no lock).
+PDM Get Version: copy a version (default the latest) of a vault file to dest_dir (read-only use; no lock). An agent with a workspace has to give a folder in it.
 
 ### `pdm_change_state` *(read-only)*
 
@@ -3608,7 +3608,7 @@ PDM History: versions (comment, user, date, size), revisions and the check-in/ou
 pdm_search(text: str)
 ```
 
-PDM Search: vault files whose name, check-in comments or custom properties contain the text.
+PDM Search: vault files whose name, check-in comments or custom properties contain the text. `not_read`: as for pdm_list.
 
 ### `pdm_where_used` *(read-only)*
 
@@ -3616,7 +3616,7 @@ PDM Search: vault files whose name, check-in comments or custom properties conta
 pdm_where_used(name: str)
 ```
 
-PDM Where Used: vault assemblies that use the file.
+PDM Where Used: vault assemblies that use the file. `not_read`: as for pdm_list.
 
 
 ## Publishing
@@ -3670,7 +3670,7 @@ Whether a macro is recording, and how many commands it holds.
 macro_stop(path: str | None = None)
 ```
 
-Tools > Macro > Stop: end recording and save the macro as a Python script (.py) replaying the commands through the openswx API (default name in the macros folder).
+Tools > Macro > Stop: end recording and save the macro as a Python script (.py) replaying the commands through the openswx API (default name in the macros folder; an agent with a workspace has to give a path in it).
 
 ### `run_macro` *(UI only, read-only)*
 
@@ -3782,7 +3782,7 @@ The user's choice for a drive of slow_drives, until openswx closes: check "alway
 inserted_file_requests()
 ```
 
-What agents wait for the user to answer about the files of inserted parts and components, the oldest first: {"requests": [{id, files: [{path, name, used: where each is used, kind: "inserted" or "component", copy: for a component, what the assembly keeps of it ("other", "same", "none", "some" of its uses)}], parts: the inserted parts that would have no shape without them, without: whether that can be chosen, project: the name of the one they go into, or null}]}. Answered with answer_inserted_files.
+What agents wait for the user to answer about the files of inserted parts and components, the oldest first: {"requests": [{id, files: [{path, name, used: where each is used, kind: "inserted" or "component", copy: for a component, what the assembly keeps of it ("other", "same", "none", "some" of its uses)}], parts: the inserted parts that would have no shape without them, without: whether that can be chosen, project: the name of the one they go into, or null, goes: when an agent wants to take something of this computer into the Cloud, {kind: "copy", "move", "share" or "add" (to the open cloud document `into`), name, into, folder, count, files: [{path, name}], leaving: the files that go to the recycle bin}}]}. Answered with answer_inserted_files.
 
 ### `answer_inserted_files` *(UI only, read-only)*
 
@@ -3790,7 +3790,7 @@ What agents wait for the user to answer about the files of inserted parts and co
 answer_inserted_files(id: str, answer: Literal['upload', 'without', 'refuse'])
 ```
 
-The user's answer when a command returned {needs: "inserted_files", id, ...} or an agent's request is listed in inserted_file_requests: "upload" lets the files listed go along (of an inserted part: its shape), now and later; "without" leaves them out this time (a component is then made from the copy in its assembly); "refuse" drops the question, and an agent that asks again is told so. Nothing else is done: the command is run again. Returns the agents' requests still open.
+The user's answer when a command returned {needs: "inserted_files", id, ...} or an agent's request is listed in inserted_file_requests: "upload" lets the files listed go along (of an inserted part: its shape), now and later; "without" leaves them out this time (a component is then made from the copy in its assembly); for an agent's request with `goes`, "upload" and "without" also allow it once; "refuse" drops the question, and an agent that asks again is told so. Nothing else is done: the command is run again. Returns the agents' requests still open.
 
 
 ## Collab
@@ -3881,7 +3881,7 @@ The cloud documents in a project (project id or name): [{id, name, kind, seq, up
 collab_enable(project: str, name: str | None = None, changed_files: dict[str, Literal['cloud', 'upload']] | None = None)
 ```
 
-Turn live collaboration on for the active part or assembly: it becomes a cloud document in the given project (id or name; see collab_projects), which others open with collab_open and edit at the same time. From then on every change is sent to the server as you make it (offline, changes wait on disk and go when the connection is back); changes from others appear in the model as they come. Undo takes back only your own changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud document's name (default: the part's or assembly's). A part made with a newer openswx is refused (this version would change it). A part returns the document id and status; or opened_meanwhile: true and a message when someone here (another agent, the Cloud list) opened the new cloud document before this part had switched over to it: that one is then the cloud document, and this part stays local, as it was; or closed_meanwhile: true when this part was closed before then (it is in the Cloud all the same). An assembly is copied into the project with every part and subassembly it uses, each once, in cloud folders that keep the local layout, each component pinned to the document it became; it goes as it is on screen, unsaved changes included, and so does each open document a component follows (one never saved, or changed since it was saved, becomes a document made from what is on screen). No local file is moved or changed (to move the files, use files_move). The open assembly then becomes the cloud assembly: its tab is replaced by it; its open parts stay local. A file changed since an earlier copy put it in the Cloud must be answered first: the answer is then {needs: "changed_files", shared: false, changed: [{path, name, kind, doc_id}]}; call again with changed_files {path: "cloud" (use the cloud document) or "upload" (a new document from the file)}. An agent's request never reads a file outside the agent workspace (a component whose file is outside it is made from the copy the assembly keeps). An assembly returns {document_id, name, project, items: [{name, source, state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud, shared is false and the items say why (run it again to finish: nothing is made twice). A file the user has not chosen on this computer goes along only when they say so: the shape of an inserted part, and a component's file from outside the folder of the open assembly (and the folders below it) that they did not put in that assembly themselves; an assembly that was never saved, or lies directly in a Local root or outside the Local folders, has no folder of its own. The answer is then {needs: "inserted_files", files: [{name, used, kind, copy, leaves}], message} (see files_move) and nothing was done. The user answers in the openswx window; call this again then. `warning` names the components that go without their file, and those whose shape the assembly file on this computer does not have either.
+Turn live collaboration on for the active part or assembly: it becomes a cloud document in the given project (id or name; see collab_projects), which others open with collab_open and edit at the same time. From then on every change is sent to the server as you make it (offline, changes wait on disk and go when the connection is back); changes from others appear in the model as they come. Undo takes back only your own changes, and a change that clashes with someone else's is rolled back a moment later with the reason. name: the cloud document's name (default: the part's or assembly's). A part made with a newer openswx is refused (this version would change it). A part returns the document id and status; or opened_meanwhile: true and a message when someone here (another agent, the Cloud list) opened the new cloud document before this part had switched over to it: that one is then the cloud document, and this part stays local, as it was; or closed_meanwhile: true when this part was closed before then (it is in the Cloud all the same). An assembly is copied into the project with every part and subassembly it uses, each once, in cloud folders that keep the local layout, each component pinned to the document it became; it goes as it is on screen, unsaved changes included, and so does each open document a component follows (one never saved, or changed since it was saved, becomes a document made from what is on screen). No local file is moved or changed (to move the files, use files_move). The open assembly then becomes the cloud assembly: its tab is replaced by it; its open parts stay local. A file changed since an earlier copy put it in the Cloud must be answered first: the answer is then {needs: "changed_files", shared: false, changed: [{path, name, kind, doc_id}]}; call again with changed_files {path: "cloud" (use the cloud document) or "upload" (a new document from the file)}. An agent's request never reads a file outside the agent workspace (a component whose file is outside it is made from the copy the assembly keeps). An assembly returns {document_id, name, project, items: [{name, source, state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud, shared is false and the items say why (run it again to finish: nothing is made twice). For an agent the user is asked first, always: {needs: "inserted_files", waiting_for: "user", goes: {kind: "share", name, count, files: [names]}, files, message}, and nothing was done. They answer in the openswx window; tell them, and call this again once they have. Their yes is for that once. When they refuse, the call fails and says so. Inside a batch it is refused: run it on its own. A file the user has not chosen on this computer goes along only when they say so (in the same question): the shape of an inserted part, and a component's file from outside the folder of the open assembly (and the folders below it) that they did not put in that assembly themselves; an assembly that was never saved, or lies directly in a Local root or outside the Local folders, has no folder of its own. The answer is then {needs: "inserted_files", files: [{name, used, kind, copy, leaves}], message} (see files_move) and nothing was done. The user answers in the openswx window; call this again then. `warning` names the components that go without their file, and those whose shape the assembly file on this computer does not have either.
 
 ### `collab_open`
 

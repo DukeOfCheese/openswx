@@ -266,7 +266,14 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     the cloud assemblies. An agent's move never reads a file outside the agent workspace: a component whose
     file is outside it is made from the copy the assembly keeps.
 
-    A file the user has not chosen on this computer goes along only when they say so: the shape of an inserted part, and a
+    An agent's move or copy into the Cloud is asked about first, always: {needs: "inserted_files", waiting_for: "user", goes:
+    {kind ("move" or "copy"), name, folder, count, files: [names], leaving: [names of the files that go to the recycle bin]},
+    files, message}, and nothing was done. The user answers in the openswx window; tell them, and call this again with the same
+    arguments once they have. Their yes is for that once: another target, copy instead of move, or more files is
+    a new question, and confirm_assemblies "move" from an agent does not count as it. When they refuse, the call fails and
+    says so. It is refused inside a batch: run it on its own.
+
+    A file the user has not chosen on this computer goes along only when they say so (in the same question): the shape of an inserted part, and a
     component's file that they did not put in that assembly themselves, unless it is in the folder of the assembly that is moved
     or below it. (An assembly that lies directly in a Local root has no folder of its own; for the files of a subassembly the
     folder of the assembly that is moved counts. Files outside the Local folders are always asked about. When the user moves a
@@ -310,7 +317,8 @@ def files_copy(root: str, key: str, to_root: str, to_key: str | None = None,
     document getting " (2)"; every component has its `file` and its embedded copy, so the copy opens as a local
     assembly. Offline or inside a batch the states come from what is kept on this computer; a state not there is
     listed as skipped ("not available: ...") and its components are placeholders.
-    Local to Cloud (to_key: a project or folder key): each openswx part becomes a cloud document there and the
+    Local to Cloud (to_key: a project or folder key): for an agent the user is asked first ({needs: "inserted_files", goes,
+    ...}: see files_move; once they have answered, call this again with the same arguments). Each openswx part becomes a cloud document there and the
     local file stays (inserted files, and component files from outside the folder of the assembly, that the user has not chosen here are
     asked about first, {needs: "inserted_files"}: see files_move); an openswx assembly (.oswasm), or a folder holding some, goes with every part and
     subassembly it uses, each once, as files_move does it, without showing the list first and keeping every local file
@@ -397,10 +405,15 @@ def _go_across(root: str, key: str, to_root: str, to_key: str | None, *, move: b
             keep = confirm == "copy"
             cut = check.cut
         with unlocked():
-            parts = list(transfer.named_in([entry], within))
+            named = transfer.named_in([entry], within)
+            parts = list(named)
             asks = transfer.files_to_ask(parts, within)
-            into = transfer.project_name(to_key) if asks else None
-        insertask.check(asks, without=True, project=into)
+            goes = insertask.going("copy" if keep else "move", parts[0].name if parts and entry.kind != "folder" else entry.name,
+                                   [(p, p.name) for p in parts], target=to_key, folder=entry.kind == "folder",
+                                   leaving=() if keep else [asmplan.leaves_as(p, at) for p, at in named.items()],
+                                   org=transfer.org_name(to_key) if _S.by_agent() else None)
+            into = transfer.project_name(to_key) if asks or goes else None
+        insertask.check(asks, without=True, project=into, goes=goes)
         return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep,
                                              within=within, accepted=users, since=since, accepted_cut=cut,
                                              expected=frozenset(), loose={_norm(p) for p in parts})).to_dict()
@@ -510,12 +523,16 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
     while True:
         changed = asmplan.listing(plan)["changed"]
         if changed:
+            insertask.again()
             return {"needs": "changed_files", "moved": False, "changed": changed}
         shares.keep_inserted(agreed)
         with unlocked():
             asks = asmmove.files_to_ask(plan, going()) + transfer.files_to_ask(loose, within)
-            into = transfer.project_name(to_key) if asks else None
-        insertask.check(asks, without=True, project=into)
+            moves = move and confirm != "copy"
+            goes = asmmove.goes(plan, "move" if moves else "copy", to_key, name=entry.name if folder else None, folder=folder, loose=loose,
+                                leaving=[*asmplan.listing(plan, saved)["leaving"], *(r["source"] for r in rows_of(loose))] if moves else ())
+            into = transfer.project_name(to_key) if asks or goes else None
+        insertask.check(asks, without=True, project=into, goes=goes)
         if not asmmove.leave_out(plan, left):
             break
         plan = plan_of()  # (with the copies in the place of those files: they bring no others)
@@ -532,7 +549,10 @@ def _across_assemblies(src, entry, asms: list[Path], to_key: str | None, *, move
             files, had, went = files_of(loose), _files_followed(unsaved), {_norm(p) for p in leaving}
             for d in unsaved:  # (confirmed: what is on screen is saved first, so the files that go hold it)
                 if sources.edited(d) or getattr(d, "kind", "part") == "assembly":
+                    file = d.path
+                    insertask.still(file, d)
                     d.save(**({"leave": leave} if leave and getattr(d, "kind", "part") == "assembly" else {}))  # (it saves the changed documents it follows first)
+                    insertask.saved(file, d)
                     APP.version += 1
             files |= _files_followed(unsaved) - had  # (those that the save made, for parts that had none)
             plan = plan_of()
@@ -603,8 +623,8 @@ def _unsaved(plan, leave: dict) -> list:
     out: list = []
     met: set[int] = set()
 
-    def add(d) -> None:
-        if not any(x is d for x in out):
+    def add(d) -> None:  # (not one that an agent may not write: it stays as it is)
+        if not any(x is d for x in out) and (not getattr(d, "path", None) or _S.in_reach(d.path)):
             out.append(d)
 
     def look(d) -> None:

@@ -36,7 +36,10 @@ def spur_gear(module: float, teeth: int, width: float) -> dict:
     ...
 ```
 
-Plugin commands are in the `plugins` MCP toolset (`enable_toolset("plugins")`).
+Plugin commands are in the `plugins` MCP toolset (`enable_toolset("plugins")`). openswx does not ask the user before
+a plugin's command puts the content of a file into a cloud document, as it does for its own when an agent calls them, so say
+in the docstring that the command does that. A command declared with `mutates=False` must not change documents or write
+files: openswx goes by that when it decides what may run while something else does.
 
 ## File formats
 

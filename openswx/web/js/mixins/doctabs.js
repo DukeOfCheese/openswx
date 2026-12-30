@@ -45,7 +45,7 @@ const MIXIN = {
     if (!this.tabList) return;
     if (this.tabDrag) { this.tabsStale = true; return; } // (redrawn when the drag ends)
     const docs = this.docTabDocs(), active = this.model?.name;
-    const key = JSON.stringify([active, docs.map((d) => [d.name, !!d.dirty, d.kind, !!d.drawing, d.path])]);
+    const key = JSON.stringify([active, docs.map((d) => [d.name, !!d.dirty, d.kind, !!d.drawing, d.path, !!d.not_autosaved])]);
     if (key === this.tabsKey) return;
     this.tabsKey = key;
     this.taskbarOrderSync(docs.map((d) => d.name));
@@ -55,7 +55,7 @@ const MIXIN = {
       const t = el("div", `dt-tab${on ? " active" : ""}${d.dirty ? " dirty" : ""}`);
       t.dataset.name = d.name;
       t.setAttribute("role", "tab"); t.setAttribute("aria-selected", String(on)); t.tabIndex = on ? 0 : -1;
-      t.title = `${label}${d.dirty ? " (unsaved changes)" : ""}\n${d.path || "Not saved to a file yet"}`;
+      t.title = `${label}${d.dirty ? " (unsaved changes)" : ""}\n${d.path || "Not saved to a file yet"}${d.not_autosaved ? "\nNot saved automatically: an AI agent changed it. Save it yourself to keep the changes." : ""}`;
       const kind = d.drawing ? "drawing" : d.kind === "assembly" ? "assembly" : "part";
       t.innerHTML = `<span class="dt-icon">${icon(kind)}</span><span class="dt-name">${escapeHtml(label)}</span>`;
       const x = el("button", "dt-close", icon("tab_close")); x.tabIndex = -1;
@@ -152,7 +152,7 @@ const MIXIN = {
       // server is asked (an agent may have changed it), for a moment only: a long command holds its lock. With no
       // answer the settings this window last saw say, and without those the prompt says both cases.)
       let autosaved = false;
-      if (doc.kind === "part" && doc.path) {
+      if (doc.kind === "part" && doc.path && !doc.not_autosaved) {
         const s = await Promise.race([this.api("/api/command", { name: "get_settings", args: {} }).catch(() => null),
           new Promise((r) => setTimeout(() => r(null), 1500))]);
         if (s?.ok) this.userSettings = { ...(this.userSettings || {}), ...s.result.settings };

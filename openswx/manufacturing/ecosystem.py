@@ -7,9 +7,11 @@ import datetime as _dt
 import getpass
 import hashlib
 import json
+import os
 import re
 import shutil
 import time
+import unicodedata
 from pathlib import Path
 
 WORKFLOW = {"Work in Progress": ["Pending Approval"], "Pending Approval": ["Released", "Work in Progress"],
@@ -46,34 +48,81 @@ def _next_rev(rev: str | None) -> str:
     return "A" + "".join(letters)
 
 
+def _plain(name) -> bool:
+    """Whether `name` is the plain name of a file: no folder in it, nor on Windows a drive or stream. (A vault in a shared folder has
+    records others write.)"""
+    return isinstance(name, str) and name not in ("", ".", "..") and not any(c in ('/\\:\0' if os.name == "nt" else "/\0") for c in name)
+
+
+def _alike(name: str) -> str:
+    """`name` to compare: file systems differ in case, and in how they write an accent."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 class Vault:
-    def __init__(self, root: Path):
-        self.root = Path(root)
+    """follows: whether a link in the vault that leads out of it is followed. damaged: the files that the last `files`, `search` or
+    `where_used` had to leave out, as their records cannot be used."""
+
+    def __init__(self, root: Path, follows: bool = True):
+        self.root, self.follows, self.damaged = Path(root), follows, []
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _dir(self, name: str) -> Path:
-        if not name or Path(name).name != name:
+        if not _plain(name):
             raise VaultError(f"bad file name {name!r}")
-        return self.root / name
+        return self._own(self.root / name)
+
+    def _own(self, path: Path) -> Path:
+        """`path` in the vault, once it is known not to lead elsewhere."""
+        if not self.follows:
+            root, real = (Path(os.path.realpath(p)) for p in (self.root, path))
+            if not real.is_relative_to(root):
+                raise VaultError(f"{path.relative_to(self.root).as_posix()!r} is a link that leads out of the vault, which an agent with a workspace "
+                                 "may not follow: ask the user to do it in the openswx window")
+        return path
 
     def meta(self, name: str) -> dict:
-        p = self._dir(name) / "meta.json"
+        p = self._own(self._dir(name) / "meta.json")
         if not p.is_file():
             raise VaultError(f"{name!r} is not in the vault")
-        return json.loads(p.read_text(encoding="utf-8"))
+        try:
+            m = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise VaultError(f"the vault's record of {name!r} is damaged: it cannot be read") from exc
+        if not isinstance(m, dict) or not all(isinstance(m.get(k), list) and all(isinstance(x, dict) for x in m[k]) for k in ("versions", "history")) \
+                or not isinstance(m.get("state"), str) or m["state"] not in WORKFLOW:
+            raise VaultError(f"the vault's record of {name!r} is damaged: something is missing in it")
+        if not isinstance(m.get("name"), str) or _alike(m["name"]) != _alike(name):
+            raise VaultError(f"the vault's record of {name!r} is damaged: it names another file")
+        return m
+
+    def _stored(self, m: dict, v: dict) -> Path:
+        """Where the version `v` of the record `m` is."""
+        if not _plain(v.get("file")):
+            raise VaultError(f"the vault's record of {m['name']!r} is damaged: version {v.get('version')} has no plain file name")
+        return self._own(self._dir(m["name"]) / v["file"])
 
     def _save(self, m: dict) -> None:
-        (self._dir(m["name"]) / "meta.json").write_text(json.dumps(m, indent=1), encoding="utf-8")
+        self._own(self._dir(m["name"]) / "meta.json").write_text(json.dumps(m, indent=1), encoding="utf-8")
+
+    def _records(self, damaged: list[str]):
+        """(name, record) of each file; `damaged` gets the names of those whose record cannot be used."""
+        for d in sorted(self.root.iterdir()):
+            try:
+                if (self._own(d) / "meta.json").is_file():
+                    yield d.name, self.meta(d.name)
+            except (VaultError, OSError):
+                damaged.append(d.name)
 
     def files(self) -> list[dict]:
-        out = []
-        for d in sorted(self.root.iterdir()):
-            if (d / "meta.json").is_file():
-                m = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-                last = m["versions"][-1] if m["versions"] else {}
-                out.append({"name": m["name"], "version": last.get("version"), "revision": m.get("revision"),
-                            "state": m["state"], "checked_out": m.get("checked_out"), "modified": last.get("time")})
-        return out
+        self.damaged = []
+        return [self._row(name, m) for name, m in self._records(self.damaged)]
+
+    @staticmethod
+    def _row(name: str, m: dict) -> dict:
+        last = m["versions"][-1] if m["versions"] else {}
+        return {"name": name, "version": last.get("version"), "revision": m.get("revision"),
+                "state": m["state"], "checked_out": m.get("checked_out"), "modified": last.get("time")}
 
     def check_in(self, src: Path, comment: str = "", keep_checked_out: bool = False) -> dict:
         src = Path(src)
@@ -99,7 +148,7 @@ class Vault:
             added = None  # unchanged: nothing new to store
         else:
             v = len(m["versions"]) + 1
-            stored = d / f"v{v}{src.suffix}"
+            stored = self._own(d / f"v{v}{src.suffix}")
             shutil.copy2(src, stored)
             added = {"version": v, "file": stored.name, "comment": comment, "user": _user(), "time": time.time(),
                      "sha256": sha, "size": stored.stat().st_size}
@@ -147,7 +196,7 @@ class Vault:
         dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / name
-        shutil.copy2(self._dir(name) / v["file"], dest)
+        shutil.copy2(self._stored(m, v), dest)
         return dest.resolve()
 
     def change_state(self, name: str, state: str, comment: str = "") -> dict:
@@ -172,34 +221,40 @@ class Vault:
     def search(self, text: str) -> list[dict]:
         """Files whose name, check-in comments or (openswx documents) custom properties contain `text`."""
         t = text.lower()
-        out = []
-        for f in self.files():
-            m = self.meta(f["name"])
-            hay = [m["name"]] + [v.get("comment", "") for v in m["versions"]]
-            latest = self._dir(m["name"]) / m["versions"][-1]["file"] if m["versions"] else None
+        out, self.damaged = [], []
+        for name, m in self._records(self.damaged):
+            hay = [name] + [str(v.get("comment", "")) for v in m["versions"]]
+            try:
+                latest = self._stored(m, m["versions"][-1]) if m["versions"] else None
+            except VaultError:
+                self.damaged.append(name)
+                continue
             if latest and latest.suffix in (".oswprt", ".oswasm"):
                 try:
                     props = json.loads(latest.read_text(encoding="utf-8")).get("properties", {})
                     hay += [f"{k} {v}" for k, v in props.items()]
-                except (OSError, ValueError):
+                except (OSError, ValueError, AttributeError):
                     pass
             if any(t in h.lower() for h in hay):
-                out.append(f)
+                out.append(self._row(name, m))
         return out
 
     def where_used(self, name: str) -> list[str]:
         """Assemblies in the vault whose latest version refers to the file."""
         self.meta(name)
-        out = []
-        for f in self.files():
-            if not f["name"].endswith(".oswasm") or f["name"] == name:
+        out, self.damaged = [], []
+        for asm, m in self._records(self.damaged):
+            if not asm.endswith(".oswasm") or _alike(asm) == _alike(name) or not m["versions"]:
                 continue
-            m = self.meta(f["name"])
-            data = (self._dir(f["name"]) / m["versions"][-1]["file"]).read_text(encoding="utf-8")
+            try:
+                data = self._stored(m, m["versions"][-1]).read_text(encoding="utf-8")
+            except (VaultError, OSError, ValueError):
+                self.damaged.append(asm)
+                continue
             stem = Path(name).stem  # (a component linked to an open document carries its name, not its file's)
             if (re.search(r'"link":\s*"[^"]*[\\/]?' + re.escape(name) + '"', data) or f'"{name}"' in data
                     or re.search(r'"link":\s*"' + re.escape(stem) + '"', data)):
-                out.append(f["name"])
+                out.append(asm)
         return out
 
 

@@ -111,7 +111,9 @@ def add_reference_photo(path: str, plane: str = "Front", width: float = 100.0, c
     length in it with edit_reference_photo(known_points, known_length). center: where its middle goes, in the
     plane's sketch coordinates (mm). The picture is saved in the part, scaled to at most 1600 pixels and without
     the camera's data. Returns the photo with its id; list_reference_photos(id) lets you see it. To turn dark
-    shapes in a picture into lines instead, use sketch_from_image."""
+    shapes in a picture into lines instead, use sketch_from_image.
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     from pathlib import Path
 
     from openswx.core.features import FeatureError

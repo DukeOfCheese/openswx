@@ -49,10 +49,11 @@ def _server(url: str | None = None, unlock: bool = True):
     import httpx
     auth, _ = _need()
     url = url or auth.server()
-    if not url or not auth.token():
+    tok = insertask.token_for(url) if url else None
+    if not tok:
         raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
     try:
-        with (unlocked() if unlock else contextlib.nullcontext()), auth.shared(url) as c:
+        with (unlocked() if unlock else contextlib.nullcontext()), auth.shared(url, tok) as c:
             yield c
     except httpx.HTTPError as exc:
         raise DocumentError(f"cannot reach {_where(url, exc)}: {exc}") from exc
@@ -539,7 +540,12 @@ def collab_enable(project: str, name: str | None = None,
     state, reason, doc_id}], shared, ...status}; if it stopped before the whole assembly was in the Cloud,
     shared is false and the items say why (run it again to finish: nothing is made twice).
 
-    A file the user has not chosen on this computer goes along only when they say so: the shape of an inserted part, and a
+    For an agent the user is asked first, always: {needs: "inserted_files", waiting_for: "user", goes: {kind: "share", name,
+    count, files: [names]}, files, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again once they have. Their yes is for that once. When they refuse, the call fails and says so. Inside a batch it is
+    refused: run it on its own.
+
+    A file the user has not chosen on this computer goes along only when they say so (in the same question): the shape of an inserted part, and a
     component's file from outside the folder of the open assembly (and the folders below it) that they did not put in that
     assembly themselves; an assembly that was never saved, or lies directly in a Local root or outside the Local folders, has no
     folder of its own. The answer
@@ -553,9 +559,12 @@ def collab_enable(project: str, name: str | None = None,
     _only_parts(doc)
     if client.client_for(doc) is not None:
         raise DocumentError(f"{doc.name} is already a cloud document")
-    with _server() as s:
+    server = auth.server()
+    with _server(server) as s:
         p = _project(s, project)
-    insertask.check(files_to_ask(doc), without=True, project=p["name"])
+    insertask.check(files_to_ask(doc), without=True, project=p["name"],
+                    goes=insertask.going("share", doc.name, [(doc.path, doc.name, insertask.stamp(doc.path, doc))], target=f"project:{p['id']}",
+                                        org=p.get("org_name"), server=server))
     said: list[str] = []
     info, c = share_part(doc, p, name=name, said=said)
     out = {"document_id": info["id"], "name": info["name"], "project": p["name"], **({"warning": " ".join(said)} if said else {})}
@@ -675,6 +684,10 @@ def create_document(project_id: str, name: str, content: dict, sink: dict[str, b
 
 
 _SHARING: set[int] = set()  # (ids of the open parts being shared right now: one share at a time each)
+
+
+def being_shared(doc) -> bool:
+    return id(doc) in _SHARING
 
 
 def share_part(doc, project: dict, *, name: str | None = None, folder_id: str | None = None,

@@ -27,7 +27,7 @@ from test_component_files_asked import (COPY, _answers, agent, answer_it, close_
                                         part_of, rig, ui, written)
 from test_files_transfer import docs, events, net, server, trash  # noqa: E402, F401
 from test_inserted_files_asked import _nothing_asked_before, received  # noqa: E402, F401
-from test_inserted_shapes import cube_file  # noqa: E402, F401
+from test_inserted_shapes import cube_file, let  # noqa: E402, F401
 
 NUT = 3.5  # mm: the side of the file; the copy in the assembly has COPY
 
@@ -79,7 +79,7 @@ def test_a_file_elsewhere_in_the_documents_folder_is_asked_about(server, trash, 
 @pytest.mark.parametrize("how", HOW)
 def test_files_in_the_assemblys_folder_and_below_are_not_asked_about(server, trash, docs, how, who):
     files = [cube_file(docs / "Jobs" / "Nut.oswprt", NUT), cube_file(docs / "Jobs" / "Parts" / "Deep" / "Pin.oswprt", 4.5)]
-    out = goes(how, rig(docs / "Jobs" / "Rig.oswasm", *files), docs, who)()
+    out = let(goes(how, rig(docs / "Jobs" / "Rig.oswasm", *files), docs, who))
     assert "needs" not in out and sorted(depths(server).values()) == [NUT, 4.5]
 
 

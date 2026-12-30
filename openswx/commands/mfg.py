@@ -424,7 +424,9 @@ def electrical_wires(wires: list[dict], replace: bool = False) -> dict:
 
 @command(category="routing")
 def electrical_import_wires(path: str, replace: bool = True) -> dict:
-    """Electrical: import a from-to list from CSV with the columns Wire (or ID), From, To, Gauge, Color."""
+    """Electrical: import a from-to list from CSV with the columns Wire (or ID), From, To, Gauge, Color.
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     rows = []
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for r in csv.DictReader(fh):

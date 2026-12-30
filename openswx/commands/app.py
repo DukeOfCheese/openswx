@@ -8,6 +8,7 @@ from pathlib import Path
 from openswx.system import recovery, shareask, shares
 from openswx.core import integrals, sources
 from openswx.core.document import DocumentError, PartDocument, sizes_judged_later
+from openswx import session as _S
 from openswx.session import APP, command
 
 __all__ = ["list_recovered", "recover_document", "discard_recovered", "save_diagnostic_report", "batch", "start_job", "job_status", "cancel_job", "import_sw_configurations", "agent_connection_info"]
@@ -20,6 +21,13 @@ def list_recovered() -> dict:
     return {"recovered": [{k: e[k] for k in ("id", "name", "kind", "path", "saved")} for e in recovery.recovered()]}
 
 
+def _mine(name: str, entries: list[dict]) -> None:
+    """Refuse an agent with a workspace the autosaved copies of documents that are not in it."""
+    for e in entries:
+        if not e["path"] or not _S.in_reach(e["path"]):
+            _S.only_the_user(name, f"{e['name']} is not a document of the agent workspace")
+
+
 @command(category="document")
 def recover_document(id: str, network_shares: dict | None = None) -> dict:
     """Open a recovered document (id from list_recovered). It opens with unsaved changes under its old name and
@@ -28,10 +36,11 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
     that save names. When the document's file is open in another tab, `path` is null and Save asks for one. `warning`
     says so, and names the parts whose file is on a network share, which is not looked at, and the Insert Part features
     whose file was not read. A part with an Insert Part feature whose file is on a share the user has not allowed is not
-    opened: see open_part, also for network_shares."""
+    opened: see open_part, also for network_shares. An agent with a workspace can recover only documents whose file is in it."""
     entry = next((e for e in recovery.recovered() if e["id"] == id), None)
     if entry is None:
         raise DocumentError(f"no recovered document {id!r}; see list_recovered")
+    _mine("recover_document", [entry])
     from openswx.commands.document import _not_inserted, _shown_again
     data = json.loads(Path(entry["file"]).read_text(encoding="utf-8"))
     file = Path(entry["file"])
@@ -55,6 +64,7 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
         doc.path = None if taken is not None else entry["path"]  # (two documents never have the same file)
         doc.load_dict(data)
         doc.dirty = True
+        doc.changed_by_agent = entry.get("changed_by_agent", False)  # (then it goes on waiting for the user's Save)
         doc._undo.clear()
         if entry["kind"] == "assembly":
             doc.note_unsaved(entry.get("unsaved", ()))
@@ -81,7 +91,9 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
 
 @command(category="document")
 def discard_recovered(id: str | None = None) -> dict:
-    """Delete a recovered document's autosaved copy (id from list_recovered), or all of them when no id is given."""
+    """Delete a recovered document's autosaved copy (id from list_recovered), or all of them when no id is given.
+    An agent with a workspace can do that only for documents whose file is in it."""
+    _mine("discard_recovered", [e for e in recovery.recovered() if id is None or e["id"] == id])
     return {"discarded": recovery.discard(id)}
 
 
@@ -252,7 +264,9 @@ def import_sw_configurations(path: str, limit: int = 12) -> dict:
     belongs to the configuration the file was saved in, and is suppressed in the others). Configurations
     SOLIDWORKS had not rebuilt before saving carry no geometry and are listed under `without_geometry` in the
     file's own tools; they cannot be imported. limit: at most this many configurations (each is read and
-    stored in the part)."""
+    stored in the part).
+    In a cloud document an agent's call is asked about first ({needs: "inserted_files"}): the user
+    answers in the openswx window, then call it again."""
     from pathlib import Path as _P
 
     from openswx.commands.support import _read_foreign

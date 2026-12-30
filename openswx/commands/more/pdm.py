@@ -6,9 +6,17 @@ from pathlib import Path
 from typing import Literal
 
 from openswx.core.document import DocumentError
-from openswx.session import APP, command
+from openswx.session import APP, agent_workspace, command, confine
 
 from .common import openswx_home
+
+
+def _copy_to(name: str, dest_dir: str | None, file: str) -> Path:
+    """The folder the vault file `file` is copied to. An agent with a workspace has to give one in it."""
+    dest = Path(dest_dir) if dest_dir else openswx_home() / "workspace"
+    confine(name, dest, "folder (give dest_dir)")
+    confine(name, dest / file)  # (it may be a link that leads elsewhere)
+    return dest
 
 
 def vault_folder() -> str:
@@ -25,7 +33,12 @@ def vault_folder() -> str:
 
 def _vault():
     from openswx.manufacturing.ecosystem import Vault
-    return Vault(Path(vault_folder()))
+    return Vault(Path(vault_folder()), follows=agent_workspace() is None)
+
+
+def _left_out(vault) -> dict:
+    """What an answer says of the files that were left out of it."""
+    return {"not_read": vault.damaged} if vault.damaged else {}
 
 
 def _pdm(fn):
@@ -48,8 +61,9 @@ def pdm_set_vault(path: str) -> dict:
 
 @command(mutates=False, category="pdm")
 def pdm_list() -> dict:
-    """PDM: the vault's files with their latest version, revision, workflow state and who has them checked out."""
-    return _pdm(lambda v: {"vault": str(v.root), "files": v.files()})
+    """PDM: the vault's files with their latest version, revision, workflow state and who has them checked out. `not_read`
+    (only when there are any) names the files whose record in the vault is damaged or may not be read."""
+    return _pdm(lambda v: {"vault": str(v.root), "files": v.files(), **_left_out(v)})
 
 
 @command(mutates=False, category="pdm")
@@ -63,17 +77,18 @@ def pdm_check_in(path: str | None = None, comment: str = "", keep_checked_out: b
         if doc.dirty:
             raise DocumentError("the document has unsaved changes: save it first")
         path = doc.path
+        confine("pdm_check_in", path)
     return _pdm(lambda v: v.check_in(Path(path), comment, keep_checked_out))
 
 
 @command(mutates=False, category="pdm")
 def pdm_check_out(name: str, dest_dir: str | None = None, open: bool = True) -> dict:
     """PDM Check Out: lock a vault file for you and copy its latest version to dest_dir (default the local
-    workspace); opens it unless open=False. Others can view but not check in until you check it back in.
+    workspace; an agent with a workspace of its own has to give a folder in that); opens it unless open=False. Others can view but not check in until you check it back in.
     Returns {name, path, version}, and the open_id of the document that was opened (see list_documents). When
     the file uses others on a network share the user has not allowed, it is checked out and not opened: the result
     then has `needs`, as open_part's, and open_part opens it once the user has answered."""
-    dest = Path(dest_dir) if dest_dir else openswx_home() / "workspace"
+    dest = _copy_to("pdm_check_out", dest_dir, name)
     out = _pdm(lambda v: v.check_out(name, dest))
     if open and Path(out["path"]).suffix in (".oswprt", ".oswasm", ".oswdrw"):
         from openswx.session import open_id, open_part
@@ -93,8 +108,9 @@ def pdm_undo_check_out(name: str) -> dict:
 
 @command(mutates=False, category="pdm")
 def pdm_get_version(name: str, version: int | None = None, dest_dir: str | None = None) -> dict:
-    """PDM Get Version: copy a version (default the latest) of a vault file to dest_dir (read-only use; no lock)."""
-    dest = Path(dest_dir) if dest_dir else openswx_home() / "workspace"
+    """PDM Get Version: copy a version (default the latest) of a vault file to dest_dir (read-only use; no lock).
+    An agent with a workspace has to give a folder in it."""
+    dest = _copy_to("pdm_get_version", dest_dir, name)
     return {"path": str(_pdm(lambda v: v.get(name, version, dest)))}
 
 
@@ -114,14 +130,14 @@ def pdm_history(name: str) -> dict:
 
 @command(mutates=False, category="pdm")
 def pdm_search(text: str) -> dict:
-    """PDM Search: vault files whose name, check-in comments or custom properties contain the text."""
-    return _pdm(lambda v: {"files": v.search(text)})
+    """PDM Search: vault files whose name, check-in comments or custom properties contain the text. `not_read`: as for pdm_list."""
+    return _pdm(lambda v: {"files": v.search(text), **_left_out(v)})
 
 
 @command(mutates=False, category="pdm")
 def pdm_where_used(name: str) -> dict:
-    """PDM Where Used: vault assemblies that use the file."""
-    return _pdm(lambda v: {"name": name, "used_in": v.where_used(name)})
+    """PDM Where Used: vault assemblies that use the file. `not_read`: as for pdm_list."""
+    return _pdm(lambda v: {"name": name, "used_in": v.where_used(name), **_left_out(v)})
 
 
 __all__ = ["pdm_set_vault", "pdm_list", "pdm_check_in", "pdm_check_out", "pdm_undo_check_out",

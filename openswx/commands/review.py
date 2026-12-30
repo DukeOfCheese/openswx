@@ -424,6 +424,11 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     from openswx.system import safefile
     doc = APP.active_doc
     out = Path(folder)
+
+    def place(file):  # (one of these names may be a link that leads elsewhere)
+        S.confine("export_handoff_pack", out / file)
+        return out / file
+    place("manifest.json")
     out.mkdir(parents=True, exist_ok=True)
     name, files, skipped = _file_name(doc.name), [], []
 
@@ -445,12 +450,13 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
             said = S.export_file.__wrapped__(str(main), fmt).get("warning")
             written = sorted((f for f in side.rglob("*") if f.is_file()), key=lambda f: (f != main, f))
             places = [(f, out / f.relative_to(side)) for f in written]
-            for _, place in places:  # (all of them, before any is moved)
-                place.parent.mkdir(parents=True, exist_ok=True)
-                safefile.check_writable(place)
-            for f, place in places:
-                safefile._replace(f, Path(os.path.realpath(place)))
-                entry = {"file": place.relative_to(out).as_posix(), "what": f"model ({fmt})",
+            for _, at in places:  # (all of them, before any is moved)
+                S.confine("export_handoff_pack", at)
+                at.parent.mkdir(parents=True, exist_ok=True)
+                safefile.check_writable(at)
+            for f, at in places:
+                safefile._replace(f, Path(os.path.realpath(at)))
+                entry = {"file": at.relative_to(out).as_posix(), "what": f"model ({fmt})",
                          **({"warning": said} if said and f == main else {})}
                 files[:] = [e for e in files if e["file"] != entry["file"]] + [entry]
         finally:
@@ -459,33 +465,33 @@ def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] |
     for fmt in formats or ["step"]:
         attempt(f"model ({fmt})", lambda fmt=fmt: model(fmt))
     if getattr(doc, "drawing", None) and doc.drawing.get("sheets"):
-        attempt("drawing (pdf)", lambda: S.export_drawing.__wrapped__(str(out / f"{name}.pdf"), "pdf") and out / f"{name}.pdf")
+        attempt("drawing (pdf)", lambda: S.export_drawing.__wrapped__(str(place(f"{name}.pdf")), "pdf") and out / f"{name}.pdf")
     else:
         skipped.append({"what": "drawing (pdf)", "reason": "the document has no drawing (drawing_new)"})
 
     def picture():
         import base64
         res = S.get_view_image.__wrapped__(view="isometric", width=1200, height=900)
-        (out / f"{name}.png").write_bytes(base64.b64decode(res["png_base64"]))
+        place(f"{name}.png").write_bytes(base64.b64decode(res["png_base64"]))
         return out / f"{name}.png"
     attempt("picture", picture)
     if _kind(doc) == "assembly":
-        attempt("BOM (csv)", lambda: S.export_bom.__wrapped__(str(out / f"{name}-BOM.csv")) and out / f"{name}-BOM.csv")
+        attempt("BOM (csv)", lambda: S.export_bom.__wrapped__(str(place(f"{name}-BOM.csv"))) and out / f"{name}-BOM.csv")
     else:
         if doc.summary().get("sheet_metal"):
-            attempt("flat pattern (dxf)", lambda: S.export_flat_pattern_dxf.__wrapped__(str(out / f"{name}-flat.dxf")) and out / f"{name}-flat.dxf")
+            attempt("flat pattern (dxf)", lambda: S.export_flat_pattern_dxf.__wrapped__(str(place(f"{name}-flat.dxf"))) and out / f"{name}-flat.dxf")
 
         def props():
             mp = S.get_mass_properties.__wrapped__()
-            (out / f"{name}-properties.json").write_text(json.dumps(
+            place(f"{name}-properties.json").write_text(json.dumps(
                 {"material": doc.material.get("name"), "mass_properties": mp, "custom_properties": doc.properties,
                  "tolerances": getattr(doc, "tolerances", {})}, indent=1, default=str), encoding="utf-8")
             return out / f"{name}-properties.json"
         attempt("properties", props)
     req = check_requirements.__wrapped__()
     if req["requirements"]:
-        (out / f"{name}-requirements.json").write_text(json.dumps(req, indent=1), encoding="utf-8")
-        files.append({"file": f"{name}-requirements.json", "what": "requirements check"})
+        attempt("requirements check", lambda: place(f"{name}-requirements.json").write_text(json.dumps(req, indent=1), encoding="utf-8")
+                and out / f"{name}-requirements.json")
     from openswx import __version__
     manifest = {"document": name, "kind": _kind(doc), "openswx": __version__, "files": files, "not_included": skipped,
                 "requirements_ok": req["ok"] if req["requirements"] else None}

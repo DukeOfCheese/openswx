@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from openswx.core.document import DocumentError
-from openswx.session import APP, command
+from openswx.session import APP, command, confine
 from openswx.system import safefile
 
 from .common import openswx_home
@@ -26,7 +26,7 @@ def macro_status() -> dict:
 @command(mutates=False, category="tools")
 def macro_stop(path: str | None = None) -> dict:
     """Tools > Macro > Stop: end recording and save the macro as a Python script (.py) replaying the commands
-    through the openswx API (default name in the macros folder)."""
+    through the openswx API (default name in the macros folder; an agent with a workspace has to give a path in it)."""
     import datetime
     from openswx.manufacturing.ecosystem import macro_source
     from openswx.system.scriptfile import may_replace
@@ -35,6 +35,7 @@ def macro_stop(path: str | None = None) -> dict:
     p = Path(path) if path else openswx_home() / "macros" / f"macro-{datetime.datetime.now():%Y%m%d-%H%M%S}.py"
     if p.suffix != ".py":
         p = safefile.with_ext(p, ".py")
+    confine("macro_stop", p, "macro (give path)")
     may_replace(p)  # (before the recording ends: it can be saved under another name)
     entries, APP.macro = APP.macro, None
     p.parent.mkdir(parents=True, exist_ok=True)

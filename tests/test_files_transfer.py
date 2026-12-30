@@ -147,7 +147,16 @@ def net():
 
 
 def call(_n, /, **args):
-    return S.call(_n, args)
+    return S.call(_n, args, "ui")
+
+
+def allowed(_n, /, **args):
+    """An agent's request to take something into the Cloud, once the user has said yes to it in the window."""
+    asked = S.call(_n, args, "agent")
+    assert asked["needs"] == "inserted_files", asked
+    [q] = S.call("inserted_file_requests", {}, "ui")["requests"]
+    S.call("answer_inserted_files", {"id": q["id"], "answer": "upload"}, "ui")
+    return S.call(_n, args, "agent")
 
 
 def saved_part(path: Path, name: str | None = None, depth: float = 10.0) -> Path:
@@ -1052,7 +1061,7 @@ def test_an_agent_s_folder_move_leaves_out_a_link_to_a_file_outside_the_workspac
     except OSError:
         pytest.skip("this system does not let the tests make links")
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
-    out = move("ws/Robot")  # (origin: agent)
+    out = allowed("files_move", root="local", key="ws/Robot", to_root="cloud", to_key="project:p1")
     assert state_of(out, "Arm.oswprt")["state"] == "ok"
     item = state_of(out, "Secret.oswprt")
     assert item["state"] == "skipped" and "agent workspace" in item["reason"]

@@ -27,7 +27,7 @@ from openswx.files import transfer  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401 (a fresh home and documents folder for every test)
 from test_files_asm_move import EDITED, at_robot, by_name, hook, made, refs, robot, serve  # noqa: E402
 from test_files_asm_plan import asm_file, comp, load, part_dict, part_file, put_in  # noqa: E402
-from test_files_transfer import assembly_using, call, move, saved_part, state_of  # noqa: E402
+from test_files_transfer import allowed, assembly_using, call, move, saved_part, state_of  # noqa: E402
 from test_files_transfer import docs, events, net, server, trash  # noqa: E402, F401 (the fake collaboration server)
 
 FAILS = (DocumentError, S.CommandError)
@@ -285,7 +285,7 @@ def test_collab_enable_on_an_assembly_copies_and_opens_it_as_the_cloud_assembly(
     assert local.dirty  # (not saved: the cloud assembly has it anyway)
     before = top.read_bytes()
     order = list(S.APP.documents)
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     d = by_name(server)
     assert out["document_id"] == d["Robot"]["id"] and out["name"] == "Robot" and out["project"] == "Rover"
     assert out["shared"] is True and all(i["state"] == "ok" for i in out["items"])
@@ -309,7 +309,7 @@ def test_collab_enable_keeps_an_assembly_edited_while_it_was_sent(server, trash,
     def edit():
         local.mate_counter += 1  # (changed while the move runs: not in what was sent)
     at_robot(server, monkeypatch, edit)
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     robot_id = by_name(server)["Robot"]["id"]
     item = next(i for i in out["items"] if i["name"] == "Robot")
     assert (item["state"], item["reason"], item["doc_id"]) == ("failed", EDITED, robot_id)
@@ -330,7 +330,7 @@ def test_collab_enable_on_an_assembly_with_unsaved_changes_is_never_taken_for_an
     local = S.APP.active_doc
     S.insert_component(source="Gear")  # (not saved: the file still has the copied bytes)
     assert local.dirty
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     new = [d["id"] for d in server.created() if d["name"] == "Robot" and d["id"] != first]
     assert len(new) == 1 and out["document_id"] == new[0] and out["shared"] is True
     gear_id = by_name(server)["Gear"]["id"]
@@ -353,11 +353,11 @@ def test_running_collab_enable_again_after_an_edit_kept_the_tab_sends_the_edit(s
             once.append(1)
             local.mate_counter += 1  # (changed while the first move runs: not in what was sent)
     at_robot(server, monkeypatch, edit)
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     first = by_name(server)["Robot"]["id"]
     assert S.APP.active_doc is local and D.client_for(local) is None  # (kept: EDITED)
     count = len(server.created())
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     new = [d["id"] for d in server.created() if d["name"] == "Robot" and d["id"] != first]
     assert len(new) == 1 and out["document_id"] == new[0] and out["shared"] is True
     assert len(server.created()) == count + 1  # (only the edited assembly made again; its parts adopted)
@@ -386,9 +386,9 @@ def test_running_collab_enable_again_after_the_cloud_assembly_did_not_open_makes
             raise DocumentError("cannot reach collab.test")
         return real(document_id)
     monkeypatch.setattr(cc, "open_cloud_document", flaky)
-    S.collab_enable(project="p1")
+    call("collab_enable", project="p1")
     assert S.APP.active_doc is local and len(server.created()) == 5  # (kept: not opened)
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     robot_id = by_name(server)["Robot"]["id"]
     assert len(server.created()) == 5 and out["document_id"] == robot_id and out["shared"] is True  # (adopted)
     assert D.client_for(S.APP.active_doc).document_id == robot_id
@@ -414,7 +414,7 @@ def test_collab_enable_on_a_never_saved_assembly_replaces_only_that_one(server, 
         if body is not None and body["name"] == "First":
             switch()
     hook(server, monkeypatch, before)
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     first_id = by_name(server)["First"]["id"]
     assert out["shared"] is True and out["document_id"] == first_id
     assert S.APP.documents.get("Second") is second and S.APP.active == "Second"  # (not closed: never sent)
@@ -431,13 +431,13 @@ def test_collab_enable_asks_about_changed_files(server, trash, docs, events, net
     data["components"] = [c for c in data["components"] if c["name"] != "bolt"]
     top.write_text(json.dumps(data), encoding="utf-8")
     S.open_part(str(top))
-    out = S.collab_enable(project="p1")
+    out = call("collab_enable", project="p1")
     assert out["needs"] == "changed_files" and out["shared"] is False
     paths = names(c["path"] for c in out["changed"])
     assert paths == ["Base.oswprt"]  # (not Robot: it goes as it is on screen, never taken for its file's copy)
     assert len(server.created()) == 5
     answers = {c["path"]: "upload" for c in out["changed"]}
-    out = S.collab_enable(project="p1", changed_files=answers)
+    out = call("collab_enable", project="p1", changed_files=answers)
     assert out["shared"] is True and made(events).count("Base") == 2 and made(events).count("Robot") == 2
 
 
@@ -465,9 +465,10 @@ def test_an_agent_s_assembly_move_stays_in_the_workspace(server, trash, docs, ev
             return _real(path, *a, **k)
         monkeypatch.setattr(mod, fn, spy)
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
-    out = move("ws/Rig")  # (origin: agent)
+    rig_move = {"root": "local", "key": "ws/Rig", "to_root": "cloud", "to_key": "project:p1"}
+    out = S.call("files_move", rig_move, "agent")
     assert rows(out)["Secret"]["how"] == "from_copy" and P.WHY_WORKSPACE in rows(out)["Secret"]["detail"]
-    out = move("ws/Rig", confirm_assemblies="move")
+    out = allowed("files_move", **rig_move, confirm_assemblies="move")
     assert depth(server.contents[by_name(server)["Secret"]["id"]]) == 7.0  # (made from the copy)
     assert secrets[0].exists() and "Secret.oswprt" not in trashed(events)
     assert os.path.normcase(str(secrets[0].resolve())) not in read  # (never read)
@@ -506,7 +507,7 @@ def test_an_agent_s_collab_enable_on_an_assembly_reads_nothing_outside_the_works
             return _real(path, *a, **k)
         monkeypatch.setattr(mod, fn, spy)
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(ws))
-    out = call("collab_enable", project="p1")  # (origin: agent)
+    out = allowed("collab_enable", project="p1")
     assert out["shared"] is True, out
     d = by_name(server)
     assert depth(server.contents[d["Secret"]["id"]]) == 7.0  # (made from the copy the assembly keeps)
@@ -525,7 +526,7 @@ def test_hostile_arguments_of_collab_enable_on_an_assembly_are_refused(server, t
     S.open_part(str(top))
     local = S.APP.active_doc
     with pytest.raises(FAILS) as got:
-        call("collab_enable", project="p1", **args)  # (origin: agent)
+        S.call("collab_enable", {"project": "p1", **args}, "agent")
     want = "name: " if "name" in args else "changed_files: "
     assert want in str(got.value)
     assert server.created() == [] and events == [] and S.APP.active_doc is local and D.client_for(local) is None
@@ -549,7 +550,7 @@ def test_hostile_changed_files_are_refused(server, trash, docs, events, bad):
         assert str(got.value) == "changed_files: each value is 'cloud' or 'upload'"
     S.open_part(str(top))
     with pytest.raises(FAILS):
-        S.collab_enable(project="p1", changed_files=bad)
+        S.call("collab_enable", {"project": "p1", "changed_files": bad}, "agent")
     assert server.created() == [] and events == []
 
 

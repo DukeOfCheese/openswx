@@ -103,6 +103,11 @@ def _new_file_said(doc, name: str, file: str | None, who: list[str], recovered: 
             f"{use}; the old file was left as it is.")
 
 
+def _not_saved_said(name: str) -> str:
+    return (f"{name} keeps its unsaved changes: its own file is outside the agent workspace and was not written. The user can save it "
+            f"in openswx; until then the assembly shows the file as it was when it is opened again.")
+
+
 def rename_open(docs: dict, doc, name: str) -> None:
     """The open document `doc` gets the tab name `name` (free, or its own) in `docs`."""
     old = next(n for n, d in docs.items() if d is doc)
@@ -1055,12 +1060,23 @@ class AssemblyDocument(sources.HasPath):
                 for c in group:
                     c.placeholder, c._doc, c._share = "no_access", None, None
 
-    def save_copy(self, path: str) -> str:
+    def save_copy(self, path: str, as_shown: bool = False) -> str:
         """Write the assembly to `path` (.oswasm) as a copy, as it was read (each component's stored copy and file
-        reference), writing no part files: the open document keeps its name, file and state (view-only Save a copy)."""
+        reference), writing no part files: the open document keeps its name, file and state (view-only Save a copy).
+        as_shown: with the parts as they are on screen, and with whole paths to their files; a part whose file does not have
+        what is shown is in the copy only."""
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswasm")
-        safefile.write_text(p, json.dumps({**self.to_dict(), "name": p.stem}, indent=1))
+        sources.check_reach(p)
+        data = self.current_dict() if as_shown else self.to_dict()
+        for cd, c in zip(data["components"], self._all_components()) if as_shown else ():
+            if c.ref is None and c.source.not_in_file(self.live_docs):
+                cd.pop("file", None)
+            elif c.ref is None and (f := sources.whole(c.source.file, c.source.base or self.folder)) is not None:
+                cd["file"] = str(f)
+            if "bom_for" in cd:
+                cd["bom_for"] = sources.mark_of(cd["part"], cd.get("file"))
+        safefile.write_text(p, json.dumps({**data, "name": p.stem}, indent=1))
         _note_saved(p)
         shares.saved_inserted(shares.whose(self), p)
         return str(p)
@@ -1072,7 +1088,8 @@ class AssemblyDocument(sources.HasPath):
         each part too, used when a file is missing. Parts that came from other formats (STEP, ...) are kept as
         copies only. A part open as the copy of one whose file could not be used (`stands_for`) is left as it was unless
         it was edited; then it goes into a new file. `saved_parts` says what was written: {"files": the parts' files,
-        "changed": a sentence for each part that has another file now}. leave: the component files to leave alone, by
+        "changed": a sentence for each part that has another file now, or that an agent with a workspace may not save: that
+        one stays unsaved, and the assembly keeps it as it is shown}. leave: the component files to leave alone, by
         `shares.component_key` (for a part's changes: they stay unsaved), with the copy that each component by name keeps. When
         that is not what the assembly shows, it stays marked as changed (`is_short`), so nothing it shows is lost unasked."""
         path = path or self.path
@@ -1080,6 +1097,7 @@ class AssemblyDocument(sources.HasPath):
             raise DocumentError("no file path given")
         from openswx.system import safefile
         p = safefile.with_ext(path, ".oswasm")
+        sources.check_reach(p)
         p.parent.mkdir(parents=True, exist_ok=True)
         if not self._save_failed:  # (else what it wrote before it failed is still to be said)
             self.saved_parts = {"files": [], "changed": []}
@@ -1190,6 +1208,7 @@ class AssemblyDocument(sources.HasPath):
         """Save each part that is open and changed to its own file. One that has none goes beside the assembly under its
         own name, unless a file of that name is already there. Changes that have no file to go to (a copy edited in place
         of a part, a part of a recovered assembly) go into a new file, under a name that is free there."""
+        from openswx.session import in_reach
         for s in self._sources():
             if id(s) in left:
                 continue
@@ -1205,6 +1224,9 @@ class AssemblyDocument(sources.HasPath):
                 if not sources.edited(doc):
                     continue
                 name = doc.name
+                if not in_reach(doc.path):
+                    self.saved_parts["changed"].append(_not_saved_said(name))
+                    continue
                 doc.save(**({"leave": leave} if leave and kind == "assembly" else {}))
                 doc.name = name  # (its tab's name, also when that is not the file's)
             else:
