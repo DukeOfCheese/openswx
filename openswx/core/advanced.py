@@ -880,16 +880,15 @@ def build_untrim_surface(ctx: Ctx, p: dict, name: str) -> None:
     out = []
     for f in _surface_source(ctx, p):
         if mode == "internal":
-            whole = Face(f.outer_wire())
-            at = whole.center()  # (on a flat face, the kernel picks a side by itself: it stays the one the face has)
-            out.append(-whole if whole.normal_at(at).dot(f.normal_at(at)) < 0 else whole)
+            out.append(f.without_holes())
             continue
         surf = BRep_Tool.Surface_s(f.wrapped)
         u0, u1, v0, v1 = surf.Bounds()
         fu0, fu1, fv0, fv1 = _uv_bounds(f)
         big = 1e50
-        out.append(_make_face(surf, u0 if abs(u0) < big else fu0, u1 if abs(u1) < big else fu1,
-                              v0 if abs(v0) < big else fv0, v1 if abs(v1) < big else fv1))
+        whole = _make_face(surf, u0 if abs(u0) < big else fu0, u1 if abs(u1) < big else fu1,
+                           v0 if abs(v0) < big else fv0, v1 if abs(v1) < big else fv1)
+        out.append(-whole if f.wrapped.Orientation() != whole.wrapped.Orientation() else whole)  # (the side the face has)
     _add_surface(ctx, name, out[0] if len(out) == 1 else Compound(out))
 
 

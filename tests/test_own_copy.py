@@ -274,9 +274,45 @@ def test_a_part_saved_before_features_got_copies_opens_the_same():
 
 
 @pytest.mark.parametrize("normal", SIDES, ids=str)
-def test_an_untrimmed_side_faces_the_way_the_side_does(normal):
+@pytest.mark.parametrize("mode", ["internal", "natural"])
+def test_an_untrimmed_side_faces_the_way_the_side_does(normal, mode):
     doc = _plate()
-    S.call("untrim_surface", {"faces": [f"Face{_side(doc, normal)}"]})
+    S.call("untrim_surface", {"faces": [f"Face{_side(doc, normal)}"], "mode": mode})
     untrimmed = [f for f in doc.ctx.surfaces[_last()].faces()]
     assert len(untrimmed) == 1 and not untrimmed[0].inner_wires()
     assert (untrimmed[0].normal_at() - Vector(*normal)).length < 1e-9
+
+
+def test_an_untrimmed_round_face_keeps_its_side():
+    """The wall of a hole faces the axis; the cylinder it lies on faces away from it."""
+    _plate()
+    sk = S.call("create_sketch", {"plane": "Top"})["sketch"]
+    S.call("sketch_circle", {"sketch": sk, "center": [200, 200], "radius": 13})
+    S.call("sketch_circle", {"sketch": sk, "center": [200, 200], "radius": 7})
+    S.call("extrude", {"sketch": sk, "depth": 20, "merge": False})
+    doc = S.APP.active_doc
+    for radius, out in ((7, -1), (13, 1)):
+        n = next(i for i, f in enumerate(doc.body.faces()) if f.geom_type.name == "CYLINDER" and abs(f.radius - radius) < 1e-9)
+        for mode in ("internal", "natural"):
+            S.call("untrim_surface", {"faces": [f"Face{n}"], "mode": mode})
+            face = doc.ctx.surfaces[_last()].faces()[0]
+            at = Vector(200 + radius, 10, -200)
+            assert (face.normal_at(at) - Vector(out, 0, 0)).length < 1e-9, (radius, mode)
+            assert face.geom_type.name == "CYLINDER" and face.area == pytest.approx(2 * math.pi * radius * 20)
+
+
+def test_the_holes_in_a_round_face_are_filled():
+    S.call("new_part", {"name": "Pin"})
+    sk = S.call("create_sketch", {"plane": "Top"})["sketch"]
+    S.call("sketch_circle", {"sketch": sk, "center": [0, 0], "radius": 13})
+    S.call("extrude", {"sketch": sk, "depth": 40})
+    across = S.call("create_sketch", {"plane": "Right"})["sketch"]
+    S.call("sketch_circle", {"sketch": across, "center": [0, 20], "radius": 2})
+    S.call("cut_extrude", {"sketch": across, "depth": 30})
+    doc = S.APP.active_doc
+    n, wall = next((i, f) for i, f in enumerate(doc.body.faces()) if f.geom_type.name == "CYLINDER" and abs(f.radius - 13) < 1e-9)
+    assert wall.inner_wires() and wall.area < 2 * math.pi * 13 * 40 - 10
+    S.call("untrim_surface", {"faces": [f"Face{n}"]})
+    face = doc.ctx.surfaces[_last()].faces()[0]
+    assert not face.inner_wires() and face.is_valid and wall.inner_wires()  # (the part's own face keeps its hole)
+    assert wall.area < face.area <= 2 * math.pi * 13 * 40 + 1e-6
