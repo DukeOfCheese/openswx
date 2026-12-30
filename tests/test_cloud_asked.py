@@ -643,12 +643,13 @@ def test_a_command_that_waited_for_the_lock_is_looked_at_again(server, trash, do
             met.append(str(exc))
 
     def queue():
-        if not threads:  # (the request has the lock; the command comes to wait for it, and gets it when it is let go)
-            threads.append(threading.Thread(target=late))
-            threads[0].start()
-            time.sleep(0.3)
-            assert met == []
-    before(monkeypatch, transfer, "assemblies_in", queue)
+        # the request has the lock; the command comes to wait for it, and gets it when it is let go
+        threads.append(threading.Thread(target=late))
+        threads[0].start()
+        time.sleep(0.3)
+        assert met == []
+    # (the request reads the disk with the lock let go: it goes on when the command has had its turn)
+    before(monkeypatch, transfer, "assemblies_in", lambda: threads[0].join(30))
     real = commands_files._go_across
 
     def begins(*a, **k):
@@ -656,7 +657,6 @@ def test_a_command_that_waited_for_the_lock_is_looked_at_again(server, trash, do
         return real(*a, **k)
     monkeypatch.setattr(commands_files, "_go_across", begins)
     go()
-    threads[0].join(30)
     assert BUSY in met[0]
 
 
