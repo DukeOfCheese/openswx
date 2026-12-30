@@ -193,6 +193,19 @@ def extent(f: dict) -> tuple:
     return [v.min(axis=0), v.max(axis=0)], np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1).sum() / 2
 
 
+def test_display_lines_keep_their_direction_without_arc_length_queries(monkeypatch):
+    from build123d import Edge
+    from nanocct.TopAbs import TopAbs_REVERSED
+
+    shape = Pos(7, -5, 2) * Box(30, 10, 5)
+    edges = shape.edges()
+    assert {e.wrapped.Orientation() == TopAbs_REVERSED for e in edges} == {False, True}
+    expected = [[tuple(e.position_at(t)) for t in (0, 1)] for e in edges]
+    monkeypatch.setattr(Edge, "position_at", lambda *args: pytest.fail("line needs only its endpoints"))
+    mesh = geom._tessellate(shape, 0.05, 0.2)
+    np.testing.assert_allclose([e["p"] for e in mesh["edges"]], expected, atol=1e-10)
+
+
 def test_moving_one_component_reuses_its_local_mesh(count):
     asm = assembly(24)
     geom._TESS_CACHE.clear()

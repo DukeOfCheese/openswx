@@ -402,12 +402,14 @@ def _tessellate(shape: Shape, tol: float, ang: float, edges: bool = True) -> dic
     defl = max(diag * 5e-4, 1e-4)
     for i, e in enumerate(shape.edges() if edges else ()):
         if geom_name(e) == "line":
-            a, b = e.position_at(0), e.position_at(1)
-            pts = np.array([(a.X, a.Y, a.Z), (b.X, b.Y, b.Z)])
+            line = BRepAdaptor_Curve(e.wrapped)
+            pts = np.array([line.Value(line.FirstParameter()).XYZ().Coord(), line.Value(line.LastParameter()).XYZ().Coord()])
+            if e.wrapped.Orientation() == TopAbs_REVERSED:
+                pts = pts[::-1]
         else:  # points spaced by turning angle and sag, not a fixed 48
             try:
                 d = GCPnts_TangentialDeflection(BRepAdaptor_Curve(e.wrapped), 0.12, defl, 2)
-                pts = np.array([(d.Value(k).X(), d.Value(k).Y(), d.Value(k).Z()) for k in range(1, d.NbPoints() + 1)])
+                pts = np.array([d.Value(k).XYZ().Coord() for k in range(1, d.NbPoints() + 1)])
             except Exception:  # noqa: BLE001 - an edge the sampler cannot take: fixed samples, as before
                 pts = None
             if pts is None or len(pts) < 2:

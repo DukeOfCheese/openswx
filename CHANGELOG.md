@@ -30,6 +30,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- The viewport reads straight edges directly from their endpoints, reducing work when displaying parts and assemblies.
 - **A cloud part stores the shape of the parts inserted into it** (Insert Part, Mirror Part), so everyone sees the same
   part without having the file. It changes only with **Update from File** or when another file is chosen. A local part
   that goes into the Cloud gets the shapes on the way, and a message names those whose file could not be read. A cloud
