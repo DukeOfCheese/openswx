@@ -129,6 +129,109 @@ def test_assembly_frame_reused_across_tabs_until_linked_part_or_pose_changes(mon
     assert min(x for f in moved["faces"] for x in f["v"][::3]) == pytest.approx(30)
 
 
+def test_embedded_assembly_reopens_from_disk_and_invalidates(tmp_path, monkeypatch):
+    from build123d import Box
+    from openswx.core.features import encode_shape
+    from openswx.server.web_server import _viewport_mesh
+
+    folder = tmp_path / "cache"
+    monkeypatch.setenv("OPENSWX_CACHE", str(folder))
+    S.new_part("Block")
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Box(10, 20, 5))}, name="Imported1")
+    S.new_assembly("Pair")
+    S.insert_component("Block")
+    S.insert_component("Block", position=[50, 0, 0], rotation_deg=[0, 0, 90])
+    data = S.APP.asm.to_dict()
+    for c in data["components"]:
+        c["link"] = None
+    path = tmp_path / "Pair.oswasm"
+    path.write_text(json.dumps(data))
+
+    def reopen():
+        S.call("close_document", {"name": "Pair"})
+        model = S.call("open_part", {"path": str(path), "include_volume": False})
+        assert "volume_mm3" not in model and "bodies" not in model
+        return S.APP.asm
+
+    first = reopen()
+    origins = []
+    make_mesh = first.mesh
+
+    def observed(**kwargs):
+        origins.append(S.by_agent())
+        return make_mesh(**kwargs)
+
+    monkeypatch.setattr(first, "mesh", observed)
+    frame = _viewport_mesh("ui")
+    assert origins == [False]
+    mesh = decode_mesh(frame)
+    _same(mesh, S.get_mesh())
+    assert len(mesh["faces"]) == 12 and len(mesh["edges"]) == 24
+    assert max(x for f in mesh["faces"] for x in f["v"][::3]) == pytest.approx(60)
+    assert first.components[0].doc().body is first.components[1].doc().body
+    assert S.get_model()["volume_mm3"] == pytest.approx(2 * 10 * 20 * 5)
+
+    warm = reopen()
+    assert _viewport_mesh() == frame and all(c._doc is None for c in warm.components)
+    S.call("open_component", {"component": "Block-1", "include_volume": False})
+    S.call("activate_document", {"name": "Pair", "include_volume": False})
+    assert _viewport_mesh() == frame and warm.components[1]._doc is None
+    assert S.get_model()["volume_mm3"] == pytest.approx(2000)
+    warm.components[0].doc().edit_feature("Imported1", {"brep": encode_shape(Box(10, 20, 12))})
+    assert S.get_model()["volume_mm3"] == pytest.approx(10 * 20 * (5 + 12))
+    edited = decode_mesh(_viewport_mesh())
+    assert max(z for f in edited["faces"] for z in f["v"][2::3]) == pytest.approx(6)
+    assert warm.components[1].doc().body.volume == pytest.approx(1000)
+
+    entry, = folder.glob("assembly-mesh-*.bin")
+    entry.write_bytes(frame[:100])
+    repaired = reopen()
+    assert _viewport_mesh() == frame and entry.stat().st_size > len(frame)
+    repaired.components[1].x[3] = 70
+    moved = decode_mesh(_viewport_mesh())
+    assert max(x for f in moved["faces"] for x in f["v"][::3]) == pytest.approx(80)
+
+    data["components"][0]["part"]["features"][0]["params"]["brep"] = encode_shape(Box(10, 20, 8))
+    path.write_text(json.dumps(data))
+    reopen()
+    replaced = decode_mesh(_viewport_mesh())
+    assert max(z for f in replaced["faces"] for z in f["v"][2::3]) == pytest.approx(4)
+
+    monkeypatch.setenv("OPENSWX_CACHE", "off")
+    S.call("close_document", {"name": "Pair"})
+    model = S.call("open_part", {"path": str(path), "include_volume": False})
+    assert model["bodies"] == 2
+    _same(decode_mesh(_viewport_mesh()), replaced)
+
+
+def test_linked_part_changes_without_changing_the_assembly_file(tmp_path, monkeypatch):
+    from build123d import Box
+    from openswx.core.features import encode_shape
+    from openswx.server.web_server import _viewport_mesh
+
+    folder = tmp_path / "cache"
+    monkeypatch.setenv("OPENSWX_CACHE", str(folder))
+    S.call("new_part", {"name": "Block"})
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Box(10, 20, 4))})
+    part = tmp_path / "Block.oswprt"
+    S.call("save_part", {"path": str(part)})
+    S.call("new_assembly", {"name": "Linked"})
+    S.call("insert_component", {"source": "Block"})
+    path = tmp_path / "Linked.oswasm"
+    S.call("save_part", {"path": str(path)})
+    S.call("close_document", {"name": "Linked"})
+    S.call("close_document", {"name": "Block"})
+    data = json.loads(part.read_text())
+    for height in (4, 12):
+        data["features"][0]["params"]["brep"] = encode_shape(Box(10, 20, height))
+        part.write_text(json.dumps(data))
+        S.call("open_part", {"path": str(path), "include_volume": False})
+        mesh = decode_mesh(_viewport_mesh("ui"))
+        assert max(z for f in mesh["faces"] for z in f["v"][2::3]) == pytest.approx(height / 2)
+        assert not list(folder.glob("assembly-mesh-*.bin"))
+        S.call("close_document")
+
+
 def test_binary_payload_is_smaller_than_json():
     mesh = _part()
     raw = json.dumps(mesh, separators=(",", ":")).encode("utf-8")
