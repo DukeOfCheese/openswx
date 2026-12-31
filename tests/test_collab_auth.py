@@ -2,6 +2,7 @@
 0.1.x client's tests (test_collab_client.py); nothing here depends on the protocol."""
 import json
 import os
+import re
 import urllib.parse
 import urllib.request
 
@@ -163,10 +164,10 @@ def test_sign_in_method_commands(monkeypatch):
         raise auth.AuthError("cannot remove github: this is the only way into the account")
     monkeypatch.setattr(auth, "unlink_provider", unlink)
     assert S.call("collab_sign_in_methods") == {"providers": ["github"], "has_password": True}
-    assert S.call("collab_link_provider", {"provider": "google", "password": "pw"}) == {"linked": "google", "user": {}}
+    assert S.call("collab_link_provider", {"provider": "google", "password": "pw"}, "ui") == {"linked": "google", "user": {}}
     assert calls == [("link", "google", "pw")]
     with pytest.raises(S.CommandError, match="only way into the account"):
-        S.call("collab_unlink_provider", {"provider": "github"})
+        S.call("collab_unlink_provider", {"provider": "github"}, "ui")
 
 
 
@@ -181,3 +182,81 @@ def test_one_http_client_is_kept_per_server_and_token(monkeypatch, tmp_path):
     assert not c1.is_closed  # (leaving the block keeps it open for the next command)
     auth._POOL.clear()
 
+
+ODD = ["https://collab.example.com/?a=1", "https://collab.example.com?", "https://collab.example.com/#x", "collab.example.com#", "https://ada@collab.example.com",
+       "https://collab.example.com:pw@other.example", "https://@collab.example.com", "collab.example.com\\x", "https://collab.example.com\\@other.example",
+       "https://collab.exam ple.com", "https://collab.example.com/a\tb", "https://collab.example.com/a\nb", "https://collab.example.com/a\u00a0b", "https://collab.example.com\x00", "https://collab.example.com/a\u202eb",
+       "collab.example.com/@x"]
+
+
+@pytest.mark.parametrize("who", ["agent", "ui"])
+@pytest.mark.parametrize("address", ODD)
+def test_a_server_address_is_only_an_address(monkeypatch, tmp_path, address, who):
+    import webbrowser
+
+    import httpx
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path))
+    done = []
+    monkeypatch.setattr(webbrowser, "open", lambda *a, **kw: done.append(a))
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **kw: done.append(a))
+    for name, args in (("collab_server_info", {}), ("collab_sign_in", {"email": "ada@example.com", "password": "pw"}), ("collab_sign_in", {"provider": "github"})):
+        with pytest.raises((S.CommandError, S.DocumentError, ValueError), match="only the server's address"):
+            S.call(name, {"server": address, **args}, who)
+    assert done == [] and auth.server() is None
+
+
+@pytest.mark.parametrize("address, reads", [("collab.example.com/", "https://collab.example.com"), ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
+                                            ("https://example.com:8443/collab/", "https://example.com:8443/collab"), ("http://[::1]:80", "http://[::1]:80")])
+def test_addresses_with_a_path_or_a_port(address, reads):
+    assert auth.normalise(address) == reads
+
+
+@pytest.mark.parametrize("address", ODD[:-1] + ["https://collab.example.com/@x", "https://[bad"])
+def test_a_saved_address_that_is_not_one_counts_as_signed_out(monkeypatch, tmp_path, address):
+    import httpx
+    from openswx.collab import commands_collab, ids  # noqa: F401
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path))
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **kw: pytest.fail("sent"))
+    ids.set_user(None, None)
+    ids._SIGNED_IN.clear()
+    (tmp_path / "collab").mkdir()
+    auth._save_config({"server": address, "user": {"id": "u1", "name": "Ada", "email": "ada@example.com"}})
+    auth._save_token("t0k3n")
+    said = "the saved address of the collaboration server cannot be used.*Sign in again"
+    assert auth.signed_in() == (None, None, None) and auth.token_for("https://collab.example.com") is None
+    status = S.call("collab_status", {}, "ui")
+    assert (status["signed_in"], status["server"], status["user"]) == (False, None, None)
+    assert re.search(said, status["message"])
+    [root] = [r for r in S.call("files_roots", {}, "ui")["roots"] if r["root"] == "cloud"]
+    assert root["sync"] == {"signed_in": False}
+    for name, args in (("collab_projects", {}), ("files_list", {"root": "cloud", "key": "project:p1"}), ("collab_sign_in_methods", {}), ("collab_open", {"document_id": "d1"})):
+        with pytest.raises(S.CommandError, match=said):
+            S.call(name, args, "ui")
+    S.call("collab_sign_out", {}, "ui")
+    assert auth.config().get("user") is None and not auth._token_path().exists()
+
+
+NOT_WEB = ["file:///C:/x.exe", r"C:\x.exe", r"\\host\share\x.exe", "//host/share/x", "ms-settings:", "javascript:alert(1)", "", 5, None, b"https://github.com/", ["https://github.com/"],
+           "https:", "https://", "http:///x", "https://:80/x", "https://github.com/a b", "https://github.com/a\nb", "https://github.com/\x00", "https://github.com/a\u202eb",
+           " https://github.com/", "https://github.com\\@other.example/", 'https://github.com/" --x', "github.com/login", "https://[bad", "https://github.com:port/"]
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["", "open_browser"])
+@pytest.mark.parametrize("url", [u for u in NOT_WEB if not isinstance(u, bytes)] + ["not json", "no url"], ids=repr)
+def test_link_provider_needs_a_web_address(monkeypatch, tmp_path, url, given):
+    import subprocess
+    import webbrowser
+
+    import httpx
+    monkeypatch.setenv("OPENSWX_HOME", str(tmp_path))
+    auth._remember("http://127.0.0.1:8787", {"token": "pw-session", "user": {"name": "Ada"}})
+    started = []
+    monkeypatch.setattr(webbrowser, "open", lambda *a, **kw: started.append(a))
+    monkeypatch.setattr(os, "startfile", lambda *a: started.append(a), raising=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: started.append(a))
+
+    def server(request):
+        return httpx.Response(200, text="hello") if url == "not json" else httpx.Response(200, json=[] if url == "no url" else {"url": url})
+    with pytest.raises(auth.AuthError, match="^the server's answer is not a web address$"):
+        auth.link_provider("github", open_browser=(lambda u: started.append(u)) if given else None, timeout=1, transport=httpx.MockTransport(server))
+    assert started == []

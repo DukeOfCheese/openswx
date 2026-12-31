@@ -43,11 +43,16 @@ def unregister(p: Path | None = None) -> None:
         pass
 
 
+def address(host: str, port: int) -> str:
+    """The address of openswx on `host` and `port`; an IPv6 host has brackets in it."""
+    return f"http://[{host}]:{port}" if ":" in host and not host.startswith("[") else f"http://{host}:{port}"
+
+
 def health(port: int, host: str = "127.0.0.1", timeout: float = 1.0) -> dict | None:
     """What an openswx answering on `port` says about itself (/api/health), or None when nothing, or something
     other than openswx, answers there."""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=timeout) as r:
+        with urllib.request.urlopen(f"{address(host, port)}/api/health", timeout=timeout) as r:
             info = json.loads(r.read().decode("utf-8"))
     except Exception:  # noqa: BLE001 - nothing there, or something else on the port
         return None

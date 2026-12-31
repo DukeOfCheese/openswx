@@ -200,9 +200,9 @@ def _clients() -> dict:
 def root() -> Cloud:
     """The Cloud root for whoever is signed in now; a sign-in prompt when no one is."""
     from openswx.collab import auth
-    url, tok = auth.server(), auth.token()
+    url, user, tok = auth.signed_in()
     if url and tok:
-        return Cloud(url, auth.user() or {})
+        return Cloud(url, user or {})
     return Cloud(None, None)
 
 
@@ -252,9 +252,15 @@ def cached_place(server: str | None, project_id: str | None, folder_id: str | No
     return SEP.join(n for n in _cached_names(server, project_id, folder_id) if n)
 
 
-def cached_org(server: str | None, project_id: str | None) -> str | None:
-    """The name of the organisation that has the project, from what this computer saved; None when it is not known."""
-    return next(iter(_cached_names(server, project_id)), None) or None
+def cached_orgs(server: str | None) -> list[dict]:
+    """The organisations with their projects, as this computer saved them for the signed-in account; [] when it did not."""
+    from openswx.collab import auth, ids, store
+    try:
+        kept = (store.cached_listing(ids.host_of(server or "")).get("orgs") or {}).get("")
+    except ValueError:
+        return []
+    mine = isinstance(kept, dict) and kept.get("user") == str((auth.user() or {}).get("id") or "")
+    return [o for o in kept.get("data") or [] if isinstance(o, dict)] if mine else []
 
 
 def _cached_names(server: str | None, project_id: str | None, folder_id: str | None = None) -> tuple[str, ...]:
@@ -265,13 +271,11 @@ def _cached_names(server: str | None, project_id: str | None, folder_id: str | N
         return ()
     me = str((auth.user() or {}).get("id") or "")
     names: tuple[str, ...] = ()
-    orgs = (saved.get("orgs") or {}).get("")
-    if isinstance(orgs, dict) and orgs.get("user") == me:
-        for o in orgs.get("data") or []:
-            for p in (o.get("projects") or []) if isinstance(o, dict) else []:
-                if isinstance(p, dict) and p.get("id") == project_id:
-                    names = (str(o.get("name") or ""), *(("Libraries",) if p.get("kind") == "library" else ()),
-                             str(p.get("name") or ""))
+    for o in cached_orgs(server):
+        for p in o.get("projects") or []:
+            if isinstance(p, dict) and p.get("id") == project_id:
+                names = (str(o.get("name") or ""), *(("Libraries",) if p.get("kind") == "library" else ()),
+                         str(p.get("name") or ""))
     if folder_id:
         for kept in (saved.get("contents") or {}).values():
             data = kept.get("data") if isinstance(kept, dict) and kept.get("user") == me else None
@@ -306,8 +310,9 @@ class Cloud:
 
     def _need(self) -> None:
         if not self._signed_in():
-            insertask.token_for(self.host or "")  # (a request for another server says so itself)
-            raise SignedOut("not signed in to a collaboration server: sign in to use the Cloud")
+            insertask.elsewhere(self.host)  # (a request for another server says so itself)
+            from openswx.collab import auth
+            raise SignedOut(auth.unusable() or "not signed in to a collaboration server: sign in to use the Cloud")
 
     def _host_dir(self) -> str:
         from openswx.collab import ids
@@ -358,10 +363,10 @@ class Cloud:
                                    f"computer") from exc
             raise
 
-    def _saved_only(self, kind: str, key: str):
-        """What this account saved for (kind, key), or None."""
+    def _saved_only(self, kind: str, key: str, saved: dict | None = None):
+        """What this account saved for (kind, key), or None. saved: the listings (store.cached_listing), when they were read already."""
         from openswx.collab import store
-        kept = (store.cached_listing(self._host_dir()).get(kind) or {}).get(key)
+        kept = ((store.cached_listing(self._host_dir()) if saved is None else saved).get(kind) or {}).get(key)
         if not isinstance(kept, dict) or kept.get("user") != _cc()._me() or "data" not in kept:
             return None
         return kept
@@ -385,10 +390,32 @@ class Cloud:
         self._tree_extra = extra
         return self._tree, extra
 
+    def orgs_around(self, pid: str, fresh: bool = True) -> tuple[list, bool]:
+        """The organisations with their projects, to look for the project pid or ask about it, and whether they are what the server says
+        now (fresh: they are to be). Unlike the Cloud's own list, only the organisation of that project may fail it: another that does is unavailable."""
+        orgs = first = None
+        try:
+            orgs, extra = self._orgs(fresh)
+            if not extra.get("offline"):
+                return orgs, fresh
+        except DocumentError as exc:
+            first = exc
+        self._need()
+        try:
+            with _cc()._server(self.host) as s:
+                self._tree, self._tree_extra = _cc()._orgs_around(s, pid), {}
+            return self._tree, True
+        except DocumentError as exc:
+            if not _cc()._unreachable(exc):
+                raise
+            if first is not None:
+                raise first from first.__cause__
+            return orgs, False
+
     def _project(self, pid: str) -> tuple[dict, dict]:
         """(organisation, project) of a project id: from what is known, asked again when it is not there."""
         for fresh in (False, True):
-            for o in self._orgs(fresh)[0]:
+            for o in self.orgs_around(pid, fresh)[0]:
                 for p in o.get("projects") or []:
                     if isinstance(p, dict) and p.get("id") == pid:
                         return o, p
@@ -637,16 +664,16 @@ class Cloud:
         """A document the server says is gone whose store stays here: shown, to be opened, and nothing else."""
         return dataclasses.replace(e, sync={"gone": True}, can=frozenset({"open"}))
 
-    def _gone(self, doc_id: str):
+    def _gone(self, doc_id: str, rows: bool = True):
         """The server says the document is gone (deleted, or no longer yours): out of the saved listings, its
         store, its Sync issues, and Recent. Changes in its store never sent are kept first as a copy in Sync copies
         (logged, and a "kept_copy" Sync issue: collab/issues.py). When the store has to stay (the part is open here, or its unsent changes
         could not be copied), its saved rows and Recent entry stay too, so it can still be opened. Returns
-        store.forget_document's Forgotten."""
+        store.forget_document's Forgotten. rows: False when the caller takes it out of the saved listings."""
         from openswx.collab import store
         from openswx.system import recent
         try:
-            got = store.forget_document(self._host_dir(), doc_id)
+            got = store.forget_document(self._host_dir(), doc_id, **({} if rows else {"rows": False}))
         except (OSError, ValueError):
             got = store.Forgotten(store.UNKEPT)  # (a store that cannot be removed now is left, and shown)
         if got.outcome == store.UNKEPT and got.copy is None:
@@ -836,6 +863,20 @@ class Cloud:
         folders.setdefault(f["id"], f)
         return self._folder_entry(folders[f["id"]], pid, folders, {})
 
+    may_have_changed = False  # whether a rename or move went out and the server did not refuse it (its answer can be missing)
+
+    def _change(self, path: str, what: str, body: dict, doc_id: str | None = None):
+        """The answer to a request that renames or moves something."""
+        self.may_have_changed = True
+        try:
+            r = self._request("PATCH", path, what, json=body)
+        except DocumentError as exc:
+            # (an error with an address is of that connection; one without sums up what several regions answered)
+            self.may_have_changed = getattr(insertask.unsent(exc), "address", None) is None
+            raise
+        self.may_have_changed = not 400 <= r.status_code < 500 or r.status_code == 408  # (408: it took too long)
+        return self._answer(r, what, doc_id)
+
     def rename(self, key: str, name: str) -> Entry:
         kind, ident = _parse(key)
         if kind not in ("folder", "doc"):
@@ -843,13 +884,11 @@ class Cloud:
         name = _name(name)
         self._need()
         if kind == "folder":
-            f = self._answer(self._request("PATCH", f"/api/folders/{ident}", "renaming the folder",
-                                           json={"name": name}), "renaming the folder")
+            f = self._change(f"/api/folders/{ident}", "renaming the folder", {"name": name})
             pid = f.get("project_id") or self._project_of_folder(ident)
             folders = self._folders(pid)[0]
             return self._folder_entry(folders.get(ident, f), pid, folders, {})
-        d = self._answer(self._request("PATCH", f"/api/documents/{ident}", "renaming the document",
-                                       json={"name": name}), "renaming the document", ident)
+        d = self._change(f"/api/documents/{ident}", "renaming the document", {"name": name}, ident)
         folders = self._folders(d.get("project_id"))[0]
         self._follow(d, folders)
         return self._doc_entry(d, folders, {})
@@ -868,8 +907,7 @@ class Cloud:
             d = self._doc(ident, "moving the document")
             if d.get("project_id") != to_pid:
                 raise ValueError("documents move only inside their project")
-            d = self._answer(self._request("PATCH", f"/api/documents/{ident}", "moving the document",
-                                           json={"folder_id": to_folder}), "moving the document", ident)
+            d = self._change(f"/api/documents/{ident}", "moving the document", {"folder_id": to_folder}, ident)
             folders = self._folders(to_pid)[0]
             self._follow(d, folders)
             return self._doc_entry(d, folders, {})
@@ -879,10 +917,56 @@ class Cloud:
         folders = self._folders(pid)[0]
         if to_folder is not None and to_folder in _inside(ident, folders):
             raise ValueError("a folder cannot be moved into itself or a folder inside it")
-        f = self._answer(self._request("PATCH", f"/api/folders/{ident}", "moving the folder",
-                                       json={"parent_id": to_folder}), "moving the folder")
+        f = self._change(f"/api/folders/{ident}", "moving the folder", {"parent_id": to_folder})
         folders = self._folders(pid)[0]
         return self._folder_entry(folders.get(ident, f), pid, folders, {})
+
+    def placed(self, key: str) -> tuple[str, str | None, str | None] | None:
+        """What a folder or document is called now, and the id and name of the folder it is in (None: it is at the top of its project)."""
+        kind, ident = _parse(key)
+        if kind not in ("folder", "doc"):
+            return None
+        self._need()
+        if kind == "doc":
+            item = self._doc(ident, "looking up the document")
+            folders = self._folders(item.get("project_id"))[0]
+        else:
+            folders = self._folders(self._project_of_folder(ident))[0]
+            item = folders.get(ident) or {}
+        up = item.get("parent_id" if kind == "folder" else "folder_id")
+        return str(item.get("name") or ""), up, str(folders[up].get("name") or "") if up in folders else None
+
+    def goes_with(self, key: str) -> dict | None:
+        """What `delete` of a folder or document takes with it, from the server now: {name, kind, up (the id of the folder it is in), inside (the names of the folders it is in),
+        documents, folders (those in the folder), project, place (insertask.place_in)}; None for what is not deleted from here. An error when
+        the server does not say all of it."""
+        kind, ident = _parse(key)
+        if kind not in ("folder", "doc"):
+            return None
+        self._need()
+        if kind == "doc":
+            item = self._doc(ident, "looking up the document")
+            pid, docs, saved = str(item.get("project_id")), [item], {}
+        else:
+            pid = self._project_of_folder(ident)
+            docs, saved = self.project_documents(pid)
+        folders, kept = self._folders(pid)  # (after the documents: the folder of each is there)
+        orgs, fresh = self.orgs_around(pid)
+        o, p = self._project(pid)
+        if saved.get("offline") or kept.get("offline") or not fresh or o.get("unavailable"):
+            raise OfflineError("the server does not say now what is in the project, so nothing was deleted: try again when it answers")
+        if kind == "folder" and ident not in folders:
+            raise FileNotFoundError(f"no folder {ident} that you can see")
+        if any(d.get("folder_id") is not None and d["folder_id"] not in folders for d in docs):
+            raise DocumentError("the project changed while it was listed, so nothing was deleted: try again")
+        inner: set[str] = set()
+        if kind == "folder":
+            item, inner = folders[ident], _inside(ident, folders)
+            docs = [d for d in docs if d.get("folder_id") in inner]
+        return {"name": str(item.get("name") or ""), "kind": "folder" if kind == "folder" else str(item.get("kind") or "part"),
+                "up": item.get("parent_id" if kind == "folder" else "folder_id"),
+                "inside": folder_path(item.get("parent_id" if kind == "folder" else "folder_id"), folders), "documents": docs,
+                "folders": [folders[f] for f in inner if f != ident], "project": str(p.get("name") or pid), "place": insertask.place_in(orgs, pid)}
 
     def delete(self, key: str) -> None:
         kind, ident = _parse(key)
@@ -901,12 +985,21 @@ class Cloud:
         from openswx.collab import store
         gone = _inside(ident, folders)
         stays: list[dict] = []
+        removed: set[str] = set()
+        saved = store.cached_listing(self._host_dir())
         for fid in gone:  # (what was saved of the folders deleted: their documents are gone too)
-            kept = self._saved_only("contents", key_of("folder", fid))
+            kept = self._saved_only("contents", key_of("folder", fid), saved)
             for d in ((kept or {}).get("data") or {}).get("documents") or []:
-                if isinstance(d, dict) and isinstance(d.get("id"), str) and self._gone(d["id"]).outcome != store.REMOVED:
-                    stays.append({**d, "gone": True})
-            store.drop_listing(self._host_dir(), "contents", key_of("folder", fid))
+                if isinstance(d, dict) and isinstance(d.get("id"), str):
+                    if self._gone(d["id"], rows=False).outcome == store.REMOVED:
+                        removed.add(d["id"])
+                    else:
+                        stays.append({**d, "gone": True})
+        rows = (self._saved_only("documents", pid, saved) or {}).get("data")
+        listed = {d["id"] for d in rows if isinstance(d, dict) and isinstance(d.get("id"), str) and d.get("folder_id") in gone} if isinstance(rows, list) else set()
+        if listed := listed - {d["id"] for d in stays}:  # (in folders that were not listed here; one with a store here keeps its row)
+            removed |= listed - store.kept_documents(self._host_dir())
+        store.forget_rows(self._host_dir(), removed, [key_of("folder", fid) for fid in gone])
         if stays:  # (a store that had to stay keeps a saved row, and Recent, to be opened from: in the place above)
             up = folders[ident].get("parent_id") if ident in folders else None
             up_key = key_of("folder", up) if up in folders and up not in gone else key_of("project", pid)

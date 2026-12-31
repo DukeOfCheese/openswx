@@ -92,7 +92,7 @@ Files: files_roots() and files_list(root, key) browse what Home's file browser s
 parts and assemblies, each with its sync state); files_open, files_mkdir, files_rename, files_move, files_copy and
 files_delete act on them ('document' toolset). Taking anything local into the Cloud (files_copy, files_move, collab_enable, a file
 imported into a cloud part) asks the user first: the answer has needs "inserted_files" and nothing was done, so tell
-the user, and make the same call again once they have answered in the openswx window. Not inside a batch. Moving a local part into the Cloud makes it a cloud part and sends
+the user, and make the same call again once they have answered in the openswx window. Not inside a batch. files_delete in the Cloud asks them in the same way. Moving a local part into the Cloud makes it a cloud part and sends
 the local file to the recycle bin; a local assembly goes with every part and subassembly it uses (files_move asks
 first with what will go, and changed_files answers for files changed since an earlier copy; files_copy and
 collab_enable on the open assembly keep the local files); copying a cloud part out saves an .oswprt, and a cloud

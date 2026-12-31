@@ -229,7 +229,7 @@ def goes(plan: Plan, kind: str, target: str, *, name: str | None = None, folder:
     rows = [(at[s.key], _label(s), *(() if at[s.key] else ((_data_sha(s), None),))) for s in new] + [(p, p.name) for p in loose]
     first = plan.sources.get(plan.tops[0]) if plan.tops else None
     return insertask.going(kind, name or (_label(first) if first is not None else ""), rows, target=target, folder=folder, leaving=leaving,
-                           org=transfer.org_name(target) if by_agent() else None)
+                           **(transfer.place(target) if by_agent() else {}))
 
 
 def _label(s: Source) -> str:

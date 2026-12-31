@@ -158,9 +158,13 @@ def http_get(client) -> Get:
         if S.lock_held():
             raise RuntimeError(R.LOCK_MESSAGE)
         from openswx.collab import auth
-        if not auth.token() or (auth.server() or "").rstrip("/") != client.server:
+        try:
+            tok = auth.token_for(client.server)
+        except auth.AuthError:
+            tok = None
+        if not tok:
             raise ST.Offline("not signed in to this assembly's server")
-        with auth.shared(client.server) as c:
+        with auth.shared(client.server, tok) as c:
             try:
                 r = R._get(c, f"/api/documents/{quote(doc_id, safe='')}/references")
             except ST.Gone as exc:

@@ -23,7 +23,7 @@ from openswx.core import sources
 from openswx.core.document import DocumentError
 from openswx.system import insertask, shareask, shares
 from openswx.session import APP, command
-from openswx.system.browser import child_env
+from openswx.system.browser import child_env, windows_program
 
 __all__ = ["files_roots", "files_list", "files_mkdir", "files_rename", "files_move", "files_copy", "files_delete",
            "files_open", "files_reveal"]
@@ -226,7 +226,12 @@ def files_rename(root: str, key: str, name: str) -> dict:
         agentfiles.renamed(prov._locate(key).name, name)
     found = _open_under(old)
     _free_place(None if old is None else old.parent / name, found)
-    e = _run(prov.rename, key, name)
+    was = _run(prov.placed, key) if root == "cloud" and _S.by_agent() else None
+    try:
+        e = _run(prov.rename, key, name)
+    finally:  # (it can fail after the server has the new name)
+        if was is not None and prov.may_have_changed:
+            insertask.touched(prov.host, key, name=was[0])
     _moved(prov, found, old, e)
     return _plain(e)
 
@@ -301,7 +306,12 @@ def files_move(root: str, key: str, to_root: str, to_key: str | None = None,
     found = _open_under(old)
     into = _target(prov, to_key) if old is not None else None
     _free_place(None if into is None else into / old.name, found)
-    e = _run(prov.move, key, to_key)
+    was = _run(prov.placed, key) if root == "cloud" and _S.by_agent() else None
+    try:
+        e = _run(prov.move, key, to_key)
+    finally:  # (as in files_rename)
+        if was is not None and prov.may_have_changed:
+            insertask.touched(prov.host, key, folder=was[1:])
     _moved(prov, found, old, e)
     return _plain(e)
 
@@ -411,7 +421,7 @@ def _go_across(root: str, key: str, to_root: str, to_key: str | None, *, move: b
             goes = insertask.going("copy" if keep else "move", parts[0].name if parts and entry.kind != "folder" else entry.name,
                                    [(p, p.name) for p in parts], target=to_key, folder=entry.kind == "folder",
                                    leaving=() if keep else [asmplan.leaves_as(p, at) for p, at in named.items()],
-                                   org=transfer.org_name(to_key) if _S.by_agent() else None)
+                                   **(transfer.place(to_key) if _S.by_agent() else {}))
             into = transfer.project_name(to_key) if asks or goes else None
         insertask.check(asks, without=True, project=into, goes=goes)
         return _run(lambda: transfer.move_in([entry], to_key, on_progress=_progress, keep_local=keep,
@@ -648,18 +658,58 @@ def _unsaved(plan, leave: dict) -> list:
     return out
 
 
+def _some(rows: list[dict]) -> str:
+    """How many there are, and the first few names."""
+    names = [shareask.shown(n) for n in sorted((str(r.get("name") or "") for r in rows), key=str.casefold)]
+    return f"{len(names)}: {', '.join(names[:5])}" + (f" and {len(names) - 5} more" if len(names) > 5 else "") if names else "none"
+
+
+def _ask_delete(who: tuple, prov, key: str) -> None:
+    """Ask the user before an agent deletes a folder or document in the Cloud (insertask.access; who: insertask.sign_in). It is listed each time,
+    also when they said yes, right before it is deleted: what came, went or got another name since is asked about again. (What changes between
+    this list and the delete itself is not seen: the server takes no list of what it is to delete.)"""
+    shown, got = shareask.shown, _run(prov.goes_with, key)
+    if got is None:
+        return  # (the delete says why not)
+    what = got["kind"] if got["kind"] in ("folder", "assembly", "part") else "document"
+    folder, place = what == "folder", got["place"]
+    inside = [(f"{k}:{r['id']}", str(r.get("name") or ""), r.get(up)) for k, rows, up in (("doc", got["documents"], "folder_id"), ("folder", got["folders"], "parent_id"))
+              for r in rows] if folder else []
+    online = [str(x.get("name") or "") for d in got["documents"] for x in d.get("online") or [] if isinstance(x, dict)]
+    online = sorted({shown(n) for n in online if n}, key=str.casefold)
+    facts = [(what.capitalize(), shown(got["name"])), *([("In the folder", " \u203a ".join(map(shown, got["inside"])))] if got["inside"] else []),
+             ("Library" if place.get("library") else "Project", shown(got["project"])), ("Organisation", shown(str(place.get("org") or ""))),
+             *([("Documents in it", _some(got["documents"])), ("Folders in it", _some(got["folders"]))] if folder else []),
+             *([("Open now by", ", ".join(online[:5]) + (f" and {len(online) - 5} more" if len(online) > 5 else ""))] if online else [])]
+    insertask.access("files_delete", who, title=f"delete {'an' if what == 'assembly' else 'a'} {what} in the Cloud", name=shown(got["name"]), facts=facts,
+                     notes=[*place.get("notes", ()), *insertask.was_touched(prov.host, (key, got["name"], got["up"]), inside), "This deletes it for everyone. openswx cannot bring it back."], same=(key,), always_no=True,
+                     now=(got["name"], got["kind"], got["inside"], got["project"], place.get("org"), place.get("library"),
+                          *(sorted((str(r["id"]), str(r.get("name"))) for r in got[k]) for k in ("documents", "folders"))))
+
+
 @command(category="document")
 def files_delete(root: str, key: str) -> dict:
     """Delete a folder or file. Local ones go to the recycle bin (refused while the file, or a file in the folder,
     is open in openswx: close it first); a Cloud one is deleted on the server (a folder with everything in it) and
-    cannot be got back from here. Returns {deleted: key}."""
-    prov = _root(root)
+    cannot be got back from here. Returns {deleted: key}.
+
+    For an agent the user is asked first before anything in the Cloud is deleted, each time: {needs: "inserted_files", waiting_for: "user",
+    goes: {kind: "access", title, name, server, account, facts: [{label, text}], notes}, message}, and nothing was deleted. They answer in the openswx
+    window; tell them, and call this again with the same arguments once they have. Their yes is for that once, and for what was in
+    the folder then. When they refuse, the call fails and says so, also after it was renamed or its contents changed. In a batch, a macro or a job it is refused: run it on its own."""
+    who, prov = insertask.sign_in() if root == "cloud" else None, _root(root)
     found = _open_under(_target(prov, key))
     if found:
         names = sorted({Path(p).name for _, _, p in found})
         raise DocumentError(f"{names[0]} is open in openswx; close it first" if len(names) == 1 else
                             f"{', '.join(names)} are open in openswx; close them first")
-    _run(prov.delete, key)
+    if root != "cloud":
+        _run(prov.delete, key)
+        return {"deleted": key}
+    if _S.by_agent():
+        _ask_delete(who, prov, key)
+    with insertask.sending():
+        _run(prov.delete, key)
     return {"deleted": key}
 
 
@@ -705,7 +755,7 @@ def _reveal_command(path: Path) -> str | list[str]:
     """How this system's file manager shows `path`: Explorer and Finder select it in its folder; on Linux the
     folder (the file's, for a file) opens, since there is no common way to select a file there."""
     if sys.platform == "win32":  # (one string: Explorer reads /select, then the quoted path; quotes cannot be in a name)
-        return f'explorer /select,"{path}"'
+        return f'"{windows_program("explorer.exe")}" /select,"{path}"'
     if sys.platform == "darwin":
         return ["open", "-R", str(path)]
     return ["xdg-open", str(path if path.is_dir() else path.parent)]

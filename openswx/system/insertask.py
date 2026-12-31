@@ -12,24 +12,31 @@ When an agent asks for something of this computer to go into the Cloud, the user
 - "upload" is remembered for each file, the inserted part that names it and the part it goes into (`shares.whose`), or the
   assembly that has it, so it is not asked about again.
 - "without" is for the next time the same request is made (`begin`): the files are left out then, whatever comes of it.
-- "refuse" is what an agent hears when it asks for the same again.
+- "refuse" is what an agent hears when it asks for the same again: the same files, as they were, in the same way to the same place.
 - For what an agent wants to take into the Cloud, "upload" and "without" also allow that request once: the same command, to the same
   place, with nothing more that goes or leaves this computer than was listed, and all of it as it was then (`stamp`). "refuse" is for the
-  same files going to the same place, however it is asked for.
+  same files, unchanged, going in the same way (a copy, a move) to the same place, whichever command asks: another folder, or the folder
+  they are in, is a new question.
 - While such a request of an agent runs (`takes`, also when it asks), no agent changes or writes anything, or signs in or out (`refused`): what was
   looked at for the question is what is sent, also where the request lets others work meanwhile. The user is never held up.
-- An answer is for one server. The request sends to that one only (`token_for`), also when the user signs in to another one meanwhile.
+- An answer is for one server and account, which the question names. The request sends to that one only (`token_for`), also when the user signs in to another one meanwhile.
+- What an agent renamed or moved in the Cloud since openswx started (`touched`) is said when it wants to delete it.
+
+An agent's command that changes who can get at something in the Cloud, or deletes something there, is asked about in the same way, each
+time (`access`): the question says who gets or loses what, or what goes, and where, as the server has it, and a yes is for exactly that.
 
 An answer is for what the question listed. What a file is used for is in `core/inserted.py` (`taken`) and
 `files/asmmove.py` (`files_to_ask`). What the user was shown and agreed to in another way is not asked about (`tell`, `told`)."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
 import threading
 import time
+import unicodedata
 import uuid
 
 from openswx.system import shareask, shares
@@ -52,10 +59,11 @@ _no: list[dict] = []  # what the user does not want there (the lists as asked ab
 _answered: dict[tuple, str] = {}  # request -> the last question about it that the user answered
 _into_cloud: set[int] = set()  # the threads that run an agent's request that takes something into the Cloud (command lock)
 _writing: dict[int, str] = {}  # those that run a command of an agent that changes or writes something, and its name (command lock)
+_before: dict[tuple, dict] = {}  # (server, key of something in the Cloud) -> what it was called, or where it was, before an agent changed that (`touched`)
 _told: dict[tuple, dict] = {}  # request -> what its answer showed (`tell`)
 _now = threading.local()  # .request: the request being run; .out: the keys of the files it goes on without; .allowed: from _allowed;
 #                           .along: {inserted file that goes along: how it is} (`along`); .passed: whether it goes on because of .allowed;
-#                           .server: the address of the server that it is for, once that is looked at (`going`)
+#                           .server, .who: the address of the server and the id of the account that it is for, once that is looked at (`going`)
 REVISION = [0]  # goes up whenever the list of requests changes
 
 
@@ -92,8 +100,8 @@ def _newer() -> bool:
 _BRINGS = frozenset({*INTO, "insert_part", "mirror_part", "update_inserted_part", "undo", "redo"})
 
 
-# what changes which server or account is signed in to, or the account itself (not commands that change something, by their own word)
-ACCOUNT = frozenset({"collab_sign_in", "collab_sign_out", "collab_link_provider", "collab_unlink_provider"})
+# what changes which server or account is signed in to (not commands that change something, by their own word)
+ACCOUNT = frozenset({"collab_sign_in", "collab_sign_out"})
 
 
 def takes(command: str, args) -> bool:
@@ -181,7 +189,14 @@ def _same_list(a: dict | None, b: dict | None) -> bool:
     """Whether `a` and `b` (`going`) are about the same files as they are, going there in the same way."""
     if a is None or b is None:
         return a is b
-    return (a["kind"], a["at"], a["target"], a["along"]) == (b["kind"], b["at"], b["target"], b["along"]) and len(a["ids"]) == len(b["ids"]) and _within(a["ids"], b["ids"])
+    return all(a[k] == b[k] for k in ("kind", "at", "who", "target", "along")) and len(a["ids"]) == len(b["ids"]) and _within(a["ids"], b["ids"])
+
+
+def _is_no(no: dict, goes: dict) -> bool:
+    """Whether the user's no to `no` is one to `goes`."""
+    if goes.get("no") is not None:
+        return (no["at"], no["who"], no.get("no")) == (goes["at"], goes["who"], goes["no"])
+    return _same_list(no, goes)
 
 
 def _same_question(a: dict | None, b: dict | None) -> bool:
@@ -193,28 +208,22 @@ def _key(path) -> str:
     return os.path.normcase(str(path))
 
 
-def _signed_in_to() -> str:
-    from openswx.collab import auth
-    return (auth.server() or "").rstrip("/")
-
-
-def _elsewhere(url: str | None = None) -> None:
-    """DocumentError when the request being run is for another server than `url`, or than the one signed in to now."""
+def elsewhere(url: str | None = None) -> None:
+    """DocumentError when the request being run is for another server than `url`, or another server or account than the one signed in to now."""
     at = getattr(_now, "server", None)
-    if at is not None and (_signed_in_to() != at or (url is not None and url.rstrip("/") != at)):
+    if at is not None and (sign_in()[:2] != (at, _now.who) or (url is not None and url.rstrip("/") != at)):
         from openswx.core.document import DocumentError
-        raise DocumentError(f"openswx was signed in to another server while this ran, so nothing more was sent (it was for {_address(at)}): do it again")
+        raise DocumentError(f"openswx was signed in to another server or with another account while this ran, so nothing more was sent (it was for {_address(at)}): do it again")
 
 
 def token_for(url: str) -> str | None:
-    """The session token to send something to the server `url` with. DocumentError when the request being run is for another server, or
-    the user signed in to another one since it was looked at."""
+    """The session token to send something to the server `url` with (auth.token_for). DocumentError when the request being run is for
+    another server, or the user signed in to another one since it was looked at."""
     from openswx.collab import auth
-    if getattr(_now, "server", None) is None:
-        return auth.token()
-    with auth._state():  # (the server and its token, of one moment)
-        _elsewhere(url)
-        return auth.token()
+    elsewhere(url)
+    token = auth.token_for(url)
+    elsewhere(url)  # (the token is of the sign-in that was looked at)
+    return token
 
 
 def _address(server: str) -> str:
@@ -231,19 +240,22 @@ def _address(server: str) -> str:
 
 
 def going(kind: str, name: str, files, *, target: str, into: str | None = None, folder: bool = False, leaving=(),
-          org: str | None = None, server: str | None = None) -> dict | None:
+          org: str | None = None, library: bool = False, notes=(), server: str | None = None, user: dict | None = None) -> dict | None:
     """What an agent's request would take into the Cloud, for `check`; None for the user's own. kind: "copy", "move" or "share" (into a
     project), or "add" (to the open cloud document called `into`); name: of what was asked for, a folder or not; files: (path or
     None, name) of each document or file that goes, with its content's `stamp` as a third where that is not what `path` has; target:
-    the key of the place, in the organisation called `org` on `server` (its address; None: the one signed in to), which is then the only one that
-    the request may send to; leaving: the files that go to the recycle bin."""
+    the key of the place, in the organisation called `org`, a library or not, with the `notes` that tell it from others (`place_in`), on `server` (its address; None: the one signed in to), which is then the only one that
+    the request may send to; user: the account that an open document is connected with (else the one signed in); leaving: the files that go to
+    the recycle bin."""
     from openswx import session as S
     if not S.by_agent():
         return None
-    at = (server or _signed_in_to()).rstrip("/")
+    from openswx.collab import auth
+    now, signed_in, _ = auth.signed_in()
+    at, user = (server or now or "").rstrip("/"), user or signed_in or {}
     if kind != "add":  # (an open document has its own connection)
-        _elsewhere(at)
-        _now.server = at
+        elsewhere(at)
+        _now.server, _now.who = at, str(user.get("id") or "")
     rows, ids, met = [], {}, {}
     for path, label, *how in files:
         label = shareask.shown(label)
@@ -254,7 +266,59 @@ def going(kind: str, name: str, files, *, target: str, into: str | None = None, 
         return None
     return {"kind": kind, "name": shareask.shown(name), "into": shareask.shown(into) if into else None, "folder": folder, "count": len(rows),
             "org": shareask.shown(str(org)) if org else None, "server": _address(at), "at": at, "files": rows[:MAX_LISTED], "leaving": [_shown_path(p) for p in leaving],
-            "target": str(target), "ids": ids, "leaves": frozenset(map(_key, leaving)), "along": {}}
+            "library": library, **_as(user, notes), "target": str(target), "ids": ids, "leaves": frozenset(map(_key, leaving)), "along": {}}
+
+
+def _reads(name) -> str:
+    """How a name reads: two that differ only in case, spaces or the form of their letters look the same in a question."""
+    return " ".join(unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", shareask.shown(str(name or ""))).casefold()).split())
+
+
+def _some(rows: list[str]) -> str:
+    return "; ".join(rows[:3]) + (f"; and {len(rows) - 3} more" if len(rows) > 3 else "")
+
+
+def _projects_called(orgs: list, name, org_id: str | None, but: str | None = None) -> list[str]:
+    """The projects that read as `name`, without the one with the id `but`: their ids, and where they are when not in `org_id`."""
+    return [f"id {shareask.shown(str(p.get('id')))}" + (f", in the organisation with the id {shareask.shown(str(o.get('id')))}" if o.get("id") != org_id else "")
+            for o in orgs for p in o.get("projects") or [] if isinstance(p, dict) and p.get("id") != but and _reads(p.get("name")) == _reads(name)]
+
+
+def namesakes(orgs: list, org_id: str, project_id: str | None = None, fresh: bool = True, *, members: int | None = None, copy: str | None = None) -> list[str]:
+    """What tells an organisation and a project of it from others that the user can see (`orgs`, with their projects) and that read the
+    same, as notes for a question: by their ids, not by names. fresh: False when
+    the server should have said now what `orgs` are, and did not; members: how many the organisation has, when known; copy: the name that a copy of the project gets."""
+    mine = next((o for o in orgs if o.get("id") == org_id), None)
+    if mine is None:
+        return []
+
+    def said(o, n=None):
+        role = f", your role is {o['role']}" if o.get("role") in ("owner", "admin", "member") else ""
+        return f"id {shareask.shown(str(o.get('id')))}{role}" + (f", {n} member{'s' if n != 1 else ''}" if n else "")
+    out = []
+    if others := [said(o) for o in orgs if o.get("id") != org_id and _reads(o.get("name")) == _reads(mine.get("name"))]:
+        many = len(others) > 1
+        out.append(f"{'Other organisations of yours have' if many else 'Another organisation of yours has'} the same name. "
+                   f"This one: {said(mine, members)}. The other{'s' if many else ''}: {_some(others)}.")
+    project = next((p for p in mine.get("projects") or [] if isinstance(p, dict) and p.get("id") == project_id), None)
+    if project is not None and (others := _projects_called(orgs, project.get("name"), org_id, project_id)):
+        many = len(others) > 1
+        out.append(f"{'Other projects you can see have' if many else 'Another project you can see has'} the same name. "
+                   f"This one: id {shareask.shown(str(project_id))}. The other{'s' if many else ''}: {_some(others)}.")
+    if copy is not None and (others := _projects_called(orgs, copy, org_id)):
+        out.append(f"You can already see {'projects' if len(others) > 1 else 'a project'} with the name of the copy: {_some(others)}.")
+    if not fresh or any(o.get("unavailable") for o in orgs):
+        out.append("Not every organisation could be checked for the same name.")
+    return out
+
+
+def place_in(orgs: list, project_id: str | None, fresh: bool = True) -> dict:
+    """What a question says of the project files go into, for `going`: {org, library, notes}; {} when it is not in `orgs`."""
+    for o in orgs:
+        for p in o.get("projects") or []:
+            if isinstance(p, dict) and p.get("id") == project_id:
+                return {"org": o.get("name"), "library": p.get("kind") == "library", "notes": namesakes(orgs, o.get("id"), project_id, fresh)}
+    return {}
 
 
 def _shown_path(path) -> str:
@@ -276,7 +340,7 @@ def along(path: str, how) -> None:
 
 def _changed(path):
     from openswx.core.document import DocumentError
-    raise DocumentError(f"{shareask.shown(os.path.basename(str(path)))} changed after the user allowed it, so it was not sent: do it again, and they are asked again")
+    raise DocumentError(f"{shareask.shown(os.path.basename(str(path)))} changed after it was allowed, so it was not sent: do it again to send it as it is now")
 
 
 def still(path, doc=None) -> None:
@@ -294,8 +358,86 @@ def saved(path, doc) -> None:
         _now.allowed = {**_now.allowed, "ids": {**ids, _key(path): stamp(path, doc)}}
 
 
+def sign_in() -> tuple[str, str, str | None]:
+    """Who is signed in where: (the server's address, the account's id, its token)."""
+    from openswx.collab import auth
+    server, user, token = auth.signed_in()
+    return (server or "").rstrip("/"), str((user or {}).get("id") or ""), token
+
+
+def whole(text: str) -> str:
+    """`text` as shareask.shown shows it, all of it: of an address the end counts too."""
+    n = shareask.MAX_NAME
+    return "".join(shareask.shown(text[i:i + n]) for i in range(0, len(text), n))
+
+
+def letters(address: str, what: str) -> list[str]:
+    """A note when an email address has letters that can look like others."""
+    return [] if address.isascii() else [f"{what} has letters other than a to z."]
+
+
+def _as(user: dict, notes) -> dict:
+    """What a question says of the account `user` that it is done as, with its `notes`: {account, who (its id), notes}."""
+    id_, email = str(user.get("id") or ""), str(user.get("email") or "")
+    if email:
+        said = f"Signed in as {whole(email)}"
+    else:
+        said = f"Signed in as {shareask.shown(str(user.get('name') or 'an account without a name'))} (id {shareask.shown(id_)}, no email address)" if id_ else "Not signed in"
+    return {"account": said, "who": id_, "notes": [*notes, *letters(email, "The address of the account you are signed in with")]}
+
+
+def access(command: str, who: tuple, *, title: str, name: str, facts: list[tuple[str, str]], notes: list[str], same: tuple, now: tuple = (),
+           always_no: bool = False) -> None:
+    """Before an agent's `command` changes who can get at something in the Cloud, or deletes something there: go on when the user allowed exactly that, else end the
+    command with the question. Nothing for the user's own request. who: `sign_in`, from before anything was looked up. title and name:
+    what it does, and to whom or what; facts: (label, text) of all that is sent, by the names the server has for it, as they are shown;
+    notes: what follows from it. same: what is sent, which with the server and the account is what the request is known by; now: what else the
+    question is about (names, the role someone has): when that has changed, it is asked again. always_no: a no counts also then."""
+    from openswx import session as S
+    from openswx.core.document import DocumentError
+    from openswx.system import jobs
+    if not S.by_agent():
+        return
+    from openswx.collab import auth
+    server, user, token = auth.signed_in()
+    if ((server or "").rstrip("/"), str((user or {}).get("id") or ""), token) != who:
+        raise DocumentError("the sign-in to the collaboration server changed while this ran, so nothing was done: do it again")
+    goes = {"kind": "access", "name": name, "into": None, "folder": False, "count": 0, "org": None, "library": False, "server": _address(who[0]), "at": who[0],
+            "files": [], "leaving": [], "target": repr((command, same, now)), "no": repr((command, same)) if always_no else None, "ids": {}, "leaves": frozenset(), "along": {},
+            "title": title, "facts": [{"label": a, "text": b} for a, b in [*facts, ("Server", _address(who[0]))]], **_as(user or {}, notes)}
+    if _nobody_looks() or jobs.running():
+        raise S.CommandError(f"Nothing was done: {_goes_said(goes, None)}. Run this command on its own, not in a batch, a macro or a job: the user is asked then")
+    with _MU:  # (known by what it sends, not by how that was written)
+        _now.request = (command, True, None, (*who[:2], *same))
+        allowed = _allowed.pop(_now.request, None)
+        _now.allowed = allowed if allowed is not None and allowed["target"] == goes["target"] else None
+        _now.answered = _answered.get(_now.request)
+    _now.server, _now.who = who[:2]
+    check([], without=False, goes=goes)
+
+
+def unsent(exc: BaseException | None) -> BaseException | None:
+    """The error under `exc` that says that there was no connection to send a request on (None: there is none)."""
+    import httpx
+    while exc is not None and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+        exc = exc.__cause__
+    return exc
+
+
+@contextlib.contextmanager
+def sending():
+    """Around the one request that does what the user allowed, as the account that it was allowed for: when it did not get out, their yes still counts."""
+    elsewhere()
+    try:
+        yield
+    except Exception as exc:
+        if unsent(exc) is not None:
+            again()
+        raise
+
+
 def _place(goes: dict) -> tuple:
-    return goes["kind"], goes["at"], goes["target"], goes["folder"]
+    return goes["kind"], goes["at"], goes["who"], goes["target"], goes["folder"], goes["library"]
 
 
 def _is_allowed(goes: dict) -> bool:
@@ -316,12 +458,19 @@ def _together(before: dict | None, goes: dict) -> dict:
 
 def _goes_said(goes: dict, project: str | None) -> str:
     """What would happen, as an agent is told."""
+    if goes["kind"] == "access":
+        return ". ".join([f"this would {goes['title']} ({'; '.join(f'{f['label']}: {f['text']}' for f in goes['facts'])})", *(n.rstrip(".") for n in goes["notes"]), goes["account"],
+                          "The user has to allow that first"])
     what = f"the folder {goes['name']}" if goes["folder"] else goes["name"]
     more = goes["count"] - (0 if goes["folder"] else 1)
     what += f" ({more} file{'s' if more != 1 else ''})" if goes["folder"] else f" and {more} more" if more > 0 else ""
-    where = f"the cloud document {goes['into']}" if goes["into"] else f"the project {project}" + (f" of {goes['org']}" if goes["org"] else "") if project else "the Cloud"
+    lib = goes["library"]
+    where = (f"the {'library' if lib else 'project'} {project}" + (f" of {goes['org']}" if goes["org"] else "") if project else "a library" if lib else "the Cloud") \
+        + (", which every member of the organisation can open," if lib else "")
+    if goes["into"]:
+        where = f"the cloud document {goes['into']}" + (f" in {where}" if lib else "")
     gone = f", and {len(goes['leaving'])} local file{'s' if len(goes['leaving']) != 1 else ''} to the recycle bin" if goes["leaving"] else ""
-    return f"{what} would go into {where} at {goes['server']}, for everyone who can open it there{gone}. The user has to allow that first"
+    return f"{what} would go into {where} at {goes['server']}, for everyone who can open it there{gone}. {''.join(f'{n} ' for n in goes['notes'])}{goes['account']}. The user has to allow that first"
 
 
 def _nobody_looks() -> bool:
@@ -390,8 +539,9 @@ def check(uses: list[dict], *, without: bool, project: str | None = None, goes: 
         files, without = _listed(uses), without and bool(uses)
         names = _words([f["name"] for f in files])
         agent = S.by_agent()
-        if goes is not None and any(_same_list(no, goes) for no in _no):
-            raise S.CommandError(f"the user refused: they do not want {goes['name']} in the Cloud. Do not ask for it again")
+        if goes is not None and any(_is_no(no, goes) for no in _no):
+            raise S.CommandError(f"the user refused: they do not want {f'an agent to {goes['title']}: {goes['name']}' if goes['kind'] == 'access' else f'{goes['name']} in the Cloud'}. "
+                                 f"Do not ask for it again")
         shapes = all(f["kind"] == "inserted" for f in files)  # (else component files, which go as documents)
         if agent and any(u["key"] in _refused for u in uses):
             raise S.CommandError(f"the user refused: they do not want {f'the shape of {names} stored in this part' if shapes else f'{names} in the Cloud'}. "
@@ -435,7 +585,7 @@ def check(uses: list[dict], *, without: bool, project: str | None = None, goes: 
 
 
 def _public(goes: dict) -> dict:
-    return {k: v for k, v in goes.items() if k not in ("at", "target", "ids", "leaves", "along")}
+    return {k: v for k, v in goes.items() if k not in ("at", "who", "no", "target", "ids", "leaves", "along")}
 
 
 def _shown(q: dict) -> dict:
@@ -447,7 +597,8 @@ def requests() -> list[dict]:
     project}]. used: where each file is used; kind: "inserted" or "component"; copy: for a component, whether the assembly keeps a copy
     of the file ("other": another one, "same", "none", "some": not for all the components); leaves: whether a component's file goes to the recycle bin; parts: the inserted parts that
     would have no shape without them; project: the name of the one they go into, when it is known; goes: what the agent wants to take into
-    the Cloud, when it is about that: {kind, name, into, org, server, folder, count, files: [{path, name}], leaving: [path]} (see `going`)."""
+    the Cloud, when it is about that: {kind, name, into, org, library, notes, server, account, folder, count, files: [{path, name}], leaving: [path]} (see `going`); or, when it wants to change who can
+    get at something there or to delete something, {kind: "access", title, name, server, account, facts: [{label, text}], notes: [text], ...} (see `access`)."""
     with _MU:
         return [_shown(q) for q in sorted(_open.values(), key=lambda q: q["asked_at"]) if q["agent"]]
 
@@ -490,6 +641,28 @@ def answer(id: str, choice: str) -> None:
         REVISION[0] += 1
 
 
+def touched(server: str, key: str, **was) -> None:
+    """An agent renamed or moved `key` in the Cloud, or may have: what it was before, name=, or folder= (the id of the folder, its name)."""
+    with _MU:
+        before = _before.setdefault((server, key), {})
+        for k, v in was.items():
+            before.setdefault(k, v)
+
+
+def was_touched(server: str, top: tuple, inside: list[tuple]) -> list[str]:
+    """Notes on what an agent renamed or moved of `top` and of what is `inside` it, each (key, name, id of the folder it is in)."""
+    out = []
+    with _MU:
+        for rows, one in (([top], True), (inside, False)):
+            had = [(name, up, _before.get((server, key), {})) for key, name, up in rows]
+            named = [("this" if one else shareask.shown(n), f"from {shareask.shown(b['name'])}") for n, _, b in had if b.get("name", n) != n]
+            moved = [("this" if one else shareask.shown(n), f"from the folder {shareask.shown(b['folder'][1])}" if b["folder"][1] else "from the top of the project")
+                     for n, up, b in had if "folder" in b and b["folder"][0] != up]
+            for did, some in (("renamed", named), ("moved", moved)):
+                out += [f"An agent {did} {len(some)} things in it."] if len(some) > 3 else [f"An agent {did} {what} {was}." for what, was in some]
+    return out
+
+
 def into_document(command: str, args, doc) -> None:
     """Before an agent's `command` puts the content of a file of this computer into the open document `doc`: when that is a cloud
     document, the user is asked, and `args` then has the path that was asked about. (Insert Part asks where it reads its file,
@@ -524,10 +697,15 @@ def _with_others(path: str) -> list[str]:
 
 def adding(doc, files) -> dict | None:
     """`going`, for the content of `files` that is to be stored in the open cloud document `doc`."""
-    from openswx.files.cloud import cached_org
+    from openswx.files.cloud import cached_orgs
     client = doc._collab
+    from openswx.collab import auth
+    user, mine = auth.user() or {}, str(client.you.get("user_id") or (client.want or "").partition(".")[0])
+    if user.get("id") != mine or (auth.server() or "").rstrip("/") != client.server.rstrip("/"):  # (it was opened as someone else)
+        user = {"id": mine, "name": client.you.get("name")}
+    place = place_in(cached_orgs(client.server), client.meta.get("project_id")) or {"notes": ["openswx does not know who can open this project."]}
     return going("add", os.path.basename(files[0]), [(os.path.abspath(f), os.path.basename(f)) for f in files],
-                 target=f"doc:{client.doc_id}", into=doc.name, org=cached_org(client.server, client.meta.get("project_id")), server=client.server)
+                 target=f"doc:{client.doc_id}", into=doc.name, server=client.server, user=user, **place)
 
 
 def reset() -> None:
@@ -539,5 +717,6 @@ def reset() -> None:
         _allowed.clear()
         _no.clear()
         _told.clear()
+        _before.clear()
         _answered.clear()
         REVISION[0] += 1

@@ -492,6 +492,8 @@ def retry_refused_page(window, home: str, token: str):
 
 def run(port: int = 8765, file: str | None = None) -> int:
     """Run the app in its own window until it closes. NoWebView when no window can be made here."""
+    from openswx.system.browser import full_paths_only
+    full_paths_only()  # (before webview is imported)
     try:
         import webview
         from webview.errors import WebViewException

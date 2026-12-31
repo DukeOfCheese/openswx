@@ -148,7 +148,7 @@ class FakeServer:
 
     def __init__(self):
         self.down = False
-        self.fail: dict[str, int] = {}  # (path -> the status every request to it gets)
+        self.fail: dict[str, int | Exception] = {}  # (path -> the status every request to it gets, or what it raises)
         self.requests: list[tuple[str, str, str]] = []
         self._ids = (f"{n:032x}" for n in itertools.count(1))
         self.orgs = {"o1": {"id": "o1", "name": "Robotics", "role": "owner"},
@@ -193,6 +193,8 @@ class FakeServer:
             raise httpx.ConnectError("refused", request=request)
         m, path, q = request.method, request.url.path, request.url.params
         self.requests.append((m, path, request.url.query.decode()))
+        if isinstance(self.fail.get(path), Exception):
+            raise self.fail[path]
         if path in self.fail:
             return httpx.Response(self.fail[path], json={"detail": "failed"})
         body = json.loads(request.content) if request.content else {}

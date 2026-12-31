@@ -735,3 +735,47 @@ def test_an_assembly_s_tree_meta_is_hostile_input(server):
     assert syncstate.file_state(SERVER, asm, kind="assembly")["state"] == "Up to date"
     assert syncstate.file_state(SERVER, "../x", kind="assembly")["state"] == "Not on this computer"
     assert syncstate.file_state(SERVER, None, kind="assembly")["state"] == "Not on this computer"
+
+
+def test_deleting_a_folder_reads_and_writes_the_saved_listings_a_few_times_however_many_folders(server, cloud, monkeypatch):
+    top = server.folder("p1", "Chassis")
+    subs = [server.folder("p1", f"S{n}", top) for n in range(12)]
+    docs = [server.doc("p1", f"D{n}", folder=f) for n, f in enumerate(subs)]
+    server.doc("p1", "Loose", doc_id="loose")
+    for key in ("project:p1", f"folder:{top}", *(f"folder:{f}" for f in subs)):
+        cloud.list(key)
+    count = {"read": 0, "write": 0}
+
+    def counted(name, how):
+        real = getattr(store, name)
+
+        def run(*a):
+            count[how] += 1
+            return real(*a)
+        monkeypatch.setattr(store, name, run)
+    counted("cached_listing", "read")
+    counted("_write_listings", "write")
+    cloud.delete(f"folder:{top}")
+    assert count["write"] <= 2 and count["read"] <= 5, count  # (once more for the list of folders it asked for)
+    kept = store.cached_listing(HOST)["contents"]
+    assert list(kept) == ["project:p1"] and not any(d in json.dumps(kept["project:p1"]["data"]["documents"]) for d in docs)
+    assert "loose" in json.dumps(kept)
+
+
+def test_the_saved_documents_of_a_project_lose_those_of_a_deleted_folder(server, cloud, monkeypatch):
+    """Also the ones in folders that were never listed here."""
+    top = server.folder("p1", "Chassis")
+    inner = server.folder("p1", "Inner", top)
+    beside = server.folder("p1", "Beside")
+    gone = [server.doc("p1", "A", folder=top), server.doc("p1", "B", folder=inner)]
+    stay = [server.doc("p1", "C", folder=beside), server.doc("p1", "D")]
+    kept_here = server.doc("p1", "E", folder=inner)
+    cloud.project_documents("p1")
+    cloud.stat(f"folder:{top}")
+    monkeypatch.setattr(store, "kept_documents", lambda host: {kept_here})  # (it has a store here: it can still be opened)
+    count = []
+    real = store._write_listings
+    monkeypatch.setattr(store, "_write_listings", lambda *a: (count.append(a), real(*a))[1])
+    cloud.delete(f"folder:{top}")
+    rows = {d["id"] for d in store.cached_listing(HOST)["documents"]["p1"]["data"]}
+    assert not rows & set(gone) and {*stay, kept_here} <= rows and len(count) <= 2

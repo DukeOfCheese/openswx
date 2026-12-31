@@ -72,20 +72,63 @@ def client_id() -> str:
 
 def server() -> str | None:
     s = config().get("server")
-    return s if isinstance(s, str) and s else None
+    return s if isinstance(s, str) and s and unusable() is None else None
+
+
+def unusable() -> str | None:
+    """Why the saved server cannot be used, for the user (None: it can, or there is none): its address is not one that `normalise` takes.
+    That counts as signed out."""
+    s = config().get("server")
+    try:
+        if isinstance(s, str) and s:
+            normalise(s)
+    except AuthError:
+        return ("the saved address of the collaboration server cannot be used (it has a ?, a #, an @, a backslash or a space, or is damaged), so openswx is signed out. "
+                "Sign in again (collab_sign_in)")
+    return None
+
+
+def signed_out() -> str:
+    """What to say when no one is signed in."""
+    return unusable() or "not signed in to a collaboration server: run collab_sign_in first"
 
 
 def user() -> dict | None:
     u = config().get("user")
-    return u if isinstance(u, dict) else None
+    return u if isinstance(u, dict) and unusable() is None else None
 
 
 def token() -> str | None:
+    if unusable() is not None:
+        return None
     try:
         t = _token_path().read_text(encoding="ascii").strip()
         return t or None
     except (OSError, UnicodeError):
         return None
+
+
+_PAIR = threading.RLock()  # held while the server and its token are written, or read together (inside it nothing else is waited for)
+
+
+def signed_in() -> tuple[str | None, dict | None, str | None]:
+    """(the server, the user, the session token) of one sign-in: another one is not written in between."""
+    with _PAIR:
+        return server(), user(), token()
+
+
+def token_for(url: str) -> str | None:
+    """The session token to send to `url`: the server signed in to, or a region that it lists. None: signed out. AuthError when
+    openswx is signed in to another server, whose token does not go there."""
+    at, _, tok = signed_in()
+    if not at or not tok:
+        return None
+    here, there = normalise(at), normalise(url)
+    if here.lower() != there.lower():
+        from openswx.collab import regions
+        if regions.of(here).listed_address(url) is None:
+            raise AuthError(f"openswx is signed in to {here}, not to {there}")
+    return tok
 
 
 def _save_token(tok: str) -> None:
@@ -106,7 +149,10 @@ def _owner_only(p: Path) -> None:
     import getpass
     import logging
     import subprocess
+
+    from openswx.system.browser import windows_program
     try:
+        icacls = windows_program("icacls.exe")
         user = os.environ.get("USERNAME") or getpass.getuser()
         domain = os.environ.get("USERDOMAIN")
         who = domain + "\\" + user if domain else user
@@ -114,7 +160,7 @@ def _owner_only(p: Path) -> None:
         # /reset first: some machines give new files explicit entries (SYSTEM, Administrators, OWNER RIGHTS) that
         # removing inheritance would leave in place; after a reset every entry is inherited, and then goes
         for args in (["/reset"], ["/inheritance:r", "/grant:r", f"{who}:F"]):
-            r = subprocess.run(["icacls", str(p), *args], capture_output=True, text=True, timeout=20, creationflags=flags)
+            r = subprocess.run([icacls, str(p), *args], capture_output=True, text=True, timeout=20, creationflags=flags)
             if r.returncode != 0:
                 raise OSError(r.stdout.strip() or r.stderr.strip())
     except (OSError, KeyError, subprocess.SubprocessError) as exc:
@@ -122,13 +168,16 @@ def _owner_only(p: Path) -> None:
 
 
 def normalise(url: str) -> str:
+    """The address of a server as it is used and kept: http or https, a host, and a port and a path where it has them, nothing else."""
     url = (url or "").strip().rstrip("/")
     if not url:
         raise AuthError("give the collaboration server's address, e.g. https://collab.example.com")
+    from openswx.system.browser import plain, web_address
+    if any(c in url for c in "?#@") or not plain(url):  # (not repeated in the message: before an @ there can be a password)
+        raise AuthError("give only the server's address, e.g. https://collab.example.com, without a ?, a #, an @, a backslash or a space")
     if "://" not in url:
         url = "https://" + url
-    p = urllib.parse.urlsplit(url)
-    if p.scheme not in ("http", "https") or not p.hostname:
+    if not web_address(url):
         raise AuthError(f"{url!r} is not a server address (http:// or https://)")
     return url
 
@@ -149,16 +198,29 @@ def _remember(url: str, got: dict) -> dict:
 
 
 def _remember_locked(url: str, got: dict) -> dict:
-    _save_token(got["token"])
-    d = config()
-    d.update(server=url, user=got.get("user") or {})
-    _save_config(d)
+    with _PAIR:
+        _save_token(got["token"])
+        d = config()
+        d.update(server=url, user=got.get("user") or {})
+        _save_config(d)
     _new_ids_for(got.get("user") or {}, url)
     return {"server": url, "user": got.get("user") or {}}
 
 
 _POOL: dict[tuple[str, str], object] = {}  # (server, token) -> a kept-open httpx.Client
 _POOL_MU = threading.Lock()
+
+
+def _whose(url: str | None, tok: str | None) -> tuple[str, str | None]:
+    """The address and token to use where one or both are not given: always of the same sign-in."""
+    if not url:
+        url, _, saved = signed_in()
+        tok = saved if tok is None else tok
+    elif tok is None:
+        tok = token_for(url)
+    if not url:
+        raise AuthError(signed_out())
+    return url, tok
 
 
 def shared(url: str | None = None, tok: str | None = None):
@@ -169,10 +231,7 @@ def shared(url: str | None = None, tok: str | None = None):
     import httpx
 
     from openswx.collab.regions import RegionTransport
-    url = url or server()
-    if not url:
-        raise AuthError("not signed in to a collaboration server (collab_sign_in)")
-    tok = token() if tok is None else tok
+    url, tok = _whose(url, tok)
     key = (url, tok or "")
     with _POOL_MU:
         c = _POOL.get(key)
@@ -189,10 +248,7 @@ def http(url: str | None = None, tok: str | None = None, transport=None):
     import httpx
 
     from openswx.collab.regions import RegionTransport
-    url = url or server()
-    if not url:
-        raise AuthError("not signed in to a collaboration server (collab_sign_in)")
-    tok = token() if tok is None else tok
+    url, tok = _whose(url, tok)
     headers = {"Authorization": f"Bearer {tok}"} if tok else {}
     return httpx.Client(base_url=url, headers=headers, timeout=30, transport=RegionTransport(url, transport))
 
@@ -241,8 +297,9 @@ ERRORS = {
 
 def _browser_round_trip(start_for, open_browser=None, timeout: float = 300.0, done_text: str = "Signed in"):
     """Open the system browser at `start_for(redirect_uri, code_challenge)` and wait (up to `timeout` s) for the
-    server to send it back to a one-off listener on 127.0.0.1. Returns (what came back, the code_verifier)."""
-    from openswx.system.browser import open_url
+    server to send it back to a one-off listener on 127.0.0.1. Returns (what came back, the code_verifier). AuthError when that
+    is not a web address."""
+    from openswx.system.browser import open_url, web_address
     verifier, challenge = pkce_pair()
     got: dict = {}
     done = threading.Event()
@@ -273,7 +330,10 @@ def _browser_round_trip(start_for, open_browser=None, timeout: float = 300.0, do
     t.start()
     try:
         redirect = f"http://127.0.0.1:{srv.server_address[1]}/callback"
-        (open_browser or open_url)(start_for(redirect, challenge))
+        address = start_for(redirect, challenge)
+        if not web_address(address):
+            raise AuthError("the server's answer is not a web address")
+        (open_browser or open_url)(address)
         if not done.wait(timeout):
             raise AuthError(f"no answer from the browser within {int(timeout)} s; try again")
     finally:
@@ -304,9 +364,9 @@ def sign_in_browser(url: str, provider: str, invite: str | None = None, open_bro
 
 
 def _signed_in(transport=None):
-    url, tok = server(), token()
+    url, _, tok = signed_in()
     if not url or not tok:
-        raise AuthError("not signed in to a collaboration server (collab_sign_in)")
+        raise AuthError(signed_out())
     return http(url, tok, transport)
 
 
@@ -333,7 +393,11 @@ def link_provider(provider: str, password: str | None = None, open_browser=None,
                        json={"redirect_uri": redirect, "code_challenge": challenge, "current_password": password})
             if r.status_code != 200:
                 raise AuthError(f"cannot add {provider}: {error_text(r)}")
-            return r.json()["url"]
+            try:
+                answer = r.json()
+            except ValueError:
+                answer = None
+            return answer.get("url") if isinstance(answer, dict) else None
         got, verifier = _browser_round_trip(start, open_browser, timeout, done_text=f"{provider.title()} added")
         if "code" not in got:
             e = got.get("error", "")
@@ -371,11 +435,14 @@ def forget() -> tuple[str | None, str | None]:
     """Forget the sign-in on this computer, in one block under the state lock: the token, the saved user, who new
     ids belong to. Returns (the token, the server) it had, for `logout`."""
     with _state():
-        tok, url = token(), server()
-        _token_path().unlink(missing_ok=True)
-        d = config()
-        d.pop("user", None)
-        _save_config(d)
+        with _PAIR:
+            tok, url = token(), server()
+            _token_path().unlink(missing_ok=True)
+            d = config()
+            d.pop("user", None)
+            if unusable() is not None:
+                d.pop("server", None)
+            _save_config(d)
         _new_ids_for({}, None)
         if url:
             _forget_regions(url)

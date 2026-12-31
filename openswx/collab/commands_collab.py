@@ -16,9 +16,10 @@ from typing import Any, Literal
 
 from openswx.core import inserted
 from openswx.core.document import DocumentError
-from openswx.session import APP, command, confine, lock_held, newer_format, unlocked
+from openswx.session import ACCEPTS, APP, SIGN_IN_METHODS, by_agent, command, confine, lock_held, newer_format, unlocked
 from openswx.collab import MISSING, available
 from openswx.system import insertask, shares
+from openswx.system.shareask import shown
 
 log = logging.getLogger("openswx.collab")
 
@@ -49,9 +50,12 @@ def _server(url: str | None = None, unlock: bool = True):
     import httpx
     auth, _ = _need()
     url = url or auth.server()
-    tok = insertask.token_for(url) if url else None
+    try:
+        tok = insertask.token_for(url) if url else None
+    except auth.AuthError as exc:
+        raise DocumentError(str(exc)) from exc
     if not tok:
-        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+        raise DocumentError(auth.signed_out())
     try:
         with (unlocked() if unlock else contextlib.nullcontext()), auth.shared(url, tok) as c:
             yield c
@@ -118,8 +122,10 @@ def collab_sign_in(server: str, email: str | None = None, password: str | None =
     address (e.g. https://collab.example.com) and either email + password, or provider 'google' / 'github' to sign
     in through the system browser (the command waits up to 5 minutes for the browser to come back; invite: an
     invitation token, for a first sign-in on a server that needs one; a new user signs in at the address in the
-    invite link, as only that address knows the invitation). The server and a session token are kept in
-    the openswx home folder, so this is needed once per machine. Returns {server, user}."""
+    invite link, as only that address knows the invitation; only the user gives one, in the openswx window). The server and a session
+    token are kept in the openswx home folder, so this is needed once per machine. Returns {server, user}."""
+    if invite is not None:
+        _only_the_user_accepts()
     auth, _ = _need()
     if provider is not None:
         with unlocked():  # (the user is busy in the browser: openswx stays usable meanwhile)
@@ -194,20 +200,28 @@ def collab_sign_in_methods() -> dict:
     return _auth_call(auth.providers)
 
 
-@command(mutates=False, category="collab")
+def _only_the_user_changes_sign_in() -> None:
+    if by_agent():
+        raise DocumentError(SIGN_IN_METHODS)
+
+
+@command(mutates=False, category="collab", mcp=False)
 def collab_link_provider(provider: Literal["google", "github"], password: str | None = None) -> dict:
     """Add Google or GitHub sign-in to the signed-in collaboration account, through the system browser (the
     command waits up to 5 minutes for it). password: the account's password (needed if it has one; an account
     without one needs a sign-in from the last ten minutes instead). Afterwards that provider signs in to this
-    account. Returns {linked, user}."""
+    account. Only the user does this, in the openswx window. Returns {linked, user}."""
+    _only_the_user_changes_sign_in()
     auth, _ = _need()
     return _auth_call(auth.link_provider, provider, password)  # (the user is busy in the browser: openswx stays usable)
 
 
-@command(mutates=False, category="collab")
+@command(mutates=False, category="collab", mcp=False)
 def collab_unlink_provider(provider: Literal["google", "github"], password: str | None = None) -> dict:
     """Stop Google or GitHub signing in to the collaboration account. password: the account's password if it
-    has one. The last way into an account cannot be removed. Returns the remaining sign-in methods."""
+    has one. The last way into an account cannot be removed. Only the user does this, in the openswx window.
+    Returns the remaining sign-in methods."""
+    _only_the_user_changes_sign_in()
     auth, _ = _need()
     return _auth_call(auth.unlink_provider, provider, password)
 
@@ -239,12 +253,13 @@ def collab_status() -> dict:
     exactly these words: "Up to date", "N waiting", "Offline, N waiting", "View only", "Sync issue" or "Out of
     date"; sync_issues counts what needs you), and view_only: null, or why you can only look at it ({"reason":
     "viewer" | "read_only" | "newer_format" | "held", "message": the banner's words}; edits to it are refused
-    with them). Documents are keyed by document_id (two may share a name); "active" is the active document's id."""
+    with them). message: only when the saved server cannot be used, and why. Documents are keyed by document_id (two may share a name); "active" is the active document's id."""
     if not available():
         return {"available": False, "message": MISSING, "server": None, "user": None, "documents": []}
     auth, client = _need()
     active = client.client_for(APP.documents.get(APP.active)) if APP.active else None
-    return {"available": True, "server": auth.server(), "user": auth.user(), "signed_in": auth.token() is not None,
+    why = auth.unusable()
+    return {"available": True, "server": auth.server(), "user": auth.user(), "signed_in": auth.token() is not None, **({"message": why} if why else {}),
             "active": active.document_id if active else None, **client.status()}
 
 
@@ -263,13 +278,20 @@ def collab_projects() -> dict:
     return {"orgs": orgs, **offline}
 
 
-def _fetch_orgs(s) -> list:
+def _fetch_orgs(s, failed: dict | None = None) -> list:
     """The organisations with their projects ([{id, name, role, projects: [{id, name, org_id, role, kind}]}]), as the
-    collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them."""
+    collab_orgs and the file browser's Cloud root (files/cloud.py) list and save them. failed: when given, an organisation whose
+    projects cannot be listed is unavailable, as one in a region that does not answer, and its error is put there by its id."""
+    import httpx
     orgs = _ok(s.get("/api/orgs", timeout=_listing_timeout()), "listing organisations")
     saved, out, dead = None, [], set()
     for o in orgs:
-        got = _org_projects(s, o, dead)
+        try:
+            got = _org_projects(s, o, dead)
+        except (DocumentError, httpx.HTTPError, ValueError) as exc:
+            if failed is None:
+                raise
+            failed[o["id"]], got = exc, None
         if got is _GONE:
             continue
         out.append(o)
@@ -282,6 +304,18 @@ def _fetch_orgs(s) -> list:
             if isinstance(p, dict) and p.get("kind") not in ("project", "library"):
                 p["kind"] = "project"
     return out
+
+
+def _orgs_around(s, project_id: str | None = None) -> list:
+    """`_fetch_orgs` for a question that compares names. Only the organisation that has the project may fail it."""
+    failed: dict = {}
+    orgs = _fetch_orgs(s, failed)
+    if project_id is not None and failed:
+        mine = next((o["id"] for o in orgs for p in o["projects"] if isinstance(p, dict) and p.get("id") == project_id), None)
+        why = failed.get(mine) if mine is not None else next(iter(failed.values()))  # (in none: it may be in one that failed)
+        if why is not None:
+            raise why
+    return orgs
 
 
 _GONE = object()
@@ -442,9 +476,14 @@ def collab_create_project(name: str, org: str | None = None, library: bool = Fal
 
 
 def _project(s, project: str) -> dict:
-    found, unasked, dead = [], None, set()
+    import httpx
+    found, unasked, dead, failed = [], None, set(), None
     for o in _ok(s.get("/api/orgs", timeout=_listing_timeout()), "listing organisations"):
-        got = _org_projects(s, o, dead)
+        try:
+            got = _org_projects(s, o, dead)
+        except (DocumentError, httpx.HTTPError) as exc:  # (no matter when an id is found in another one)
+            failed = failed or exc
+            continue
         if got is _GONE:
             continue
         if got is None:
@@ -455,9 +494,10 @@ def _project(s, project: str) -> dict:
                 return {**p, "org_name": o["name"]}
             if project.lower() == p["name"].lower():
                 found.append({**p, "org_name": o["name"]})
+    if failed is not None:
+        raise failed
     if unasked is not None:
         # (not missing, and a name may be another's too: only an id found is sure)
-        import httpx
         raise DocumentError(f"cannot look for the project {project!r} everywhere: the organisation {unasked} "
                             f"cannot be reached (give the project's id, or try again)"
                             ) from httpx.ConnectError("a region cannot be reached")
@@ -562,9 +602,10 @@ def collab_enable(project: str, name: str | None = None,
     server = auth.server()
     with _server(server) as s:
         p = _project(s, project)
+        place = {"org": p.get("org_name"), "library": p.get("kind") == "library", **insertask.place_in(_orgs_around(s, p["id"]), p["id"])} if by_agent() else {}
     insertask.check(files_to_ask(doc), without=True, project=p["name"],
                     goes=insertask.going("share", doc.name, [(doc.path, doc.name, insertask.stamp(doc.path, doc))], target=f"project:{p['id']}",
-                                        org=p.get("org_name"), server=server))
+                                        server=server, **place))
     said: list[str] = []
     info, c = share_part(doc, p, name=name, said=said)
     out = {"document_id": info["id"], "name": info["name"], "project": p["name"], **({"warning": " ".join(said)} if said else {})}
@@ -853,7 +894,7 @@ def _open(document_id: str, info: dict | None = None, check=None) -> dict:
     document_id = _id(document_id, "document")
     url, tok = auth.server(), auth.token()
     if not url or not tok:
-        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+        raise DocumentError(auth.signed_out())
 
     def same_sign_in() -> None:  # (the command lock was let go: a sign-out or another sign-in meanwhile ends this)
         if auth.server() != url or auth.token() != tok:
@@ -1307,7 +1348,7 @@ def fetch_state(document_id: str, seq: int | None = None, version: str | None = 
     from openswx.collab import ids
     url = auth.server()
     if not url or not auth.token():
-        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+        raise DocumentError(auth.signed_out())
     if seq is None and version is None:
         _wait_unsent(url, document_id, hooked)
     cache = cache if cache is not None else _cache_for(url)
@@ -1812,12 +1853,29 @@ def collab_set_library(project: str, library: bool) -> dict:
     library whose parts assemblies in other projects use cannot become a project: the answer is {converted: false,
     copy_instead: true, message (who uses it)} and nothing changed; the library stays for its users, and
     collab_copy_project makes a project of a copy of it. Otherwise returns the project {id, name, org_id, role,
-    kind, converted}; converted is false when it already was what you asked for (nothing changed)."""
+    kind, converted}; converted is false when it already was what you asked for (nothing changed).
+
+    For an agent the user is asked first, each time: {needs: "inserted_files", waiting_for: "user", goes: {kind: "access", title,
+    name, server, facts: [{label, text}], notes}, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again with the same arguments once they have. Their yes is for that once. When they refuse, the call fails and says so. In a
+    batch, a macro or a job it is refused: run it on its own."""
     from openswx.collab import auth
     from openswx.files import cloud
-    with _server() as s:
+    who = insertask.sign_in()
+    with _server(who[0]) as s:
         p = _project(s, project)
-        r = s.patch(f"/api/projects/{_id(p['id'], 'project')}", json={"kind": "library" if library else "project"})
+        if by_agent():
+            org, kind = _said(p, "org_name", "the organisation's name"), "library" if library else "project"
+            if p.get("kind") == kind:
+                return {**{k: p[k] for k in ("id", "name", "org_id", "role", "kind") if k in p}, "converted": False, "message": f"it is a {kind} already: nothing was done"}
+            insertask.access("collab_set_library", who, title="make a project a library" if library else "make a library a project", name=shown(_said(p, "name", "the project's name")),
+                             facts=_place_facts(org, p), notes=[*insertask.namesakes(_orgs_around(s, p["id"]), p["org_id"], p["id"]), *(
+                                 [_FOR_ALL, "Once assemblies in other projects use its parts, it can only be copied, not changed back."] if library else
+                                 ["Then only people with a role in it, and the owners and admins of the organisation, can open it. The others lose it.",
+                                  "If assemblies in other projects use its parts, nothing changes."])],
+                             same=(p["id"], bool(library)), now=(p["name"], org, p.get("kind")))
+        with insertask.sending():
+            r = s.patch(f"/api/projects/{_id(p['id'], 'project')}", json={"kind": "library" if library else "project"})
     what = "turning the project into a library" if library else "turning the library into a project"
     if r.status_code == 409:
         message = cloud._used_in(r) or f"{what}: {auth.error_text(r)}"
@@ -1843,12 +1901,26 @@ def collab_copy_project(project: str, name: str | None = None, library: bool = F
     documents, folders, pins_to_source, pins_dropped}; pins_to_source counts components that still use the
     source's older states; pins_dropped counts components of the copied assemblies that lost their part because
     it lives in a project you cannot open (0 from a server that does not say). Needs the server to be reachable
-    (and to know copies: a server before 4b does not)."""
-    with _server() as s:
+    (and to know copies: a server before 4b does not).
+
+    For an agent the user is asked first, each time: {needs: "inserted_files", waiting_for: "user", goes: {kind: "access", title,
+    name, server, facts: [{label, text}], notes}, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again with the same arguments once they have. Their yes is for that once. When they refuse, the call fails and says so. In a
+    batch, a macro or a job it is refused: run it on its own."""
+    who = insertask.sign_in()
+    with _server(who[0]) as s:
         p = _project(s, project)
         body = {"name": name if name is not None else f"{p['name'][:190]} (copy)",
                 "kind": "library" if library else "project"}
-        r = s.post(f"/api/projects/{_id(p['id'], 'project')}/copy", json=body)
+        if by_agent():  # (a plain copy too: the agent chooses its name, and later questions show that name)
+            org, kind = _said(p, "org_name", "the organisation's name"), body["kind"]
+            insertask.access("collab_copy_project", who, title=f"copy a {'library' if p.get('kind') == 'library' else 'project'} into a new {kind}", name=shown(_said(p, "name", "the project's name")),
+                             facts=[*_place_facts(org, p), (f"Name of the new {kind}", insertask.whole(body["name"]))],
+                             notes=[*insertask.namesakes(_orgs_around(s, p["id"]), p["org_id"], p["id"], copy=body["name"]), "The copy has all folders and documents of it, as they are now.",
+                                    _FOR_ALL if library else "Only you and the owners and admins of the organisation can open the copy. You own it and decide who else can."],
+                             same=(p["id"], body["name"], kind), now=(p["name"], org, p.get("kind")))
+        with insertask.sending():
+            r = s.post(f"/api/projects/{_id(p['id'], 'project')}/copy", json=body)
     if r.status_code == 405 or (r.status_code == 404 and not r.content):  # (no such route, not "no such project")
         raise DocumentError("copying the project: this server does not know copies; update openswx-collab")
     made = _ok(r, "copying the project")
@@ -1926,6 +1998,57 @@ def collab_used_in(document_id: str) -> dict:
     return {"assemblies": out, "hidden": False, "truncated": truncated}
 
 
+# what a role lets someone do, for the question about an agent's request (docs/protocol.md of openswx-collab, "Roles")
+_ORG_ROLES = {"owner": "owner: decides everything in the organisation and owns every project in it",
+              "admin": "admin: manages members and invitations and owns every project in it",
+              "member": "member: opens its libraries and the projects they are given a role in"}
+_PROJECT_ROLES = {"owner": "owner: changes and deletes its documents and decides who has access",
+                  "editor": "editor: opens and changes its documents", "viewer": "viewer: opens its documents and cannot change them"}
+_FOR_ALL = "Every member of the organisation, also those who join later, can open what is in a library and use its parts."
+
+
+def _said(row: dict, key: str, what: str) -> str:
+    """What the server says, for a question to the user; DocumentError when it does not say it."""
+    v = row.get(key) if isinstance(row, dict) else None
+    if not isinstance(v, str) or not v.strip():
+        raise DocumentError(f"the server does not say {what}, so the user cannot be asked about this and nothing was done")
+    return v
+
+
+def _people(s, path: str) -> list[dict]:
+    got = _ok(s.get(path), "looking up who this is about")
+    return [m for m in got if isinstance(m, dict)] if isinstance(got, list) else []
+
+
+def _person(people: list[dict], user: str, where: str) -> tuple[str, str, str]:
+    """(name, email address, role) of the user with this id among `people`; DocumentError when they are not there."""
+    m = next((m for m in people if m.get("id") == user), None)
+    if m is None:
+        raise DocumentError(f"nobody with the id {user!r} is in {where}")
+    return tuple(_said(m, k, f"the {what} of {user}") for k, what in (("name", "name"), ("email", "email address"), ("role", "role")))
+
+
+def _place_facts(o: str, p: dict | None = None) -> list[tuple[str, str]]:
+    kind = "Library" if p is not None and p.get("kind") == "library" else "Project"
+    return [*([(kind, shown(_said(p, "name", "the project's name")))] if p is not None else []), ("Organisation", shown(o))]
+
+
+def _person_facts(name: str, email: str) -> list[tuple[str, str]]:
+    return [("Person", shown(name)), ("Email address", insertask.whole(email))]
+
+
+def _letters(email: str) -> list[str]:
+    """A note when an email address has letters that can look like others."""
+    return insertask.letters(email, "This address")
+
+
+def _role(role: str | None, roles: dict) -> str:
+    return "none" if role is None else roles.get(role) or shown(role)
+
+
+_YOURSELF = "This is your own account."
+
+
 @command(mutates=False, category="collab")
 def collab_members(org: str | None = None) -> dict:
     """The people in an organisation (id or name; default: your only one) with their roles (owner, admin,
@@ -1953,18 +2076,38 @@ def collab_invite(org: str | None = None, email: str | None = None, role: Litera
     """Invite someone to an organisation (owners and admins). email: their address (the server emails them the
     link if it can; without an address, anyone with the link can join). project: also give them a role in this
     project (id or name). Returns the invite with its link (url) and code, to send them yourself: they are shown
-    only now. They join with collab_accept_invite or by opening the link."""
+    only now. They accept it themselves, in their openswx window, with the link or the code.
+
+    For an agent the user is asked first, each time: {needs: "inserted_files", waiting_for: "user", goes: {kind: "access", title,
+    name, server, facts: [{label, text}], notes}, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again with the same arguments once they have. Their yes is for that once. When they refuse, the call fails and says so. In a
+    batch, a macro or a job it is refused: run it on its own."""
     body: dict[str, Any] = {"role": role, "days": max(1, min(int(days), 90))}
     if email and email.strip():
         body["email"] = email.strip()[:320]
-    with _server() as s:
+    who, p = insertask.sign_in(), None
+    with _server(who[0]) as s:
         o = _org(s, org)
         if project:
             p = _project(s, project)
             if p["org_id"] != o["id"]:
                 raise DocumentError(f"project {p['name']!r} is not in {o['name']}")
             body["projects"] = [{"project_id": p["id"], "role": project_role}]
-        inv = _ok(s.post(f"/api/orgs/{o['id']}/invites", json=body), "inviting")
+        if by_agent():
+            to, name = body.get("email"), _said(o, "name", "the organisation's name")
+            anyone = "anyone who has the link"
+            insertask.access("collab_invite", who, title="invite someone to an organisation", name=insertask.whole(to) if to else anyone,
+                             facts=[("Email address", insertask.whole(to)) if to else ("Who", f"{anyone} (the first one to use it)"), *_place_facts(name),
+                                    ("Role in the organisation", _role(role, _ORG_ROLES)),
+                                    *([*_place_facts(name, p)[:1], ("Role in the project", _role(project_role, _PROJECT_ROLES))] if p else []),
+                                    ("Valid for", f"{body['days']} day{'s' if body['days'] != 1 else ''}")],
+                             notes=[*_letters(to or ""), *insertask.namesakes(_orgs_around(s, p["id"] if p else None), o["id"], p["id"] if p else None),
+                                    "The agent gets the link and the code of the invitation too, and can pass them on.",
+                                    *(["The server also emails the link to that address if it can. Only an account with that address can use it."] if to else [])],
+                             same=(o["id"], to, role, body["days"], *((p["id"], project_role) if p else ())), now=(name, *((p["name"], p.get("kind")) if p else ())))
+        with insertask.sending():
+            r = s.post(f"/api/orgs/{o['id']}/invites", json=body)
+        inv = _ok(r, "inviting")
     return {"org": o["name"], **{k: inv.get(k) for k in ("id", "email", "role", "projects", "expires_at", "url", "emailed")},
             "code": inv.get("token")}
 
@@ -1982,28 +2125,72 @@ def collab_cancel_invite(invite: str, org: str | None = None) -> dict:
 @command(mutates=False, category="collab")
 def collab_set_role(user: str, role: Literal["owner", "admin", "member"], org: str | None = None) -> dict:
     """Change someone's role in an organisation (user: their id, from collab_members). Admins manage members and
-    invitations; only an owner can make or unmake owners, and an organisation keeps at least one owner."""
+    invitations; only an owner can make or unmake owners, and an organisation keeps at least one owner. An
+    agent that asks for the role they have already gets {id, role, changed: false, message}.
+
+    For an agent the user is asked first, each time: {needs: "inserted_files", waiting_for: "user", goes: {kind: "access", title,
+    name, server, facts: [{label, text}], notes}, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again with the same arguments once they have. Their yes is for that once. When they refuse, the call fails and says so. In a
+    batch, a macro or a job it is refused: run it on its own."""
     user = _id(user, "user")
-    with _server() as s:
+    who = insertask.sign_in()
+    with _server(who[0]) as s:
         o = _org(s, org)
-        return _ok(s.patch(f"/api/orgs/{o['id']}/members/{user}", json={"role": role}), "changing the role")
+        if by_agent():
+            place = _said(o, "name", "the organisation's name")
+            people = _people(s, f"/api/orgs/{o['id']}/members")
+            name, email, was = _person(people, user, place)
+            about = [*([_YOURSELF] if user == who[1] else []), *_letters(email)]
+            if was == role:
+                return {"id": user, "role": role, "changed": False, "message": "they have that role already: nothing was done"}
+            insertask.access("collab_set_role", who, title="change someone's role in an organisation", name=shown(name),
+                             facts=[*_person_facts(name, email), *_place_facts(place), ("Role now", _role(was, _ORG_ROLES)), ("New role", _role(role, _ORG_ROLES))],
+                             notes=[*about, *insertask.namesakes(_orgs_around(s), o["id"], members=len(people))], same=(o["id"], user, role), now=(name, email, was, place))
+        with insertask.sending():
+            r = s.patch(f"/api/orgs/{o['id']}/members/{user}", json={"role": role})
+        return _ok(r, "changing the role")
 
 
 @command(mutates=False, category="collab")
 def collab_remove_member(user: str, org: str | None = None) -> dict:
     """Remove someone from an organisation (user: their id; your own id leaves it). They lose its projects and
-    their open cloud documents at once; their past work stays."""
+    their open cloud documents at once; their past work stays.
+
+    For an agent the user is asked first, each time: {needs: "inserted_files", waiting_for: "user", goes: {kind: "access", title,
+    name, server, facts: [{label, text}], notes}, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again with the same arguments once they have. Their yes is for that once. When they refuse, the call fails and says so. In a
+    batch, a macro or a job it is refused: run it on its own."""
     user = _id(user, "user")
-    with _server() as s:
+    who = insertask.sign_in()
+    with _server(who[0]) as s:
         o = _org(s, org)
-        _ok(s.delete(f"/api/orgs/{o['id']}/members/{user}"), "removing the member")
+        if by_agent():
+            place = _said(o, "name", "the organisation's name")
+            people = _people(s, f"/api/orgs/{o['id']}/members")
+            name, email, was = _person(people, user, place)
+            about = [*([_YOURSELF] if user == who[1] else []), *_letters(email)]
+            insertask.access("collab_remove_member", who, title="remove someone from an organisation", name=shown(name),
+                             facts=[*_person_facts(name, email), *_place_facts(place), ("Role now", _role(was, _ORG_ROLES))],
+                             notes=[*about, *insertask.namesakes(_orgs_around(s), o["id"], members=len(people)),
+                                    "{0} lose every project and library of the organisation at once, also documents {1} have open. What {1} made stays.".format(
+                                        *(("You", "you") if user == who[1] else ("They", "they")))],
+                             same=(o["id"], user), now=(name, email, was, place))
+        with insertask.sending():
+            r = s.delete(f"/api/orgs/{o['id']}/members/{user}")
+        _ok(r, "removing the member")
     return {"removed": user, "org": o["name"]}
 
 
-@command(mutates=False, category="collab")
+def _only_the_user_accepts() -> None:
+    if by_agent():
+        raise DocumentError(ACCEPTS)
+
+
+@command(mutates=False, category="collab", mcp=False)
 def collab_accept_invite(code: str) -> dict:
-    """Join an organisation with the code (or the whole link) from an invitation, as the signed-in account.
-    Returns {org, role}."""
+    """Join an organisation with the code (or the whole link) from an invitation, as the signed-in account. Only the user does this, in the
+    openswx window. Returns {org, role}."""
+    _only_the_user_accepts()
     link = code.strip().rstrip("/")
     code = link.rsplit("/", 1)[-1]
     if not code or len(code) > 200:
@@ -2064,23 +2251,72 @@ def collab_project_members(project: str) -> dict:
         return {"project": p, "members": _ok(s.get(f"/api/projects/{p['id']}/members"), "listing the project's members")}
 
 
+def _ask_project_role(s, who: tuple, p: dict, user: str, role: str | None) -> dict | None:
+    """Ask the user before an agent gives someone the role `role` in project `p`, or takes theirs away (None). The answer for the agent when they
+    have that role already, else None."""
+    org, command = _said(p, "org_name", "the organisation's name"), "collab_set_project_role" if role else "collab_remove_project_member"
+    title = "give someone a role in a project" if role else "take someone's role in a project away"
+    has = next((m for m in _people(s, f"/api/projects/{p['id']}/members") if m.get("id") == user), None)
+    if role is None and has is None:
+        raise DocumentError(f"nobody with the id {user!r} has a role in {p['name']}")
+    was = _said(has, "role", f"the role of {user}") if has is not None else None
+    if role is not None and was == role:
+        return {"id": user, "role": role, "changed": False, "message": "they have that role already: nothing was done"}
+    people = _people(s, f"/api/orgs/{_id(p['org_id'], 'organisation')}/members")
+    name, email, in_org = _person(people, user, org)
+    own = user == who[1]
+    they, start = ("you", "You") if own else ("they", "They")
+    notes = [*([_YOURSELF] if own else []), *_letters(email), *insertask.namesakes(_orgs_around(s, p["id"]), p["org_id"], p["id"], members=len(people))]
+    if in_org in ("owner", "admin"):
+        notes.append(f"As {in_org} of the organisation {they} own every project in it, whatever role {they} have here.")
+    elif p.get("kind") == "library":
+        notes.append(f"It is a library: every member of the organisation can open it, whatever role {they} have here.")
+    elif role is None:
+        notes.append(f"{start} cannot open the project any more, and documents of it that {they} have open close. What {they} made stays.")
+    insertask.access(command, who, title=title, name=shown(name), notes=notes,
+                     facts=[*_person_facts(name, email), *_place_facts(org, p), ("Role now", _role(was, _PROJECT_ROLES)), *([("New role", _role(role, _PROJECT_ROLES))] if role else [])],
+                     same=(p["id"], user, role), now=(name, email, was, in_org, p["name"], org, p.get("kind")))
+
+
 @command(mutates=False, category="collab")
 def collab_set_project_role(project: str, user: str, role: Literal["owner", "editor", "viewer"]) -> dict:
     """Give someone in the organisation a role in a project, or change it (project owners): owner, editor (can
-    change its documents) or viewer (can only look). user: their id."""
+    change its documents) or viewer (can only look). user: their id. An
+    agent that asks for the role they have already gets {id, role, changed: false, message}.
+
+    For an agent the user is asked first, each time: {needs: "inserted_files", waiting_for: "user", goes: {kind: "access", title,
+    name, server, facts: [{label, text}], notes}, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again with the same arguments once they have. Their yes is for that once. When they refuse, the call fails and says so. In a
+    batch, a macro or a job it is refused: run it on its own."""
     user = _id(user, "user")
-    with _server() as s:
+    who = insertask.sign_in()
+    with _server(who[0]) as s:
         p = _project(s, project)
-        return _ok(s.put(f"/api/projects/{p['id']}/members/{user}", json={"role": role}), "setting the project role")
+        if by_agent():
+            if (same := _ask_project_role(s, who, p, user, role)) is not None:
+                return same
+        with insertask.sending():
+            r = s.put(f"/api/projects/{p['id']}/members/{user}", json={"role": role})
+        return _ok(r, "setting the project role")
 
 
 @command(mutates=False, category="collab")
 def collab_remove_project_member(project: str, user: str) -> dict:
-    """Take someone's role in a project away (project owners). user: their id."""
+    """Take someone's role in a project away (project owners). user: their id.
+
+    For an agent the user is asked first, each time: {needs: "inserted_files", waiting_for: "user", goes: {kind: "access", title,
+    name, server, facts: [{label, text}], notes}, message}, and nothing was done. They answer in the openswx window; tell them, and call this
+    again with the same arguments once they have. Their yes is for that once. When they refuse, the call fails and says so. In a
+    batch, a macro or a job it is refused: run it on its own."""
     user = _id(user, "user")
-    with _server() as s:
+    who = insertask.sign_in()
+    with _server(who[0]) as s:
         p = _project(s, project)
-        _ok(s.delete(f"/api/projects/{p['id']}/members/{user}"), "removing them from the project")
+        if by_agent():
+            _ask_project_role(s, who, p, user, None)
+        with insertask.sending():
+            r = s.delete(f"/api/projects/{p['id']}/members/{user}")
+        _ok(r, "removing them from the project")
     return {"removed": user, "project": p["name"]}
 
 
@@ -2287,7 +2523,7 @@ def _issue(issue_id) -> tuple[str, dict]:
     from openswx.collab import issues
     url = auth.server()
     if not url:
-        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+        raise DocumentError(auth.signed_out())
     if not isinstance(issue_id, str):
         raise DocumentError("id: a Sync issue's id, from collab_issues")
     try:
@@ -2365,7 +2601,7 @@ def collab_issues() -> dict:
     change of yours the server refused and openswx undid: collab_issue_apply makes it again on the part as it is
     now), "held" (changes kept on this computer and not sent: dismissing gives them up, as collab_discard_held),
     "kept_copy" (a copy of your edits in Sync copies, kept when the part was deleted or taken from you or held
-    changes were given up), "move_failed" (a move into the Cloud that did not finish: source, target). Returns
+    changes were given up), "move_failed" (a move into the Cloud that did not finish, or a copy when copied is true: source, target). Returns
     {issues, count}; signed out, none."""
     if not available():
         return {"issues": [], "count": 0}

@@ -501,10 +501,15 @@ def command(cmd, **args):
     return S.call(cmd, args)
 
 
+def accept(**args):
+    pytest.importorskip("openswx_collab_core")
+    return S.call("collab_accept_invite", args, "ui")
+
+
 @pytest.mark.parametrize("code", ["tok123", A + "/invite/tok123", B + "/invite/tok123"])
 def test_an_invite_for_another_region_is_accepted_after_sign_in(world, code):
     sign_in()
-    assert command("collab_accept_invite", code=code) == {"org": "ob", "role": "member"}
+    assert accept(code=code) == {"org": "ob", "role": "member"}
     accepted = [(h, b) for _m, h, p, _a, b in world.seen if p == "/api/invites/accept"]
     assert accepted[-1][0] == B and json.loads(accepted[-1][1]) == {"token": "tok123"}
 
@@ -512,7 +517,7 @@ def test_an_invite_for_another_region_is_accepted_after_sign_in(world, code):
 def test_an_invite_link_to_an_unlisted_host_goes_to_the_server_only(world):
     sign_in()
     world.invite_at = A
-    command("collab_accept_invite", code="https://evil.example/invite/tok123")
+    accept(code="https://evil.example/invite/tok123")
     assert world.tokens_at() == {A}
 
 
@@ -520,7 +525,7 @@ def test_an_unknown_invite_is_still_refused(world):
     sign_in()
     world.invite_at = None
     with pytest.raises(S.CommandError, match="accepting the invitation"):
-        command("collab_accept_invite", code="nope")
+        accept(code="nope")
 
 
 def test_creating_an_organisation_asks_which_region_when_there_are_several(world):
@@ -1264,7 +1269,7 @@ def test_with_one_region_a_failure_is_the_listings(world):
 
 def test_an_invite_asks_the_signed_in_server_once(world):
     sign_in()
-    command("collab_accept_invite", code="tok123")
+    accept(code="tok123")
     assert [h for _m, h, p, *_ in world.seen if p == "/api/invites/accept"] == [A, B]
     assert listings_of_server(world) == 1
 
@@ -1837,10 +1842,10 @@ def test_an_invitation_is_tried_past_a_region_that_is_down(world, failure):
         world.down.add("us-1.example.com")
     else:
         world.status[B] = failure
-    assert command("collab_accept_invite", code="tok123")["org"] == "ob"
+    assert accept(code="tok123")["org"] == "ob"
     world.invite_at = "nowhere"
     with pytest.raises(S.CommandError, match="US|us-1|503|x"):
-        command("collab_accept_invite", code="tok123")
+        accept(code="tok123")
 
 
 def test_the_message_names_the_region_that_cannot_be_reached(world):

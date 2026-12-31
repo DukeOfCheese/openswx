@@ -550,13 +550,31 @@ def drop_listing(host: str, kind: str, key: str) -> None:
             _write_listings(host, d)
 
 
-def _without(data, doc_id: str):
-    """A saved listing's data without the document doc_id (a list of documents, or contents with them)."""
+def _without(data, doc_ids):
+    """A saved listing's data without the documents doc_ids (a list of documents, or contents with them)."""
     if isinstance(data, list):
-        return [x for x in data if not (isinstance(x, dict) and x.get("id") == doc_id)]
+        return [x for x in data if not (isinstance(x, dict) and x.get("id") in doc_ids)]
     if isinstance(data, dict) and isinstance(data.get("documents"), list):
-        return {**data, "documents": _without(data["documents"], doc_id)}
+        return {**data, "documents": _without(data["documents"], doc_ids)}
     return data
+
+
+def forget_rows(host: str, doc_ids, folders=()) -> None:
+    """Take the documents doc_ids out of every saved listing, and forget the listings of the folders with these keys: written once."""
+    with _LISTING_MU:
+        d = cached_listing(host)
+        changed = False
+        for kind in ("documents", "contents"):
+            for key, kept in list((d.get(kind) or {}).items()):
+                if kind == "contents" and key in folders:
+                    del d[kind][key]
+                    changed = True
+                elif isinstance(kept, dict) and "data" in kept:
+                    new = _without(kept["data"], doc_ids)
+                    if new != kept["data"]:
+                        kept["data"], changed = new, True
+        if changed:
+            _write_listings(host, d)
 
 
 class Forgotten(NamedTuple):
@@ -580,11 +598,12 @@ _KEPT: dict[str, tuple[tuple, Path | None]] = {}
 REMOVED, OPEN, UNKEPT = "removed", "open", "unkept"
 
 
-def forget_document(host: str, doc_id: str) -> Forgotten:
+def forget_document(host: str, doc_id: str, rows: bool = True) -> Forgotten:
     """The server says the document is gone (deleted, or no longer this account's to see): remove its store and
     take it out of every saved listing. Changes in the store never sent are kept first as a copy in Sync copies
     (copies.keep_unsent), and its Sync issues go (issues.forget; copy files stay). When the part is open here, or what waits in its store cannot be read or kept, nothing
-    is removed (unsent work is never deleted without a copy, and the part stays listed so it can be opened)."""
+    is removed (unsent work is never deleted without a copy, and the part stays listed so it can be opened).
+    rows: False leaves the saved listings to the caller (`forget_rows`, for many documents at once)."""
     from openswx.collab.states import store_gate  # (states imports this module)
     with store_gate(host, doc_id):  # (an open of it meanwhile waits until the store is gone, or left as it is)
         got = _remove_store(host, doc_id)
@@ -595,20 +614,11 @@ def forget_document(host: str, doc_id: str) -> Forgotten:
         issues.forget(host, doc_id)  # (its Sync issues go with it; copy files stay)
     except OSError:
         log.warning("could not remove the Sync issues of %s", doc_id, exc_info=True)
-    with _LISTING_MU:
-        d = cached_listing(host)
-        changed = False
-        for kind in ("documents", "contents"):
-            for key, kept in (d.get(kind) or {}).items():
-                if isinstance(kept, dict) and "data" in kept:
-                    new = _without(kept["data"], doc_id)
-                    if new != kept["data"]:
-                        kept["data"], changed = new, True
-        if changed:
-            try:
-                _write_listings(host, d)
-            except OSError:  # (the store is gone already: a stale row only asks the server again, and 404s)
-                log.warning("could not take %s out of the saved listings", doc_id, exc_info=True)
+    if rows:
+        try:
+            forget_rows(host, {doc_id})
+        except OSError:  # (the store is gone already: a stale row only asks the server again, and 404s)
+            log.warning("could not take %s out of the saved listings", doc_id, exc_info=True)
     return got
 
 

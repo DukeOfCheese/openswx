@@ -203,7 +203,8 @@ def _now_ms() -> int:
 def _user_id() -> str:
     who = ids._signed_in()
     if who is None:
-        raise DocumentError("not signed in to a collaboration server: run collab_sign_in first")
+        from openswx.collab import auth
+        raise DocumentError(auth.signed_out())
     return who[0]
 
 

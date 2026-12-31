@@ -345,6 +345,7 @@ def test_a_failed_move_is_an_issue_until_dismissed(net):
     assert D.REVISION[0] > rev  # (the status bar follows at once)
     [it] = listed()
     assert it["kind"] == "move_failed" and it["id"] == f"move-{tid}" and it["why"] == "could not trash it"
+    assert it["copied"] is False
     assert c.status()["sync_state"] == "Sync issue"
     S.collab_issue_dismiss(id=it["id"])
     assert listed() == [] and c.status()["sync_state"] == "Up to date"

@@ -172,8 +172,16 @@ touching the real document, the undo stack or the journal.
   lock, and the request does not begin while another such command is half done. So what was asked about is what is sent, but for
   files that others change: `insertask.still` and `along` look at those again where they are read for the upload. The request sends to the server that
   was asked about only: `commands_collab._server` takes the token from `insertask.token_for`, which stops the request when the user has
-  signed in to another one meanwhile. A no is kept for the kind, the server, the target and that list. When a command that puts a file into an open document
+  signed in to another one, or with another account, meanwhile. A no is kept for the kind, the server, the account, the target and that list. When a command that puts a file into an open document
   fails and changed nothing, its yes is given back (`done`). Not in a batch, and not for a script that has not said it is the user's.
+- **An agent's request that changes access.** `collab_invite`, `collab_set_role`, `collab_remove_member`, `collab_set_project_role`,
+  `collab_remove_project_member`, `collab_set_library` and `collab_copy_project` look up who and what they are about on
+  the server and call `insertask.access`, which asks through the same question (`goes` of kind "access": a title, facts and notes). A yes
+  is kept for the server, the account and what is sent, and counts while the names and roles that were shown are the same. The
+  command sends the ids it looked up, over the same connection. A yes comes back when the request did not get out (`sending`).
+  `files_delete` in the Cloud asks in the same way: a yes is for the documents and folders that were in the folder (`Cloud.goes_with`), and
+  it is refused when the server does not list them. A no to a delete is for the folder or document, whatever it is called or holds by then
+  (`always_no`). `insertask.touched` remembers, in memory, what an agent renamed or moved there, and the question says it. `collab_accept_invite`, `collab_link_provider`, `collab_unlink_provider`, and `collab_sign_in` with an invitation, are for the user only.
 - **Component files from outside the assembly's folder.** The plan of an assembly on its way into the Cloud lists them
   (`asmplan.Outside`). `_Gather.asked_about` says which they are: files that are not in the folder of the assembly that is moved
   or copied, or below it. That folder also counts for the files of its subassemblies. A Local root is nobody's own folder, and

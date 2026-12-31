@@ -21,6 +21,7 @@ from openswx import session as S  # noqa: E402
 from openswx.collab import auth, commands_collab  # noqa: E402
 from openswx.commands import files as commands_files  # noqa: E402
 from openswx.files import asmmove, transfer  # noqa: E402
+from openswx.files import cloud as files_cloud  # noqa: E402
 from openswx.system import agentfiles, insertask  # noqa: E402
 from test_collab_doc import _home  # noqa: E402, F401
 from test_component_files_asked import COPY, SECRET, depths, rig  # noqa: E402
@@ -93,7 +94,7 @@ def test_every_route_asks_first(server, trash, docs, events, ws, how):
     kind, name, folder, files, leaving = ROUTES[how]
     told = go()
     assert told["needs"] == "inserted_files" and told["waiting_for"] == "user" and told["files"] == []
-    assert told["goes"] == {"kind": kind, "name": name, "into": None, "org": "Robotics", "server": SERVER, "folder": folder, "count": len(files),
+    assert told["goes"] == {"kind": kind, "name": name, "into": None, "org": "Robotics", "server": SERVER, "folder": folder, "count": len(files), "library": False, "notes": [], "account": "Signed in as Ada (id u1, no email address)",
                             "files": told["goes"]["files"], "leaving": told["goes"]["leaving"]}
     assert (sorted(told["goes"]["files"]), sorted(told["goes"]["leaving"])) == (files, leaving)
     assert str(docs) not in json.dumps(told).replace("\\\\", "\\")
@@ -558,7 +559,7 @@ def test_what_changes_between_the_yes_and_the_upload_is_not_sent(server, trash, 
     if who == "agent":
         assert BUSY in met[0] and "changed after" not in json.dumps(out) and server.contents
     else:  # (the user is never held up)
-        assert isinstance(met[0], dict) and "changed after the user allowed it" in json.dumps(out) and file.exists()
+        assert isinstance(met[0], dict) and "changed after it was allowed" in json.dumps(out) and file.exists()
 
 
 @pytest.mark.parametrize("name", ["tops_as_shown", "_move_assemblies"])
@@ -819,7 +820,7 @@ def test_a_yes_without_a_file_is_still_for_that_content(server, trash, docs, tmp
     other = cube_file(tmp_path / "grown" / "Nut.oswprt", SECRET).read_bytes()
     met = while_it_runs(monkeypatch, asmmove, "_send_one", lambda: nut.write_bytes(other) and "done")
     out = go()
-    assert met == ["done"] and "changed after the user allowed it" in json.dumps(out) and SECRET not in depths(server).values()
+    assert met == ["done"] and "changed after it was allowed" in json.dumps(out) and SECRET not in depths(server).values()
 
 
 def test_two_documents_without_a_file_are_two(cloud):
@@ -900,6 +901,106 @@ def test_a_library_feature_with_an_inserted_file_is_one_question(cloud, tmp_path
 def test_the_organisation_is_named(server, trash, docs, how):
     go = route(how, docs)
     assert "the project Rover of Robotics" in go()["message"] and waiting()["goes"]["org"] == "Robotics"
+
+
+FOR_ALL = "the library Rover of Robotics, which every member of the organisation can open"
+
+
+@pytest.mark.parametrize("how", ROUTES)
+def test_a_library_is_said_to_be_one(server, trash, docs, how):
+    go = route(how, docs)
+    told = go()
+    assert "library" not in told["message"]
+    answer()
+    server.projects["p1"]["kind"] = "library"  # (since the question: the yes was for a project)
+    told = go()
+    assert told["needs"] == "inserted_files" and FOR_ALL in told["message"] and waiting()["goes"]["library"] is True and server.contents == {}
+    answer()
+    assert "needs" not in go() and server.contents
+
+
+UNCHECKED = "Not every organisation could be checked for the same name."
+FAILS = pytest.mark.parametrize("why", [500, 503, 403, 404, httpx.ConnectError("refused")], ids=str)
+
+
+@FAILS
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("how", ["copy part", "move folder", "share part", "share assembly"])
+def test_an_organisation_that_cannot_be_listed(server, trash, docs, how, saved, why):
+    go = route(how, docs)
+    if saved:
+        ui("files_list", root="cloud")
+    server.orgs = {"o0": {"id": "o0", "name": "Away", "role": "member"}, **server.orgs}
+    server.projects["p1"]["kind"] = "library"
+    server.fail["/api/orgs/o0/projects"] = why
+    told = go()
+    assert told["goes"]["notes"] == [UNCHECKED] and UNCHECKED in told["message"] and told["goes"]["library"] is True
+    answer()
+    assert "needs" not in go() and server.contents
+
+
+def test_a_yes_holds_when_another_organisation_stops_answering(server, trash, docs):
+    go = route("copy part", docs)
+    assert go()["goes"]["notes"] == []
+    answer()
+    server.fail["/api/orgs/o2/projects"] = 500
+    assert "needs" not in go() and server.contents
+
+
+@pytest.mark.parametrize("how", ["copy part", "share part"])
+def test_the_organisation_of_the_project_has_to_answer(server, trash, docs, how):
+    go = route(how, docs)
+    ui("files_list", root="cloud")
+    server.fail["/api/orgs/o1/projects"] = 500
+    with pytest.raises(S.CommandError, match="failed"):
+        go()
+    assert server.contents == {} and ui("inserted_file_requests")["requests"] == []
+
+
+def test_the_cloud_list_says_what_failed_as_before(server, docs):
+    server.fail["/api/orgs/o2/projects"] = 500
+    with pytest.raises(S.CommandError, match="failed"):
+        ui("files_list", root="cloud")
+
+
+def test_a_document_of_a_project_that_was_never_listed(cloud, tmp_path):
+    told = agent("add_decal", face="Face1", image=picture(tmp_path / "a.png"))
+    assert told["goes"]["notes"] == ["openswx does not know who can open this project."] and told["goes"]["notes"][0] in told["message"]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_document_of_a_project_from_the_saved_listing(cloud, server, tmp_path, failed):
+    """Its question is from the saved listing: it says so only when an organisation could not be listed then."""
+    ui("files_list", root="cloud")
+    if failed:
+        from openswx.collab import commands_collab as cc
+        saved = files_cloud.cached_orgs(SERVER)
+        saved[-1]["unavailable"] = True
+        cc._save_listing("orgs", "", saved)
+    server.requests.clear()
+    assert agent("add_decal", face="Face1", image=picture(tmp_path / "a.png"))["goes"]["notes"] == ([UNCHECKED] if failed else [])
+    assert server.requests == []
+
+
+def test_a_document_in_a_library(cloud, server, tmp_path):
+    server.projects["p1"].update(name="Rover", kind="library")
+    path = picture(tmp_path / "a.png")
+    assert "library" not in agent("add_decal", face="Face1", image=path)["message"]
+    answer()
+    ui("files_list", root="cloud")  # (what this computer knows of it is from the last look at the Cloud)
+    told = agent("add_decal", face="Face1", image=path)
+    assert told["needs"] == "inserted_files" and "which every member of the organisation can open" in told["message"] and told["goes"]["library"] is True
+
+
+@pytest.mark.parametrize("how", ["copy part", "copy assembly", "share part", "share assembly"])
+def test_a_place_with_the_name_of_another(server, trash, docs, how):
+    server.projects["p7"] = {"id": "p7", "name": " \uff32OVER", "org_id": "o2", "role": "viewer"}
+    server.orgs["o2"]["name"] = "robotics"
+    told = route(how, docs)()
+    for notes in (told["goes"]["notes"], waiting()["goes"]["notes"]):
+        assert notes == ["Another organisation of yours has the same name. This one: id o1, your role is owner. The other: id o2, your role is member.",
+                         "Another project you can see has the same name. This one: id p1. The other: id p7, in the organisation with the id o2."]
+    assert all(n.rstrip(".") in told["message"] for n in told["goes"]["notes"])
 
 
 @pytest.mark.parametrize("key", ["a\u202eb/a\u202eb.oswprt", "a\u202eb"])
@@ -1085,11 +1186,12 @@ def test_the_user_signs_in_elsewhere_during_the_upload(two, trash, docs, events,
 @pytest.mark.parametrize("command, args", [("collab_sign_in", {"server": OTHER, "email": "a@b.example", "password": "pw"}), ("collab_sign_out", {}),
                                            ("collab_link_provider", {"provider": "github"}), ("collab_unlink_provider", {"provider": "github"})])
 def test_an_agent_does_not_change_the_sign_in_during_a_request(two, trash, docs, monkeypatch, command, args):
+    said = BUSY if command in ("collab_sign_in", "collab_sign_out") else "only the user adds or removes"
     go = route("copy folder", docs)
     go()
     answer()
     met = while_it_runs(monkeypatch, transfer, "_move_part", lambda: agent(command, **args))
-    assert "needs" not in go() and BUSY in met[0]
+    assert "needs" not in go() and said in met[0]
     assert (two.now, two.token) == (SERVER, "tok") and len(two.by[SERVER].contents) == 2
 
 
@@ -1121,16 +1223,18 @@ def test_a_request_does_not_begin_while_an_agent_signs_in(two, trash, docs, monk
 # ------------------------------------------------------------------------------------------- the page's own routes
 
 
-@pytest.mark.parametrize("path", ["download?format=step", "drawing?sheet=A4"])
+@pytest.mark.parametrize("path", ["download?format=step", "drawing?sheet=A4", "drawing_export?format=pdf"])
 def test_the_page_goes_on_during_a_request_of_an_agent(server, trash, docs, monkeypatch, path):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
     from openswx.server import security, web_server
     token, key = "asked-token-0123456789abcdefghijklmnopqrstuvwx", "asked-page-0123456789abcdefghijklmnopqrstuvwxy"
-    app = web_server.create_app(mount_mcp=False, token=token, page_key=key)
+    view = "asked-view-0123456789abcdefghijklmnopqrstuvwxy"
+    app = web_server.create_app(mount_mcp=False, token=token, page_key=key, view_token=view)
 
     def get(cookie=None):
-        web = TestClient(app, base_url="http://127.0.0.1:8765", headers={"Authorization": f"Bearer {token}"}, cookies=cookie)
+        viewer = cookie is not None and security.VIEW_COOKIE in cookie
+        web = TestClient(app, base_url="http://127.0.0.1:8765", headers={} if viewer else {"Authorization": f"Bearer {token}"}, cookies=cookie)
         r = web.get(f"/api/{path}")
         return r.status_code, r.text if r.status_code != 200 else ""
     page = {security.PAGE_COOKIE: key}
@@ -1138,14 +1242,18 @@ def test_the_page_goes_on_during_a_request_of_an_agent(server, trash, docs, monk
     ui("open_part", path=str(docs / "Box" / "A.oswprt"))
     go()
     answer()
-    met = while_it_runs(monkeypatch, transfer, "_move_part", lambda: [get(page), get()])
+    met = while_it_runs(monkeypatch, transfer, "_move_part", lambda: [get(page), get(), get({security.VIEW_COOKIE: view})])
     assert "needs" not in go()
-    mine, agents = met[0]
-    assert mine == (200, "") and agents[0] == 400 and BUSY in agents[1]
+    mine, agents, viewers = met[0]
+    assert mine == (200, "")
+    if "drawing?" in path:  # (it writes nothing)
+        assert agents == viewers == (200, "")
+    else:
+        assert agents[0] == 400 and BUSY in agents[1] and viewers[0] == 403
     assert get() == (200, "")
     monkeypatch.setenv("OPENSWX_WORKSPACE", str(docs))
     assert get(page) == (200, "")
-    if "download" in path:  # (its file is made outside the workspace)
+    if "drawing?" not in path:  # (its file is made outside the workspace)
         assert get()[0] == 400
 
 
@@ -1161,7 +1269,70 @@ def test_the_page_is_the_user_on_every_route(server, docs, monkeypatch):
     monkeypatch.setattr(insertask, "begin", lambda command, agent, *a: (seen.append((command, agent)), begin(command, agent, *a))[1])
     for cookies, is_agent in (({security.PAGE_COOKIE: key}, False), (None, True)):
         web = TestClient(app, base_url="http://127.0.0.1:8765", headers={"Authorization": f"Bearer {token}"}, cookies=cookies)
-        for path in ("state", "mesh", "mesh.bin", "image?width=80&height=60", "download?format=step", "drawing"):
+        for path in ("state", "mesh", "mesh.bin", "image?width=80&height=60", "download?format=step", "drawing", "drawing_export?format=svg"):
             seen.clear()
             assert web.get(f"/api/{path}").status_code == 200, path
             assert seen and {who for _, who in seen} == {is_agent}, (path, seen)
+
+
+# --------------------------------------------------------------------------------------- the account that it goes up as
+
+
+def as_user(monkeypatch, id_, name, email=None):
+    monkeypatch.setattr(auth, "user", lambda: {"id": id_, "name": name, **({"email": email} if email else {})})
+
+
+@pytest.mark.parametrize("choice", ["upload", "refuse"])
+def test_an_answer_is_for_one_account(server, trash, docs, monkeypatch, choice):
+    as_user(monkeypatch, "u1", "Ada", "ada@example.com")
+    go = route("copy part", docs)
+    told = go()
+    assert told["goes"]["account"] == waiting()["goes"]["account"] == "Signed in as ada@example.com" and "Signed in as ada@example.com" in told["message"]
+    answer(choice)
+    as_user(monkeypatch, "u9", "Ada", "\u0430da@example.com")
+    told = go()
+    assert told["goes"]["account"] == "Signed in as \u0430da@example.com" and server.contents == {}
+    assert told["goes"]["notes"] == ["The address of the account you are signed in with has letters other than a to z."]
+
+
+def test_the_user_signs_in_with_another_account_during_the_upload(server, trash, docs, monkeypatch):
+    go = route("copy folder", docs)
+    go()
+    answer()
+    while_it_runs(monkeypatch, commands_collab, "create_document", lambda: as_user(monkeypatch, "u9", "Eve"))
+    assert "signed in to another server or with another account while this ran" in json.dumps(go()) and server.contents == {}
+
+
+def test_the_account_of_an_open_cloud_document_is_its_own(cloud, monkeypatch, tmp_path):
+    from collab_fakes import me
+    mine = me().split(".")[0]
+    pic = {"face": "Face1", "image": picture(tmp_path / "a.png")}
+    as_user(monkeypatch, mine, "Ada", "ada@example.com")
+    assert agent("add_decal", **pic)["goes"]["account"] == "Signed in as ada@example.com"
+    as_user(monkeypatch, "u9", "Eve", "eve@example.com")
+    assert agent("add_decal", **pic)["goes"]["account"] == f"Signed in as Me (id {mine}, no email address)"
+    answer()
+    assert "needs" not in agent("add_decal", **pic)
+
+
+# ----------------------------------------------------------------------------------------------- what the user reads
+
+
+@pytest.mark.parametrize("name", ["insert_part", "mirror_part"])
+def test_a_file_that_is_not_there_is_not_asked_about(cloud, tmp_path, name):
+    with pytest.raises(S.CommandError, match="no file Gone.oswprt"):
+        agent(name, path=str(tmp_path / "Gone.oswprt"))
+    assert ui("inserted_file_requests")["requests"] == []
+
+
+@pytest.mark.parametrize("how", ["copy part", "move part", "copy assembly", "move assembly"])
+def test_a_file_that_changed_is_a_sync_issue_in_words_for_the_user(server, trash, docs, monkeypatch, how):
+    go = route(how, docs)
+    nut = docs / "Job" / "Nut.oswprt"
+    go()
+    answer()
+    other = cube_file(docs.parent / "grown" / "Nut.oswprt", SECRET).read_bytes()
+    while_it_runs(monkeypatch, *LAST[how.split()[1]], lambda: nut.write_bytes(other) and None)
+    go()
+    [it] = ui("collab_issues")["issues"]
+    assert it["copied"] == how.startswith("copy") and "Nut.oswprt changed after it was allowed, so it was not sent: do it again to send it as it is now" in it["why"]

@@ -216,12 +216,18 @@ def http_fetch(server: str, cache: StateCache | None = None, *, client=None, tra
     from openswx.collab import auth
     http = B.Http(transport=transport)
 
+    def token() -> str:  # (read anew for the blobs: it may have been renewed)
+        try:
+            return auth.token_for(server) or ""
+        except auth.AuthError as exc:
+            raise Offline(str(exc)) from exc
+
     def fetch(doc: str, seq: int) -> tuple[dict, dict[str, bytes]]:
         if S.lock_held():
             raise RuntimeError(LOCK_MESSAGE)
         if asmform.valid_ref({"document": doc, "seq": seq}) is None:
             raise Gone(doc)
-        with (contextlib.nullcontext(client) if client is not None else auth.shared(server)) as c:
+        with (contextlib.nullcontext(client) if client is not None else auth.shared(server, token())) as c:
             r = _get(c, f"/api/documents/{quote(doc, safe='')}/content", params={"seq": seq})
             try:
                 answer = r.json()
@@ -236,10 +242,10 @@ def http_fetch(server: str, cache: StateCache | None = None, *, client=None, tra
             if lacking:
                 info = answer.get("document")
                 project = _project(c, server, doc, info.get("project_id") if isinstance(info, dict) else None)
-                token = auth.token() or ""
+                tok = token()
                 for sha in lacking:
                     try:
-                        blobs[sha] = asyncio.run(http.get(server, token, project, sha, B.download_limit(lengths[sha])))
+                        blobs[sha] = asyncio.run(http.get(server, tok, project, sha, B.download_limit(lengths[sha])))
                     except B.TransferError as exc:
                         raise Offline(str(exc)) from exc
             return content, blobs

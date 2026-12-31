@@ -431,12 +431,13 @@ def failed_moves(server: str) -> list[dict]:
 
 
 def _move_issue(r: dict) -> dict:
-    """A failed move as an issue. An assembly move's (`asm-move`) also says which of its documents are in the Cloud
+    """A failed move or copy (`copied`) as an issue. An assembly move's (`asm-move`) also says which of its documents are in the Cloud
     (`created`: those with a `map` entry) and which are not (`not_created`), by name, in the order they are made;
     `part` is the first assembly asked for, `source` its file."""
     out = {"id": f"move-{r['id']}", "kind": MOVE_FAILED, "doc_id": r.get("doc_id"), "part": r.get("name") or "",
            "when": r.get("failed_at") or r.get("time") or r.get("started") or 0, "why": r.get("error") or "",
-           "who": [], "copy": None, "source": r.get("source"), "target": r.get("target")}
+           "who": [], "copy": None, "source": r.get("source"), "target": r.get("target"),
+           "copied": r.get("kind") == "copy" or (r.get("kind") == "asm-move" and r.get("keep_local") is True)}
     if r.get("kind") == "asm-move":
         made = r.get("map") if isinstance(r.get("map"), dict) else {}
         plan = r.get("plan") if isinstance(r.get("plan"), list) else []

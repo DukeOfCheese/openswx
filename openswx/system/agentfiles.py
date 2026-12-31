@@ -89,8 +89,10 @@ INTO = {"import_file": "path", "import_dxf": "path", "import_sw_configurations":
 _COPIED = ("add_part_to_design_library", "pdm_check_in", "pdm_check_out", "pdm_get_version")  # (their file is read)
 
 
-def writes(command: str) -> bool:
-    """Whether `command` writes a file."""
+def writes(command: str, args) -> bool:
+    """Whether `command` with the arguments `args` writes a file. (Make Drawing without a path only gives the picture.)"""
+    if command == "create_drawing" and not args.get("path"):
+        return False
     return command in WRITES or command in FOLDERS or command in NAMES
 
 

@@ -1,5 +1,6 @@
 """The state cache and resolving a pinned tree: ids never become paths, shared blobs, trimming, one fetch per state,
 eight in flight, the server's limits, off the command lock."""
+import contextlib
 import json
 import shutil
 import threading
@@ -9,9 +10,10 @@ import pytest
 
 from openswx import session as S
 from openswx.collab import blobs as B
+from openswx.collab import commands_collab
 from openswx.collab import resolve as R
 from openswx.collab import states as ST
-from openswx.core.document import PartDocument
+from openswx.core.document import DocumentError, PartDocument
 
 HOST = "collab.test"
 
@@ -477,3 +479,86 @@ def test_missing_states_hostile_tree(tree, monkeypatch):
     monkeypatch.setattr(cache, "known", lambda d, s: seen.append((d, s)) or True)
     assert syncstate._missing_states(_SERVER, _ASM) is False
     assert len(seen) <= syncstate.MAX_TREE
+
+
+# ---- a token goes to its own server ----
+
+ONE, TWO = "http://one.test", "http://two.test"
+
+
+def sign_in(url, token):
+    from openswx.collab import auth
+    auth._remember(url, {"token": token, "user": {"id": "u1", "name": "Ada"}})
+
+
+@pytest.mark.parametrize("to, token, works", [(TWO, "second", False), (ONE, "renewed", True)])
+def test_a_sign_in_between_the_content_and_its_blobs(monkeypatch, to, token, works):
+    from openswx.collab import auth
+    sha, data = blob_of("w" * 20000)
+    content = {"name": "P", "brep": {"$blob": sha, "len": 20000}}
+    seen = []
+
+    def handler(req):
+        seen.append((req.url.host, req.headers.get("authorization")))
+        if req.url.path.endswith("/content"):
+            sign_in(to, token)
+            return httpx.Response(200, json=answer(did(1), 3, content))
+        return httpx.Response(200, content=data)
+    monkeypatch.setattr(auth, "shared", lambda url=None, tok=None: contextlib.nullcontext(
+        auth.http(url, tok, httpx.MockTransport(handler))))
+    sign_in(ONE, "first")
+    fetch = R.http_fetch(ONE, transport=httpx.MockTransport(handler))
+    if works:
+        assert fetch(did(1), 3) == (content, {sha: data})
+        assert seen == [("one.test", "Bearer first"), ("one.test", "Bearer renewed")]
+        return
+    with pytest.raises(ST.Offline, match="signed in to"):
+        fetch(did(1), 3)
+    assert seen == [("one.test", "Bearer first")]
+    with pytest.raises(ST.Offline, match="signed in to"):
+        fetch(did(1), 3)  # (nor the content itself)
+    assert len(seen) == 1
+
+
+def test_every_client_for_an_address_has_that_servers_token():
+    from openswx.collab import auth, net, updates
+    sign_in(TWO, "second")
+    for client in (auth.shared, auth.http):
+        with client(TWO) as c:
+            assert c.headers["authorization"] == "Bearer second"
+        with client() as c:
+            assert (str(c.base_url), c.headers["authorization"]) == (TWO, "Bearer second")
+        with pytest.raises(auth.AuthError, match="signed in to"):
+            client(ONE)
+        with client(ONE, "") as c:
+            assert "authorization" not in c.headers
+    assert net.default_token(ONE) is None and net.default_token(TWO) == "second"
+    other = type("Client", (), {"server": ONE})()
+    assert updates._json(other, "/api/x") is None
+    with pytest.raises(ST.Offline, match="not signed in"):
+        updates.http_get(other)(did(1))
+    with pytest.raises(DocumentError, match="signed in to"), commands_collab._server(ONE):
+        pass
+
+
+def test_the_server_and_its_token_are_read_as_one(monkeypatch):
+    """Someone reads them while a sign-in has written the token and not yet the server."""
+    from openswx.collab import auth
+    sign_in(ONE, "first")
+    got, reading, save = [], threading.Event(), auth._save_config
+
+    def read():
+        reading.set()
+        got.append(auth.signed_in())
+
+    def slow(d):
+        t = threading.Thread(target=read)
+        t.start()
+        assert reading.wait(10)
+        threads.append(t)
+        save(d)
+    threads = []
+    monkeypatch.setattr(auth, "_save_config", slow)
+    sign_in(TWO, "second")
+    threads[0].join(10)
+    assert [(server, token) for server, _, token in got] == [(TWO, "second")]

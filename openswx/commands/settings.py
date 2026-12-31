@@ -123,7 +123,8 @@ def inserted_file_requests() -> dict:
     keeps of it ("other", "same", "none", "some" of its uses)}], parts: the inserted parts that would have no shape without them,
     without: whether that can be chosen, project: the name of the one they go into, or null, goes: when an agent wants to take something
     of this computer into the Cloud, {kind: "copy", "move", "share" or "add" (to the open cloud document `into`), name, into, folder,
-    count, files: [{path, name}], leaving: the files that go to the recycle bin}}]}. Answered with answer_inserted_files."""
+    count, files: [{path, name}], leaving: the files that go to the recycle bin}; or to change who can get at something there or delete something, {kind: "access", title, name, server,
+    facts: [{label, text}], notes}}]}. Answered with answer_inserted_files."""
     from openswx.system import insertask
     _users_own("inserted_file_requests")
     return {"requests": insertask.requests()}
@@ -133,7 +134,7 @@ def inserted_file_requests() -> dict:
 def answer_inserted_files(id: str, answer: Literal["upload", "without", "refuse"]) -> dict:
     """The user's answer when a command returned {needs: "inserted_files", id, ...} or an agent's request is listed in
     inserted_file_requests: "upload" lets the files listed go along (of an inserted part: its shape), now and later; "without" leaves them out this
-    time (a component is then made from the copy in its assembly); for an agent's request with `goes`, "upload" and "without" also allow it once;
+    time (a component is then made from the copy in its assembly); for an agent's request with `goes`, "upload" and "without" also allow it once (one of kind "access" has only "upload" and "refuse");
     "refuse" drops the question, and an agent that asks again is told so. Nothing else is done: the command is run again. Returns the
     agents' requests still open."""
     from openswx.system import insertask
