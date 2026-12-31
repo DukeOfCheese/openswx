@@ -834,7 +834,7 @@ const MIXIN = {
   },
 
   collabHomeSignIn(panel, st) {
-    panel.innerHTML = `<p class="muted">Sign in to a collaboration server to open and create parts that your team edits with you, live.</p>
+    panel.innerHTML = `${st.message ? `<p>${esc(st.message)}</p>` : ""}<p class="muted">Sign in to a collaboration server to open and create parts that your team edits with you, live.</p>
       <div class="cl-signin">
         <div class="field"><label>Server</label><input id="cl-srv" value="${esc(st.server || "")}" placeholder="https://collab.example.com"></div>
         <div id="cl-oauth" class="cl-oauth"></div>

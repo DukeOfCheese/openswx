@@ -4,7 +4,7 @@ User-visible changes, newest first. The format follows [Keep a Changelog](https:
 and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a minor version may change file
 formats or commands; files are migrated automatically and the change is listed here).
 
-## Unreleased
+## 0.9.0 (2026-12-31)
 
 ### Added
 
@@ -23,6 +23,7 @@ formats or commands; files are migrated automatically and the change is listed h
 - Edge Flange can take a sketched outline and a bend line. This form is available through commands and agents;
   the window edits its angle and direction. Sketches on the new flange follow it through later bends and into
   the flat pattern.
+  Files with such flanges, also those from SOLIDWORKS parts, need openswx 0.9.0: 0.8.0 and older show only the base.
 - A SOLIDWORKS part opens with the material, the density and the colours saved in it, also inside an assembly. Its mass
   is worked out with that density.
 - **Update from File**, in the feature tree's menu of a part brought in with Insert Part or Mirror Part, reads its file
@@ -75,9 +76,29 @@ formats or commands; files are migrated automatically and the change is listed h
 - **An AI agent asks you before anything of this computer goes into the Cloud**: when it copies, moves or shares a part, an assembly
   or a folder, or puts a file into a cloud part. One question in the window says what goes, to which project on which server and which files go
   to the recycle bin. You allow or refuse. A yes is for that one time, that server and the files as they are then: if more would go, or one
-  of them changed, it asks again. If you sign in to another server meanwhile, the request stops. After a no, the agent cannot ask for the same files again until they change. Agents cannot do
+  of them changed, it asks again. If you sign in to another server or with another account meanwhile, the request stops. After a no, the agent cannot ask again for
+  the same action with the same files and the same place until a file changes. For another action or place, or for the folder the files are in, it can ask. Agents cannot do
   this inside a batch. While such a request of an agent runs, agents cannot change documents, write files or sign in or out; you can go on
   working. What you do yourself asks nothing new.
+- **An AI agent asks you before it changes who can get at the Cloud**: when it invites someone, gives or takes a role, removes
+  someone, makes a project a library or copies a project. The question says who (name and email address), which role and
+  what it allows, where and on which server, and what tells a place from another one of the same name. When nothing would change, the
+  agent is told so and you are not asked. You allow or refuse, each time. Agents cannot do this inside a batch, a macro or a job.
+- **An AI agent asks you before it deletes anything in the Cloud**, each time: the question says what goes, how many documents and folders
+  are in it, where it is and who has it open, and what an agent renamed or moved since openswx started. When something in the folder changes before the
+  agent goes on, you are asked again. After a no, the agent cannot ask to delete it again, also when it has another name or other contents.
+- These questions show the account you are signed in with. An answer counts for that account only.
+- The address of a collaboration server can have a port and a path, but no `?`, `#`, `@`, backslash or space. If the saved address has one, openswx says so and you sign
+  in again.
+- Check for Updates also works when Windows has an expired copy of a certificate that the website uses.
+- Only web addresses (`http://` and `https://`) are opened in the browser, and Windows' own programs are started by their full path.
+- Deleting a Cloud folder with hundreds of subfolders takes seconds instead of minutes.
+- Sync issues says "Copy failed" for a copy into the Cloud that stopped, and Tab stays inside the question that is open.
+- Only you accept invitations to an organisation, in the openswx window. An AI agent cannot.
+- Only you add or remove Google and GitHub sign-in on your Cloud account, in the openswx window. An AI agent cannot.
+- When an AI agent asks to put files into a library, the question says that it is one and that every member of the organisation can
+  open it.
+- An AI agent or a view-only link can show a drawing while a request of an agent to the Cloud runs.
 - While an agent workspace is set, agents cannot send files to `/api/upload`.
 - While an agent workspace is set, an agent saves only inside it. Of a document that you have open from another folder it
   can save a copy in the workspace; the document stays open with its own file and its unsaved changes until you save it, also
@@ -98,6 +119,7 @@ formats or commands; files are migrated automatically and the change is listed h
   the colours of the parts. What is selected is still highlighted.
 - Hidden components can no longer be highlighted or selected through their edges and corners.
 - **Untrim Surface keeps the side the face has.** It used to turn some flat faces over, so a Thicken went the other way.
+  With natural bounds it could turn round faces over too.
   It also fills the holes of round faces now, where it gave an error.
   This can change a part you saved before: if a Thicken or another feature after an Untrim Surface now goes the wrong
   way, switch its Flip option. Such parts are not converted, and openswx shows no message for them.

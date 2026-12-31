@@ -190,8 +190,13 @@ def not_given(content, part: str, whose, known=()) -> list[dict]:
 def store(path, name: str, doc) -> list[dict]:
     """The shape of the file `path` to store in the open part `doc` for the inserted part `name`, read now. The user is asked first when
     it takes files along that they did not give (session.Asks: nothing was done)."""
+    from openswx.core.advanced import _as_it_is
+    from openswx.core.features import FeatureError
     from openswx.system import insertask, shares
+    from openswx.system.shareask import shown
     real = doc.__dict__.get("_stands_in", doc)
+    if isinstance(path, str) and _as_it_is(shares.ordinary(path)) is None:  # (nothing to ask about)
+        raise FeatureError(f"no file {shown(file_name(path))}")
     whose, meta = shares.whose(doc), getattr(getattr(real, "_collab", None), "meta", None) or {}
     ours, asks = taken(path, "", name, doc.name, whose, given=is_given(path))
     goes = insertask.adding(real, list(dict.fromkeys([path, *sorted(ours), *(u["path"] for u in asks)]))) \
@@ -200,7 +205,6 @@ def store(path, name: str, doc) -> list[dict]:
     try:
         return read(path, ours=ours, whose=whose)
     except NotAsked as exc:  # (a file that names others in a way that shows only as it is read)
-        from openswx.system.shareask import shown
         top = f"{shown(name)} in {shown(doc.name)}"
         insertask.check([_use(f, _with(path), file_name(path), top, whose) for f in exc.files], without=False,
                         project=meta.get("project_name"))

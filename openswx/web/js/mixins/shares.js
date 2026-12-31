@@ -139,6 +139,18 @@ const MIXIN = {
       // Keys: Escape closes; what is typed outside the dialog, and the program's shortcuts, go nowhere meanwhile
       const keys = (e) => {
         const inside = box.contains(e.target), shortcut = e.ctrlKey || e.metaKey || e.altKey;
+        if (e.key === "Tab" && !shortcut) { // (round and round in the dialog, never on to the page or the browser)
+          // what scrolls is a stop too, in every browser, so that the arrow keys can move it (not where its own inputs are)
+          for (const x of box.querySelectorAll(".mb-body, .ask-share")) {
+            if (x.scrollHeight <= x.clientHeight || getComputedStyle(x).overflowY === "visible") x.removeAttribute("tabindex");
+            else x.tabIndex = x.querySelector("input") ? -1 : 0;
+          }
+          const all = [...box.querySelectorAll("button, input, select, textarea, a[href], summary, [tabindex='0']")].filter((x) => !x.disabled && x.getClientRects().length);
+          const first = all[0], last = all[all.length - 1], at = document.activeElement;
+          if (!inside || (e.shiftKey ? at === box || at === first || (at.type === "radio" && at.name === first.name) : at === last)) { e.preventDefault(); (e.shiftKey ? last : first)?.focus(); }
+          e.stopPropagation();
+          return;
+        }
         if (e.key === "Escape") { if (!busy && !e.repeat && performance.now() >= ready) leave(); }
         else if (inside && !shortcut) return;
         else if (e.key === "Tab" || (inside && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c")) return; // (into the dialog; copy)

@@ -183,7 +183,8 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         if not isinstance(body, dict) or not isinstance(body.get("name"), str):
             return JSONResponse({"ok": False, "error": "a command needs a name"}, status_code=400)
         origin = _origin(req)
-        why = S.not_for_agents(body["name"], body.get("args")) if origin == "agent" and body["name"] in S.COMMANDS else None
+        why = S.not_for_agents(body["name"], body.get("args")) if origin == "agent" and body["name"] in S.COMMANDS \
+            and not req.scope.get("openswx.view_only") else None  # (a viewer's window asks for what only windows need; what it may is above)
         if why:
             return JSONResponse({"ok": False, "error": why}, status_code=403)
         try:
@@ -433,12 +434,12 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         return Response(res["svg"], media_type="image/svg+xml")
 
     @app.get("/api/drawing_export")
-    def drawing_export(format: str = "pdf", inline: bool = False, document: str | None = None):
+    def drawing_export(req: Request, format: str = "pdf", inline: bool = False, document: str | None = None):
         fmt = format.lower() if format.lower() in ("pdf", "dxf", "dwg", "svg") else "pdf"
         with _at_rest(document):
             tmp = _temp_path(f"{S.APP.active_doc.name}.{fmt}", f"drawing.{fmt}")
             try:
-                S.call("export_drawing", {"path": str(tmp), "format": fmt}, "ui")
+                S.call("export_drawing", {"path": str(tmp), "format": fmt}, _origin(req))
             except S.CommandError as exc:
                 raise HTTPException(400, str(exc)) from exc
         return FileResponse(tmp, filename=tmp.name, content_disposition_type="inline" if inline else "attachment")
@@ -498,7 +499,8 @@ _DEVICE = re.compile(r"con|prn|aux|nul|(com|lpt)[0-9¹²³]", re.I)  # Windows: 
 
 
 def _origin(req: Request) -> str:
-    """Whose request this is: the user's own ("ui") when it comes from their page, else an agent's (see security)."""
+    """Whose request this is: the user's own ("ui") when it comes from their page, else an agent's, also when it is a
+    viewer's (see security)."""
     return "ui" if req.scope.get("openswx.user", True) else "agent"
 
 

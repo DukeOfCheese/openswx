@@ -57,7 +57,7 @@ CONNECT_TOOL = {
 
 def find_running(port: int = 8765, host: str = "127.0.0.1") -> str | None:
     """The base URL of an openswx answering on this computer at `port`, or None."""
-    return f"http://{host}:{port}" if windows.health(port, host) else None
+    return windows.address(host, port) if windows.health(port, host) else None
 
 
 def _describe(ws: list[dict]) -> str:
@@ -342,7 +342,7 @@ class LocalServer:
                     time.sleep(0.05)
                 else:
                     raise RuntimeError("openswx's own server did not start")
-                self.base = f"http://{self.host}:{p}"
+                self.base = windows.address(self.host, p)
                 if not self.quiet:
                     print(f"openswx: live UI at {self.base}/  ({security.how_to_open(p)})", file=sys.stderr)
             return self.base + "/mcp"

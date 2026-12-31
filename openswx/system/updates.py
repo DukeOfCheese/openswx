@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import urllib.error
 import urllib.request
 
@@ -32,8 +33,20 @@ def version_key(v: str) -> tuple:
 
 def _fetch(url: str) -> dict:
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "openswx-update-check"})
-    with urllib.request.urlopen(req, timeout=8) as r:  # noqa: S310 - a fixed https URL built from the setting
-        return json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:  # noqa: S310 - a fixed https URL built from the setting
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise
+        # Windows can keep an expired copy of a certificate that is still in use, and Python picks it. certifi's list has
+        # only the current ones; the server is checked against it in the same way.
+        try:
+            import certifi
+        except ImportError:
+            raise exc from None
+        with urllib.request.urlopen(req, timeout=8, context=ssl.create_default_context(cafile=certifi.where())) as r:  # noqa: S310
+            return json.loads(r.read().decode("utf-8"))
 
 
 def check(fetch=_fetch) -> dict:
@@ -47,7 +60,9 @@ def check(fetch=_fetch) -> dict:
         tag = str(latest["tag_name"])
     except (urllib.error.URLError, OSError, ValueError, KeyError, TimeoutError) as exc:
         return {"configured": True, "current": __version__, "error": f"could not reach the release feed of {repo}: {exc}"}
+    from openswx.system.browser import web_address
+    page = latest.get("html_url")
     newer = version_key(tag) > version_key(__version__)
     return {"configured": True, "current": __version__, "latest": tag.lstrip("vV"), "update_available": newer,
-            "url": latest.get("html_url"), "published": latest.get("published_at"),
+            "url": page if web_address(page) else None, "published": latest.get("published_at"),
             "message": f"version {tag.lstrip('vV')} is available" if newer else "this is the latest release"}

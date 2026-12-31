@@ -45,6 +45,10 @@ def cloud(server):
     return Cloud(SERVER, {"id": "u1", "name": "Ada"})
 
 
+def set_library(**args):
+    return S.call("collab_set_library", args, "ui")
+
+
 def names(entries):
     return [e.name for e in entries]
 
@@ -106,7 +110,7 @@ def test_libs_of_an_organisation_without_libraries_lists_nothing(server, cloud):
     """The last library became a project while the user looked at the Libraries place: an empty listing, not an error page."""
     with_library(server)
     assert names(cloud.list("libs:o1")) == ["Arm"]
-    S.collab_set_library(project="Arm", library=False)
+    set_library(project="Arm", library=False)
     got = cloud.list("libs:o1")
     assert list(got) == [] and got.parent.key == "libs:o1"
     assert cloud.stat("libs:o1").key == "libs:o1"
@@ -218,10 +222,10 @@ def test_creating_a_library_on_an_older_server_says_so_and_the_project_stays(ser
 
 def test_set_library_and_back(server):
     server.knows_kinds = True
-    got = S.collab_set_library(project="Arm", library=True)
+    got = set_library(project="Arm", library=True)
     assert got["converted"] is True and got["kind"] == "library" and got["id"] == "p2"
     assert [x["name"] for x in S.collab_libraries(org="Robotics")["libraries"]] == ["Arm"]
-    back = S.collab_set_library(project="Arm", library=False)
+    back = set_library(project="Arm", library=False)
     assert back["converted"] is True and back["kind"] == "project"
     assert S.collab_libraries(org="Robotics")["libraries"] == []
 
@@ -230,27 +234,27 @@ def test_set_library_to_what_it_already_is_changes_nothing(server):
     server.knows_kinds = True
     for p in server.projects.values():
         p["kind"] = "project"
-    again = S.collab_set_library(project="Arm", library=False)  # (a project made a project)
+    again = set_library(project="Arm", library=False)  # (a project made a project)
     assert again["converted"] is False and again["kind"] == "project"
-    S.collab_set_library(project="Arm", library=True)
-    twice = S.collab_set_library(project="Arm", library=True)  # (a library made a library)
+    set_library(project="Arm", library=True)
+    twice = set_library(project="Arm", library=True)  # (a library made a library)
     assert twice["converted"] is False and twice["kind"] == "library"
 
 
 def test_set_library_on_an_older_server_says_so(server):
     with pytest.raises(FAILS, match="this server does not know libraries"):
-        S.collab_set_library(project="Arm", library=True)  # (422 "name is required": not the kind message)
+        set_library(project="Arm", library=True)  # (422 "name is required": not the kind message)
     server.knows_kinds = True
     server.project_patch = (200, {"id": "p2", "name": "Arm", "org_id": "o1", "role": "owner"})  # (accepted, no kind)
     with pytest.raises(FAILS, match="this server does not know libraries"):
-        S.collab_set_library(project="Arm", library=True)
+        set_library(project="Arm", library=True)
 
 
 def test_set_library_with_the_servers_own_422_says_the_servers_words(server):
     server.knows_kinds = True
     server.project_patch = (422, {"detail": 'kind must be "project" or "library"'})
     with pytest.raises(FAILS, match="kind must be"):
-        S.collab_set_library(project="Arm", library=True)
+        set_library(project="Arm", library=True)
 
 
 USED = {"message": "assemblies in other projects use parts or subassemblies of this library",
@@ -262,7 +266,7 @@ USED = {"message": "assemblies in other projects use parts or subassemblies of t
 def test_set_library_on_a_used_library_offers_a_copy(server, wrap):
     with_library(server)
     server.project_patch = (409, {"detail": USED} if wrap else USED)
-    got = S.collab_set_library(project="Arm", library=False)
+    got = set_library(project="Arm", library=False)
     assert got["converted"] is False and got["copy_instead"] is True and set(got) == {"converted", "copy_instead", "message"}
     assert "Used in: Rig, Arm assy and others in projects you cannot open" in got["message"]
     assert server.projects["p2"]["kind"] == "library"  # (nothing changed)
@@ -273,16 +277,16 @@ def test_any_other_409_raises(server):
     plain = {k: v for k, v in USED.items() if k != "copy_instead"}
     server.project_patch = (409, plain)  # (the 409 of a deletion's shape, no copy hint)
     with pytest.raises(FAILS, match="Used in: Rig"):
-        S.collab_set_library(project="Arm", library=False)
+        set_library(project="Arm", library=False)
     server.project_patch = (409, {"detail": "busy"})
     with pytest.raises(FAILS, match="busy"):
-        S.collab_set_library(project="Arm", library=False)
+        set_library(project="Arm", library=False)
     server.project_patch = (409, {**USED, "copy_instead": "yes"})  # (hostile: not the boolean true)
     with pytest.raises(FAILS):
-        S.collab_set_library(project="Arm", library=False)
+        set_library(project="Arm", library=False)
     server.project_patch = (409, USED)  # (the hint on a conversion to a library: not an offer)
     with pytest.raises(FAILS):
-        S.collab_set_library(project="Rover", library=True)
+        set_library(project="Rover", library=True)
 
 
 def test_used_in_flattens_the_servers_rows(server):

@@ -25,7 +25,7 @@ const esc = (s) => escapeHtml(String(s ?? ""));
 const REFRESH_MS = 10000; // a cloud folder on screen: listed again this often (who is in each part, new parts)
 const KIND_ICON = { folder: "folder", part: "part", assembly: "assembly", file: "drawing" };
 const entryIcon = (x) => (x.library ? "library" : KIND_ICON[x.kind] || "part");
-const ISSUE_KIND = { refused: "Change refused", held: "Changes held", kept_copy: "Kept copy", move_failed: "Move failed" };
+const ISSUE_KIND = { refused: "Change refused", held: "Changes held", kept_copy: "Kept copy", move_failed: "Move failed", copy_failed: "Copy failed" };
 const MAX_COUNT_LISTS = 400; // a cloud folder's delete confirmation, Move to…: at most this many folders listed
 const LIST_AT_ONCE = 4; // those listings: this many at a time
 const idOf = (e) => `${e.root}|${e.key || ""}`;
@@ -1023,7 +1023,7 @@ const MIXIN = {
     if (!list.length) { body.innerHTML = `<p class="hm-empty">Nothing needs you: every change of yours reached the server.</p>`; return; }
     body.innerHTML = `<p class="muted">Changes of yours that did not reach the server as they were, and copies kept of them. Apply again makes a refused edit again on the part as it is now.</p>
       <table class="hm-files fb-issues"><thead><tr><th>Part</th><th>What happened</th><th>When</th><th></th></tr></thead><tbody>${list.map((it) => `
-      <tr class="fb-issue${it.id === pick ? " selected" : ""}" data-id="${esc(it.id)}"><td><span class="hm-name">${icon("warning")}${esc(it.part || "")}</span><div class="muted">${esc(ISSUE_KIND[it.kind] || it.kind)}</div></td>
+      <tr class="fb-issue${it.id === pick ? " selected" : ""}" data-id="${esc(it.id)}"><td><span class="hm-name">${icon("warning")}${esc(it.part || "")}</span><div class="muted">${esc(ISSUE_KIND[it.copied ? "copy_failed" : it.kind] || it.kind)}</div></td>
         <td class="fb-why">${esc(it.why || "")}${(it.created || []).length ? `<div class="muted">In the Cloud: ${esc(it.created.join(", "))}</div>` : ""}${(it.not_created || []).length ? `<div class="muted">Not sent: ${esc(it.not_created.join(", "))}</div>` : ""}${it.copy ? `<div class="muted" title="${esc(it.copy)}">Kept copy: ${esc(String(it.copy).split(/[\\/]/).pop())}${it.copy_exists === false ? " (gone)" : ""}</div>` : ""}</td>
         <td class="hm-when">${esc(it.when ? when(it.when) : "Now")}</td>
         <td><div class="fb-iacts">${(it.actions || []).includes("open") ? `<button class="btn fb-iopen">Open</button>` : ""}${(it.actions || []).includes("apply") ? `<button class="btn primary fb-iapply">Apply again</button>` : ""}${(it.actions || []).includes("dismiss") ? `<button class="btn fb-idismiss">Dismiss</button>` : ""}</div></td></tr>`).join("")}</tbody></table>`;

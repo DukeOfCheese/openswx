@@ -214,7 +214,7 @@ class Guard:
             allowed = (method == "GET" and (path == "/" or path in VIEW_GET)) or (method == "POST" and path == "/api/command")
             if not allowed:
                 return await refuse(403, "this is a view-only link")
-            scope["openswx.view_only"] = True
+            scope["openswx.view_only"], scope["openswx.user"] = True, False  # (someone else, whom the user gave the link)
             return await self.app(scope, receive, send)
         if path == "/":
             return await refuse(401, "token needed", NO_TOKEN_PAGE % host)

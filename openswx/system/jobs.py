@@ -49,6 +49,11 @@ def progress(fraction: float | None = None, message: str | None = None) -> None:
         job["message"] = message
 
 
+def running() -> bool:
+    """Whether this thread runs a job's command."""
+    return getattr(_TL, "job", None) is not None
+
+
 def cancelled() -> bool:
     """Whether the running job was cancelled, for a command that then ends a wait its own way. Outside a job: no."""
     job = getattr(_TL, "job", None)

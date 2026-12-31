@@ -149,6 +149,29 @@ def test_user_token_is_saved_once(tmp_path, monkeypatch):
     assert security.user_token() == "from-the-environment"
 
 
+def test_a_viewer_is_not_the_user(monkeypatch):
+    from openswx import session as S
+    from openswx.system import insertask
+    view, key = "v" * 40, "k" * 40
+    S.new_part("Shared")
+    sk = S.create_sketch("Top")["sketch"]
+    S.sketch_rectangle(sk, [0, 0], [20, 10])
+    S.extrude(sk, depth=5)
+    seen = []
+    begin = insertask.begin
+    monkeypatch.setattr(insertask, "begin", lambda command, agent, *a: (seen.append(agent), begin(command, agent, *a))[1])
+    for page_key in (None, key):
+        for cookies, is_agent in (({security.VIEW_COOKIE: view}, True), ({security.COOKIE: TOKEN, **({security.PAGE_COOKIE: key} if page_key else {})}, False)):
+            with client(view_token=view, page_key=page_key) as c:
+                for name, value in cookies.items():
+                    c.cookies.set(name, value)
+                seen.clear()
+                assert c.get("/api/state").status_code == c.get("/api/mesh").status_code == c.get("/api/drawing").status_code == 200
+                for name in ("get_topology", "show_marks"):  # (show_marks: for the window only, which a viewer has too)
+                    assert c.post("/api/command", json={"name": name, "args": {}}).json()["ok"], name
+                assert seen and set(seen) == {is_agent}
+
+
 def test_view_only_link(tmp_path, monkeypatch):
     from openswx import session as S
     monkeypatch.setenv("OPENSWX_HOME", str(tmp_path))

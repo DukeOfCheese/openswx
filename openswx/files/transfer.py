@@ -1005,19 +1005,32 @@ def named_in(entries: list[Entry], within: Path | None = None, ending: str = PAR
     return out
 
 
-def org_name(target_key: str) -> str | None:
-    """The name of the organisation that `target_key` is in, as for `project_name`."""
-    return project_name(target_key, 0)
-
-
-def project_name(target_key: str, which: int = 1) -> str | None:
-    """The name of the project (which=0: its organisation) that `target_key` (a project or folder of the Cloud) is in, for a question."""
+def place(target_key: str) -> dict:
+    """What the question about an agent's request says of the project that `target_key` is in (insertask.place_in), as the server has it now."""
     from openswx.files import cloud as cloud_mod
     cloud = cloud_mod.root()
+    pid = _project_id(cloud, target_key)
+    if pid is None:
+        return {}
+    orgs, fresh = cloud.orgs_around(pid)
+    if not (got := insertask.place_in(orgs, pid, fresh)):
+        cloud._project(pid)  # (says that it is not there)
+    return got
+
+
+def project_name(target_key: str) -> str | None:
+    """The name of the project that `target_key` (a project or folder of the Cloud) is in, for a question."""
+    from openswx.files import cloud as cloud_mod
+    cloud = cloud_mod.root()
+    pid = _project_id(cloud, target_key)
+    return cloud._project(pid)[1].get("name") if pid is not None else None
+
+
+def _project_id(cloud, target_key: str) -> str | None:
     kind, _, ident = str(target_key).partition(":")
     if kind not in ("project", "folder"):
         return None  # (the move says what is wrong)
-    return cloud._project(ident if kind == "project" else cloud._project_of_folder(ident))[which].get("name")
+    return ident if kind == "project" else cloud._project_of_folder(ident)
 
 
 def files_to_ask(parts: list[Path], within: Path | None = None) -> list[dict]:

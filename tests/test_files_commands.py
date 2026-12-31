@@ -114,7 +114,7 @@ def test_cloud_operations_and_open_goes_through_collab_open(fake_server, monkeyp
     monkeypatch.setattr(cc, "open_cloud_document", lambda document_id: seen.append(document_id) or {"ok": 1})
     assert call("files_open", root="cloud", key=f"doc:{d}")["opened"] == d and seen == [d]
     assert "not a document" in fails("files_open", root="cloud", key="project:p1")
-    call("files_delete", root="cloud", key=f"doc:{d}")
+    S.call("files_delete", {"root": "cloud", "key": f"doc:{d}"}, "ui")
     assert d not in server.docs and "not found" in fails("files_rename", root="cloud", key=f"doc:{d}", name="x")
 
 
@@ -144,7 +144,7 @@ def test_no_command_holds_the_lock_while_the_server_is_slow(fake_server, docs, m
 
         def run():
             try:
-                out.append(S.call(name, args))
+                out.append(S.call(name, args, "ui"))
             except Exception as exc:  # noqa: BLE001
                 err.append(exc)
         t = threading.Thread(target=run)
@@ -264,7 +264,8 @@ def test_files_reveal_shows_a_local_entry_in_the_file_manager(docs, fake_server,
     (cmd,) = started
     target = str((docs / "Sub" / "Gear.oswprt").resolve())
     if sys.platform == "win32":
-        assert cmd == f'explorer /select,"{target}"'
+        from openswx.system.browser import windows_program
+        assert cmd == f'"{windows_program("explorer.exe")}" /select,"{target}"'
     elif sys.platform == "darwin":
         assert cmd == ["open", "-R", target]
     else:

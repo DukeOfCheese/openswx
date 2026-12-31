@@ -314,11 +314,19 @@ def _said(name: str, result):
 ONLY_THE_USER = "only the user can answer which network shares a file may use: call it without network_shares"
 
 
+ACCEPTS = "the user accepts invitations, in their own openswx window: give them the link or the code"
+SIGN_IN_METHODS = "only the user adds or removes Google and GitHub sign-in, in their own openswx window: Home, Cloud, Sign-in Methods"
+
+
 def not_for_agents(name, args=None) -> str | None:
     """Why an agent's batch or start_job may not run command `name` (None: it may, or the request is the user's):
     a command that is not offered to agents (mcp=False), itself or anywhere in the batch or job it would run."""
     if not by_agent() or name not in COMMANDS:
         return None
+    if name == "collab_accept_invite":
+        return ACCEPTS
+    if name in ("collab_link_provider", "collab_unlink_provider"):
+        return SIGN_IN_METHODS
     if not COMMANDS[name].get("mcp"):
         return f"{name} is not available to agents: ask the user to do this in the openswx window"
     args = args if isinstance(args, dict) else {}
@@ -548,7 +556,7 @@ def command(mutates: bool = True, category: str = "general", mcp: bool = True, l
             t0 = time.perf_counter()
             try:  # (all that can fail with the lock held is in here)
                 writes = by_agent() and not getattr(_TL, "preview", False) and (
-                    mutates or agentfiles.writes(fn.__name__) or fn.__name__ in insertask.ACCOUNT)
+                    mutates or agentfiles.writes(fn.__name__, bound.arguments) or fn.__name__ in insertask.ACCOUNT)
                 if writes and (wait := insertask.refused(fn.__name__, bound.arguments, APP.documents.get(APP.active))):
                     raise CommandError(wait)  # (looked at with the lock held: a command may have waited for it behind such a request)
                 if outer is None:

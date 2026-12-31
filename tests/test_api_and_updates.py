@@ -1,5 +1,7 @@
 """The object API for scripts (openswx/api.py) and the update check (openswx/system/updates.py)."""
+import io
 import math
+import ssl
 import urllib.error
 
 import pytest
@@ -75,3 +77,37 @@ def test_update_check(monkeypatch, tmp_path):
     S.set_settings({"update_repository": "acme/openswx"})
     monkeypatch.delenv("OPENSWX_UPDATE_REPO")
     assert updates.repository() == "acme/openswx"
+
+
+@pytest.mark.parametrize("url, shown", [("https://github.com/acme/openswx/releases/tag/v9.0.0",) * 2, ("javascript:alert(1)", None), ("file:///C:/x.exe", None), (5, None)])
+def test_the_page_of_a_release_is_a_web_address(monkeypatch, url, shown):
+    from openswx.system import updates
+    monkeypatch.setattr(updates, "repository", lambda: "acme/openswx")
+    assert updates.check(lambda _: {"tag_name": "v9.0.0", "html_url": url})["url"] == shown
+
+
+@pytest.mark.parametrize("second", ["answers", "refused"])
+def test_an_expired_certificate_of_the_system_does_not_stop_the_update_check(monkeypatch, second):
+    pytest.importorskip("certifi")
+    asked = []
+
+    def urlopen(req, timeout, context=None):
+        asked.append(context)
+        if context is None or second == "refused":
+            raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate has expired"))
+        return io.BytesIO(b'{"tag_name": "v99.0.0"}')
+    monkeypatch.setattr(updates.urllib.request, "urlopen", urlopen)
+    got = updates.check()
+    assert asked[0] is None and len(asked) == 2
+    assert asked[1].verify_mode == ssl.CERT_REQUIRED and asked[1].check_hostname  # (still checked, with another list)
+    assert got.get("latest") == "99.0.0" if second == "answers" else "certificate has expired" in got["error"]
+
+
+def test_another_error_of_the_update_check_is_not_tried_again(monkeypatch):
+    asked = []
+
+    def urlopen(req, timeout, context=None):
+        asked.append(context)
+        raise urllib.error.URLError("no network")
+    monkeypatch.setattr(updates.urllib.request, "urlopen", urlopen)
+    assert "no network" in updates.check()["error"] and asked == [None]

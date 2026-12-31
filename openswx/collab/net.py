@@ -95,17 +95,10 @@ def default_token(server: str) -> str | None:
     """The saved session token (auth.py), only for the server that gave it and the regions it lists (None for any
     other address, which counts as signed out: a token is never sent to another host)."""
     from openswx.collab import auth
-    saved = auth.server()
-    if not saved or not server:
-        return None
     try:
-        if auth.normalise(server).lower() != auth.normalise(saved).lower():
-            from openswx.collab import regions
-            if regions.of(auth.normalise(saved)).listed_address(server) is None:
-                return None
-    except ValueError:
+        return auth.token_for(server)
+    except auth.AuthError:
         return None
-    return auth.token()
 
 
 def _peek(frame: bytes) -> tuple[str | None, str | None]:

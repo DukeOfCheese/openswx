@@ -106,7 +106,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not in_browser:
                     raise
                 print(f"openswx: could not open {a.file}: {exc}", file=sys.stderr)
-        url = f"http://{a.host}:{a.port}/"
+        from openswx.server import windows
+        url = f"{windows.address(a.host, a.port)}/"
         link = url + (f"?token={token}&page={security.page_key()}" if token else "")
         if a.open:
             from openswx.system.browser import open_url
@@ -121,7 +122,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"view-only link: {url}?view={view}" + ("" if remote else "   (this computer only; for others add --host and --allow-remote)"),
                   file=sys.stderr)
         if token:  # (agents' `openswx mcp` relays with the user's token: a --no-token server is not offered to them)
-            from openswx.server import windows
             windows.register(a.port, "serve")
         if in_browser:  # (no window to close: the tray icon quits it)
             from openswx.shell import tray
@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         from openswx.server.mcp_server import build_mcp
         if not a.no_ui:
-            from openswx.server import security
+            from openswx.server import security, windows
             if not security.is_loopback(a.host):
                 print("openswx: the live UI of `mcp` is for this computer only (use `serve --allow-remote`)", file=sys.stderr)
                 return 2
@@ -159,8 +159,9 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, SystemExit) as exc:  # port busy: agents still work headless
                     print(f"openswx: web UI not started ({exc})", file=sys.stderr)
             threading.Thread(target=ui, daemon=True).start()
-            link = f"http://{a.host}:{a.port}/?token={token}&page={security.page_key()}"
-            print(f"openswx: live UI at http://{a.host}:{a.port}/  ({security.how_to_open(a.port)})", file=sys.stderr)
+            url = f"{windows.address(a.host, a.port)}/"
+            link = f"{url}?token={token}&page={security.page_key()}"
+            print(f"openswx: live UI at {url}  ({security.how_to_open(a.port)})", file=sys.stderr)
         tray.start("openswx MCP server running", url=None if a.no_ui else link)
         build_mcp().run("stdio")
         return 0
