@@ -7,7 +7,7 @@ import csv
 import re
 from pathlib import Path
 
-from openswx.commands.support import OTHER_SHOWN
+from openswx.commands.support import OTHER_SHOWN, parts_warning
 from openswx.core import integrals, partnames
 from openswx.core.assembly import _file_name
 from openswx.core.document import DocumentError
@@ -167,6 +167,8 @@ def _guide(doc, bed: list[float] | None) -> tuple[dict, list[dict]]:
         gone = [c.name for c in doc.components if c.placeholder]
         if gone:
             warn.append(f"not on this computer, so left out: {', '.join(gone)}")
+        if said := parts_warning(doc):
+            warn.append(said)
     return out, parts
 
 

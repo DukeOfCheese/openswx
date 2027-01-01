@@ -151,6 +151,23 @@ def test_recovery_shows_what_did_not_come_back(page):
     page.unroute("**/api/command")
 
 
+def test_one_document_that_cannot_be_recovered_does_not_stop_the_others(page):
+    calls = []
+
+    def command(route):
+        data = route.request.post_data_json
+        if data["name"] not in ("recover_document", "discard_recovered"):
+            return route.continue_()
+        calls.append((data["name"], data["args"]["id"]))
+        route.fulfill(json={"ok": False, "error": "Damaged copy one"} if data["args"]["id"] == "a" else {"ok": True, "result": {}})
+    page.route("**/api/command", command)
+    page.evaluate("app.applyRecovery([{id: 'a', name: 'One'}, {id: 'b', name: 'Two'}, {id: 'c', name: 'Spare'}], "
+                  "new Map([['a', true], ['b', true], ['c', false]]))")
+    page.locator("#toasts .toast.err", has_text="Damaged copy one").wait_for()
+    page.unroute("**/api/command")
+    assert calls == [("recover_document", "a"), ("recover_document", "b")]
+
+
 @pytest.mark.parametrize("how", ["open", "insert", "upload"])
 def test_a_part_read_without_some_of_its_files_says_so(page, how):
     said = f"main.stp ({how}) was opened without <b>one</b>"  # (its own text: the page is shared, and a message stays a while)

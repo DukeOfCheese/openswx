@@ -6,6 +6,15 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ## Unreleased
 
+### Fixed
+
+- An assembly now tells you when one of its parts is incomplete, for example when a file put in with Insert Part is
+  gone or a feature no longer rebuilds: a warning on opening, a "!" on the component in the tree, and a note with the
+  volume, mass properties, exports, studies and other results.
+- An assembly file with a damaged part is no longer opened with that part silently missing when another part has the
+  same name. The error names the component. Recovering unsaved work still opens it, with that component marked.
+- Recovering several documents no longer stops at the first one that fails.
+
 ### Changed
 
 - An assembly whose parts are all single imported bodies stored inside the assembly file now shows sooner when you open it

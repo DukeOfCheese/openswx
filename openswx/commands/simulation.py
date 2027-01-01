@@ -30,6 +30,7 @@ from openswx.session import (
     command,
     unlocked,
 )  # noqa: F401
+from openswx.commands.support import says_part_warnings
 
 __all__ = ["draft_analysis", "thickness_analysis", "undercut_analysis", "clearance_verification",
            "curvature_analysis", "section_view", "section_properties", "check_geometry", "body_interference",
@@ -74,6 +75,7 @@ def undercut_analysis(direction: str | Vec3 = "Y") -> dict:
 
 
 @command(mutates=False, category="evaluate")
+@says_part_warnings
 def clearance_verification(min_clearance: float = 1.0, components: list[str] | None = None) -> dict:
     """Evaluate > Clearance Verification (assemblies): the gap between every pair of components (or those
     listed); pairs closer than min_clearance mm - touching or interfering included - are reported. Envelopes
@@ -222,6 +224,7 @@ def _mesh_kind(mesh: str) -> str:
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def simulation_run(element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Run the linear static study; returns max displacement (mm), max von Mises stress (MPa), factor of
     safety (material yield / max stress), reactions (N). In an assembly the factor of safety is the lowest of
@@ -300,6 +303,7 @@ def simulation_results() -> dict:
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def frequency_run(modes: int = 5, element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Frequency study: the first `modes` natural frequencies (Hz) of the part / bonded assembly with the
     study's fixtures (material density and modulus from the library). mesh: as for simulation_run
@@ -353,6 +357,7 @@ def frequency_mode_shape(mode: int = 1) -> dict:
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def buckling_run(modes: int = 3, element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Buckling study (linear): load factors for the study's fixtures and loads; critical load = factor x the
     applied loads (a factor below 1 means the part buckles under them). mesh: as for simulation_run."""
@@ -420,6 +425,7 @@ def thermal_clear() -> dict:
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def thermal_run(element_size: float | None = None, transient: bool = False, duration: float = 60.0,
                 steps: int = 50, initial_temperature: float = 20.0, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Run the thermal study (material thermal conductivity; mesh as for simulation_run). Steady state by default:

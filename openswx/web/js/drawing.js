@@ -667,6 +667,6 @@ export class DrawingEditor {
 
   async export(fmt) {
     if (this.app.desk) return this.app.deskCall("export_drawing", fmt);
-    window.open(this.app.forDoc(`/api/drawing_export?format=${fmt}`), "_blank");
+    return this.app.downloadExport(this.app.forDoc(`/api/drawing_export?format=${fmt}`)); // (shows what the export has to say)
   }
 }

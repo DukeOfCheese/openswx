@@ -6,6 +6,7 @@ from typing import Literal
 from openswx.core.document import DocumentError
 from openswx.commands.support import NO_MEMORY, _face, _study_body, _study_key, _where_solved
 from openswx.session import APP, Vec3, command, unlocked
+from openswx.commands.support import says_part_warnings
 
 
 def _part_study():
@@ -25,6 +26,7 @@ def _public(r: dict) -> dict:
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def nonlinear_run(steps: int = 10, hardening: float = 0.05, element_size: float | None = None,
                   mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Nonlinear static study (elastic-plastic): bilinear material - elastic to the yield strength, then a
@@ -49,6 +51,7 @@ def nonlinear_run(steps: int = 10, hardening: float = 0.05, element_size: float 
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def harmonic_run(f_min: float, f_max: float, points: int = 200, damping: float = 0.02, modes: int = 10,
                  element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Dynamic (harmonic) study: the study's loads as F sin(2 pi f t), swept from f_min to f_max Hz; steady
@@ -69,6 +72,7 @@ def harmonic_run(f_min: float, f_max: float, points: int = 200, damping: float =
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def step_response_run(duration: float, points: int = 400, damping: float = 0.02, modes: int = 10,
                       element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Dynamic (transient) study: the study's loads applied suddenly and held; displacement against time over
@@ -89,6 +93,7 @@ def step_response_run(duration: float, points: int = 400, damping: float = 0.02,
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def drop_test_run(height: float, impact_faces: list[str], direction: Vec3 = (0, 0, -1),
                   element_size: float | None = None, mesh: Literal["auto", "tetrahedral", "voxel"] = "auto") -> dict:
     """Drop test: the part falls `height` mm along `direction` onto a rigid floor, landing on impact_faces
@@ -157,6 +162,7 @@ def fatigue_results() -> dict:
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def flow_simulation(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Literal["air", "water"] = "air",
                     cells_across: int = 20) -> dict:
     """Flow Simulation (external, potential flow): the part in a free stream of `speed` m/s along `direction`.
@@ -201,6 +207,7 @@ def _cfd_body():
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def cfd_external(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Literal["air", "water"] = "air",
                  cells_across: int = 16, max_seconds: float = 300.0) -> dict:
     """Flow Simulation (Navier-Stokes, external): the part in a free stream of `speed` m/s along `direction`,
@@ -223,6 +230,7 @@ def cfd_external(speed: float = 10.0, direction: Vec3 = (1, 0, 0), fluid: Litera
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def cfd_internal(axis: Literal["X", "Y", "Z"] = "X", speed: float = 1.0, fluid: Literal["air", "water"] = "water",
                  cells_across: int = 16, max_seconds: float = 300.0) -> dict:
     """Flow Simulation (Navier-Stokes, internal, like FloXpress): fluid through the part's internal passage

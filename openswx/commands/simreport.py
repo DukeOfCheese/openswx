@@ -11,6 +11,7 @@ from openswx.core.document import DocumentError
 from openswx.commands.support import _sim_doc, _study_key
 from openswx.session import APP, Vec3, command
 from openswx.system import safefile
+from openswx.commands.support import says_part_warnings
 
 __all__ = ["simulation_probe", "simulation_report", "simulation_convergence"]
 
@@ -62,6 +63,7 @@ def _num(v, digits: int = 4) -> str:
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | None = None) -> dict:
     """Write the last static study up as a self-contained HTML report: the model (picture, material and its
     properties, mass), the study (fixtures and loads with where they act), the mesh, the results (maximum
@@ -159,6 +161,7 @@ def simulation_report(path: str, title: str | None = None, probes: list[Vec3] | 
 
 
 @command(mutates=False, category="simulation")
+@says_part_warnings
 def simulation_convergence(element_sizes: list[float] | None = None, refinements: int = 3, tolerance_pct: float = 5.0) -> dict:
     """Mesh convergence of the static study: run it at several element sizes (given, or `refinements` sizes
     each 2/3 of the one before, starting from the default) and tabulate the maximum displacement and von

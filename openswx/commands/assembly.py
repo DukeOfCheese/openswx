@@ -13,6 +13,7 @@ from openswx.core import partnames, sources
 from openswx.commands.support import _BOLT_LENGTHS, _asm_ref, _context_now, _import_file, _surfaces_left_out, _warned
 from openswx.session import APP, DocumentError, PartDocument, Path, Vec3, command, json  # noqa: F401
 from openswx.system import safefile, shareask, shares
+from openswx.commands.support import says_part_warnings
 
 __all__ = ["new_assembly", "insert_component", "add_mate", "redefine_mate", "edit_mate", "delete_mate",
            "move_component", "rotate_component", "fix_component", "delete_component", "component_pattern",
@@ -113,6 +114,7 @@ def insert_component(source: str | None = None, position: Vec3 | None = None, ro
                 part.load_dict(data)
                 part.name, part.path = p.stem, str(p.resolve())
                 part.refresh_from_files(_S.agent_workspace())
+                part.check_parts()
                 link = None
             elif p.suffix.lower() == ".oswprt":
                 shares.note_file(p.resolve())
@@ -312,6 +314,7 @@ def motion_study(mate: str, start: float, end: float, frames: int = 24) -> dict:
 
 
 @command(mutates=False, category="assembly")
+@says_part_warnings
 def motion_export(mate: str, start: float, end: float, path: str, frames: int = 36,
                   view: Literal["isometric", "front", "top", "right", "trimetric"] = "isometric",
                   width: int = 640, height: int = 480, fps: int = 12) -> dict:
@@ -791,6 +794,7 @@ def assembly_cut_extrude(profile: list[Vec3], depth: float | None = None, revers
 
 
 @command(mutates=False, category="assembly")
+@says_part_warnings
 def assembly_bom() -> dict:
     """Bill of materials of the active assembly: item, part number, description (the part's Description
     property) and quantity, a row for each different part. Two parts of one name (from different folders, say) are two rows,
@@ -803,7 +807,7 @@ def assembly_bom() -> dict:
     for r in rows:
         if not r["description"]:
             comp = next(c for c in asm.components if names[c] == r["part"] and c.in_bom)
-            props = {k.lower(): v for k, v in getattr(comp.doc(asm.live_docs), "properties", {}).items()}
+            props = {k.lower(): v for k, v in getattr(comp.shown_doc(asm.live_docs), "properties", {}).items()}
             r["description"] = props.get("description", "")
     return {"bom": rows}
 
@@ -893,6 +897,7 @@ def smart_fasteners(component: str, kind: Literal["hex_bolt", "socket_cap_screw"
 
 
 @command(mutates=False, category="assembly")
+@says_part_warnings
 def check_interference() -> dict:
     """Interference Detection: volumes (mm3) where components overlap. Envelopes are left out, and an exploded
     view is ignored: the components are checked where they are assembled. `estimate` is true beside a volume that is

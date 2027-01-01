@@ -122,7 +122,7 @@ const MIXIN = {
       const it = { kind: "component", id: c.name };
       row(c.subassembly ? "assembly" : "component", `${prefix}${c.name}${c.derived ? `  [${c.derived.feature}]` : ""}`, 0.6, {
         cls: (this.hiddenComps.has(c.name) ? "suppressed" : "") + (c.cloud?.placeholder ? " asm-placeholder" : ""),
-        component: c.name, error: c.import_issue, marks: [...this.asmMarks(c), ...(c.cloud?.pending_repin // (edited in context: re-pinned once the edits reach the server)
+        component: c.name, error: [c.import_issue, c.part_warning].filter(Boolean).join("\n") || null, marks: [...this.asmMarks(c), ...(c.cloud?.pending_repin // (edited in context: re-pinned once the edits reach the server)
           ? [Object.assign(el("span", "asm-pend", "◷"), { title: "Your edits will be used once sent" })] : [])],
         click: (e) => {
           if (!e.ctrlKey && !e.metaKey) return this.setSelection([it]);
@@ -396,6 +396,7 @@ const MIXIN = {
     const doc = this.docId(), of = this.model.name, r = await this.api("/api/command", { document: doc, name: "assembly_bom", args: {} });
     if (!r.ok) return this.toast(r.error, "err");
     const rows = r.result.bom;
+    if (r.result.warning) this.toast(r.result.warning, "warn");
     this.modal("Bill of Materials", `<table class="dw-bom"><tr><th>Item</th><th>Part number</th><th>Description</th><th>Qty</th></tr>${rows.map((x) =>
       `<tr><td>${x.item}</td><td>${escapeHtml(x.part_number)}</td><td>${escapeHtml(x.description)}</td><td>${x.qty}</td></tr>`).join("")}</table>`, async () => {
       if (this.desk) { // Save the BOM as a CSV file where the user picks

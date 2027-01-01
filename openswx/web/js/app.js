@@ -25,7 +25,7 @@ import { installSettings } from "./mixins/settings.js";
 import { installDocTabs } from "./mixins/doctabs.js";
 import { installShares } from "./mixins/shares.js";
 import { installInserted } from "./mixins/inserted.js";
-import { JOB_CANCEL_NOTE, JOB_TOAST_DELAY, LONG_JOBS, NAMES_A_FILE } from "./lib/constants.js";
+import { JOB_CANCEL_NOTE, JOB_TOAST_DELAY, LONG_JOBS, NAMES_A_FILE, SAYS_WARNING } from "./lib/constants.js";
 import { $ } from "./lib/dom.js";
 
 class App {
@@ -86,18 +86,24 @@ class App {
     $("#toasts").append(progress);
     const restore = list.filter((d) => choices.get(d.id) === true);
     const discard = list.filter((d) => choices.get(d.id) === false);
+    let failed = false;
     try {
-      // Finish the requested restores before deleting any unchecked copies.
+      // Finish the requested restores before deleting any unchecked copies: one that fails does not stop the others,
+      // and then no copy is deleted.
       for (const d of [...restore, ...discard]) {
         const recover = choices.get(d.id);
+        if (!recover && failed) break;
         progress.textContent = recover ? `Recovering ${d.name}…` : `Discarding autosave for ${d.name}…`;
         const name = recover ? "recover_document" : "discard_recovered";
-        const res = await this.askingShares(name, { id: d.id }, (n, args) => this.api("/api/command", { name: n, args }), d.name);
-        if (!res.ok && !res.cancelled) throw new Error(res.error);
-        if (recover && res.result?.warning) this.toast(res.result.warning, "warn");
+        try {
+          const res = await this.askingShares(name, { id: d.id }, (n, args) => this.api("/api/command", { name: n, args }), d.name);
+          if (!res.ok && !res.cancelled) throw new Error(res.error);
+          if (recover && res.result?.warning) this.toast(res.result.warning, "warn");
+        } catch (err) {
+          failed = true;
+          this.toast(`${progress.textContent} ${err.message}`, "err");
+        }
       }
-    } catch (err) {
-      this.toast(`${progress.textContent} ${err.message}`, "err");
     } finally {
       progress.remove();
     }
@@ -240,7 +246,7 @@ class App {
     const dialog = this.dialogOpen() ? this.dialog : null;
     const res = await this.commandOrJob(name, args, { document: doc });
     if (!res.ok) { if (!quiet) this.toast(res.error, "err"); throw new Error(res.error); }
-    if (NAMES_A_FILE.has(name) && res.result?.warning) this.toast(res.result.warning, "warn");
+    if ((NAMES_A_FILE.has(name) || SAYS_WARNING.has(name)) && res.result?.warning) this.toast(res.result.warning, "warn");
     await this.refresh();
     // (a button in a dialog, and the page has gone to another document meanwhile: the dialog lists what the one
     // before has. Its OK closes it itself, once every step is done.)

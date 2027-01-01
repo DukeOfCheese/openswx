@@ -128,7 +128,7 @@ def not_in_files(plan: Plan, doc) -> list[str]:
                 names = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
                 said.append(f"The assembly file on this computer, {shown(path.name)}, does not have the "
                             f"shape{'s' if len(lacks) > 1 else ''} that {names} showed either.")
-        todo += [(d, whole(c.source.file, c.source.base)) for c in comps if getattr(d := c.doc(live), "kind", "part") == "assembly"]
+        todo += [(d, whole(c.source.file, c.source.base)) for c in comps if getattr(d := c.shown_doc(live), "kind", "part") == "assembly"]
     return said
 
 
@@ -141,7 +141,9 @@ def _copies(data) -> dict[str, dict]:
 def _lacks(c, live, stored, met: dict) -> bool:
     """Whether component `c` of an open assembly shows a shape that its `stored` copy does not have. met: what this said of
     each part and copy, for one call of `not_in_files` (each copy is built once, however many components have it)."""
-    d, kept = c.doc(live), _copies(stored)
+    d, kept = c.shown_doc(live), _copies(stored)
+    if d is None:
+        return False  # (its part cannot be read: it shows no shape. The plan of the move has said so)
     if getattr(d, "kind", "part") == "assembly":
         return any(_lacks(x, getattr(d, "live_docs", None), kept.get(x.name), met) for x in d._all_components() if x.ref is None)
     if d.body is None or not integrals.area(d.body):

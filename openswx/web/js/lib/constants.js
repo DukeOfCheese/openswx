@@ -45,3 +45,8 @@ Object.assign(FEATURE_TO_SPEC, MORE_FEATURE_TO_SPEC);
 export const NAMES_A_FILE = new Set(["import_file", "insert_part", "mirror_part", "update_inserted_part", "insert_component", "replace_component",
   "edit_feature", "redefine_feature", "edit_in_context", "save_part", "hole_series", "undo", "redo",
   "export_file", "defeature", "create_drawing", "drawing_new", "drawing_add_view"]);
+// what is made or worked out from an assembly whose parts are not right says so in `warning`, shown as a message (where
+// the result's own window does not show it)
+export const SAYS_WARNING = new Set(["export_edrawing", "composer_export", "motion_export", "export_bom", "pack_and_go", "frequency_run",
+  "buckling_run", "thermal_run", "nonlinear_run", "harmonic_run", "step_response_run", "drop_test_run", "flow_simulation",
+  "check_requirements"]);

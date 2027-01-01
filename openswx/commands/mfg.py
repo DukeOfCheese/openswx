@@ -16,6 +16,7 @@ from openswx.commands.support import _study_key
 from openswx.core.document import DocumentError
 from openswx.session import APP, Vec3, command, unlocked
 from openswx.system import safefile
+from openswx.commands.support import says_part_warnings
 
 __all__ = ["cam_generate", "cam_finish_3d", "cam_gcode", "cam_toolpaths", "plastics_materials", "plastics_fill", "plastics_gate_advisor", "plastics_results",
            "inspection_characteristics", "inspection_set", "inspection_settings", "inspection_report",
@@ -592,6 +593,7 @@ def composer_clear() -> dict:
 
 
 @command(mutates=False, category="composer")
+@says_part_warnings
 def composer_export(path: str) -> dict:
     """Composer: publish the steps as one self-contained interactive HTML file (opens in any browser): the
     3-D model with Play / previous / next, the parts moving between steps, the step list and notes, plus the

@@ -449,10 +449,11 @@ def create_app(mount_mcp: bool = True, token: str | None = "auto", host: str = "
         with _at_rest(document):
             tmp = _temp_path(f"{S.APP.active_doc.name}.{fmt}", f"drawing.{fmt}")
             try:
-                S.call("export_drawing", {"path": str(tmp), "format": fmt}, _origin(req))
+                said = S.call("export_drawing", {"path": str(tmp), "format": fmt}, _origin(req)).get("warning")
             except S.CommandError as exc:
                 raise HTTPException(400, str(exc)) from exc
-        return FileResponse(tmp, filename=tmp.name, content_disposition_type="inline" if inline else "attachment")
+        return FileResponse(tmp, filename=tmp.name, content_disposition_type="inline" if inline else "attachment",
+                            headers={"X-Openswx-Warning": quote(said)} if said else None)
 
     @app.get("/api/image")
     def image(req: Request, view: str = "isometric", width: int = 800, height: int = 600, document: str | None = None):

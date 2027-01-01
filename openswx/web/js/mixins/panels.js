@@ -5,6 +5,7 @@ import { el, escapeHtml, UNITS } from "../propman.js";
 import { SHORTCUTS, DEFAULT_KEYS } from "../keys.js";
 import { $ } from "../lib/dom.js";
 import { cap, massHtml } from "../lib/helpers.js";
+import { SAYS_WARNING } from "../lib/constants.js";
 
 const MIXIN = {
   // Instant3D: an arrow handle on the extrude preview; dragging it sets the depth (as in SOLIDWORKS)
@@ -272,7 +273,12 @@ const MIXIN = {
       min: lo, max: hi, color: (t) => `rgb(${rgb(t).map((c) => Math.round(c * 255)).join(",")})` });
   },
 
-  async evalCall(name, args = {}, opts = {}) { const r = await this.commandOrJob(name, args, opts); if (!r.ok) { this.toast(r.error, "err"); return null; } return r.result; },
+  async evalCall(name, args = {}, opts = {}) {
+    const r = await this.commandOrJob(name, args, opts);
+    if (!r.ok) { this.toast(r.error, "err"); return null; }
+    if (SAYS_WARNING.has(name) && r.result?.warning) this.toast(r.result.warning, "warn");
+    return r.result;
+  },
 
   sectionDialog() {
     const upd = async () => {
@@ -333,6 +339,7 @@ const MIXIN = {
       const v = r.result.violations;
       setTimeout(() => this.modal("Clearance Verification", v.length ? `<div class="kv">${v.map((p) => `<div>${escapeHtml(p.components.join(" ↔ "))}</div><div>${p.distance.toFixed(3)} mm</div>`).join("")}</div>`
         : `<p>No clearances below ${r.result.min_clearance} mm (closest: ${r.result.closest ? r.result.closest.distance.toFixed(3) + " mm" : "-"}).</p>`, null, "interference"));
+      if (r.result.warning) this.toast(r.result.warning, "warn");
     }, "interference");
   },
 
