@@ -77,6 +77,8 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
         recovery.discard(id)
         out = {"recovered": name, "path": doc.path, "model": model,
                **(_not_inserted(doc) if entry["kind"] != "assembly" else {})}
+        from openswx.core.assembly import parts_said
+        wrong = parts_said([(c["name"], c["part_warning"]) for c in model.get("components", ()) if "part_warning" in c])
         if taken is not None:
             out["warning"] = (f"{entry['path']} is open as {APP.name_of(taken)}, so the recovered {name} has no file: saving it "
                               f"asks for a new one.")
@@ -86,6 +88,8 @@ def recover_document(id: str, network_shares: dict | None = None) -> dict:
             out["warning"] = (f"{out['warning']} " if "warning" in out else "") + (f"{', '.join(away[:5])}{more}: shown as autosaved, not read from the network share."
                               + (f" To see the files as they are there, close this assembly first and then open its own "
                                  f"file, {entry['path']}" if entry["path"] else ""))
+        if wrong:  # (unsaved work is taken as it is: refusing would leave no way to it)
+            out["warning"] = " ".join(filter(None, [out.get("warning"), f"{wrong}."]))
         return out
 
 

@@ -88,3 +88,22 @@ def test_ok_says_when_the_file_was_changed_while_the_panel_was_open(server, page
     ok.click()
     page.wait_for_selector("text=was changed by someone else meanwhile: open Edit Feature again")
     assert params(page)["path"] == str(other)
+
+
+def test_the_tree_marks_a_component_whose_inserted_file_is_gone(server, page, tmp_path):  # noqa: F811
+    bolt = cube(tmp_path / "bolt.oswprt", 10)
+    S.new_part("host")
+    S.sketch_rectangle(S.create_sketch("Top")["sketch"], [0, 0], [20, 20])
+    S.extrude("Sketch1", 20)
+    S.insert_part(str(bolt), position=[100, 0, 0])
+    S.save_part(str(tmp_path / "host.oswprt"))
+    S.new_assembly("a")
+    S.insert_component(str(tmp_path / "host.oswprt"))
+    S.save_part(str(tmp_path / "a.oswasm"))
+    S.APP.documents.clear()
+    bolt.unlink()
+    show(server, page, tmp_path / "a.oswasm")
+    badge = page.locator("#tree .t-row", has_text="host-1").first.locator(".badge")
+    badge.wait_for()
+    assert "Insert Part1 could not find bolt.oswprt" in badge.get_attribute("title")
+    assert not page.errors

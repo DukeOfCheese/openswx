@@ -12,6 +12,7 @@ from openswx.commands.assembly import UNCHANGED, changing_parts
 from openswx.commands.support import _ext_params, _face
 from openswx.session import APP, Vec3, agent_workspace, command
 from openswx.system import safefile, shares
+from openswx.commands.support import says_part_warnings
 
 
 @command(category="assembly")
@@ -113,7 +114,9 @@ def mate_reference(face: str, type: Literal["coincident", "concentric", "tangent
 
 
 def _component_infos(c, key: str) -> list[tuple[str, dict]]:
-    doc = c.doc(APP.documents)
+    doc = c.shown_doc(APP.documents)
+    if doc is None:  # (its part cannot be read: it has none to offer, and the others still work)
+        return []
     return [(n, i[key]) for n, i in doc.ctx.info.items() if isinstance(i, dict) and key in i]
 
 
@@ -278,6 +281,7 @@ def _holds(file: Path, c) -> bool:
 
 
 @command(mutates=False, category="document")
+@says_part_warnings
 def pack_and_go(folder: str, prefix: str = "", suffix: str = "", zip_file: str | None = None) -> dict:
     """Pack and Go: save a copy of the active document and of the parts and subassemblies it uses into a folder, as they
     are shown now (unsaved changes included), renamed with a prefix / suffix; two of one name get a number. zip_file also

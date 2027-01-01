@@ -40,6 +40,7 @@ from openswx.session import (
     command,
 )  # noqa: F401
 from openswx.system import shareask, shares, slowdrives
+from openswx.commands.support import says_part_warnings
 
 __all__ = ["new_part", "open_part", "save_part", "recent_files", "clear_recent_files", "save_drawing_document", "list_documents", "activate_document",
            "close_document", "import_file", "export_file", "list_file_formats", "get_model", "get_feature", "get_topology",
@@ -85,7 +86,9 @@ def open_part(path: str, history: bool = True, include_volume: bool = True, netw
     stored body as an imported part instead; reading the stored body or an assembly's components (component N
     of M) shows progress too. A file from which nothing can be opened is an error that says why. When the open
     falls back (a .sldprt whose history was asked for but not rebuilt, an .sldasm with components left out, an
-    .oswasm whose part files are missing, an .oswprt with an Insert Part feature whose file was not read) the result has a "warning" saying what is missing. An .oswprt/.oswasm
+    .oswasm whose part files are missing, an .oswprt with an Insert Part feature whose file was not read) the result has a "warning" saying what is missing. So does an .oswasm with a component whose
+    part has a feature in error or an inserted part read with a warning (get_model's components say which:
+    `part_warning`). An .oswasm with a part that cannot be read at all is not opened: the error names the component. An .oswprt/.oswasm
     saved by a newer openswx, or one this user cannot write, opens view only (get_model's view_only says why):
     edits are refused, and save_part needs a path (it saves a copy). An .oswprt, .oswasm or .oswdrw that is open
     already and has unsaved changes is not read again: its document is made active as it is, and the result has
@@ -242,7 +245,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         _drawing_file(doc, str(p.resolve()))
         return {**doc.summary(include_volume=include_volume), "open_drawing": True, "open_id": _S.open_id(doc)}
     if ext == ".oswasm":
-        from openswx.core.assembly import AssemblyDocument, read_json
+        from openswx.core.assembly import AssemblyDocument, parts_said, read_json
         from openswx.exchange import migrate
         from openswx.server.mesh_binary import FRAME_KIND
         asm = AssemblyDocument(p.stem)
@@ -261,15 +264,23 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
         asm.view_only = _local_view_only(p, asm)
         if asm.view_only is None and asm.has_newer_parts():  # (its parts as they are: editing could rewrite them)
             asm.view_only = {"reason": "newer_format", "message": _S.VIEW_ONLY_WORDS["newer_format"]}
+        if not missing:
+            asm.cache_source(raw, FRAME_KIND)
+        if include_volume or not asm.frame_stored():
+            asm.check_parts()  # (before it is a tab: a file with a part that cannot be read is not opened)
         _put(asm, was)
+        said = None
         if missing and not _S.by_agent():
-            return {**asm.summary(include_volume=include_volume), "missing_files": missing, "warning": _not_loaded(missing, asm.not_loaded)}
-        if missing:
+            said = _not_loaded(missing, asm.not_loaded)
+        elif missing:
             why = "".join(f"; {n}: {w}" for n, w in list(asm.not_loaded.items())[:5])
-            return {**asm.summary(include_volume=include_volume), "missing_files": missing,
-                    "warning": "these components' part files were not found; the copies stored in the assembly are used" + why}
-        asm.cache_source(raw, FRAME_KIND)
-        return asm.summary(include_volume=include_volume)
+            said = "these components' part files were not found; the copies stored in the assembly are used" + why
+        else:
+            asm.cache_source(raw, FRAME_KIND)  # (again: taking the tab can have changed the revision)
+        res = asm.summary(include_volume=include_volume)
+        wrong = parts_said([(c["name"], c["part_warning"]) for c in res["components"] if "part_warning" in c])
+        said = " ".join(filter(None, [said, f"{wrong}." if wrong else None]))
+        return {**res, **({"missing_files": missing} if missing else {}), **({"warning": said} if said else {})}
     if ext == ".slddrw":  # a SOLIDWORKS drawing: open its model natively and recreate the sheets and views
         from openswx.exchange.sw_drawing import find_model, read_drawing
         drw = read_drawing(str(p))
@@ -547,7 +558,7 @@ def save_part(path: str | None = None) -> dict:
     _recent(Path(saved))
     shares.remember(saved)
     wrote = d.saved_parts if getattr(d, "kind", "part") == "assembly" else {"files": [], "changed": []}
-    said = [*wrote["changed"], *([left.format(Path(saved).name)] if left else [])]
+    said = [*wrote["changed"], *([left.format(Path(saved).name)] if left else []), *_unreadable_said(d)]
     return {"saved": saved, **({"parts": wrote["files"]} if wrote["files"] else {}),
             **({"warning": " ".join(said)} if said else {})}
 
@@ -559,8 +570,38 @@ def _copied_there(d, path: str) -> dict:
     _recent(Path(saved))
     shares.remember(saved)
     names = sorted({s.own_name(APP.documents) for s in d._sources() if s.file and s.not_in_file(APP.documents)}) if asm else []
-    return {"saved": saved, "copy": True,
-            **({"warning": f"These parts have unsaved changes, so the copy holds them itself and does not follow their files: {', '.join(names)}."} if names else {})}
+    said = [f"These parts have unsaved changes, so the copy holds them itself and does not follow their files: {', '.join(names)}."] if names else []
+    said += _unreadable_said(d, copied=True)
+    return {"saved": saved, "copy": True, **({"warning": " ".join(said)} if said else {})}
+
+
+def _unreadable_said(d, copied: bool = False) -> list[str]:
+    """What to say about the saved assembly `d` when a part of it cannot be read: opening it is refused, or shows the
+    part's own file in place of the changes that the assembly has of it. copied: a copy of it, which follows no file of
+    a part with unsaved changes."""
+    from openswx.core.assembly import first_few, read_own
+    if getattr(d, "kind", "part") != "assembly" or d.frame_stored():  # (its picture is only kept with every part in it)
+        return []
+    names, files = [], {}
+    for name in d.unreadable_components():
+        s = d.component(name).source
+        file = sources.whole(s.file, s.base) if s.file and s.unsaved and not copied else None
+        away = file is not None and shares.share_of(str(file)) is not None  # (a share is not asked)
+        if file is not None and (away or read_own(file) is not None):
+            files[name] = inserted.file_name(s.file), away
+        else:
+            names.append(name)
+    said = []
+    if names:
+        which = "that component" if len(names) == 1 else "those components"
+        said.append(f"The part of {first_few(names, 5)} cannot be read, so openswx may not open this file again. Replace or "
+                    f"delete {which}, then save again.")
+    for file, away in dict.fromkeys(files.values()):
+        who = first_few([n for n, f in files.items() if f == (file, away)], 5)
+        said.append(f"The unsaved changes to the part of {who} cannot be read. When this assembly is opened again it uses "
+                    f"{file} as last saved, without them"
+                    + (", if that can be read then; if not, openswx may not open it." if away else "."))
+    return said
 
 
 def _left_behind(d) -> str | None:
@@ -718,13 +759,15 @@ def import_file(path: str) -> dict:
 
 
 @command(mutates=False, category="document")
+@says_part_warnings
 def export_file(path: str, format: str | None = None) -> dict:
     """Export the active part's (or assembly's) bodies to a file. format: "step", "iges" (solids), "stl", "3mf"
     (3D printing), "gltf" / "glb" (web / visualisation), "brep", "x_t" (Parasolid text: opens in SOLIDWORKS and
     other Parasolid-based CAD), or the id of a format a plugin added (list_file_formats lists every export);
     without format it is inferred from the path's extension. Returns {"exported": path, "format": id, "warning": names an
     assembly's components made of surfaces only when they are left out: x_t, 3mf and plugin formats take solids; also
-    says that a .step has no solid or that its volume reads back different}.
+    says that a .step has no solid or that its volume reads back different, or names an assembly's components whose
+    parts are incomplete or cannot be read (so does the "warning" of the other commands that make something from it)}.
     A .step that would not hold the model's solid when it is read back is not written, nor is a .3mf whose mesh is not
     closed: the command fails."""
     from build123d import export_brep, export_gltf
@@ -803,7 +846,9 @@ def list_file_formats() -> dict:
 @command(mutates=False, category="query")
 def get_model(include_volume: bool = True) -> dict:
     """Summary of the active document. Parts: FeatureManager tree (with status/errors), rollback, bodies,
-    volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates. A cloud part
+    volume, configurations. Assemblies (kind='assembly'): components with positions/DOF and mates; a component whose
+    part is incomplete or cannot be read has `part_warning` saying why, and volume_warning then says not to trust the
+    volume. A cloud part
     (live collaboration) also has cloud_document_id: its document id, the key of its entry in collab_status.
     open_id tells the document from every other one for as long as it is open. view_only: null, or why the document can only be looked at ({"reason": "viewer" | "read_only" | "newer_format"
     | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them.
@@ -858,8 +903,8 @@ def get_mass_properties() -> dict:
     """Mass properties of the active part or assembly (mm, g): volume, surface area, mass, centre of mass,
     inertia tensor at the centre of mass, bounding box and topology counts. When faces of an imported body do not fit
     together its volume cannot be told: volume, mass, surface area, centre and inertia are then null, and "warning" says
-    why. A "warning" beside a number says by how much it can be out, or which components of an assembly it only holds an
-    estimate for."""
+    why. A "warning" beside a number says by how much it can be out, which components of an assembly it only holds an
+    estimate for, or which have a part that is incomplete or cannot be read (the numbers then cannot be trusted)."""
     d = APP.active_doc
     if getattr(d, "kind", "part") == "assembly":
         return d.mass_properties()
@@ -1295,6 +1340,7 @@ def set_configuration_value(configuration: str, target: str, value: float | str)
 
 
 @command(mutates=False, category="document")
+@says_part_warnings
 def export_bom(path: str) -> dict:
     """Export the active assembly's bill of materials as CSV (item, part number, description, quantity)."""
     import csv

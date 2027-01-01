@@ -7,6 +7,7 @@ from openswx.core.document import DocumentError
 from openswx.drawing.drawing import UNIT_FACTORS
 from openswx.session import APP, command
 from openswx.system import safefile
+from openswx.commands.support import says_part_warnings
 
 
 def viewer_payload(doc) -> dict:
@@ -19,7 +20,7 @@ def viewer_payload(doc) -> dict:
     colors = {}
     if asm:
         for c in doc.components:
-            colors[c.name] = ((getattr(c.doc(doc.live_docs), "material", {}) or {}).get("color")) if not c.is_subassembly else None
+            colors[c.name] = ((getattr(c.shown_doc(doc.live_docs), "material", {}) or {}).get("color")) if not c.is_subassembly else None
     faces = []
     for f in mesh["faces"]:
         comp = f.get("component")
@@ -52,6 +53,7 @@ def write_viewer(path: str, title: str, payload: dict) -> Path:
 
 
 @command(mutates=False, category="file")
+@says_part_warnings
 def export_edrawing(path: str) -> dict:
     """Publish an eDrawings-style viewer: one self-contained .html file (no install needed; opens in any
     browser) with the model, its properties and PMI, rotate / pan / zoom, standard views, section, measure,

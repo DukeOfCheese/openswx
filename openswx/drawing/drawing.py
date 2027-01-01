@@ -399,7 +399,7 @@ def _balloons(doc, t_iso, body) -> list[str]:
         if key in seen:
             continue
         seen.add(key)
-        shape = c.doc(doc.live_docs).body
+        shape = getattr(c.shown_doc(doc.live_docs), "body", None)
         if shape is None:
             continue
         p = shape.moved(c.location()).bounding_box().center()

@@ -956,7 +956,7 @@ const MIXIN = {
     if (!path) return;
     const r = await this.api("/api/command", { name: "export_handoff_pack", args: { folder: path.replace(/\.zip$/i, "") }, document: doc });
     if (r.ok) this.toast(`${r.result.files.length} files in ${escapeHtml(r.result.folder)}${r.result.not_included.length ? ` (${r.result.not_included.length} not included: see manifest.json)` : ""}`); else return this.toast(r.error, "err");
-    const said = r.result.files.filter((f) => f.warning).map((f) => `${f.file}: ${f.warning}`);
+    const said = [...(r.result.warning ? [r.result.warning] : []), ...r.result.files.filter((f) => f.warning).map((f) => `${f.file}: ${f.warning}`)];
     if (said.length) this.toast(said.join(". "), "warn");
   },
 

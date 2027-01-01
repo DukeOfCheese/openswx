@@ -13,6 +13,7 @@ from openswx.core import inserted, integrals
 from openswx.core.document import DocumentError
 from openswx.session import APP, command
 from openswx.system import safefile, scriptfile
+from openswx.commands.support import says_part_warnings
 
 __all__ = ["export_script", "compare_documents", "add_requirement", "delete_requirement", "check_requirements",
            "review_model", "export_handoff_pack", "tolerance_stack", "design_study", "print_orientation", "sheet_metal_gauge"]
@@ -76,6 +77,8 @@ def _load(ref: str):
     else:
         raise DocumentError("compare_documents reads .oswprt and .oswasm files (open other formats first)")
     doc.load_dict(data)
+    if p.suffix.lower() == ".oswasm":
+        doc.check_parts()  # (numbers of an assembly without one of its parts would compare as a change)
     doc.name = p.stem
     return doc
 
@@ -317,6 +320,7 @@ def delete_requirement(name: str) -> dict:
 
 
 @command(mutates=False, category="evaluate")
+@says_part_warnings
 def check_requirements() -> dict:
     """Check every requirement of the active document against the current model: each with its measured
     value and pass / fail, and `ok` for the lot. A requirement that cannot be measured counts as failed, with
@@ -408,6 +412,7 @@ def review_model(min_wall: float = 1.0, draft_direction: str | None = None, draf
 
 
 @command(mutates=False, category="file")
+@says_part_warnings
 def export_handoff_pack(folder: str, zip_file: bool = True, formats: list[str] | None = None) -> dict:
     """Everything a workshop or supplier needs, in one folder (and a .zip): the model as STEP (formats: e.g.
     ['step', 'x_t', 'stl']), the drawing as PDF when the document has one, a picture, mass properties, the

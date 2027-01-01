@@ -33,6 +33,7 @@ from openswx.session import (
     confine,
 )  # noqa: F401
 from openswx.system import safefile
+from openswx.commands.support import says_part_warnings
 
 __all__ = ["create_drawing", "drawing_settings", "drawing_move_view", "drawing_add_note", "drawing_add_datum",
            "drawing_add_gdt", "drawing_edit_annotation", "drawing_delete_annotation", "drawing_new",
@@ -47,6 +48,7 @@ __all__ = ["create_drawing", "drawing_settings", "drawing_move_view", "drawing_a
 
 
 @command(mutates=False, category="drawing")
+@says_part_warnings
 def create_drawing(path: str | None = None, sheet: SheetSize = "A3",
                    projection: Literal["third", "first"] = "third", scale: float | None = None) -> dict:
     """Make Drawing from Part/Assembly: Front, Top, Right (third angle) or Left (first angle) and Isometric
@@ -929,6 +931,7 @@ def drawing_info() -> dict:
 
 
 @command(mutates=False, category="drawing")
+@says_part_warnings
 def export_drawing(path: str, format: Literal["pdf", "dxf", "dwg", "svg"] | None = None) -> dict:
     """Export the active document's drawing to PDF (every sheet, one page each), DXF, DWG (through the free
     ODA File Converter, when installed) or SVG (one file per sheet), with its views, notes, GD&T and tables."""

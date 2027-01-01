@@ -1,6 +1,7 @@
 """Helpers the command modules share: selection specs, foreign-file readers, drawing and simulation edits."""
 from __future__ import annotations
 
+import functools
 import copy
 import logging
 import math
@@ -1062,6 +1063,31 @@ def _import_file(doc: PartDocument, path: str, config: int | None = None, surfac
         if config is None and not surfaces:  # (else the assembly it is read for knows)
             doc.origin_size = shown_size(str(p))
     return doc.add_feature("import", params)
+
+
+def parts_warning(doc) -> str | None:
+    """What to say beside anything made from the assembly `doc` when parts of it are incomplete or cannot be read."""
+    if getattr(doc, "kind", "part") != "assembly":
+        return None
+    from openswx.core.assembly import parts_said
+    said = parts_said([(c.name, why) for c, why in doc.part_warnings(counted=True).items()])
+    return f"The result may be incomplete or wrong. {said}" if said else None
+
+
+def says_part_warnings(fn):
+    """For a command that gives a result from the active document, or writes it out: its result's "warning" names the
+    components of an assembly whose parts are not right. Put it under @command."""
+    @functools.wraps(fn)
+    def made(*args, **kwargs):
+        doc = APP.documents.get(APP.active)
+        result = fn(*args, **kwargs)
+        if not isinstance(result, dict) or "needs" in result or not (said := parts_warning(doc)):
+            return result
+        had = result.get("warning")
+        if had and said in had:  # (from a command that this one ran)
+            return result
+        return {**result, "warning": f"{had.rstrip('.')}. {said}" if had else said}
+    return made
 
 
 def _warned(feat: dict | None) -> dict:

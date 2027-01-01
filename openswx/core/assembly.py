@@ -200,6 +200,78 @@ def _share_rebuild(doc: PartDocument, part: dict) -> None:
     doc._rb_cache = same.__dict__.setdefault("_rb_cache", {})
 
 
+def _clip(text: str, most: int = 300) -> str:
+    """Text out of a file, short enough to show."""
+    return text if len(text) <= most else f"{text[:most]}..."
+
+
+def first_few(items: list[str], most: int = 3, between: str = ", ") -> str:
+    """The first of `items`, and how many more there are."""
+    return between.join(items[:most]) + (f" and {len(items) - most} more" if len(items) > most else "")
+
+
+def _shown_text(text, paths=()) -> str:
+    """An error or a warning, to show: short, and with files by their names only (others may read it)."""
+    return _clip(inserted.names_only(str(text), paths).strip(), 160)
+
+
+def _failed(f: dict, error: str) -> str:
+    """What to say about feature `f`, which has `error`."""
+    path = f["params"].get("path") if f["type"] == "insert_part" and isinstance(f.get("params"), dict) else None
+    name = _clip(f["name"], 60)
+    if isinstance(path, str) and error.startswith("part file not found: "):
+        return f"{name} could not find {inserted.file_name(path)}"
+    return f"{name} did not rebuild ({_shown_text(error, [path] if isinstance(path, str) else ())})"
+
+
+def _part_faults(d: PartDocument) -> str | None:
+    """What is not right in a part: its features in error, and what its inserted parts were read without."""
+    said = [_failed(f, str(e)) for f in d.features if (e := d.state.get(f["name"], {}).get("error"))]
+    if e := d.state.get("__equations__", {}).get("error"):
+        said.append(f"the equations did not evaluate ({_shown_text(e)})")
+    said += [f"{_clip(f['name'], 60)}: {_shown_text(w)}" for f in d.features
+             if f["type"] == "insert_part" and (w := d.state.get(f["name"], {}).get("warning"))]
+    return first_few(said, between="; ") if said else None
+
+
+def _faults(c: "Component", live_docs, load: bool, counted: bool, met: dict) -> str | None:
+    """What is not right in the part of component `c`, those inside a subassembly with their names; None when nothing is.
+    load: read parts that are not loaded yet. counted: only what mass properties take in (no envelope inside a subassembly).
+    met: {id(document): its answer}, shared by the components of one call."""
+    d = c.shown_doc(live_docs) if load else c._doc
+    if c.unread is not None and (d is None or c.placeholder):  # (else a good document of it is shown)
+        return f"could not be read: {c.unread}"
+    if d is None:
+        return None
+    if id(d) not in met:
+        met[id(d)] = None  # (also ends a loop of assemblies that follow each other)
+        if isinstance(d, AssemblyDocument):
+            inner = [f"{x.name}: {why}" for x in d.components if not (counted and x.envelope)
+                     and (why := _faults(x, d.live_docs, load, counted, met))]
+            met[id(d)] = first_few(inner, between="; ") if inner else None
+        else:
+            met[id(d)] = _part_faults(d)
+    return met[id(d)]
+
+
+def parts_said(components: list[tuple[str, str]]) -> str | None:
+    """What to tell about components whose parts are not right ([(name, part_warning)]); those that say the same are
+    named together."""
+    same: dict[str, list[str]] = {}
+    for name, why in components:
+        same.setdefault(why, []).append(name)
+    if not same:
+        return None
+    said = [f"{first_few(names, 5)}: {why[0].lower()}{why[1:].rstrip('.')}" for why, names in list(same.items())[:3]]
+    left = sum(len(n) for n in list(same.values())[3:])
+    return ". ".join(said + ([f"Also {left} more components, marked in the tree"] if left else []))
+
+
+def _not_to_trust(names: list[str]) -> str:
+    who = f"The part of {names[0]} is" if len(names) == 1 else f"The parts of {first_few(names, 5)} are"
+    return f"{who} incomplete or could not be read, so the volume and mass cannot be trusted."
+
+
 class Component:
     # bumped by every rename of any component: an assembly's name index (`AssemblyDocument._names`) is made again then
     names_changed = 0
@@ -228,6 +300,7 @@ class Component:
         # a cloud component edited in context: the open cloud part document itself it shows (asmdoc follow); a cloud
         # component follows only that document, never whatever document has the tab name in `link`
         self.follows = None
+        self._unread: tuple | None = None  # (a part of it that could not be read, why)
 
     # what its source holds (see core/sources.py); a part given to one component is never given to the others
     @property
@@ -349,6 +422,20 @@ class Component:
         brep = params.get("brep")
         return brep if isinstance(brep, str) else None
 
+    @property
+    def unread(self) -> str | None:
+        """Why the part it has could not be read, once that was tried; None when it was not, or the part is another one now."""
+        got = self._unread
+        return got[1] if got is not None and got[0] is self.part else None
+
+    def shown_doc(self, live_docs: dict | None = None):
+        """`doc`, or None when its part cannot be read: for showing an assembly that is open, which the damaged part of one
+        component (a collaborator's, say) must not stop. `unread` says why."""
+        try:
+            return self.doc(live_docs)
+        except DocumentError:
+            return None
+
     def _shows(self, d) -> bool:
         return getattr(d, "body", None) is not None \
             and getattr(d, "kind", "part") == ("assembly" if self.is_subassembly else "part")
@@ -361,33 +448,49 @@ class Component:
                 return f
         elif (d := self.linked(live_docs)) is not None and self._shows(d):
             return d  # follow the open document, like SOLIDWORKS updates assemblies
-        if self._doc is None and self._share is not None and self._share is not self:
-            self._doc = self._share.doc(live_docs)  # (one document for every component on one state)
         if self._doc is None:
-            from openswx.exchange import migrate
-            part = self.part if isinstance(self.part, dict) else {}
-            if self.placeholder or not part:  # nothing to show: a part with no body
-                name = part.get("name")
-                self._doc = PartDocument(name if isinstance(name, str) else self.name)
-                return self._doc
-            if self.is_subassembly:  # subassembly: a rigid group of its components
-                self._doc = AssemblyDocument(part.get("name", "SubAssem"))
-                self._doc.live_docs = live_docs or {}
-                if self.file:  # (the files its components name are taken from there)
-                    self._doc.folder = Path(self.source.keys()[0]).parent if self.source.keys() else None
-            else:
-                self._doc = PartDocument(part.get("name", "Part"))
-            # a part (or subassembly) of a newer format is read as it is, not refused: the assembly holding it opens
-            # view only (has_newer_parts), and Edit Part in context shows it view only (session.view_only)
-            self._doc.newer_format = migrate.newer(part, FORMAT if self.is_subassembly else PART_FORMAT)
-            if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
-                self._doc.load_dict(part, solve=False, cloud=True)  # (a cloud state: its links are never followed)
-            else:
-                if not self.is_subassembly:
-                    _share_rebuild(self._doc, part)
-                self._doc.load_dict(part)
-            self._loaded_revision = self._doc.revision
+            # (tried before: the same part gives the same answer. A placeholder shows nothing, whatever it holds.)
+            why = None if self.placeholder else self.unread
+            if why is None:
+                try:
+                    if self._share is not None and self._share is not self:
+                        self._doc = self._share.doc(live_docs)  # (one document for every component on one state)
+                    else:
+                        made = self._made_doc(live_docs)
+                        self._doc = made  # (only now: a part that fails halfway must not pass for an empty one)
+                        self._loaded_revision = made.revision
+                except (DocumentError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError) as exc:
+                    why = self._share.unread if self._share is not None else None
+                    why = why or _shown_text(str(exc) or type(exc).__name__)
+                    self._unread = (self.part, why)
+            if why is not None:
+                raise DocumentError(f"component {self.name!r}: its part could not be read: {why}")
         return self._doc
+
+    def _made_doc(self, live_docs: dict | None):
+        """A new document of its stored part."""
+        from openswx.exchange import migrate
+        part = self.part if isinstance(self.part, dict) else {}
+        if self.placeholder or not part:  # nothing to show: a part with no body
+            name = part.get("name")
+            return PartDocument(name if isinstance(name, str) else self.name)
+        if self.is_subassembly:  # subassembly: a rigid group of its components
+            doc = AssemblyDocument(part.get("name", "SubAssem"))
+            doc.live_docs = live_docs or {}
+            if self.file:  # (the files its components name are taken from there)
+                doc.folder = Path(self.source.keys()[0]).parent if self.source.keys() else None
+        else:
+            doc = PartDocument(part.get("name", "Part"))
+        # a part (or subassembly) of a newer format is read as it is, not refused: the assembly holding it opens
+        # view only (has_newer_parts), and Edit Part in context shows it view only (session.view_only)
+        doc.newer_format = migrate.newer(part, FORMAT if self.is_subassembly else PART_FORMAT)
+        if self.is_subassembly and self.ref is not None:  # a pinned state: its positions as they were saved
+            doc.load_dict(part, solve=False, cloud=True)  # (a cloud state: its links are never followed)
+        else:
+            if not self.is_subassembly:
+                _share_rebuild(doc, part)
+            doc.load_dict(part)
+        return doc
 
     def matrix(self, x=None):
         x = self.x if x is None else x
@@ -1076,6 +1179,8 @@ class AssemblyDocument(sources.HasPath):
             except (DocumentError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
                 for c in group:
                     c.placeholder, c._doc, c._share = "no_access", None, None
+                    if lead.unread is not None:
+                        c._unread = (c.part, lead.unread)
 
     def save_copy(self, path: str, as_shown: bool = False) -> str:
         """Write the assembly to `path` (.oswasm) as a copy, as it was read (each component's stored copy and file
@@ -1234,7 +1339,10 @@ class AssemblyDocument(sources.HasPath):
             kind = "assembly" if users[0].is_subassembly else "part"
             if doc is None and s.unsaved and kind == "part":
                 doc = PartDocument()  # (not open: a document of its own, only to write the file)
-                doc.load_dict(s.current(None))
+                try:
+                    doc.load_dict(s.current(None))
+                except (DocumentError, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
+                    continue  # (it cannot be read: the assembly keeps it as it came, and no file is written from it)
             if doc is None or doc is self or getattr(doc, "kind", "part") != kind:
                 continue
             if getattr(doc, "path", None):
@@ -1933,7 +2041,7 @@ class AssemblyDocument(sources.HasPath):
     def _source_and_mirror(self, c, shown):
         """The source document and, for an opposite-hand copy, the seed placement and mirror plane."""
         if not (c.derived and c.derived.get("mirror")):
-            return c.doc(self.live_docs), None
+            return c.shown_doc(self.live_docs), None
         from build123d import Plane
         feature = next((f for f in self.features if f["name"] == c.derived.get("feature")), None)
         if feature is None:
@@ -1944,7 +2052,7 @@ class AssemblyDocument(sources.HasPath):
             return None, None
         seed_at = seed.location(self.shown_pose(seed) if shown else None)
         key = (tuple(self.shown_pose(seed) if shown else seed.x), tuple(feature["origin"]), tuple(feature["normal"]))
-        return seed.doc(self.live_docs), (seed_at, Plane(origin=feature["origin"], z_dir=feature["normal"]), key)
+        return seed.shown_doc(self.live_docs), (seed_at, Plane(origin=feature["origin"], z_dir=feature["normal"]), key)
 
     def _local_body(self, c: Component, shown: bool = False):
         """A component's geometry in its own frame (mirrored components: the reflected seed, placed at identity;
@@ -2274,8 +2382,8 @@ class AssemblyDocument(sources.HasPath):
 
         def again(asm) -> bool:
             """Whether a part of `asm` was built again; its mates are solved then."""
-            for d in [c.doc(asm.live_docs) for c in asm._all_components()]:
-                if id(d) in met:
+            for d in [c.shown_doc(asm.live_docs) for c in asm._all_components()]:
+                if d is None or id(d) in met:
                     continue
                 met[id(d)] = False
                 if getattr(d, "kind", "part") == "assembly":
@@ -2285,7 +2393,7 @@ class AssemblyDocument(sources.HasPath):
                     with shares.allowing(d.shares_once):
                         errors.update((f"{k} in {d.name}", e) for k, e in d.rebuild()["errors"].items())
                     d.dirty = dirty
-            new = asm is self or any(met.get(id(c.doc(asm.live_docs))) for c in asm._all_components())
+            new = asm is self or any(met.get(id(c.shown_doc(asm.live_docs))) for c in asm._all_components())
             if new:
                 asm._solve_again()
             return new
@@ -2421,9 +2529,44 @@ class AssemblyDocument(sources.HasPath):
                 if local is not None:
                     yield local.moved(c.location()), density, name
 
+    def check_parts(self) -> None:
+        """Read the part of every component, subassemblies' too: DocumentError naming the one that cannot be read. For
+        where an assembly must not be taken without it (opening or inserting a file)."""
+        for c in self.components:
+            d = c.doc(self.live_docs)
+            if isinstance(d, AssemblyDocument) and d is c._doc:  # (an open one is already here)
+                try:
+                    d.check_parts()
+                except DocumentError as exc:
+                    raise DocumentError(f"component {c.name!r}: {exc}") from exc
+
+    def frame_stored(self) -> bool:
+        """Whether the window has its picture on disk, and so needs no part read (see cache_source)."""
+        return bool(self._file_display and self._file_display[2] and self._file_display[0] == self._embedded_key())
+
+    def part_warnings(self, load: bool = True, counted: bool = False) -> dict:
+        """{component: what is not right in its part}, for those where something is (its `part_warning`). load: read parts
+        that are not loaded yet. counted: only those, and only in what, that mass properties take in."""
+        met: dict = {}
+        return {c: f"Its part {'' if why.startswith('could not be read') else 'is incomplete: '}{why}"
+                for c in self.components if not (counted and c.envelope)
+                and (why := _faults(c, self.live_docs, load, counted, met))}
+
+    def unreadable_components(self) -> list[str]:
+        """The components (a subassembly for a part inside it) with a part that cannot be read."""
+        out = []
+        for c in self.components:
+            d = c.shown_doc(self.live_docs)
+            if d is None or isinstance(d, AssemblyDocument) and d.unreadable_components():
+                out.append(c.name)
+        return out
+
     def mass_properties(self):
         from openswx.core.features._base import assembly_mass_properties
-        return assembly_mass_properties(self._mass_shapes())
+        out = assembly_mass_properties(self._mass_shapes())
+        if bad := [c.name for c in self.part_warnings(counted=True)]:
+            out["warning"] = " ".join(filter(None, [out.get("warning"), _not_to_trust(bad)]))
+        return out
 
     def _mass_key(self) -> tuple:
         """What the kept mass properties (`_mp_cache`) were worked out from."""
@@ -2461,10 +2604,12 @@ class AssemblyDocument(sources.HasPath):
     def summary(self, *, include_volume: bool = True) -> dict:
         # With its viewport frame on disk, the window needs no part loaded. Without one the parts are loaded here,
         # so that a damaged file is reported as it is opened.
-        lazy = (not include_volume and self._file_display and self._file_display[2]
-                and self._file_display[0] == self._embedded_key()
+        lazy = (not include_volume and self.frame_stored()
                 and not (getattr(self, "_mp_cache", None) and self._mp_cache[0] == self._mass_key()))
         geometry = {} if lazy else self._geometry_summary(include_volume)
+        faults = self.part_warnings(not lazy)
+        if faults and "volume_mm3" in geometry and (bad := [c.name for c in self.part_warnings(not lazy, counted=True)]):
+            geometry["volume_warning"] = " ".join(filter(None, [geometry.get("volume_warning"), _not_to_trust(bad)]))
         coll = getattr(self, "_collab", None) if self.cloud else None
         marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
@@ -2478,6 +2623,7 @@ class AssemblyDocument(sources.HasPath):
                 "components": [{"name": c.name, "fixed": c.fixed is True, "link": c.link, "dof": self.status.get("dof", {}).get(c.name, 0),
                                 "derived": c.derived, "subassembly": c.is_subassembly, "pose": x.tolist(),
                                 **self._import_issue(c),
+                                **({"part_warning": faults[c]} if c in faults else {}),
                                 "position": [round(v, 6) for v in x[3:]],
                                 "rotation_deg": [round(v, 6) for v in Rotation.from_rotvec(x[:3]).as_euler("xyz", degrees=True)],
                                 "envelope": c.envelope, "speedpak": c.speedpak,
@@ -2617,7 +2763,7 @@ class AssemblyDocument(sources.HasPath):
         for c in self.components:
             body = self._local_body(c, shown=True)
             parts.append((c.name, body.wrapped if body is not None else None, c.envelope, c.speedpak,
-                          c.doc(self.live_docs).revision, tuple(self.shown_pose(c)), tuple(self._explode_offset(c.name))))
+                          getattr(c.shown_doc(self.live_docs), "revision", None), tuple(self.shown_pose(c)), tuple(self._explode_offset(c.name))))
         return self.revision, getattr(self, "large_assembly_mode", False), parts
 
     def mesh(self) -> dict:
