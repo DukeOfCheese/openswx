@@ -32,7 +32,7 @@ from openswx.core.document import DocumentError, PartDocument
 from openswx.core.sources import Source
 from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_face, tessellate
 
-from openswx.system import shares, snapshots  # noqa: E402
+from openswx.system import cache, shares, snapshots  # noqa: E402
 
 FORMAT = "openswx-assembly"
 
@@ -223,6 +223,7 @@ class Component:
         self.speedpak = False  # SpeedPak: shown simplified (small holes and fillets removed)
         self.x = np.array(x, float)  # rotation vector (rad) + translation (mm)
         self.derived = derived  # {"feature", "seed", ...}: placed by a pattern / mirror, not by mates
+        self._loaded_revision = None
         self._share: Component | None = None  # (share_state_docs: the component whose document this one uses)
         # a cloud component edited in context: the open cloud part document itself it shows (asmdoc follow); a cloud
         # component follows only that document, never whatever document has the tab name in `link`
@@ -335,6 +336,19 @@ class Component:
         """The open document of `docs` that its part is (see sources.Source.open_in), or None."""
         return self.source.open_in(docs) if self.ref is None else None
 
+    def import_brep(self) -> str | None:
+        """The stored geometry of a single embedded import with no external dependencies."""
+        if not isinstance(self.part, dict) or self.link or self.file or self.ref or self.is_subassembly or self.placeholder:
+            return None
+        features = self.part.get("features")
+        if not isinstance(features, list) or len(features) != 1 or not isinstance(features[0], dict):
+            return None
+        params = features[0].get("params")
+        if features[0].get("type") != "import" or not isinstance(params, dict):
+            return None
+        brep = params.get("brep")
+        return brep if isinstance(brep, str) else None
+
     def _shows(self, d) -> bool:
         return getattr(d, "body", None) is not None \
             and getattr(d, "kind", "part") == ("assembly" if self.is_subassembly else "part")
@@ -372,6 +386,7 @@ class Component:
                 if not self.is_subassembly:
                     _share_rebuild(self._doc, part)
                 self._doc.load_dict(part)
+            self._loaded_revision = self._doc.revision
         return self._doc
 
     def matrix(self, x=None):
@@ -658,6 +673,7 @@ class AssemblyDocument(sources.HasPath):
         self._save_failed = False
         self.short: str | None = None  # what it held when a save left copies as they were (`save`: `leave`), while a move goes on
         self.not_loaded: dict[str, str] = {}  # component -> why its file was not looked for (refresh_from_files)
+        self._file_display = None
         self.components: list[Component] = []
         self.mates: list[dict] = []
         self.status: dict = {}
@@ -892,6 +908,7 @@ class AssemblyDocument(sources.HasPath):
         self.journal = d.get("journal")
         self.name = d.get("name", self.name)
         self.mate_counter = d.get("mate_counter", len(d.get("mates", [])))
+        self._file_display = None
         self.components = [self._component_from(cd, cloud) for cd in d.get("components", [])]
         if from_ is None and not cloud:  # (a file that repeats an id: the undo steps tell the components apart by it)
             met: set[str] = set()
@@ -2408,14 +2425,16 @@ class AssemblyDocument(sources.HasPath):
         from openswx.core.features._base import assembly_mass_properties
         return assembly_mass_properties(self._mass_shapes())
 
-    def summary(self, *, include_volume: bool = True) -> dict:
-        # (the volume of spline bodies takes seconds and the window does not show it: left out for it, unless it is known already)
+    def _mass_key(self) -> tuple:
+        """What the kept mass properties (`_mp_cache`) were worked out from."""
+        return (self.revision, tuple(tuple(np.round(c.x, 9)) for c in self.components),
+                tuple((id(c.part), c._doc.revision if c._doc is not None else None) for c in self.components),
+                self._followed())
+
+    def _geometry_summary(self, include_volume: bool) -> dict:
         # mass properties integrate every component: reuse them while nothing has moved or changed
-        key = (self.revision, tuple(tuple(np.round(c.x, 9)) for c in self.components),
-               tuple(id(c.part) for c in self.components),
-               self._followed())
         cached = getattr(self, "_mp_cache", None)
-        if cached and cached[0] == key:
+        if cached and cached[0] == self._mass_key():
             mp = cached[1]
         else:  # volume and body count do not depend on where components sit: sum the (cached) part values
             total, nb, unknown = integrals.Integrals(), 0, []
@@ -2436,7 +2455,16 @@ class AssemblyDocument(sources.HasPath):
             if total is not None:
                 mp |= {"volume": total.volume, "warning": integrals.with_unknown(total.warning, unknown)} if total.known else {
                     "volume": None, "warning": total.warning}
-                self._mp_cache = (key, mp)
+                self._mp_cache = (self._mass_key(), mp)  # (made now: the loop may have loaded parts)
+        return {**(integrals.summary(mp) if "volume" in mp else {}), "bodies": mp["bodies"]}
+
+    def summary(self, *, include_volume: bool = True) -> dict:
+        # With its viewport frame on disk, the window needs no part loaded. Without one the parts are loaded here,
+        # so that a damaged file is reported as it is opened.
+        lazy = (not include_volume and self._file_display and self._file_display[2]
+                and self._file_display[0] == self._embedded_key()
+                and not (getattr(self, "_mp_cache", None) and self._mp_cache[0] == self._mass_key()))
+        geometry = {} if lazy else self._geometry_summary(include_volume)
         coll = getattr(self, "_collab", None) if self.cloud else None
         marks = coll.update_marks() if coll is not None and hasattr(coll, "update_marks") else None
         cloud = {} if marks is None else {"cloud_updates": coll.cloud_banner()}
@@ -2462,7 +2490,7 @@ class AssemblyDocument(sources.HasPath):
                 + [{"id": m.get("id") if isinstance(m, dict) else None, "name": self.bad_mate_name(i, m),
                     "type": m.get("type") if isinstance(m, dict) and isinstance(m.get("type"), str) else None,
                     "error": True, "malformed": True} for i, m in getattr(self, "_bad_mates", [])],
-                "state": self.status.get("state"), **(integrals.summary(mp) if "volume" in mp else {}), "bodies": mp["bodies"],
+                "state": self.status.get("state"), **geometry,
                 "errors": {m: "mate not satisfied" for m in self.status.get("failing", [])},
                 "features": [], "material": {"name": None, "density": 1000.0}, "units": "mm", "rollback": None,
                 "configurations": list(self.configurations), "active_config": self.active_config,
@@ -2537,12 +2565,54 @@ class AssemblyDocument(sources.HasPath):
             raise DocumentError(f"unknown face {sel!r}") from None
         return {"component": cname, "face": face_ref(face, body)}
 
+    def _embedded_key(self):
+        """Inputs of the original frame that can change without replacing the loaded file."""
+        if self.features or self.cloud or any(
+                c.link or c.file or c.ref or c.derived or c.is_subassembly or c.speedpak or
+                (c._doc is not None and c._doc.revision != c._loaded_revision) for c in self.components):
+            return None
+        return (self.revision, getattr(self, "large_assembly_mode", False),
+                tuple((c, id(c.part), c.name, c.envelope,
+                       tuple(self.shown_pose(c)), tuple(self._explode_offset(c.name)))
+                      for c in self.components))
+
+    def cache_source(self, raw: bytes, kind: str) -> None:
+        """Cache assemblies of embedded imported bodies that depend only on file bytes. kind: the disk cache's name
+        for a viewport frame."""
+        if not self.components or cache.folder() is None:
+            return
+        if any(c.import_brep() is None for c in self.components):
+            return
+        try:
+            state = self._embedded_key()
+            if state is None:
+                return
+            poses = [self.shown_pose(c).tolist() for c in self.components]
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+            return  # (a malformed exploded view: no cache, and the file behaves as it does without one)
+        # The mate solver can choose different positions on different platforms.
+        import nanocct
+        digest = cache.bytes_key(raw, nanocct.__version__, self.revision, poses)
+        self._file_display = (state, digest, cache.has_bytes(kind, digest))
+
+    def frame_complete(self) -> bool:
+        """Whether every component gives a body and none has a feature in error. A part that failed to load, maybe
+        only this once, must not be missing from a stored frame."""
+        return all(self._local_body(c, shown=True) is not None
+                   and not any(s.get("status") == "error" for s in c.doc(self.live_docs).state.values())
+                   for c in self.components)
+
     def mesh_key(self):
         """Inputs of the display mesh, including edits made in another tab.
 
         Local part bodies are immutable and replaced on rebuild. Keep the actual
         shapes in the key so a recycled Python id cannot match an older frame.
         """
+        if self._file_display:
+            state, digest, _ = self._file_display
+            if state == self._embedded_key():
+                return digest
+            self._file_display = None
         parts = []
         for c in self.components:
             body = self._local_body(c, shown=True)

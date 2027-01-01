@@ -91,7 +91,8 @@ def open_part(path: str, history: bool = True, include_volume: bool = True, netw
     already and has unsaved changes is not read again: its document is made active as it is, and the result has
     `already_open` (true) and a `note` that says so. To go back to the saved file, close_document (which gives the
     changes up, unless local parts are saved automatically) and open it again. For display, set include_volume
-    to false to omit an uncached volume_mm3. A file that uses others on a network share the user
+    to false to omit uncached volume_mm3; a self-contained assembly of imports whose viewport picture is stored
+    on disk also leaves out the body count, without loading its parts. A file that uses others on a network share the user
     has not allowed is not opened: the result has `needs` ("network_shares"), the shares, and for an agent a message;
     the user is asked in the openswx window, and once they have answered the same call opens the file. network_shares
     is the user's answer ({share: "once", "always" or "skip"}): refused from an agent."""
@@ -243,6 +244,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
     if ext == ".oswasm":
         from openswx.core.assembly import AssemblyDocument, read_json
         from openswx.exchange import migrate
+        from openswx.server.mesh_binary import FRAME_KIND
         asm = AssemblyDocument(p.stem)
         asm.live_docs = APP.documents
         raw = p.read_bytes()
@@ -266,6 +268,7 @@ def _open(p: Path, history: bool, include_volume: bool = True) -> dict:
             why = "".join(f"; {n}: {w}" for n, w in list(asm.not_loaded.items())[:5])
             return {**asm.summary(include_volume=include_volume), "missing_files": missing,
                     "warning": "these components' part files were not found; the copies stored in the assembly are used" + why}
+        asm.cache_source(raw, FRAME_KIND)
         return asm.summary(include_volume=include_volume)
     if ext == ".slddrw":  # a SOLIDWORKS drawing: open its model natively and recreate the sheets and views
         from openswx.exchange.sw_drawing import find_model, read_drawing
@@ -667,7 +670,8 @@ def _summary(doc, include_volume: bool) -> dict:
 def activate_document(name: str, include_volume: bool = True) -> dict:
     """Make an open document the active one (its tab in the window): the one later commands act on. `name` is a
     document name from list_documents, e.g. a part to edit, then the assembly it is in. Returns its summary.
-    Set include_volume to false for display to omit an uncached volume_mm3."""
+    For display, set include_volume to false to omit uncached volume_mm3 (and, for a self-contained assembly of
+    imports whose viewport picture is stored on disk, the body count)."""
     if name not in APP.documents:
         raise DocumentError(f"no open document {name!r}")
     d = APP.documents[name]
@@ -805,7 +809,8 @@ def get_model(include_volume: bool = True) -> dict:
     | "held" | "read_only_file", "message": the words the page's banner shows}); its edits are refused with them.
     open_marks: spots the user circled for you that are not dealt with yet (see list_marks).
     reference_photos: ids of the photos to model from (list_reference_photos).
-    Set include_volume to false for display to omit an uncached volume_mm3."""
+    For display, set include_volume to false to omit uncached volume_mm3 (and, for a self-contained assembly of
+    imports whose viewport picture is stored on disk, the body count)."""
     out = _summary(APP.active_doc, include_volume)
     out["open_id"] = _S.open_id(APP.active_doc)
     out["view_only"] = _S.view_only(APP.active_doc)

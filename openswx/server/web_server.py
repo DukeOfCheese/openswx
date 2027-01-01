@@ -24,8 +24,8 @@ from starlette.requests import ClientDisconnect
 from openswx import __version__
 from openswx import session as S
 from openswx.icons import sprite as icon_sprite
-from openswx.server.mesh_binary import encode_mesh
-from openswx.system import insertask, shareask, slowdrives
+from openswx.server.mesh_binary import FRAME_KIND, encode_mesh
+from openswx.system import cache, insertask, shareask, slowdrives
 
 _log = logging.getLogger("openswx.web")
 
@@ -85,8 +85,18 @@ def _viewport_mesh(origin: str | None = None) -> bytes:
         cached = getattr(doc, "_packed_mesh", None)
         if key is not None and cached and cached[0] == key:
             return cached[1]
+        disk_key = key if isinstance(key, str) else None
+        if disk_key:
+            data = cache.get_bytes(FRAME_KIND, disk_key)
+            if data is not None:
+                doc._packed_mesh = (key, data)
+                return data
         mesh = S.call("get_mesh", {}, origin)
+        if disk_key and not doc.frame_complete():
+            disk_key = None
     data = encode_mesh(mesh)
+    if disk_key:
+        cache.put_bytes(FRAME_KIND, disk_key, data)
     # Publish the bytes together with the key captured under the lock. A subsequent edit
     # changes that key, even if it happened while the bytes were being packed.
     if key is not None:

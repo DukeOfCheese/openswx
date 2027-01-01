@@ -1,12 +1,14 @@
 """Disk cache for work that depends only on a file's contents: the B-rep read from a SOLIDWORKS part and its
-rebuilt feature history. Opening the same file again (or the same part in another assembly) then takes moments
-instead of a full read or rebuild.
+rebuilt feature history, and display meshes for assemblies of embedded imports.
+Opening the same file again (or the same part in another assembly) then takes moments instead of a full read
+or rebuild.
 
 Entries are keyed by the file's bytes (SHA-256), what was asked of it (configuration, kind) and the code that
 produced them (openswx's version plus the reader modules' own bytes, so a changed reader never serves an old
 result). They live in OPENSWX_CACHE, else the user's cache folder (%LOCALAPPDATA%\\openswx\\cache on Windows);
 OPENSWX_CACHE=off turns the cache off. The oldest entries go once the folder passes 1 GB (entries
-from before SHA-256 keys are never read again and are left to this pruning).
+from before SHA-256 keys are never read again and are left to this pruning). A viewport frame over 64 MB is
+not kept.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from functools import lru_cache
 from pathlib import Path
 
 LIMIT = 1 << 30  # bytes kept before the oldest entries are removed
+BYTES_LIMIT = 64 << 20  # the largest put_bytes entry: one big frame must not push everything else out
 _PRUNE_EVERY = 60.0
 _TOUCH_EVERY = 3600.0
 _RACY_NS = 2_000_000_000
@@ -114,6 +117,15 @@ def key(path: str, *what) -> str | None:
     return h.hexdigest()
 
 
+def bytes_key(data: bytes, *what) -> str | None:
+    """Key the exact bytes already read by the loader, even if the file is replaced during opening."""
+    if folder() is None:
+        return None
+    h = hashlib.sha256(data)
+    h.update(json.dumps([code_tag(), *what]).encode())
+    return h.hexdigest()
+
+
 def _path(kind: str, k: str | None, ext: str) -> Path | None:
     base = folder() if k else None
     return None if base is None else base / f"{kind}-{k}{ext}"
@@ -133,10 +145,12 @@ def _touch(p: Path) -> None:
         _TOUCHED.clear()
 
 
-def _write_atomic(p: Path, data: bytes) -> None:
+def _write_atomic(p: Path, *chunks: bytes) -> None:
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_bytes(data)
+        with tmp.open("wb") as f:
+            for chunk in chunks:
+                f.write(chunk)
         os.replace(tmp, p)
     finally:
         try:
@@ -166,6 +180,44 @@ def put_json(kind: str, k: str | None, value) -> None:
         _write_atomic(p, json.dumps(value, separators=(",", ":")).encode())
         _maybe_prune(p.parent)
     except (OSError, TypeError, ValueError):
+        pass
+
+
+def has_bytes(kind: str, k: str | None) -> bool:
+    """Whether put_bytes left an entry (its contents are only checked by get_bytes)."""
+    p = _path(kind, k, ".bin")
+    try:
+        return p is not None and p.is_file()
+    except OSError:
+        return False
+
+
+def get_bytes(kind: str, k: str | None) -> bytes | None:
+    p = _path(kind, k, ".bin")
+    if p is None:
+        return None
+    try:
+        with p.open("rb") as f:
+            if os.fstat(f.fileno()).st_size > 32 + BYTES_LIMIT:
+                return None
+            checksum = f.read(32)
+            data = f.read()
+    except OSError:
+        return None
+    if hashlib.sha256(data).digest() != checksum:
+        return None
+    _touch(p)
+    return data
+
+
+def put_bytes(kind: str, k: str | None, data: bytes) -> None:
+    p = _path(kind, k, ".bin")
+    if p is None or len(data) > BYTES_LIMIT:
+        return
+    try:
+        _write_atomic(p, hashlib.sha256(data).digest(), data)
+        _maybe_prune(p.parent)
+    except OSError:
         pass
 
 

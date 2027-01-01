@@ -1,5 +1,8 @@
 """The binary mesh document: /api/mesh.bin carries exactly the mesh of /api/mesh, with typed-array buffers."""
+import copy
+import hashlib
 import json
+import os
 import math
 import struct
 
@@ -127,6 +130,297 @@ def test_assembly_frame_reused_across_tabs_until_linked_part_or_pose_changes(mon
     moved = decode_mesh(_viewport_mesh())
     assert len(calls) == 3
     assert min(x for f in moved["faces"] for x in f["v"][::3]) == pytest.approx(30)
+
+
+def test_embedded_assembly_reopens_from_disk_and_invalidates(tmp_path, monkeypatch):
+    from build123d import Box
+    from openswx.core.features import encode_shape
+    from openswx.server.web_server import _viewport_mesh
+
+    folder = tmp_path / "cache"
+    monkeypatch.setenv("OPENSWX_CACHE", str(folder))
+    S.new_part("Block")
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Box(10, 20, 5))}, name="Imported1")
+    S.new_assembly("Pair")
+    S.insert_component("Block")
+    S.insert_component("Block", position=[50, 0, 0], rotation_deg=[0, 0, 90])
+    data = S.APP.asm.to_dict()
+    for c in data["components"]:
+        c["link"] = None
+    path = tmp_path / "Pair.oswasm"
+    path.write_text(json.dumps(data))
+
+    def reopen(stored):
+        S.call("close_document", {"name": "Pair"})
+        model = S.call("open_part", {"path": str(path), "include_volume": False})
+        # (with no frame on disk the parts are loaded as the file opens)
+        assert model.get("bodies") == (None if stored else 2) and ("volume_mm3" in model) != stored
+        return S.APP.asm
+
+    first = reopen(False)
+    origins = []
+    make_mesh = first.mesh
+
+    def observed(**kwargs):
+        origins.append(S.by_agent())
+        return make_mesh(**kwargs)
+
+    monkeypatch.setattr(first, "mesh", observed)
+    frame = _viewport_mesh("ui")
+    assert origins == [False]
+    mesh = decode_mesh(frame)
+    _same(mesh, S.get_mesh())
+    assert len(mesh["faces"]) == 12 and len(mesh["edges"]) == 24
+    assert max(x for f in mesh["faces"] for x in f["v"][::3]) == pytest.approx(60)
+    assert first.components[0].doc().body is first.components[1].doc().body
+    assert S.get_model()["volume_mm3"] == pytest.approx(2 * 10 * 20 * 5)
+
+    warm = reopen(True)
+    assert _viewport_mesh() == frame and all(c._doc is None for c in warm.components)
+    S.call("open_component", {"component": "Block-1", "include_volume": False})
+    S.call("activate_document", {"name": "Pair", "include_volume": False})
+    assert _viewport_mesh() == frame and warm.components[1]._doc is None
+    assert S.get_model()["volume_mm3"] == pytest.approx(2000)
+    warm.components[0].doc().edit_feature("Imported1", {"brep": encode_shape(Box(10, 20, 12))})
+    assert S.get_model()["volume_mm3"] == pytest.approx(10 * 20 * (5 + 12))
+    edited = decode_mesh(_viewport_mesh())
+    assert max(z for f in edited["faces"] for z in f["v"][2::3]) == pytest.approx(6)
+    assert warm.components[1].doc().body.volume == pytest.approx(1000)
+
+    entry, = folder.glob("assembly-mesh-*.bin")
+    entry.write_bytes(frame[:100])
+    repaired = reopen(True)
+    assert _viewport_mesh() == frame and entry.stat().st_size > len(frame)
+    repaired.components[1].x[3] = 70
+    moved = decode_mesh(_viewport_mesh())
+    assert max(x for f in moved["faces"] for x in f["v"][::3]) == pytest.approx(80)
+
+    data["components"][0]["part"]["features"][0]["params"]["brep"] = encode_shape(Box(10, 20, 8))
+    path.write_text(json.dumps(data))
+    reopen(False)
+    replaced = decode_mesh(_viewport_mesh())
+    assert max(z for f in replaced["faces"] for z in f["v"][2::3]) == pytest.approx(4)
+
+    monkeypatch.setenv("OPENSWX_CACHE", "off")
+    S.call("close_document", {"name": "Pair"})
+    model = S.call("open_part", {"path": str(path), "include_volume": False})
+    assert model["bodies"] == 2
+    _same(decode_mesh(_viewport_mesh()), replaced)
+
+
+def test_linked_part_changes_without_changing_the_assembly_file(tmp_path, monkeypatch):
+    from build123d import Box
+    from openswx.core.features import encode_shape
+    from openswx.server.web_server import _viewport_mesh
+
+    folder = tmp_path / "cache"
+    monkeypatch.setenv("OPENSWX_CACHE", str(folder))
+    S.call("new_part", {"name": "Block"})
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Box(10, 20, 4))})
+    part = tmp_path / "Block.oswprt"
+    S.call("save_part", {"path": str(part)})
+    S.call("new_assembly", {"name": "Linked"})
+    S.call("insert_component", {"source": "Block"})
+    path = tmp_path / "Linked.oswasm"
+    S.call("save_part", {"path": str(path)})
+    S.call("close_document", {"name": "Linked"})
+    S.call("close_document", {"name": "Block"})
+    data = json.loads(part.read_text())
+    for height in (4, 12):
+        data["features"][0]["params"]["brep"] = encode_shape(Box(10, 20, height))
+        part.write_text(json.dumps(data))
+        S.call("open_part", {"path": str(path), "include_volume": False})
+        mesh = decode_mesh(_viewport_mesh("ui"))
+        assert max(z for f in mesh["faces"] for z in f["v"][2::3]) == pytest.approx(height / 2)
+        assert not list(folder.glob("assembly-mesh-*.bin"))
+        S.call("close_document")
+
+
+def _embedded_pair(tmp_path, monkeypatch, heights=(5, 5)):
+    """A saved, self-contained assembly of two imported 10 x 20 mm blocks, with the disk cache in tmp_path."""
+    from build123d import Box
+    from openswx.core.features import encode_shape
+
+    folder = tmp_path / "cache"
+    monkeypatch.setenv("OPENSWX_CACHE", str(folder))
+    S.new_part("Block")
+    S.APP.doc.add_feature("import", {"brep": encode_shape(Box(10, 20, 5))}, name="Imported1")
+    S.new_assembly("Pair")
+    S.insert_component("Block")
+    S.insert_component("Block", position=[50, 0, 0])
+    data = S.APP.asm.to_dict()
+    for c, height in zip(data["components"], heights):
+        c["link"] = None
+        c["part"] = copy.deepcopy(c["part"])
+        c["part"]["features"][0]["params"]["brep"] = encode_shape(Box(10, 20, height))
+    path = tmp_path / "Pair.oswasm"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _close_all()
+    return folder, path, data
+
+
+def _close_all():
+    for name in list(S.APP.documents):
+        S.call("close_document", {"name": name})
+
+
+def _open(path):
+    _close_all()
+    return S.call("open_part", {"path": str(path), "include_volume": False})
+
+
+def _components(frame):
+    return {f["component"] for f in decode_mesh(frame)["faces"]}
+
+
+@pytest.mark.parametrize("heights", [(5, 5), (5, 8)], ids=["one shared part", "two parts"])
+def test_a_failed_component_load_is_not_cached(tmp_path, monkeypatch, heights):
+    from openswx.core.features import misc
+    from openswx.server.web_server import _viewport_mesh
+
+    folder, path, _ = _embedded_pair(tmp_path, monkeypatch, heights)
+    real = misc.import_brep
+    failures = []
+
+    def once(source):
+        if not failures:
+            failures.append(1)
+            raise OSError("no space left on device")
+        return real(source)
+
+    monkeypatch.setattr(misc, "import_brep", once)
+    _open(path)
+    assert _components(_viewport_mesh()) != {"Block-1", "Block-2"} and failures
+    assert not list(folder.glob("assembly-mesh-*.bin"))
+
+    monkeypatch.setattr(misc, "import_brep", real)
+    _open(path)
+    assert _components(_viewport_mesh()) == {"Block-1", "Block-2"}
+    assert len(list(folder.glob("assembly-mesh-*.bin"))) == 1
+
+
+def test_a_frame_over_the_limit_is_neither_written_nor_read(tmp_path, monkeypatch):
+    from openswx.system import cache
+
+    monkeypatch.setenv("OPENSWX_CACHE", str(tmp_path))
+    monkeypatch.setattr(cache, "BYTES_LIMIT", 100, raising=False)
+    cache.put_bytes("frame", "over", b"x" * 101)
+    assert not list(tmp_path.iterdir())
+    cache.put_bytes("frame", "at", b"x" * 100)
+    assert cache.get_bytes("frame", "at") == b"x" * 100
+    (tmp_path / "frame-big.bin").write_bytes(hashlib.sha256(b"x" * 101).digest() + b"x" * 101)
+    assert cache.get_bytes("frame", "big") is None
+
+
+def test_a_cache_entry_that_cannot_be_looked_at_is_a_miss(tmp_path, monkeypatch):
+    from openswx.system import cache
+
+    monkeypatch.setenv("OPENSWX_CACHE", str(tmp_path))
+    cache.put_bytes("frame", "kept", b"x")
+    assert cache.has_bytes("frame", "kept") and not cache.has_bytes("frame", "other")
+    stat = os.stat
+
+    def refused(p, *args, **kwargs):
+        if str(p).endswith(".bin"):
+            raise PermissionError(13, "refused", str(p))
+        return stat(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", refused)
+    assert not cache.has_bytes("frame", "kept")
+
+
+def _explode(data, value):
+    data["explode"] = value
+
+
+def _part_field(data, value):
+    # (a part of its own name: parts of one name are compared while the file is read, which hides the error)
+    data["components"][1]["name"] = "Other-1"
+    data["components"][1]["part"] |= {"name": "Other", "configurations": value}
+
+
+@pytest.mark.parametrize("damage, value", [
+    (_part_field, 5),
+    (_part_field, {"Default": {"suppressed": {}, "values": {}, "parent": []}}),
+    (_explode, 5),
+    (_explode, {"active": True, "steps": [{"components": 5}]}),
+    (_explode, {"active": True, "steps": [{"components": ["Block-1"]}]}),
+    (_explode, {"active": True, "steps": [{"components": ["Block-1"], "direction": [10 ** 400, 0, 0], "distance": 0.5}]}),
+], ids=["configurations", "configuration parent", "explode", "explode components", "explode step", "explode too far"])
+def test_a_damaged_file_opens_the_same_with_and_without_the_cache(tmp_path, monkeypatch, damage, value):
+    folder, path, data = _embedded_pair(tmp_path, monkeypatch)
+    damage(data, value)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    def outcome():
+        try:
+            return "opened", _open(path)
+        except Exception as exc:  # (whatever it is, the cache must not change it)
+            return type(exc).__name__, str(exc)
+
+    cached = outcome()
+    monkeypatch.setenv("OPENSWX_CACHE", "off")
+    assert cached == outcome()
+
+
+def test_a_known_volume_stays_in_the_summary_of_a_warm_open(tmp_path, monkeypatch):
+    from openswx.server.web_server import _viewport_mesh
+
+    _, path, _ = _embedded_pair(tmp_path, monkeypatch)
+    assert _open(path)["bodies"] == 2
+    _viewport_mesh()
+    warm = _open(path)
+    assert "bodies" not in warm and "volume_mm3" not in warm
+    for _ in range(2):  # (the first call loads the parts)
+        assert S.get_model()["volume_mm3"] == pytest.approx(2 * 10 * 20 * 5)
+        again = S.call("get_model", {"include_volume": False})
+        assert again["volume_mm3"] == pytest.approx(2 * 10 * 20 * 5) and again["bodies"] == 2
+
+
+def _move_and_undo():
+    from openswx.server.web_server import _viewport_mesh
+    S.call("move_component", {"name": "Block-2", "position": [70, 0, 0]})
+    moved = decode_mesh(_viewport_mesh())
+    assert max(x for f in moved["faces"] for x in f["v"][::3]) == pytest.approx(70 + 10 / 2)
+    S.call("undo")
+
+
+def _colour():
+    S.call("edit_in_context", {"component": "Block-1"})
+    S.call("set_appearance", {"color": "#ff0000"})
+    S.call("return_to_assembly")
+
+
+@pytest.mark.parametrize("change", [
+    lambda: S.call("set_exploded", {"exploded": True}),
+    lambda: S.call("show_alternate_position", {"name": "Apart"}),
+    lambda: S.call("suppress_component", {"name": "Block-2"}),
+    lambda: S.call("set_envelope", {"component": "Block-2"}),
+    lambda: S.call("large_assembly_mode", {"on": True}),
+    _colour,
+    _move_and_undo,
+], ids=["exploded", "alternate position", "suppressed", "envelope", "large assembly mode", "colour", "undo"])
+def test_a_change_after_a_warm_open_gives_the_frame_of_an_uncached_one(tmp_path, monkeypatch, change):
+    from openswx.server.web_server import _viewport_mesh
+
+    _, path, data = _embedded_pair(tmp_path, monkeypatch)
+    data["explode"] = {"active": False, "steps": [{"name": "Explode Step1", "components": ["Block-2"],
+                                                   "direction": [0, 0, 1], "distance": 30}]}
+    data["alternate_positions"] = {"Apart": {"Block-2": [0, 0, 0, 90, 0, 0]}}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _open(path)
+    _viewport_mesh()
+    _open(path)
+    before = decode_mesh(_viewport_mesh())
+    assert all(c._doc is None for c in S.APP.asm.components)  # (served from disk)
+    change()
+    warm = decode_mesh(_viewport_mesh())
+    # (an undone move must show the picture from before; every other change must show)
+    assert ((warm["faces"], warm["edges"]) == (before["faces"], before["edges"])) == (change is _move_and_undo)
+    monkeypatch.setenv("OPENSWX_CACHE", "off")
+    _open(path)
+    change()
+    _same(warm, decode_mesh(_viewport_mesh()))
 
 
 def test_binary_payload_is_smaller_than_json():
