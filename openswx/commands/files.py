@@ -717,8 +717,8 @@ def files_delete(root: str, key: str) -> dict:
 def files_open(root: str, key: str, include_volume: bool = True, network_shares: dict | None = None) -> dict:
     """Open a document of the file tree: a Local file as open_part does, a Cloud part as collab_open does (live
     collaboration). Returns {opened: path or document id, ...} with what that command returns.
-    For local files set include_volume to false to omit an uncached volume_mm3 for display. A file that uses others on
-    a network share the user has not allowed is not opened: see open_part, also for network_shares."""
+    For local files set include_volume to false to omit uncached volume_mm3 for display (see open_part). A file that
+    uses others on a network share the user has not allowed is not opened: see open_part, also for network_shares."""
     prov = _root(root)
     e = _run(prov.stat, key)
     if e.kind == "folder":

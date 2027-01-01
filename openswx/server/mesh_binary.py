@@ -9,6 +9,7 @@ import sys
 
 MAGIC = b"OSWXMESH"
 VERSION = 1
+FRAME_KIND = f"assembly-mesh-v{VERSION}"  # the disk cache's name for a stored frame
 BULK = 8  # a triangle list (PACKED_KEYS) this long or longer travels as a buffer
 F32, U32 = 0, 1
 _MARK = "$buf"

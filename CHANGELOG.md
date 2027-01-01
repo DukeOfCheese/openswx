@@ -4,6 +4,14 @@ User-visible changes, newest first. The format follows [Keep a Changelog](https:
 and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a minor version may change file
 formats or commands; files are migrated automatically and the change is listed here).
 
+## Unreleased
+
+### Changed
+
+- An assembly whose parts are all single imported bodies stored inside the assembly file now shows sooner when you open it
+  again. openswx keeps its picture on this computer, in its cache folder; set `OPENSWX_CACHE=off` to turn that off.
+  Thanks to @gsibley.
+
 ## 0.9.0 (2026-12-31)
 
 ### Added
