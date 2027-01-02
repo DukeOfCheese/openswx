@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import copy
 import functools
 import hashlib
@@ -35,6 +36,10 @@ from openswx.core.geom import defeature_shape, face_normal, face_ref, resolve_fa
 from openswx.system import cache, shares, snapshots  # noqa: E402
 
 FORMAT = "openswx-assembly"
+# Reserve worker startup and shape transfer for large first frames.
+packing_assembly = contextvars.ContextVar("packing_assembly", default=None)
+_PARALLEL_MIN_PARTS = 24
+_PARALLEL_MIN_FACES = 60_000
 
 
 MAX_NESTED = 100  # assemblies inside assemblies
@@ -2766,22 +2771,71 @@ class AssemblyDocument(sources.HasPath):
                           getattr(c.shown_doc(self.live_docs), "revision", None), tuple(self.shown_pose(c)), tuple(self._explode_offset(c.name))))
         return self.revision, getattr(self, "large_assembly_mode", False), parts
 
+    def _parallel_meshes(self, tol, ang, edges):
+        """First display of a large embedded assembly: mesh each loaded body once for all its occurrences."""
+        if (not self._file_display or self._file_display[2] or getattr(self, "_packed_mesh", None)
+                or len(self.components) < _PARALLEL_MIN_PARTS or self._file_display[0] != self._embedded_key()):
+            return {}
+        # Only plain imports which loaded here. Read the original B-rep: a binary round trip
+        # through BinTools can change the triangulation of planar faces.
+        groups = {}
+        for c in self.components:
+            brep = c.import_brep()
+            if (brep and c._doc is not None and c._doc.body is not None
+                    and c.part["features"][0]["params"].keys() <= {"brep", "source", "notes"}
+                    and not any(cfg.get("values") for cfg in c._doc.configurations.values())):
+                groups.setdefault(id(c._doc.body), (brep, []))[1].append(c)
+        if len(groups) < _PARALLEL_MIN_PARTS:
+            return {}
+        # A large B-rep may have few faces. Count topology without making Python face wrappers.
+        from nanocct.NCollection import NCollection_IndexedMap__TopoDS_Shape__TopTools_ShapeMapHasher as ShapeMap
+        from nanocct.TopAbs import TopAbs_FACE
+        from nanocct.TopExp import TopExp
+        faces = ShapeMap()
+        for _, components in groups.values():
+            TopExp.MapShapes_s(components[0]._doc.body.wrapped, TopAbs_FACE, faces)
+            if faces.Extent() >= _PARALLEL_MIN_FACES:
+                break
+        else:
+            return {}
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+        from openswx.core.geom import mesh_import
+
+        workers = min(6, len(groups), (os.cpu_count() or 1) // 2)
+        if workers < 2 or mp.current_process().daemon or mp.parent_process() is not None:
+            return {}
+        try:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
+                jobs = []
+                for brep, components in sorted(groups.values(), key=lambda group: -len(group[0])):
+                    poses = [self._mesh_placement(c) for c in components]
+                    job = pool.submit(mesh_import, brep, tol, ang, edges, poses)
+                    jobs.append((components, job))
+                return {c: m for components, job in jobs for c, m in zip(components, job.result(), strict=True)}
+        except Exception:  # noqa: BLE001 - serialization, startup and worker errors all retry locally
+            # A failed worker must not leave a hole in a frame that could be saved to disk.
+            return {}
+
+    def _mesh_placement(self, c):
+        rotation, translation = c.matrix(self.shown_pose(c))
+        return rotation, translation if c.speedpak else translation + self._explode_offset(c.name)
+
     def mesh(self) -> dict:
         lam = getattr(self, "large_assembly_mode", False)
         out = {"faces": [], "edges": [], "sketches": [], "planes": [], "revision": self.revision, "components": [],
                "large_assembly_mode": lam}
+        tol, ang = (0.5, 0.6) if lam else (0.05, 0.2)
+        prepared = self._parallel_meshes(tol, ang, not lam) if packing_assembly.get() is self else {}
         for c in self.components:
             body = self._local_body(c, shown=True)
             if body is None:
                 continue
-            rotation, translation = c.matrix(self.shown_pose(c))
             if c.speedpak:
                 body = self.speedpak_body(c, shown=True)
-            else:
-                translation = translation + self._explode_offset(c.name)
-            # Large Assembly Mode: a coarser tessellation and no edges, for speed
-            m = tessellate(body, tol=0.5 if lam else 0.05, ang=0.6 if lam else 0.2, placement=(rotation, translation),
-                           edges=not lam)
+            m = prepared.pop(c, None)
+            if m is None:
+                m = tessellate(body, tol=tol, ang=ang, placement=self._mesh_placement(c), edges=not lam)
             doc = c.doc(self.live_docs)
             if c.speedpak:
                 base = None if c.is_subassembly else doc.appearance.get("part") or doc.material.get("color")

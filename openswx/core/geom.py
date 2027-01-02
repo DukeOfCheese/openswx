@@ -318,14 +318,17 @@ def tessellate(shape: Shape | None, tol: float = 0.05, ang: float = 0.2, *, plac
                 break
             total -= _TESS_CACHE.pop(old, (None, None, 0))[2]
     _TESS_CACHE[key] = hit
+    return place_mesh(hit[1], placement)
 
+
+def place_mesh(m: dict, placement: tuple | None) -> dict:
+    """Apply the occurrence placement before rounding local coordinates, also for meshes made by a worker."""
     def coordinates(points):
         if placement is not None:
             rotation, translation = placement
             points = points @ rotation.T + translation
         return points.round(5).ravel().tolist()
 
-    m = hit[1]
     return {"faces": [dict(f, v=coordinates(f["v"])) for f in m["faces"]],
             "edges": [dict(e, p=coordinates(e["p"])) for e in m["edges"]]}
 
@@ -354,6 +357,17 @@ def _nodes(poly) -> tuple:
                 _nodes_held -= ov.size + ot.size
             _NODES[id(poly)] = (poly, v, t)
     return v, t
+
+
+def mesh_import(brep: str, tol: float, ang: float, edges: bool, poses: list) -> list:
+    """Read a plain import as in the parent. Mesh once, then place before rounding for each occurrence."""
+    from openswx.core.features import Ctx, build_import
+    ctx = Ctx()
+    build_import(ctx, {"brep": brep}, "Import")
+    if ctx.body is None:
+        raise ValueError("worker did not load the imported body")
+    local = _tessellate(ctx.body, tol, ang, edges)
+    return [place_mesh(local, pose) for pose in poses]
 
 
 def _tessellate(shape: Shape, tol: float, ang: float, edges: bool = True) -> dict:

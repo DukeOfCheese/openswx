@@ -299,6 +299,112 @@ def test_a_failed_component_load_is_not_cached(tmp_path, monkeypatch, heights):
     assert len(list(folder.glob("assembly-mesh-*.bin"))) == 1
 
 
+def _small_pool(monkeypatch):
+    from openswx.core import assembly
+
+    monkeypatch.setattr(assembly, "_PARALLEL_MIN_PARTS", 2)
+    monkeypatch.setattr(assembly, "_PARALLEL_MIN_FACES", 1)
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_parallel_first_display_matches_serial_occurrences(tmp_path, monkeypatch, large):
+    from build123d import Cylinder
+    from openswx.core import assembly
+    from openswx.core.features import encode_shape
+    from openswx.server.web_server import _viewport_mesh
+
+    _, path, data = _embedded_pair(tmp_path, monkeypatch)
+    a, b = data["components"]
+    b["part"]["name"] = "Pin"
+    b["part"]["features"][0]["params"]["brep"] = encode_shape(Cylinder(3, 8))
+    for c, color in ((a, "#123456"), (b, "#987654")):
+        c["part"]["appearance"]["part"] = color
+    data["large_assembly_mode"] = large
+    data["components"].append({**a, "name": "Copy", "x": [0, 0, math.pi / 2, 30, 7, -1]})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _small_pool(monkeypatch)
+    prepared = []
+    original = assembly.AssemblyDocument._parallel_meshes
+
+    def observe(*args):
+        meshes = original(*args)
+        prepared.append(len(meshes))
+        return meshes
+
+    monkeypatch.setattr(assembly.AssemblyDocument, "_parallel_meshes", observe)
+    _open(path)
+    assert all(c._doc is not None for c in S.APP.asm.components)
+    frame = _viewport_mesh("ui")
+    assert prepared == [3] and assembly.packing_assembly.get() is None
+    assert frame == encode_mesh(S.call("get_mesh"))
+    mesh = decode_mesh(frame)
+    assert len(mesh["faces"]) == 15 and len(mesh["edges"]) == (0 if large else 27)
+    for f in mesh["faces"]:
+        assert f["color"] == ("#987654" if f["component"] == "Block-2" else "#123456")
+    copy_faces = [f for f in mesh["faces"] if f["component"] == "Copy"]
+    for axis, bounds in enumerate(((20, 40), (2, 12), (-3.5, 1.5))):
+        values = [v for f in copy_faces for v in f["v"][axis::3]]
+        assert (min(values), max(values)) == pytest.approx(bounds)
+    _same(mesh, S.call("get_mesh"))
+    _open(path)
+    assert _viewport_mesh() == frame and all(c._doc is None for c in S.APP.asm.components)
+    assert prepared == [3]
+
+
+def test_repeated_or_modified_imports_do_not_start_workers(tmp_path, monkeypatch):
+    from concurrent.futures import ProcessPoolExecutor
+    from openswx.server.web_server import _viewport_mesh
+
+    _, path, data = _embedded_pair(tmp_path, monkeypatch)
+    _small_pool(monkeypatch)
+    monkeypatch.setattr(ProcessPoolExecutor, "submit", lambda *args: pytest.fail("unexpected worker"))
+    _open(path)
+    assert _components(_viewport_mesh()) == {"Block-1", "Block-2"}
+    other = data["components"][1]["part"]
+    other["name"] = "Replacement"
+    other["features"][0]["params"]["op"] = "replace"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _open(path)
+    assert _components(_viewport_mesh()) == {"Block-1", "Block-2"}
+
+
+def test_few_faces_do_not_start_workers(tmp_path, monkeypatch):
+    from concurrent.futures import ProcessPoolExecutor
+    from openswx.core import assembly
+    from openswx.server.web_server import _viewport_mesh
+
+    _, path, _ = _embedded_pair(tmp_path, monkeypatch, (5, 8))
+    _small_pool(monkeypatch)
+    monkeypatch.setattr(assembly, "_PARALLEL_MIN_FACES", 13)
+    monkeypatch.setattr(ProcessPoolExecutor, "submit", lambda *args: pytest.fail("only twelve faces"))
+    _open(path)
+    assert _components(_viewport_mesh()) == {"Block-1", "Block-2"}
+
+
+def test_worker_failure_retries_locally_before_storing(tmp_path, monkeypatch):
+    from concurrent.futures import ProcessPoolExecutor
+    from openswx.server.web_server import _viewport_mesh
+
+    _, path, data = _embedded_pair(tmp_path, monkeypatch, (5, 8))
+    data["components"][1]["part"]["name"] = "Tall"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    calls = []
+
+    def unavailable(*args):
+        calls.append(1)
+        raise OSError("cannot start worker")
+
+    monkeypatch.setattr(ProcessPoolExecutor, "submit", unavailable)
+    _open(path)
+    _small_pool(monkeypatch)
+    frame = _viewport_mesh()
+    assert calls and _components(frame) == {"Block-1", "Block-2"}
+    _same(decode_mesh(frame), S.call("get_mesh"))
+    _open(path)
+    assert _viewport_mesh() == frame and all(c._doc is None for c in S.APP.asm.components)
+
+
 def test_a_frame_over_the_limit_is_neither_written_nor_read(tmp_path, monkeypatch):
     from openswx.system import cache
 

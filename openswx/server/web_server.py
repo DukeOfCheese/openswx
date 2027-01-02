@@ -23,6 +23,7 @@ from starlette.requests import ClientDisconnect
 
 from openswx import __version__
 from openswx import session as S
+from openswx.core.assembly import packing_assembly
 from openswx.icons import sprite as icon_sprite
 from openswx.server.mesh_binary import FRAME_KIND, encode_mesh
 from openswx.system import cache, insertask, shareask, slowdrives
@@ -91,7 +92,11 @@ def _viewport_mesh(origin: str | None = None) -> bytes:
             if data is not None:
                 doc._packed_mesh = (key, data)
                 return data
-        mesh = S.call("get_mesh", {}, origin)
+        token = packing_assembly.set(doc if disk_key else None)
+        try:
+            mesh = S.call("get_mesh", {}, origin)
+        finally:
+            packing_assembly.reset(token)
         if disk_key and not doc.frame_complete():
             disk_key = None
     data = encode_mesh(mesh)
