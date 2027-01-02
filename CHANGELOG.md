@@ -17,6 +17,7 @@ formats or commands; files are migrated automatically and the change is listed h
 
 ### Changed
 
+- Large assemblies of embedded imports can mesh independent bodies in parallel on first display.
 - An assembly whose parts are all single imported bodies stored inside the assembly file now shows sooner when you open it
   again. openswx keeps its picture on this computer, in its cache folder; set `OPENSWX_CACHE=off` to turn that off.
   Thanks to @gsibley.
